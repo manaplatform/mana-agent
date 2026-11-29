@@ -30,7 +30,9 @@ source .venv/bin/activate
 python -m pip install -e .
 ```
 
-Konfigurer modeludbyder, legitimationsoplysninger og præferencer med `mana-agent --configure`. Kør `mana-agent` i dit projekt. Det valgfrie dashboard startes med `mana-agent dashboard --root-dir .`.
+Konfigurer modeludbyder, legitimationsoplysninger og præferencer med `mana-agent --configure`. Kør `mana-agent` i dit projekt.
+
+[Mana-Agent Desktop · Mana-Agent TUI](docs/electron-desktop.md)
 
 ## Licens og mere information
 

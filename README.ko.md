@@ -30,7 +30,9 @@ source .venv/bin/activate
 python -m pip install -e .
 ```
 
-`mana-agent --configure`로 모델 제공자, 인증 정보 및 환경설정을 구성합니다. 프로젝트 디렉터리에서 `mana-agent`를 실행하세요. 선택 사항인 대시보드는 `mana-agent dashboard --root-dir .`로 시작합니다.
+`mana-agent --configure`로 모델 제공자, 인증 정보 및 환경설정을 구성합니다. 프로젝트 디렉터리에서 `mana-agent`를 실행하세요.
+
+[Mana-Agent Desktop · Mana-Agent TUI](docs/electron-desktop.md)
 
 ## 라이선스 및 추가 정보
 

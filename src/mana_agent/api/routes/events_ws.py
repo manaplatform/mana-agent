@@ -16,7 +16,7 @@ from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
 
 from mana_agent.services.conversation_service import ConversationService
 from mana_agent.services.execution_event_hub import get_execution_event_hub
-from mana_agent.ui.streamlit_helpers import find_mana_root
+from mana_agent.services.local_conversations import find_mana_root
 from mana_agent.workspaces.paths import repository_id_for_path
 
 logger = logging.getLogger(__name__)

@@ -401,7 +401,7 @@ class ManaConfigurationApp(App[bool]):
                     id="computer-paths",
                 )
                 yield Static(
-                    "Fine-grained permission decisions and the live supported/unsupported capability matrix are available in Dashboard → Computer Control.",
+                    "Fine-grained permission decisions and the live supported/unsupported capability matrix are available in Desktop → Computer Control.",
                     classes="hint",
                 )
             with TabPane("Review and save", id="review"):

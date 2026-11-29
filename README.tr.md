@@ -30,7 +30,9 @@ source .venv/bin/activate
 python -m pip install -e .
 ```
 
-Model sağlayıcısını, kimlik bilgilerini ve tercihleri `mana-agent --configure` ile ayarlayın. Proje dizininde `mana-agent` çalıştırın. İsteğe bağlı kontrol paneli için `mana-agent dashboard --root-dir .` kullanın.
+Model sağlayıcısını, kimlik bilgilerini ve tercihleri `mana-agent --configure` ile ayarlayın. Proje dizininde `mana-agent` çalıştırın.
+
+[Mana-Agent Desktop · Mana-Agent TUI](docs/electron-desktop.md)
 
 ## Lisans ve bilgi
 

@@ -113,9 +113,19 @@ Mana-Agent is designed to support both focused questions and multi-step workflow
 
 ## Quick Start
 
-### 1. Install
+| Distribution | Installation |
+| --- | --- |
+| **Mana-Agent Core — Python package** | `pip install mana-agent` installs the Python API and existing `mana-agent` command. |
+| **Mana-Agent Desktop — Graphical application** | Use the installer for your operating system and architecture. Desktop bundles Python. |
+| **Mana-Agent TUI — Terminal application** | Extract the portable archive and run its `mana-agent` launcher. The archive bundles Python. |
 
-Requires Python 3.10–3.14.
+Download published Desktop and TUI artifacts from [GitHub Releases](https://github.com/manaplatform/mana-agent/releases).
+See the [installation guide](docs/02-installation.md) and [Desktop development guide](docs/electron-desktop.md).
+
+
+### 1. Install Core from source
+
+Core requires Python 3.10–3.14.
 
 Recommended installation with pipx:
 
@@ -184,22 +194,13 @@ Analyze this project and explain its architecture,
 main components, dependencies, and potential risks.
 ```
 
-### 4. Explore the dashboard
-
-```bash
-mana-agent dashboard --root-dir .
-```
-
-The optional dashboard provides another way to interact with Mana-Agent, inspect activity, and manage workflows.
-
----
 ### Live agent activity
 
-Textual chat, Rich terminal chat, and the dashboard show observable operations,
+Textual chat, Rich terminal chat, and Desktop show observable operations,
 agent explanations when provided, and supported public provider summaries while
 work is running. The Textual chat shows one inline execution stream per turn.
 Expand an operation for its redacted command, available output, diff, and
-provenance. The Rich terminal and dashboard keep their existing activity views.
+provenance. Desktop groups general activity and coding activity in the workspace.
 Concurrent agents retain their task, attempt, and operation identities.
 Verification is recorded independently of backend completion.
 
@@ -212,9 +213,9 @@ press Tab to insert the selected command. Assistant replies offer **Copy mode**
 for selecting the Markdown source. Activity details use the public projection,
 which excludes private reasoning, credentials, prompts, and raw invocation arguments.
 
-During an active TUI or dashboard turn, submit text to steer that execution.
+During an active TUI or Desktop turn, submit text to steer that execution.
 The user row appears pending immediately and follows recorded delivery and
-acknowledgement. Dashboard steering is text-only and requires the same runtime
+acknowledgement. Desktop steering is text-only and requires the same runtime
 to own the live session. Execution approvals appear above the Textual composer.
 **Ctrl+G** focuses the choices. Plan Mode activity describes planning and artifact
 saving. Its revision review and clarification forms use the existing workflow.

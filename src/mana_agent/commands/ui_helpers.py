@@ -1692,7 +1692,7 @@ def _render_turn_transparency(
     Diagnostic panels (Summary, Steps, Decisions, History / Session History)
     are intentionally not printed. Callers still build full ``ChatTurnTelemetry``
     and session history for logging, debugging, tests, verbose tooling, and
-    future dashboard use; only the presentation layer is disabled here.
+    future Desktop use; only the presentation layer is disabled here.
     """
     _ = history  # retained by callers for session telemetry; not presented
     answer_text = (turn.answer_text or "").strip()

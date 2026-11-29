@@ -2,7 +2,7 @@
 
 Persistent automations are deployed through :mod:`mana_agent.automations.service`
 to OS cron or a managed GitHub Actions workflow.  A background scheduler would
-stop with the dashboard/CLI process, so it is intentionally not a fallback.
+stop with the Desktop/CLI process, so it is intentionally not a fallback.
 """
 from __future__ import annotations
 

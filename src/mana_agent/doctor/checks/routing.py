@@ -76,7 +76,7 @@ def model_routing(context: DoctorContext) -> list[DoctorFinding]:
         "cancellation_timeout_seconds": settings.mana_routing_cancellation_timeout_seconds,
         "state_retention_days": settings.mana_routing_state_retention_days,
         "routing_detail_level": settings.mana_routing_detail_level,
-        "gateway_execution_paths": ["cli", "tui", "api", "dashboard", "protocols", "codex"],
+        "gateway_execution_paths": ["cli", "tui", "api", "desktop", "protocols", "codex"],
         "gateway_bypass_paths": [],
         "static_model_assignments_in_active_paths": [],
         "adaptive_routing_enabled": settings.mana_adaptive_routing_enabled,

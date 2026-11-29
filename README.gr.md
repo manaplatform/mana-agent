@@ -30,7 +30,9 @@ source .venv/bin/activate
 python -m pip install -e .
 ```
 
-Ρυθμίστε πάροχο, διαπιστευτήρια και προτιμήσεις μοντέλου με `mana-agent --configure`. Εκτελέστε `mana-agent` στον κατάλογο του έργου. Για τον προαιρετικό πίνακα ελέγχου: `mana-agent dashboard --root-dir .`.
+Ρυθμίστε πάροχο, διαπιστευτήρια και προτιμήσεις μοντέλου με `mana-agent --configure`. Εκτελέστε `mana-agent` στον κατάλογο του έργου.
+
+[Mana-Agent Desktop · Mana-Agent TUI](docs/electron-desktop.md)
 
 ## Άδεια και πληροφορίες
 

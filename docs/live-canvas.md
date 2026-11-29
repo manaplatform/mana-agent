@@ -13,7 +13,7 @@ flowchart LR
   R --> P["Events and snapshots under ~/.mana/canvas"]
   S --> H["Shared ExecutionEventHub"]
   H --> W["Authenticated conversation WebSocket"]
-  W --> B["Dashboard Canvas store"]
+  W --> B["Desktop Canvas store"]
   B --> N["Native allowlisted renderer"]
 ```
 
@@ -26,7 +26,7 @@ sequenceDiagram
   participant A as Agent or node
   participant C as CanvasService
   participant G as Gateway event stream
-  participant R as Dashboard renderer
+  participant R as Desktop renderer
   A->>C: createSurface
   C->>C: validate, reduce, persist snapshot
   C-->>G: canvas.createSurface
@@ -187,4 +187,4 @@ When Canvas is enabled, the Agent Card advertises the optional A2UI extension, s
 
 ## Current limitations
 
-The first catalog intentionally omits arbitrary layout code, custom client functions, raw HTML, video/audio, and inline catalogs. Artifact previews are link-based. Cross-process action wakeups require the owning runtime to reconnect and register its owner handler; durable pending action records prevent loss/replay but do not serialize an in-memory Python continuation. The Streamlit dashboard renderer is framework-local rather than the optional upstream A2UI web package, avoiding a new mandatory frontend build dependency.
+The first catalog intentionally omits arbitrary layout code, custom client functions, raw HTML, video/audio, and inline catalogs. Artifact previews are link-based. Cross-process action wakeups require the owning runtime to reconnect and register its owner handler; durable pending action records prevent loss/replay but do not serialize an in-memory Python continuation. The Electron renderer displays the built-in catalog using React and sends declared actions to Python through the private bridge.

@@ -1,0 +1,182 @@
+from __future__ import annotations
+
+import io
+import os
+import subprocess
+import sys
+
+import pytest
+
+from mana_agent.runtime.ownership import workspace_writer
+from mana_agent.runtime.protocol import InvalidFrame, encode_frame, read_frame
+
+
+def test_frame_round_trip_and_truncated_input():
+    payload = {"id": "request", "result": {"message": "درود"}}
+    frame = encode_frame(payload)
+    assert read_frame(io.BytesIO(frame)) == frame[4:]
+    with pytest.raises(InvalidFrame):
+        read_frame(io.BytesIO(frame[:-1]))
+    with pytest.raises(InvalidFrame):
+        read_frame(io.BytesIO(b"\xff\xff\xff\xff"))
+
+
+def test_sidecar_handshake_validation_and_project_access(tmp_path, monkeypatch):
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "home"))
+    project = tmp_path / "project"
+    project.mkdir()
+    with subprocess.Popen(
+        [sys.executable, "-m", "mana_agent.runtime"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env={**os.environ, "PYTHONPATH": os.path.abspath("src")},
+    ) as child:
+        import json
+        assert child.stdin is not None and child.stdout is not None
+
+        def call(method, **params):
+            child.stdin.write(encode_frame({"id": "request", "method": method, "params": params}))
+            child.stdin.flush()
+            return json.loads(read_frame(child.stdout))
+
+        try:
+            assert call("runtime.health")["error"]["code"] == "not_initialized"
+            assert call("runtime.hello", protocol=9)["error"]["code"] == "protocol_mismatch"
+            assert call("runtime.hello", protocol=1)["result"]["protocol"] == 1
+            assert call("project.open", directory=str(project), shell=True)["error"]["code"] == "invalid_parameters"
+            assert call("terminal.execute")["error"]["code"] == "unknown_method"
+            assert call("session.list", project="unselected")["error"]["code"] == "request_failed"
+            selected = call("project.open", directory=str(project))["result"]
+            session = call("session.create", project=selected["id"])["result"]
+            assert call("session.read", project=selected["id"], session=session["session_id"])["result"]["messages"] == []
+            assert call("session.events", project=selected["id"], session="../../other")["error"]["code"] == "invalid_parameters"
+            assert call("settings.read")["result"]["providers"]
+        finally:
+            child.stdin.close()
+            try:
+                child.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                raise
+        assert child.returncode == 0
+
+
+def test_execution_inspector_projects_scoped_durable_records(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from mana_agent.execution_supervisor.models import AttemptRecord, EscrowResult, ExecutionState, TaskRecord, VerificationStatus
+    from mana_agent.execution_supervisor.store import LocalExecutionStore
+    from mana_agent.runtime.desktop import DesktopRuntime
+    from mana_agent.runtime.protocol import OpenProject, Session, Workspace
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("MANA_HOME", str(home))
+    project = tmp_path / "project"
+    project.mkdir()
+    runtime = DesktopRuntime()
+    project_id = runtime.project_open(OpenProject(directory=str(project)))["id"]
+    session_id = runtime.session_create(Workspace(project=project_id))["session_id"]
+    store = LocalExecutionStore(home / "execution")
+    start = datetime.now(timezone.utc)
+    attempt = AttemptRecord(task_id="task_visible", number=2, state="completed", lease_token="private-lease")
+    result = EscrowResult(task_id="task_visible", payload={"changed_files": ["feature.py"], "private": "concealed"})
+    store.create_task(TaskRecord(
+        task_id="task_visible", repository_id=project_id, session_id=session_id,
+        assigned_agent="lane:coding", attempt_ids=[attempt.attempt_id], result_id=result.result_id,
+        state=ExecutionState.COMPLETED, verification_status=VerificationStatus.PASSED,
+        started_at=start, finished_at=start + timedelta(seconds=3), token_usage=42,
+        estimated_cost=0.001, estimated_cost_known=True, failure_reason="password=sensitive",
+    ))
+    store.save_attempt(attempt)
+    store.save_result(result)
+    store.create_task(TaskRecord(task_id="task_other_session", repository_id=project_id, session_id="session_other"))
+    store.create_task(TaskRecord(task_id="task_other_project", repository_id="other_project", session_id=session_id))
+
+    assert runtime.execution_inspect(Session(project=project_id, session=session_id)) == [{
+        "id": "task_visible", "agent": "coding", "state": "completed", "verification": "passed",
+        "waiting": "", "blocker": "password=[REDACTED]", "duration_ms": 3000, "tokens": 42,
+        "estimated_cost": 0.001, "actual_cost": None, "files": ["feature.py"],
+        "attempts": [{"id": attempt.attempt_id, "number": 2, "state": "completed"}],
+    }]
+
+
+def test_two_processes_cannot_admit_writes_for_the_same_checkout(tmp_path, monkeypatch):
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "home"))
+    project = tmp_path / "project"
+    project.mkdir()
+    runner = [
+        sys.executable, "-c",
+        """import sys
+from pathlib import Path
+from mana_agent.runtime.ownership import WorkspaceBusyError, workspace_writer
+try:
+    with workspace_writer(Path(sys.argv[1])):
+        pass
+except WorkspaceBusyError:
+    sys.exit(12)
+""", str(project),
+    ]
+    env = {**os.environ, "PYTHONPATH": os.path.abspath("src")}
+    with workspace_writer(project):
+        with workspace_writer(project):
+            assert subprocess.run(runner, env=env, timeout=10).returncode == 12
+    assert subprocess.run(runner, env=env, timeout=10).returncode == 0
+
+
+def test_git_commit_uses_approved_index_and_rejects_a_changed_preview(tmp_path, monkeypatch):
+    import shutil
+
+    from mana_agent.runtime.desktop import DesktopRuntime
+    from mana_agent.runtime.protocol import GitApply, GitPreview, OpenProject
+
+    if shutil.which("git") is None:
+        pytest.skip("Git is required for Git operation coverage")
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "home"))
+    project = tmp_path / "project"
+    project.mkdir()
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=project, check=True, capture_output=True, text=True).stdout.strip()
+
+    git("init", "-q")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.org")
+    git("config", "commit.gpgsign", "false")
+    file = project / "test.txt"
+    file.write_text("before\n")
+    git("add", "--", "test.txt")
+    git("commit", "-qm", "Initial")
+    runtime = DesktopRuntime()
+    selected = runtime.project_open(OpenProject(directory=str(project)))["id"]
+    file.write_text("first\n")
+    git("add", "--", "test.txt")
+    preview = runtime.git_preview(GitPreview(project=selected, operation="commit", value="Stale change"))
+
+    file.write_text("second\n")
+    git("add", "--", "test.txt")
+    with pytest.raises(ValueError, match="changed"):
+        runtime.git_apply(GitApply(project=selected, action=preview["action"], digest=preview["digest"]))
+    assert git("log", "-1", "--format=%s") == "Initial"
+
+    preview = runtime.git_preview(GitPreview(project=selected, operation="commit", value="Approved change"))
+    assert runtime.git_apply(GitApply(project=selected, action=preview["action"], digest=preview["digest"]))["ok"]
+    assert git("log", "-1", "--format=%s") == "Approved change"
+    assert git("show", "HEAD:test.txt") == "second"
+
+
+def test_writer_keeps_the_project_locked_when_git_is_initialized(tmp_path, monkeypatch):
+    import shutil
+
+    if shutil.which("git") is None:
+        pytest.skip("Git is required for checkout ownership coverage")
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "home"))
+    project = tmp_path / "project"
+    project.mkdir()
+    with workspace_writer(project):
+        subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+        env = {**os.environ, "PYTHONPATH": os.path.abspath("src")}
+        denied = subprocess.run(
+            [sys.executable, "-c", "from pathlib import Path; from mana_agent.runtime.ownership import workspace_writer; "
+             "workspace_writer(Path.cwd()).__enter__()"], cwd=project, env=env, capture_output=True,
+            text=True, timeout=10,
+        )
+        assert denied.returncode != 0 and "WorkspaceBusyError" in denied.stderr

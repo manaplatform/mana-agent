@@ -30,7 +30,9 @@ source .venv/bin/activate
 python -m pip install -e .
 ```
 
-Podesite pružaoca modela, pristupne podatke i postavke pomoću `mana-agent --configure`. U direktoriju projekta pokrenite `mana-agent`. Opcionalna kontrolna ploča: `mana-agent dashboard --root-dir .`.
+Podesite pružaoca modela, pristupne podatke i postavke pomoću `mana-agent --configure`. U direktoriju projekta pokrenite `mana-agent`.
+
+[Mana-Agent Desktop · Mana-Agent TUI](docs/electron-desktop.md)
 
 ## Licenca i dodatne informacije
 

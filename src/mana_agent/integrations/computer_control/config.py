@@ -36,7 +36,7 @@ DEFAULT_PERMISSION_DECISIONS: dict[str, str] = {
 class ComputerControlSettings(BaseModel):
     enabled: bool = False
     provider: str = "auto"
-    allowed_clients: set[str] = Field(default_factory=lambda: {"local_cli", "tui", "dashboard"})
+    allowed_clients: set[str] = Field(default_factory=lambda: {"local_cli", "tui", "desktop", "local_api"})
     allow_remote_control: bool = False
     remote_sensitive_scopes: set[str] = Field(default_factory=set)
     require_local_confirmation_for_high_risk: bool = True
@@ -89,6 +89,10 @@ class ComputerControlSettings(BaseModel):
             raw = {}
         legacy_enabled = bool(get_setting("MANA_COMPUTER_CONTROL_ENABLED", False))
         payload = dict(raw)
+        if isinstance(payload.get("allowed_clients"), (list, set, tuple)) and "dashboard" in payload["allowed_clients"]:
+            payload["allowed_clients"] = [
+                client for client in payload["allowed_clients"] if client != "dashboard"
+            ] + ["desktop", "local_api"]
         if not isinstance(configured_table, dict) or "enabled" not in configured_table:
             payload["enabled"] = legacy_enabled
         merged_permissions = dict(DEFAULT_PERMISSION_DECISIONS)

@@ -1,4 +1,4 @@
-"""Conversation REST + chat execution API for the dashboard."""
+"""Conversation REST + chat execution API."""
 
 from __future__ import annotations
 
@@ -7,16 +7,15 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import APIRouter, File, Header, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from mana_agent.api.exceptions import ManaApiError
 from mana_agent.services.conversation_service import ConversationService
 from mana_agent.services.execution_event_hub import get_execution_event_hub
-from mana_agent.ui.streamlit_helpers import find_mana_root
+from mana_agent.services.local_conversations import find_mana_root
 from mana_agent.utils.path_safety import (
     env_allowed_roots,
-    resolve_user_path,
     resolve_within_allowed_roots,
 )
 from mana_agent.workspaces.paths import repository_id_for_path
@@ -32,7 +31,7 @@ def _require_mutation_token(authorization: str | None) -> None:
 
 
 def _local_default_roots() -> list[Path]:
-    """Trusted bases when MANA_WORKSPACE_ALLOWED_ROOTS is unset (local dashboard)."""
+    """Trusted bases when MANA_WORKSPACE_ALLOWED_ROOTS is unset (local API)."""
     import tempfile
 
     candidates = [
@@ -118,9 +117,9 @@ def submit_conversation_steering(
         service.get_or_raise(conversation_id)
     except (FileNotFoundError, ValueError) as exc:
         raise ManaApiError(404, "Conversation not found.") from exc
-    from mana_agent.ui.streamlit_helpers import submit_dashboard_steering
+    from mana_agent.services.local_conversations import submit_local_steering
     try:
-        result = submit_dashboard_steering(conversation_id, root=service.root,
+        result = submit_local_steering(conversation_id, root=service.root,
             execution_id=payload.execution_id, request_id=payload.request_id, text=payload.text,
             kind=payload.kind, scope=payload.scope, target_id=payload.target_id)
     except (ValueError, RuntimeError) as exc:
@@ -168,55 +167,6 @@ def list_conversations(
         "root": str(service.root),
         "conversations": [item.to_dict() for item in rows],
     }
-
-
-@router.get("/dashboard/live-chat", response_class=HTMLResponse)
-def dashboard_live_chat(
-    request: Request,
-    conversation_id: str,
-    root: str | None = None,
-    repository_id: str | None = None,
-    height: int = 680,
-) -> HTMLResponse:
-    """Serve the same-origin dashboard reducer without a second event model."""
-    service = _service(root=root, repository_id=repository_id)
-    try:
-        payload = service.get_full(
-            conversation_id,
-            message_limit=500,
-            event_limit=1000,
-        )
-    except (FileNotFoundError, ValueError) as exc:
-        raise ManaApiError(404, "Conversation not found.") from exc
-    from mana_agent.dashboard.components.live_chat import live_chat_html
-
-    base = str(request.base_url).rstrip("/")
-    try:
-        html = live_chat_html(
-            conversation_id=conversation_id,
-            root=service.root,
-            api_base=base,
-            messages=payload["messages"],
-            events=payload["events"],
-            height=max(320, min(int(height or 680), 1200)),
-        )
-    except ValueError as exc:
-        raise ManaApiError(400, str(exc)) from exc
-    return HTMLResponse(
-        content=html,
-        headers={
-            "Cache-Control": "no-store",
-            "Content-Security-Policy": (
-                "default-src 'none'; script-src 'unsafe-inline'; "
-                "style-src 'unsafe-inline'; connect-src 'self' ws: wss:; "
-                "frame-ancestors 'self' http://localhost:* http://127.0.0.1:*; "
-                "base-uri 'none'"
-            ),
-            "Referrer-Policy": "no-referrer",
-            "X-Content-Type-Options": "nosniff",
-            "X-Frame-Options": "SAMEORIGIN",
-        },
-    )
 
 
 @router.post("/conversations", status_code=201)
@@ -446,7 +396,7 @@ def decide_computer_permission_in_chat(
     payload: ComputerPermissionDecisionRequest,
     authorization: str | None = Header(None),
 ) -> dict[str, Any]:
-    """Apply a trusted dashboard-chat decision and resume the stored exact action."""
+    """Apply a trusted API decision and resume the stored exact action."""
     _require_mutation_token(authorization)
     service = _service(root=payload.root, repository_id=payload.repository_id)
     try:
@@ -480,7 +430,7 @@ def decide_computer_permission_in_chat(
 
     if payload.decision == "deny":
         try:
-            deny_computer_permission(permission_request_id, client_type="dashboard")
+            deny_computer_permission(permission_request_id, client_type="local_api")
         except ComputerControlError as exc:
             raise ManaApiError(409, str(exc), error=exc.code) from exc
         hub.emit(
@@ -506,7 +456,7 @@ def decide_computer_permission_in_chat(
             result = decide_computer_permission(
                 permission_request_id,
                 decision=decisions[payload.decision],
-                client_type="dashboard",
+                client_type="local_api",
             )
     except ComputerControlError as exc:
         if exc.code != "confirmation_required":
@@ -546,7 +496,7 @@ def decide_server_approval_in_chat(
     payload: ServerApprovalDecisionRequest,
     authorization: str | None = Header(None),
 ) -> dict[str, Any]:
-    """Approve or deny one exact pending server action from trusted dashboard chat."""
+    """Approve or deny one exact pending server action from trusted local API chat."""
     _require_mutation_token(authorization)
     service = _service(root=payload.root, repository_id=payload.repository_id)
     try:
@@ -554,10 +504,10 @@ def decide_server_approval_in_chat(
     except (FileNotFoundError, ValueError) as exc:
         raise ManaApiError(404, "Conversation not found.") from exc
 
-    from mana_agent.ui.streamlit_helpers import decide_dashboard_server_approval
+    from mana_agent.services.local_conversations import decide_local_server_approval
 
     try:
-        result = decide_dashboard_server_approval(
+        result = decide_local_server_approval(
             conversation_id,
             approval_request_id,
             approve=payload.decision == "approve",
@@ -641,7 +591,7 @@ def decide_api_approval_in_chat(
     payload: ServerApprovalDecisionRequest,
     authorization: str | None = Header(None),
 ) -> dict[str, Any]:
-    """Approve or deny one exact pending API mutation from trusted dashboard chat."""
+    """Approve or deny one exact pending API mutation from trusted local API chat."""
     _require_mutation_token(authorization)
     service = _service(root=payload.root, repository_id=payload.repository_id)
     try:
@@ -649,10 +599,10 @@ def decide_api_approval_in_chat(
     except (FileNotFoundError, ValueError) as exc:
         raise ManaApiError(404, "Conversation not found.") from exc
 
-    from mana_agent.ui.streamlit_helpers import decide_dashboard_api_approval
+    from mana_agent.services.local_conversations import decide_local_api_approval
 
     try:
-        result = decide_dashboard_api_approval(
+        result = decide_local_api_approval(
             conversation_id,
             approval_request_id,
             approve=payload.decision == "approve",
@@ -788,7 +738,7 @@ def decide_transactional_action_in_chat(
             inbox_item_id=inbox_item_id,
             operation=(ResponseOperation.APPROVE if payload.decision == "approve" else ResponseOperation.DENY),
             actor_id=getpass.getuser(),
-            channel="dashboard-local-api",
+            channel="local-api",
             idempotency_key=f"dashboard:{conversation_id}:{payload.decision}:{inbox_item_id}:{item.version}",
             expected_version=item.version,
             current_action_digest=item.action_digest,

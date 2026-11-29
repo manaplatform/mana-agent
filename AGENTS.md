@@ -1,6 +1,6 @@
 # AGENTS.md — Mana-Agent Repository Agent Instructions
 
-> **Scope:** Entire `manaplatform/mana-agent` repository, including CLI, TUI, dashboard, API, model routing, memory, tools, coding engines, workers, and documentation.
+> **Scope:** Entire `manaplatform/mana-agent` repository, including CLI, TUI, Desktop, API, model routing, memory, tools, coding engines, workers, and documentation.
 >
 > **Version:** 2026-10-17 · **Rules:** 73 · **Status:** Proposed replacement, for repository review.
 >
@@ -224,7 +224,7 @@ Expose skill name, description, and trigger/eligibility in a compact registry. L
 ## VII. User experience and activity reporting
 
 ### Rule 61 — Keep CLI behavior predictable
-Preserve CLI commands and first-run setup. Store user settings in `~/.mana/config.toml` and credentials in `~/.mana/secrets.toml` under the established precedence rules; do not let arbitrary repository `.env` values silently replace persisted configuration. Non-interactive runs must not block on prompts.
+Preserve CLI commands and first-run setup. Store user settings in `~/.mana/config.toml` and credentials in `~/.mana/secrets.toml` under the established precedence rules; do not let arbitrary repository `.env` values silently replace persisted configuration. Non-interactive runs must not block on prompts. Desktop and the standalone TUI reuse the same Python execution, TaskBoard, session, and approval services. The Desktop renderer uses the versioned preload bridge and starts its private Python sidecar without the API server.
 
 ### Rule 62 — Use one consolidated Activity panel
 Display all authorized lifecycle events and tool calls for a task in **one continuously updated Activity box**, ordered by time and grouped by stage. Do **not** create a separate UI card for every tool call. Include agent, tool, status, timing, and a concise result; let users expand details on demand without losing the conversation layout.
@@ -253,7 +253,7 @@ Respect enrolled-server registries, strict SSH host-key pinning, per-server muta
 Track token consumption, tool-call counts, model calls, subprocesses, output volume, memory lookups, queue load, and duration. Batch safe independent operations, use pagination and bounded concurrency, and cache only where invalidation is reliable. Never sacrifice safety or goal verification for a lower token estimate.
 
 ### Rule 70 — Add dependencies only when justified
-Check the standard library and installed packages first. When a dependency is necessary, update `pyproject.toml`, applicable lockfiles, optional extras, import boundaries, platform compatibility, documentation, and changelog. Optional dashboard and automation dependencies must not become mandatory for core CLI startup.
+Check the standard library and installed packages first. When a dependency is necessary, update `pyproject.toml`, applicable lockfiles, optional extras, import boundaries, platform compatibility, documentation, and changelog. Desktop tooling and optional automation dependencies must not become mandatory for core CLI startup.
 
 ### Rule 71 — Treat release and deployment as separate approvals
 Agent-authored file changes do not imply shipping. Preserve build provenance, compatibility, changelog, CI gates, rollback steps, and secrets controls. Never auto-publish a package, deploy infrastructure, merge a PR, or tag a release without the required explicit authorization and verified prerequisites.

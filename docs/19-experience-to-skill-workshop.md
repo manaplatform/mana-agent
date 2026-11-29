@@ -108,6 +108,6 @@ MANA_SKILL_PROPOSALS_ROOT
 MANA_SKILL_QUARANTINE_ROOT
 ```
 
-## Events and dashboard consumers
+## Events and Desktop consumers
 
-The shared execution event hub publishes `skill_candidate_detected`, `skill_proposal_generation_started`, `skill_proposal_created`, `skill_proposal_validation_failed`, `skill_proposal_quarantined`, `skill_proposal_installed`, and `skill_proposal_rejected`. Dashboard/API consumers can build filtered lists, evidence views, editors, warnings, actions, and installed-version history from the same storage and event contracts; no dashboard-specific lifecycle implementation is required.
+The shared execution event hub publishes `skill_candidate_detected`, `skill_proposal_generation_started`, `skill_proposal_created`, `skill_proposal_validation_failed`, `skill_proposal_quarantined`, `skill_proposal_installed`, and `skill_proposal_rejected`. Desktop/API consumers can build filtered lists, evidence views, editors, warnings, actions, and installed-version history from the same storage and event contracts; no Desktop-specific lifecycle implementation is required.

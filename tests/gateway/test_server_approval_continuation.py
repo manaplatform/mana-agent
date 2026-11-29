@@ -334,7 +334,7 @@ def test_server_approval_command_falls_back_to_summary_when_ask_agent_missing(tm
     result = gateway.server_approval_command(
         "server_approval_no_agent",
         session_id="session-no-agent",
-        client_type="dashboard",
+        client_type="local_api",
     )
 
     assert result["status"] == "succeeded"

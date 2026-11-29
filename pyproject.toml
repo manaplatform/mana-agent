@@ -62,6 +62,7 @@ dev = [
   "packaging>=26.3",
 ]
 browser = ["playwright>=1.45,<2.0"]
+secure-storage = ["keyring>=24.0,<26.0"]
 teach-desktop = [
   "pynput>=1.7,<2.0",
   "pyobjc-framework-Quartz>=10,<13; sys_platform == 'darwin'",
@@ -84,17 +85,6 @@ live = [
     "numpy>=1.24,<3.0",
 ]
 
-# Grok Build: optional dashboard + automations extras (Phase 1)
-# These keep the core CLI + multi-agent runtime dependency-free.
-# Install examples:
-#   pip install "mana-agent[dashboard]"
-#   pip install "mana-agent[automations]"
-#   pip install "mana-agent[full]"
-dashboard = [
-  "streamlit>=1.38,<2.0",
-  "plotly>=5.22,<6",
-  "pandas>=2.2,<3",
-]
 automations = [
   "apscheduler>=3.10,<4",
 ]
@@ -112,9 +102,6 @@ full = [
   "pyobjc-framework-Quartz>=10,<13; sys_platform == 'darwin'",
   "pyobjc-framework-Cocoa>=10,<13; sys_platform == 'darwin'",
   "pyobjc-framework-ApplicationServices>=10,<13; sys_platform == 'darwin'",
-  "streamlit>=1.38,<2.0",
-  "plotly>=5.22,<6",
-  "pandas>=2.2,<3",
   "apscheduler>=3.10,<4",
   "opentelemetry-sdk>=1.27,<2",
   "opentelemetry-exporter-otlp-proto-http>=1.27,<2",
@@ -137,7 +124,6 @@ mana_agent = [
   "default_skills/*.md",
   "builtin_skills/skill_creator/SKILL.md",
   "tui/app.tcss",
-  "dashboard/components/*.js",
 ]
 
 [tool.pytest.ini_options]

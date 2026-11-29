@@ -1614,7 +1614,7 @@ def emit_automation_event(
 
 
 class AutomationService:
-    """Small service boundary shared by chat, CLI, dashboard, and executors."""
+    """Small service boundary shared by chat, CLI, Desktop, and executors."""
 
     def __init__(self, root: str | Path):
         self.root = Path(root).expanduser().resolve()

@@ -58,7 +58,7 @@ browser request, shell command, or provider-specific implementation.
 - Stop on blocked hosts, SSRF policy violations, missing credentials, unresolved schemas,
   validation errors, permission requests, timeouts, rate limits, response-size violations, or
   upstream failures.
-- A host-allowlist or plain-HTTP exception must pause for the exact TUI/dashboard API approval. It
+- A host-allowlist or plain-HTTP exception must pause for the exact TUI/Desktop API approval. It
   is single-use and must not silently persist a host or weaken network policy.
 - Save reusable integrations only when the user authorized persistence. Use an ephemeral
   integration for a one-time call.

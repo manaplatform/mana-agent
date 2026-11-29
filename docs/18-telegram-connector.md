@@ -83,7 +83,7 @@ Polling calls `deleteWebhook` before `getUpdates`, uses Telegram long polling, a
 
 `mana-agent connector telegram start` and `/connect telegram start` launch the
 registered connector worker through Mana-Agent's persistent background-process
-manager. The worker survives CLI, Textual, dashboard, and API frontend shutdown;
+manager. The worker survives CLI, Textual, Desktop, and API frontend shutdown;
 use `/processes` or either Telegram stop command for identity-checked graceful
 shutdown and bounded forced cleanup.
 
@@ -158,7 +158,7 @@ Long responses are escaped for the configured parse mode and split below Telegra
 `/connect telegram` uses a frontend secret field, validates `getMe` before
 saving configuration, and stores only a keyring reference or explicit
 environment-variable name. Raw tokens are excluded from history, events,
-process records, command lines, exception rendering, and dashboard state.
+process records, command lines, exception rendering, and Desktop state.
 
 ## Operations and troubleshooting
 
@@ -176,4 +176,4 @@ mana-agent connector telegram webhook delete
 - `409`: another poller is active, or polling was attempted while a webhook remained registered.
 - `429`: Telegram supplied `retry_after`; the client waits before retrying.
 
-The dashboard Telegram page shows non-secret configuration and durable queue depth. Run `test` for live credential and webhook diagnostics. Accepted updates remain queued across restart; expired processing leases are recovered and exhausted updates enter the failed state.
+The Desktop Telegram page shows non-secret configuration and durable queue depth. Run `test` for live credential and webhook diagnostics. Accepted updates remain queued across restart; expired processing leases are recovered and exhausted updates enter the failed state.

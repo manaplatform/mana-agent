@@ -1,109 +1,141 @@
-name: publish-pypi
+name: Release Core
 
 on:
-  release:
-    types: [published]
+  workflow_call:
+    inputs:
+      release_tag:
+        required: true
+        type: string
+      publish:
+        type: boolean
+        default: false
+    outputs:
+      commit:
+        value: ${{ jobs.build.outputs.commit }}
+  push:
+    tags: ['core-v*']
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Existing tag to validate and rebuild without publishing
+        description: Existing core-v tag to build
         required: true
         type: string
+      publish:
+        description: Publish the verified Core distributions
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 env:
-  PYTHON_VERSION: "3.12"
-  PYTHONPATH: src
-  NO_COLOR: "1"
-  CLICOLOR: "0"
-  TERM: dumb
+  RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}
+  PYTHONUTF8: '1'
+  PYTHONNOUSERSITE: '1'
+
+concurrency:
+  group: core-release-${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}
+  cancel-in-progress: false
 
 jobs:
-  validate-build:
-    name: Validate and build distributions
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-
+  build:
+    if: github.repository == 'manaplatform/mana-agent'
+    runs-on: ubuntu-24.04
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
     steps:
-      - name: Check out release tag
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          ref: ${{ github.event.release.tag_name || inputs.release_tag }}
-
-      - name: Set up Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-          cache: pip
-
-      - name: Install build and test dependencies
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select immutable Core source
+        id: source
         shell: bash
         run: |
           set -euo pipefail
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]" build twine
-
-      - name: Validate release version
-        env:
-          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
-        run: python .github/scripts/validate_release_version.py --tag "${RELEASE_TAG}" --allow-tag-version-mismatch --check-pypi
-
-      - name: Run complete test suite
-        run: python -m pytest -q
-
-      - name: Build source and wheel distributions
-        run: python -m build --sdist --wheel --outdir dist
-
-      - name: Validate distribution metadata
-        run: python -m twine check dist/*
-
-      - name: Verify distribution set
+          [[ "$RELEASE_TAG" =~ ^core-v[0-9][0-9a-z.]*$ ]]
+          release_commit=$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")
+          git merge-base --is-ancestor "$release_commit" refs/remotes/origin/main
+          git checkout --detach "$release_commit"
+          echo "commit=$release_commit" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Build and verify package contents
         shell: bash
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          wheels=(dist/*.whl)
-          sdists=(dist/*.tar.gz)
-          if (( ${#wheels[@]} != 1 || ${#sdists[@]} != 1 )); then
-            echo "Expected exactly one wheel and one source distribution." >&2
-            printf 'Found: %s\n' dist/* >&2
-            exit 1
-          fi
+          python -m pip install build twine packaging
+          python .github/scripts/validate_release_version.py --tag "$RELEASE_TAG" --tag-prefix core-v
+          python -m build --sdist --wheel
+          python -m twine check --strict dist/*
+          python - <<'PY'
+          import tarfile
+          import zipfile
+          from pathlib import Path
 
-      - name: Upload verified distributions
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+          dist = Path("dist")
+          (wheel,) = dist.glob("*.whl")
+          (sdist,) = dist.glob("*.tar.gz")
+          with zipfile.ZipFile(wheel) as archive:
+              wheel_paths = archive.namelist()
+          with tarfile.open(sdist) as archive:
+              source_paths = archive.getnames()
+          if any("apps/desktop/" in path or "node_modules/" in path for path in wheel_paths + source_paths):
+              raise SystemExit("Desktop assets must be kept out of Core distributions")
+          PY
+      - name: Smoke test independent wheel and source installations
+        shell: bash
+        run: |
+          set -euo pipefail
+          for file in dist/*.whl dist/*.tar.gz; do
+            smoke_env=$(mktemp -d)
+            export MANA_HOME="$smoke_env/mana"
+            python -m venv "$smoke_env/venv"
+            "$smoke_env/venv/bin/python" -m pip install "$file"
+            "$smoke_env/venv/bin/python" -m pip check
+            "$smoke_env/venv/bin/python" -I -c 'import mana_agent; import mana_agent.gateway'
+            "$smoke_env/venv/bin/mana-agent" --help
+          done
+          (cd dist && sha256sum ./*.whl ./*.tar.gz) > core-sha256.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: mana-agent-pypi-distributions
-          path: dist/*
+          name: verified-core-distributions
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+            core-sha256.txt
           if-no-files-found: error
-          retention-days: 14
 
-  publish-pypi:
-    name: Publish verified distributions to PyPI
-    needs: validate-build
-    if: github.event_name == 'release' && github.event.action == 'published'
-    runs-on: ubuntu-latest
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main' && github.ref_protected
+    needs: build
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: publish-core-${{ inputs.release_tag }}
+      cancel-in-progress: false
     environment:
       name: pypi
       url: https://pypi.org/project/mana-agent/
-    concurrency:
-      group: publish-pypi-production
-      cancel-in-progress: false
     permissions:
       contents: read
       id-token: write
-
     steps:
-      - name: Download verified distributions
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          name: mana-agent-pypi-distributions
-          path: dist
-
-      - name: Publish distributions with Trusted Publishing
-        uses: pypa/gh-action-pypi-publish@cef221092ed1bacb1cc03d23a2d87d1d172e277b # v1.14.0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          packages-dir: dist/
+          name: verified-core-distributions
+      - name: Recheck integrity and stage unpublished files
+        id: stage
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c ../core-sha256.txt)
+          python3 scripts/release/prepare_core_upload.py --tag "$RELEASE_TAG" --dist dist --output upload --outputs-file "$GITHUB_OUTPUT"
+      - name: Publish to PyPI with Trusted Publishing
+        if: steps.stage.outputs.upload == 'true'
+        uses: pypa/gh-action-pypi-publish@cef221092ed1bacb1cc03d23a2d87d1d172e277b
+        with:
+          packages-dir: upload/

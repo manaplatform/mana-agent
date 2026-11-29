@@ -2,7 +2,7 @@
 
 Mana-Agent exposes one authoring concept: an Automation. Users create, update,
 enable, disable, delete, or run one through the model-driven `automation` chat
-route. The public CLI and dashboard only list, inspect, and delete records.
+route. The public CLI and Desktop only list, inspect, and delete records.
 
 ## Canonical contract
 
@@ -25,7 +25,7 @@ requested argv-based `command`. Definitions reject embedded secret values.
 The store lives under
 `~/.mana/repositories/<repository-id>/automations/config.json`. Writes use an
 inter-process lock, fsync, and atomic replacement. Version-2 `schedules`,
-dashboard `automations`, and `runs` migrate into canonical records
+Desktop `automations`, and `runs` migrate into canonical records
 idempotently. Valid IDs and run history are retained. Invalid legacy records
 remain visible under `migration_errors`; they are never discarded silently.
 

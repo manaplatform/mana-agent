@@ -1,9 +1,19 @@
 # Installation
 
-## Requirements
+## Install a distribution
 
-- Python 3.11 or newer is recommended.
-- A virtual environment is strongly recommended for local development.
+**Core.** Run `pip install mana-agent` from a Python environment.
+
+**Desktop.** Download the DMG, EXE, AppImage, or DEB that matches your system and
+architecture. Open the installer or launch the AppImage after setting its
+executable bit. Desktop bundles Python.
+
+**Standalone TUI.** Download and extract the matching archive. Keep the
+`runtime` directory beside the native `mana-agent` launcher and start it from
+your terminal. The TUI bundles Python.
+
+Desktop and TUI artifacts are published on [GitHub Releases](https://github.com/manaplatform/mana-agent/releases).
+Verify the release checksum before installation.
 
 ## Install from source
 
@@ -24,7 +34,7 @@ pip install -e ".[full]"
 On Linux, `full` deliberately excludes native global keyboard/pointer capture.
 That capability depends on `pynput` and the source-built `evdev` bindings, which
 require Linux input headers and are not needed for server management, the
-dashboard, automations, protocols, browser tools, or semantic Teach Mode.
+Desktop, automations, protocols, browser tools, or semantic Teach Mode.
 
 Install Linux desktop capture explicitly only on a graphical workstation:
 

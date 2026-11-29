@@ -1,4 +1,4 @@
-"""Shared Fleet API used by CLI-adjacent clients and the dashboard."""
+"""Shared Fleet API used by CLI-adjacent clients and the Desktop."""
 
 from __future__ import annotations
 

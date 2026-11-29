@@ -1,6 +1,6 @@
 """Gateway layer for unified access to Mana-Agent multi-agent chat and runtime.
 
-All frontends (TUI chat, Telegram, Dashboard/API, CLI) should connect through
+All frontends (TUI chat, Telegram, Desktop/API, CLI) should connect through
 the gateway to reach agents. The gateway centralizes construction of
 AskService / ChatService / CodingAgent stacks, auto-chat, and turn orchestration.
 

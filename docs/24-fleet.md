@@ -83,7 +83,7 @@ mana-agent chat
 The automation route persists the selected verification inputs and permissions;
 there is no public raw scheduler authoring command. Events are ordered and persisted with a sequence cursor. Event data carries
 run, job, task, session, workspace, repository, worker, and provider identities.
-Logs are bounded before persistence. Dashboard and API clients replay with
+Logs are bounded before persistence. Desktop and API clients replay with
 `after_sequence` to avoid duplicates.
 
 Exact permission scopes are:

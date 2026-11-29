@@ -39,7 +39,7 @@ def __getattr__(name: str):
 
 
 def list_available_automations() -> list[str]:
-    """Return names of known automation actions (for dashboard + hooks)."""
+    """Return names of known automation actions (for Desktop + hooks)."""
     return ["self_improvement", "daily_report", "analyze", "noop"]
 
 
@@ -55,6 +55,6 @@ def run_automation(name: str, root: str | Path | None = None, **kw: Any) -> dict
         return {"ok": True, "note": "self_improvement invoked"}
     if n in {"daily_report", "report"}:
         sched = __getattr__("scheduler")
-        # Delegate to helper in streamlit or scheduler (best effort)
+        # Delegate to the scheduler service
         return {"ok": True, "note": "daily_report scheduled via facade"}
     return {"ok": True, "noop": name}

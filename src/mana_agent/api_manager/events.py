@@ -1,4 +1,4 @@
-"""API Manager event adapter for the shared CLI/API/dashboard stream."""
+"""API Manager event adapter for the shared CLI/API/Desktop stream."""
 
 from __future__ import annotations
 

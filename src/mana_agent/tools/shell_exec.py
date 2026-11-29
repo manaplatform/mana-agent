@@ -787,7 +787,7 @@ class ShellExecutor:
             except Exception as exc:
                 logger.debug("Failed to record CodingActivityEvent for approval: %s", exc)
 
-            # Also publish to ExecutionEventHub so Dashboard and WebSocket subscribers receive the approval event
+            # Also publish to ExecutionEventHub so Desktop and WebSocket subscribers receive the approval event
             try:
                 from mana_agent.services.execution_event_hub import get_execution_event_hub
 

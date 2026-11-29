@@ -1,6 +1,6 @@
 """SQLite-backed tracing, metrics, and optional OTLP export.
 
-The store is deliberately independent of dashboard dependencies so every CLI
+The store is deliberately independent of Desktop dependencies so every CLI
 runtime can emit the same trace data.  It is an observational side channel:
 storage or export failures are recorded as health state and never alter a
 model-driven execution decision.
@@ -100,7 +100,7 @@ def _epoch_ns(value: str | None) -> int:
 
 
 class ObservabilityStore:
-    """Canonical per-repository trace store and dashboard query surface."""
+    """Canonical per-repository trace store and Desktop query surface."""
 
     def __init__(self, root: Path | str, config: ObservabilityConfig | None = None) -> None:
         self.root = Path(root).resolve()

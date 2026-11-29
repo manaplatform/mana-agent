@@ -730,7 +730,7 @@ references, rather than persist inline secrets. Stop old runtime processes befor
 upgrading; do not run mixed binaries against the migrated workspace database.
 
 The existing Activity and Coding Activity surfaces receive correlated updates.
-This change adds no standalone board dashboard, scheduler, external service,
+This change adds no standalone board former web client, scheduler, external service,
 dependency, release, or deployment.
 
 ### Optional evidence and verification recovery
@@ -768,10 +768,10 @@ authoritative.
 ```sh
 venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/test_internal_coding_engine_workflow.py tests/coding/test_investigation_engines.py tests/evidence/test_repository_evidence_board.py
 venv/bin/python -m pytest -q tests/gateway tests/coding tests/execution tests/execution_supervisor tests/evidence tests/persistence tests/memory tests/test_coding_memory_service.py
-node --test tests/dashboard/live_chat_reducer.test.mjs tests/dashboard/live_chat_approval_ui.test.mjs
+npm --prefix apps/desktop run test:e2e
 ```
 
-The broader local run passed 1,340 Python tests, and the dashboard run passed
+The broader local run passed 1,340 Python tests, and the former web client run passed
 47 tests. A Docker smoke test used the locally available Alpine image and
 recorded a failing command at exit 7 and the same command passing at exit 0
 after a fixture edit. Each run returned its own sandbox receipt. The exact
@@ -844,7 +844,7 @@ Then run the affected compatibility surfaces:
 
 ```sh
 venv/bin/python -m pytest -q tests/persistence/test_workspace_sqlite_repository.py tests/test_multi_agent_core.py tests/test_agent_work_queue.py tests/execution/test_autonomous_loop_taskboard.py tests/execution/test_coding_research_recovery.py tests/execution/test_unified_autonomous_loop.py tests/gateway/test_multi_task_orchestration.py tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_lane_coordinator.py tests/coding/test_tool_runner_execution.py tests/test_chat_planning_mode.py tests/execution_supervisor/test_supervisor_core.py
-node --test tests/dashboard/live_chat_reducer.test.mjs
+npm --prefix apps/desktop run test:e2e
 ```
 
 The fixtures cover empty/reused evidence, distinct observations/inferences,

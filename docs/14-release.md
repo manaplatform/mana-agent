@@ -1,115 +1,64 @@
 # Release
 
-Release work in this repository should be handled with the same evidence-first
-approach used during development: inspect the code, verify the affected paths,
-and confirm the deliverables before publishing or tagging.
+| Distribution | Version source | Release tag |
+| --- | --- | --- |
+| Core | `pyproject.toml` | `core-v<VERSION>` |
+| Desktop | `apps/desktop/package.json` | `desktop-v<VERSION>` |
+| TUI | `apps/tui/release.json` | `tui-v<VERSION>` |
 
-## Versioning
+## Independent releases
 
-- Package version lives in `pyproject.toml` under `[project].version`.
-- Runtime version resolution uses `mana_agent._version.get_version()` (pyproject first, then installed metadata).
-- Stable GitHub Release tags are derived from `[project].version` as
-  `vMAJOR.MINOR.PATCH` (for example, application version `0.0.15` publishes
-  tag `v0.0.15`). The version-tag trigger must match that derived tag.
-- Keep the README version badge in sync when cutting a documented release.
+1. Update the selected distribution's version and the changelog.
+2. Merge the release-ready commit to protected `main` after review and CI.
+3. Create and push the matching annotated tag once the release is authorized.
+   Product tag pushes build and verify artifacts.
+4. Dispatch **Release Core**, **Release Desktop**, or **Release TUI** from
+   protected `main` with the corresponding existing tag. A validation run
+   is the default. Select `publish` for an authorized publication.
 
-## GitHub automation
+Core builds one wheel and one source distribution, checks metadata, and tests
+clean installations of both. It publishes to the immutable PyPI registry.
+Register PyPI Trusted Publisher bindings for owner `manaplatform`, repository
+`mana-agent`, workflow `publish-pypi.yml` or `release-all.yml`, and environment
+`pypi`. A GitHub Release event no longer starts a PyPI publication.
 
-Configuration lives under `.github/`:
+Desktop builds macOS DMGs and ZIP payloads, Windows NSIS installers, and Linux
+AppImages and DEBs on architecture-matched runners. The validation job exercises
+packaged applications and checks the full asset set, installer hashes, and
+architecture-specific update manifests. TUI builds and verifies native portable
+archives. Both use ARM64 and x64 runners and stage and compare a GitHub draft
+before publication. The `github-desktop` and `github-tui` environments protect
+those operations.
 
-| Path | Purpose |
-| --- | --- |
-| `.github/pull_request_template.md` | Fallback PR form (static; GitHub cannot auto-fill it alone) |
-| `.github/workflows/pr-autofill.yml` | On PR open, fills description from commits and changed files |
-| `.github/scripts/fill_pr_body.py` | Builds the auto-filled PR body |
-| `.github/release.yml` | Categories for GitHub-generated release notes |
-| `.github/scripts/build_release_notes.py` | Builds polished release Markdown from tags, PRs, and CHANGELOG highlights |
-| `.github/workflows/ci.yml` | Continuous integration tests |
-| `.github/workflows/release.yml` | Build package + binaries; publish GitHub Releases |
-| `.github/workflows/publish-pypi.yml` | Validate, build, and publish releases to PyPI with OIDC |
+Set up the protected `desktop-signing` environment to enable official signing.
+On macOS use `MAC_CSC_LINK`, `MAC_CSC_KEY_PASSWORD`, `APPLE_ID`,
+`APPLE_APP_SPECIFIC_PASSWORD`, and `APPLE_TEAM_ID`. On Windows use
+`WIN_CSC_LINK` and `WIN_CSC_KEY_PASSWORD`. Without official signing credentials,
+macOS builds use ad-hoc signing and Windows installers are unsigned. Desktop
+checks and downloads hash-verified installers from the selected channel.
 
-### Stable releases (application-version tags)
+## Coordinated release
 
-1. Update `pyproject.toml` version and user-facing docs as needed.
-2. Record notable changes in `CHANGELOG.md`.
-3. Merge to `main` after review and CI.
-4. Create and push an annotated trigger tag matching the application version: `git tag -a vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z`.
-5. The `release` workflow reads `[project].version`, derives the GitHub Release tag as `vX.Y.Z`, and fails if the pushed trigger tag differs. It then builds wheels, sdists, platform binaries, checksums, and publishes the GitHub Release using the standardized body from `build_release_notes.py`.
-6. Publishing that GitHub Release triggers `publish-pypi.yml`. It independently runs the complete test suite, verifies that the release tag and package version match, checks that the version is not already on PyPI, builds and validates one wheel and one source distribution, and uploads those exact files to PyPI.
-7. Re-running the GitHub release workflow for the same tag **updates** that release (assets and notes) instead of creating a duplicate. PyPI is different: published versions are immutable and cannot be overwritten.
+Dispatch **Release all products** from protected `main` with three existing
+product tags pointing at the same commit. All three verification jobs must pass
+before the workflow can publish any product. PyPI and GitHub are independent
+systems. If a provider fails during publication, the workflow logs identify the
+completed products. The GitHub publisher verifies the assets of an existing
+draft or published release before taking further action. Do not change a tag
+or overwrite public assets to retry. Rerun failed jobs so they reuse the verified
+artifact set from the same workflow run.
 
-Release notes are **not** static placeholders. They combine:
+Historical tags and assets remain available. The former combined release
+workflow and rolling `latest-dev` publication have been retired.
 
-- GitHub “generate release notes” content (commits / PRs between tags)
-- Categories from `.github/release.yml` when PR labels match
-- Recent top-level bullets from `CHANGELOG.md` as highlights when available
-- Install / upgrade instructions, documentation links, contributor list, and compare links
+## Verification
 
-### Development channel (`latest-dev`)
+```sh
+python .github/scripts/validate_release_version.py --tag core-v0.16.1 --tag-prefix core-v
+python scripts/release/desktop_release.py --tag desktop-v0.1.0
+python scripts/release/tui_release.py --tag tui-v0.1.0
+```
 
-Pushes to `main` (and manual `workflow_dispatch`) move the `latest-dev` tag and overwrite the `latest-dev` prerelease assets. Prefer tagged `v*.*.*` releases for production.
-
-### One-time PyPI Trusted Publisher setup
-
-Mana-Agent publishes without an API token or repository secret. A PyPI project owner must configure a Trusted Publisher for the `mana-agent` project using these exact values:
-
-| PyPI field | Value |
-| --- | --- |
-| GitHub owner | `manadevelopment23` |
-| Repository | `mana-agent` |
-| Workflow name | `publish-pypi.yml` |
-| Environment name | `pypi` |
-
-In PyPI, open the `mana-agent` project publishing settings, add a GitHub Actions Trusted Publisher, and enter the values above. In GitHub, create the `pypi` environment; environment protection rules and required reviewers are recommended for an additional deployment approval gate. Do not add `PYPI_API_TOKEN` or any PyPI password to GitHub.
-
-### Publishing a version
-
-1. Set `[project].version` in `pyproject.toml` to the intended version, for example `0.0.11`, and update release notes and documentation.
-2. Merge the release-ready commit to `main` after CI passes.
-3. Create and push a matching tag, for example: `git tag -a v0.0.11 -m "v0.0.11" && git push origin v0.0.11`.
-4. The existing release workflow creates the GitHub Release. Once that release is published, the PyPI workflow validates and publishes the package.
-5. Confirm that both `mana-agent-0.0.11.tar.gz` and the matching wheel are present on PyPI.
-
-The GitHub Release tag is derived from `[project].version` with one leading `v`; the trigger tag must exactly match it or publication stops. PyPI versions are immutable and cannot be overwritten or replaced, so increment the package version before every new publication.
-
-Manual runs of `publish-pypi.yml` require an existing tag and may validate or rebuild artifacts only. The production publish job is restricted to the `release.published` event, so `workflow_dispatch`, pushes, and pull requests cannot publish to PyPI.
-
-### Permissions
-
-- Build jobs use read-only `contents` access.
-- Only the publish job requests `contents: write` (tags, releases, asset upload).
-- The PyPI deployment job has only `contents: read` and `id-token: write`; the latter is the short-lived OIDC credential used by Trusted Publishing.
-
-## Release Checklist
-
-- Review the code and docs that changed.
-- Confirm package metadata, commands, and workflows still align.
-- Run the appropriate test or smoke-check subset.
-- Update `CHANGELOG.md` and version metadata.
-- Verify documentation links and numbering remain consistent.
-- Check `git status` or `git diff` to ensure only intended files changed.
-- Tag and push only after checks pass.
-
-## What to Check Before Releasing
-
-- `src/mana_agent/` for functional changes.
-- `tests/` for updated coverage or fixtures.
-- `docs/` for any user-facing behavior changes.
-- Packaging and metadata files when versioning or distribution behavior changes.
-- `.github/workflows/release.yml` if release packaging or notes behavior must change.
-
-## Recommended Release Flow
-
-1. Inspect the feature or fix in source control.
-2. Run focused verification for the affected area.
-3. Update changelog, version, and docs if needed.
-4. Merge via pull request (PR template under `.github/pull_request_template.md`).
-5. Tag `vX.Y.Z` and let GitHub Actions publish the release.
-6. Confirm the GitHub Release body, assets, and checksums look correct.
-
-## Related Docs
-
-- [Development](./15-development.md)
-- [Testing](./12-testing.md)
-- [Installation](./02-installation.md)
-- [Contributing](../CONTRIBUTING.md)
+See [Desktop development](electron-desktop.md) for local builds,
+[Testing](12-testing.md) for the project suite, and
+[Contributing](../CONTRIBUTING.md) for review requirements.

@@ -32,7 +32,7 @@ When result escrow already contains the exact task, attempt/generation and conti
 
 Main Model clarification requests use the existing durable human inbox, with a branch-specific deduplication key and checkpoint. An authenticated answer resumes only that queued coding branch and is supplied to the next Main Model decision. Cancellation or a superseded/expired lease prevents late findings or delivery.
 
-Research events use `investigation.coding_research.*` and appear in the existing Coding Activity box on CLI/TUI/dashboard surfaces. Public events contain concise phase/status information; private reasoning, raw model payloads and queries are not streamed as chat cards.
+Research events use `investigation.coding_research.*` and appear in the existing Coding Activity box on CLI/TUI/former web client surfaces. Public events contain concise phase/status information; private reasoning, raw model payloads and queries are not streamed as chat cards.
 
 ## Configuration and limits
 
@@ -63,11 +63,11 @@ Targeted regression tests (fake models/providers; isolated leased tasks):
 venv/bin/python -m pytest tests/coding/test_bug_research.py tests/gateway/test_coding_bug_research.py tests/execution/test_coding_research_recovery.py -q
 ```
 
-Compatibility and dashboard classification:
+Compatibility and former web client classification:
 
 ```bash
 venv/bin/python -m pytest tests/test_search_router.py tests/test_coding_engine_modes.py tests/test_activity_stream_integration.py tests/gateway/test_checkpoint_resume_invariants.py -q
-node --test tests/dashboard/live_chat_reducer.test.mjs
+npm --prefix apps/desktop run test:e2e
 ```
 
 For live acceptance, configure an allowed search provider and use an unresolved version-specific dependency error in each coding backend. Confirm that the Main Model selects a narrow query, reports sources and uncertainty, and returns to the same task/workspace. Exercise unavailable search, live steering, cancellation, and interruption before/after delivery. Exercise Batch submission/wake and durable clarification separately. A researched fix is not validated until its authorized goal-specific verification actually succeeds.

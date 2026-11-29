@@ -117,10 +117,16 @@ class ComputerControlService:
         self._ensure_enabled()
         return self.permissions.status(scope)
 
-    def pending_confirmations(self) -> list[dict[str, str]]:
-        return self.policy.confirmations.pending()
+    def pending_confirmations(self, *, session_id: str = "") -> list[dict[str, str]]:
+        return [
+            entry for entry in self.policy.confirmations.pending()
+            if not session_id or (
+                entry["confirmation_request_id"] in self._pending_confirmation_actions
+                and self._pending_confirmation_actions[entry["confirmation_request_id"]][1] == session_id
+            )
+        ]
 
-    def pending_permissions(self) -> list[dict[str, str]]:
+    def pending_permissions(self, *, session_id: str = "") -> list[dict[str, str]]:
         now = datetime.now(timezone.utc)
         expired = [
             request_id
@@ -138,6 +144,7 @@ class ComputerControlService:
                 "requesting_client": pending.client_type,
             }
             for request_id, pending in self._pending_permission_actions.items()
+            if not session_id or pending.session_id == session_id
         ]
 
     def _request_permission(
@@ -166,7 +173,7 @@ class ComputerControlService:
             preview=preview,
         )
         return PermissionApprovalRequired(
-            "This permission is waiting for a decision in the active local TUI or dashboard.",
+            "This permission is waiting for a decision in the active local TUI or Desktop.",
             permission_request_id=request_id,
             permission_scope=action.permission_scope,
             preview=preview,
@@ -180,7 +187,7 @@ class ComputerControlService:
         decision: PermissionDecision,
         client_type: str,
     ) -> ComputerActionResult:
-        if client_type not in {"local_cli", "tui", "dashboard"}:
+        if client_type not in {"local_cli", "tui", "desktop", "local_api"}:
             raise OperatingSystemPermissionDenied(
                 "Computer permission decisions must come from a trusted local client."
             )
@@ -212,7 +219,7 @@ class ComputerControlService:
                 self._pending_permission_actions.pop(request_id, None)
 
     def deny_permission_request(self, request_id: str, *, client_type: str) -> None:
-        if client_type not in {"local_cli", "tui", "dashboard"}:
+        if client_type not in {"local_cli", "tui", "desktop", "local_api"}:
             raise OperatingSystemPermissionDenied(
                 "Computer permission decisions must come from a trusted local client."
             )
@@ -220,7 +227,7 @@ class ComputerControlService:
             raise ManaPermissionDenied("No computer action is waiting for that permission request.")
 
     def approve_confirmation(self, request_id: str, *, client_type: str, explicitly_confirmed: bool) -> None:
-        if client_type not in {"local_cli", "tui", "dashboard"}:
+        if client_type not in {"local_cli", "tui", "desktop", "local_api"}:
             raise OperatingSystemPermissionDenied("Computer-action confirmation must come from a trusted local client.")
         if not explicitly_confirmed:
             raise OperatingSystemPermissionDenied("Explicit confirmation was not supplied.")

@@ -30,7 +30,9 @@ source .venv/bin/activate
 python -m pip install -e .
 ```
 
-ตั้งค่าผู้ให้บริการโมเดล ข้อมูลรับรอง และค่ากำหนดด้วย `mana-agent --configure` จากนั้นรัน `mana-agent` ในโครงการ สำหรับแดชบอร์ดซึ่งเป็นตัวเลือก ใช้ `mana-agent dashboard --root-dir .`
+ตั้งค่าผู้ให้บริการโมเดล ข้อมูลรับรอง และค่ากำหนดด้วย `mana-agent --configure` จากนั้นรัน `mana-agent` ในโครงการ
+
+[Mana-Agent Desktop · Mana-Agent TUI](docs/electron-desktop.md)
 
 ## สัญญาอนุญาตและข้อมูลเพิ่มเติม
 

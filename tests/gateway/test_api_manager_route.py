@@ -943,7 +943,7 @@ def test_api_approval_resumes_continuation_and_completes_model_intent(tmp_path: 
     result = gateway.api_approval_command(
         approval_id,
         session_id="conv_sefaria_session",
-        client_type="dashboard",
+        client_type="local_api",
     )
 
     assert result["status"] == "completed"
@@ -960,7 +960,7 @@ def test_api_approval_resumes_continuation_and_completes_model_intent(tmp_path: 
     duplicate_result = gateway.api_approval_command(
         approval_id,
         session_id="conv_sefaria_session",
-        client_type="dashboard",
+        client_type="local_api",
     )
     assert duplicate_result["status"] == "completed"
     assert len(ask_agent.calls) == 1
@@ -2174,7 +2174,7 @@ def test_api_workflow_post_approval_upstream_failure_finalizes_lane_and_emits_er
     result = gateway.api_approval_command(
         approval_id,
         session_id="conv_sefaria_session",
-        client_type="dashboard",
+        client_type="local_api",
     )
 
     assert result["status"] == "failed"
@@ -2195,7 +2195,7 @@ def test_api_workflow_post_approval_upstream_failure_finalizes_lane_and_emits_er
     duplicate_result = gateway.api_approval_command(
         approval_id,
         session_id="conv_sefaria_session",
-        client_type="dashboard",
+        client_type="local_api",
     )
     assert duplicate_result["status"] == "failed"
     assert len(ask_agent.calls) == 0
@@ -2220,7 +2220,7 @@ def test_api_workflow_post_approval_transport_exception_finalizes_safely(
     result = gateway.api_approval_command(
         approval_id,
         session_id="conv_sefaria_session",
-        client_type="dashboard",
+        client_type="local_api",
     )
 
     assert result["status"] == "failed"
@@ -2240,7 +2240,7 @@ def test_api_workflow_post_approval_transport_exception_finalizes_safely(
     duplicate_result = gateway.api_approval_command(
         approval_id,
         session_id="conv_sefaria_session",
-        client_type="dashboard",
+        client_type="local_api",
     )
     assert duplicate_result["status"] == "failed"
 
@@ -2258,7 +2258,7 @@ def test_api_workflow_post_approval_denial_cancels_lane(
     result = gateway.deny_api_approval_command(
         approval_id,
         session_id="conv_sefaria_session",
-        client_type="dashboard",
+        client_type="local_api",
     )
 
     assert result["status"] == "denied"
@@ -2275,7 +2275,7 @@ def test_api_workflow_post_approval_denial_cancels_lane(
     duplicate = gateway.deny_api_approval_command(
         approval_id,
         session_id="conv_sefaria_session",
-        client_type="dashboard",
+        client_type="local_api",
     )
     assert duplicate["status"] == "denied"
 
@@ -2316,7 +2316,7 @@ def test_api_workflow_post_approval_continuation_failure_finalizes_lane(
     result = gateway.api_approval_command(
         approval_id,
         session_id="conv_sefaria_session",
-        client_type="dashboard",
+        client_type="local_api",
     )
 
     assert result["status"] == "failed"
@@ -2453,7 +2453,7 @@ def test_api_workflow_post_approval_reconciles_waiting_parent_task(
     result = gateway.api_approval_command(
         approval_id,
         session_id="conv_sefaria_session",
-        client_type="dashboard",
+        client_type="local_api",
     )
 
     assert result["status"] == "failed"

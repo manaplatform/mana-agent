@@ -1,4 +1,4 @@
-"""Repository-local analyze start/status/results for the dashboard."""
+"""Repository-local analyze start/status/results for API consumers."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 from mana_agent.api.exceptions import ManaApiError
 from mana_agent.api.services.job_service import ApiJobStore
 from mana_agent.services.execution_event_hub import get_execution_event_hub
-from mana_agent.ui.streamlit_helpers import find_mana_root, list_analysis_artifacts, safe_read_json
+from mana_agent.services.local_conversations import find_mana_root, list_analysis_artifacts, safe_read_json
 from mana_agent.utils.path_safety import (
     env_allowed_roots,
     resolve_user_path,

@@ -1,4 +1,4 @@
-"""Shared execution event hub for CLI, API, and dashboard.
+"""Shared execution event hub for CLI, API, and Desktop.
 
 All surfaces publish and consume the same normalized ``ChatEvent`` envelope
 from ``mana_agent.cli.events``. This module is the process-local fan-out and
@@ -32,7 +32,7 @@ Subscriber = Callable[[dict[str, Any]], None]
 
 
 def conversations_root(repository_id: str) -> Path:
-    return repository_dir(repository_id) / "dashboard" / "conversations"
+    return repository_dir(repository_id) / "conversations"
 
 
 def conversation_events_path(repository_id: str, conversation_id: str) -> Path:
@@ -51,7 +51,7 @@ def normalize_execution_event(
     execution_id: str = "",
     repository_id: str = "",
 ) -> dict[str, Any]:
-    """Normalize a ChatEvent (or dict) into the dashboard/API wire payload."""
+    """Normalize a ChatEvent (or dict) into the API wire payload."""
     payload = normalize_activity(event)
     meta = dict(payload.get("metadata") or {})
     conversation = str(

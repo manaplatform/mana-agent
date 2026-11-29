@@ -1,0 +1,525 @@
+"""Local application adapter over the Python session, execution, and Git services."""
+
+from __future__ import annotations
+
+import getpass
+import os
+import re
+import shutil
+import threading
+from pathlib import Path
+
+from mana_agent.chat.activity import safe_text
+from mana_agent.chat.attachments import AttachmentStore, ChatAttachment, DEFAULT_MAX_FILE_SIZE_BYTES
+from mana_agent.config.provider_registry import ProviderRegistry, qualify_model_id
+from mana_agent.config.settings import Settings
+from mana_agent.config.user_config import load_effective_settings, resolve_local_user_id
+from mana_agent.gateway import AgentChatGateway, ChatGatewayConfig
+from mana_agent.multi_agent.taskboard.store import JsonStateStore
+from mana_agent.multi_agent.tools.git_tools import _run_raw_git, execute_tool as dispatch_git_tool
+from mana_agent.runtime import protocol as p
+from mana_agent.runtime.ownership import WorkspaceBusyError, workspace_writer
+from mana_agent.services.activity_context import activity_protected_text
+from mana_agent.services.execution_event_hub import get_execution_event_hub
+from mana_agent.sessions import SessionService
+from mana_agent.sessions.migration import LegacyConversationMigration
+from mana_agent.utils.redaction import redact_secrets
+from mana_agent.utils.tool_results import json_safe_tool_payload
+
+
+class DesktopRuntime:
+    def __init__(self) -> None:
+        self.sessions = SessionService()
+        self.projects = self.sessions.workspaces.store
+        self.hub = get_execution_event_hub()
+        self._selected_projects: dict[str, Path] = {}
+        self._gateways: dict[str, AgentChatGateway] = {}
+        self._preferences: dict[str, tuple[str, str]] = {}
+        self._active: dict[str, str] = {}
+        self._preview: dict[str, str] = {}
+        self._git_previews: dict[str, tuple[str, str, list[str]]] = {}
+        self._attachments: dict[str, dict[str, ChatAttachment]] = {}
+        self._lock = threading.RLock()
+        self._closing = False
+
+    def dispatch(self, method: str, params: p.Parameters):
+        if self._closing:
+            raise RuntimeError("Desktop runtime is shutting down")
+        return getattr(self, method.replace(".", "_"))(params)
+
+    def runtime_health(self, params: p.Parameters) -> dict:
+        return {"ready": not self._closing, "git": bool(shutil.which("git")), "codex": bool(shutil.which("codex"))}
+
+    def project_list(self, params: p.Parameters) -> list[dict]:
+        projects = sorted(self.projects.list_repositories(), key=lambda project: project.updated_at, reverse=True)
+        return [self._project_summary(project) for project in projects[:50] if Path(project.canonical_path).is_dir()]
+
+    def project_open(self, params: p.OpenProject) -> dict:
+        directory = Path(params.directory)
+        if not directory.is_absolute() or not directory.is_dir():
+            raise ValueError("Select an existing project directory")
+        project = self.sessions.workspaces.register_repository(directory)
+        LegacyConversationMigration(self.sessions.workspaces, self.sessions.history).run()
+        self._selected_projects[project.repository_id] = Path(project.canonical_path)
+        return self._project_summary(project)
+
+    @staticmethod
+    def _project_summary(project) -> dict:
+        return {"id": project.repository_id, "name": project.name, "directory": project.canonical_path,
+                "git": bool(project.git_root)}
+
+    def _root(self, project: str) -> Path:
+        path = self._selected_projects.get(project)
+        if path is None:
+            raise ValueError("Select the project before accessing its runtime")
+        if not path.is_dir() or path.resolve() != path:
+            raise ValueError("The selected project directory is unavailable or has moved")
+        return path
+
+    def _session(self, params: p.Session):
+        self._root(params.project)
+        if not params.session.startswith("session_"):
+            raise ValueError("Invalid workspace session")
+        record = self.projects.get_session(params.session)
+        if record.primary_repository_id != params.project or record.status == "archived":
+            raise ValueError("The session does not belong to the selected project")
+        return record
+
+    def project_view(self, params: p.ProjectView) -> list[dict]:
+        from mana_agent.runtime.workspace_views import VIEWS
+
+        return VIEWS[params.view](self._root(params.project), params.project, params.query)
+
+    def project_action(self, params: p.ProjectAction) -> dict:
+        from mana_agent.runtime.workspace_actions import apply_project_action
+
+        root = self._root(params.project)
+        with workspace_writer(root):
+            return apply_project_action(root, params)
+
+    def connector_telegram(self, params: p.Telegram) -> dict:
+        from mana_agent.connectors.service import ConnectorService, TelegramConnectRequest
+
+        root = self._root(params.project)
+        with workspace_writer(root):
+            result = ConnectorService().connect_telegram(TelegramConnectRequest(
+                transport=params.transport, repository=str(root), allowed_users=params.users,
+                allowed_chats=params.chats, webhook_url=params.webhook,
+            ), token=params.token)
+        return {"message": result.message, "status": result.status}
+
+    def computer_read(self, params: p.Session) -> dict:
+        from mana_agent.runtime.local_computer import inspect_computer
+
+        self._session(params)
+        return inspect_computer(params.session)
+
+    def computer_configure(self, params: p.ComputerConfiguration) -> dict:
+        from mana_agent.runtime.local_computer import configure_computer
+
+        with self._lock:
+            if self._active:
+                raise WorkspaceBusyError("Finish the current run before changing computer-control settings.")
+            configure_computer(params)
+        return {"saved": True}
+
+    def computer_approve(self, params: p.ComputerApproval) -> dict:
+        from mana_agent.runtime.local_computer import approve_computer
+
+        self._session(params)
+        return approve_computer(params)
+
+    def inbox_list(self, params: p.Session) -> list[dict]:
+        from mana_agent.runtime.workspace_actions import assigned_inbox
+
+        self._session(params)
+        return [row.card() for row, _ in assigned_inbox(self._root(params.project), params)]
+
+    def inbox_respond(self, params: p.InboxResponse) -> dict:
+        from mana_agent.human_inbox.models import ResponseOperation, ResponseSubmission
+        from mana_agent.runtime.workspace_actions import assigned_inbox
+
+        root = self._root(params.project)
+        with workspace_writer(root):
+            gateway = self._gateway(params)
+            candidates = assigned_inbox(root, params, service=gateway.human_inbox_service)
+            selected = next(((row, actor) for row, actor in candidates if row.inbox_item_id == params.item), None)
+            if not selected or selected[0].version != params.version:
+                raise ValueError("The review item changed or does not belong to this session.")
+            row, actor = selected
+            return gateway.human_inbox_service.respond(ResponseSubmission(
+                inbox_item_id=row.inbox_item_id, operation=ResponseOperation(params.operation), actor_id=actor,
+                channel="desktop", expected_version=row.version, current_action_digest=row.action_digest, answer=params.answers,
+            )).card()
+
+    def session_list(self, params: p.Workspace) -> list[dict]:
+        self._root(params.project)
+        rows = self.sessions.list(repository_id=params.project)
+        return [row.model_dump(mode="json") for row in rows[:100]]
+
+    def session_create(self, params: p.Workspace) -> dict:
+        root = self._root(params.project)
+        with workspace_writer(root):
+            row = self.sessions.create(root, frontend="desktop")
+        return self.sessions.summary(row).model_dump(mode="json")
+
+    def session_read(self, params: p.Session) -> dict:
+        record = self._session(params)
+        return {"session": self.sessions.summary(record).model_dump(mode="json"),
+                "messages": [item.to_dict() for item in self.sessions.history.list(params.session, limit=150)]}
+
+    def session_events(self, params: p.Events) -> list[dict]:
+        self._session(params)
+        return self.hub.history(conversation_id=params.session, repository_id=params.project, limit=100,
+                                after_sequence=params.after, forward=bool(params.after))
+
+    def session_attach(self, params: p.Attachment) -> dict:
+        self._session(params)
+        path = Path(params.path)
+        if not path.is_absolute() or not path.is_file():
+            raise ValueError("Select an existing file to attach")
+        with path.open("rb") as source:
+            content = source.read(DEFAULT_MAX_FILE_SIZE_BYTES + 1)
+        attachment = AttachmentStore.save(session_id=params.session, filename=path.name, content=content)
+        with self._lock:
+            self._attachments.setdefault(params.session, {})[attachment.attachment_id] = attachment
+        return {"id": attachment.attachment_id, "name": attachment.filename, "size": attachment.size_bytes}
+
+    def _canvas(self, params: p.Session):
+        from mana_agent.canvas.config import CanvasConfig
+        from mana_agent.canvas.service import canvas_service_for_root
+
+        self._session(params)
+        return canvas_service_for_root(self._root(params.project), config=CanvasConfig.from_settings(Settings()))
+
+    def canvas_surfaces(self, params: p.Session) -> list[dict]:
+        return [
+            row.model_dump(mode="json") for row in self._canvas(params).list_surfaces(params.session)
+            if row.conversation_id == params.session
+        ][:30]
+
+    def canvas_action(self, params: p.CanvasAction) -> dict:
+        from mana_agent.canvas.models import RendererAction
+
+        service = self._canvas(params)
+        return service.submit_action(RendererAction(
+            action_id=params.action, correlation_id=params.action, conversation_id=params.session,
+            session_id=params.session, surface_id=params.surface, source_component_id=params.component,
+            name=params.name, context=params.context,
+        )).model_dump(mode="json")
+
+    def canvas_close(self, params: p.CanvasClose) -> dict:
+        service = self._canvas(params)
+        surface = service.get_surface(params.session, params.surface)
+        if surface.conversation_id != params.session:
+            raise ValueError("This canvas belongs to another session")
+        service.delete_surface(session_id=params.session, conversation_id=params.session,
+                               surface_id=params.surface, correlation_id=params.request)
+        return {"closed": True}
+
+    def _gateway(self, params: p.Session, *, preferences: tuple[str, str] | None = None) -> AgentChatGateway:
+        self._session(params)
+        with self._lock:
+            gateway = self._gateways.get(params.session)
+            if gateway is not None and (preferences is None or preferences == self._preferences[params.session]):
+                return gateway
+            if gateway is not None:
+                gateway.close_session(session_id=params.session)
+            preferred, approval = preferences or ("", "default")
+            config = ChatGatewayConfig(session_id=params.session, model=preferred or None, pin_models=bool(preferred),
+                                       memory_user_id=resolve_local_user_id())
+            settings = Settings(MANA_AGENT_APPROVAL_MODE=approval)
+            gateway = AgentChatGateway(self._root(params.project), config=config, settings=settings)
+            gateway.create_session(frontend="desktop", session_id=params.session)
+            self._gateways[params.session] = gateway
+            self._preferences[params.session] = (preferred, approval)
+            return gateway
+
+    def execution_start(self, params: p.Start) -> dict:
+        if not (params.text.strip() or params.attachments):
+            raise ValueError("Enter a message or attach a file")
+        with workspace_writer(self._root(params.project)):
+            with self._lock:
+                if self._closing or params.session in self._active:
+                    raise WorkspaceBusyError("The session already has an active turn or is shutting down.")
+                staged = self._attachments.get(params.session, {})
+                if len(set(params.attachments)) != len(params.attachments) or any(key not in staged for key in params.attachments):
+                    raise ValueError("An attachment does not belong to this session")
+                attachments = [staged[key] for key in params.attachments]
+                model = params.model.strip()
+                if params.provider:
+                    ProviderRegistry().get(params.provider)
+                    if not model:
+                        raise ValueError("Enter a model ID for the selected provider")
+                    model = qualify_model_id(params.provider, model)
+                gateway = self._gateway(params, preferences=(model, params.permission))
+                self._active[params.session] = params.turn
+            try:
+                command = params.text
+                if params.mode == "plan":
+                    command = f"/plan {command}".rstrip()
+                elif params.mode == "debug":
+                    command = f"Debug this reported failure and investigate its cause before making changes.\n\n{command}"
+                protected = activity_protected_text(gateway.settings)
+                preview = ""
+
+                def on_answer_delta(delta: str) -> None:
+                    nonlocal preview
+                    preview = (preview + delta)[:65_536]
+                    display = _public_answer_prefix(preview, protected)
+                    with self._lock:
+                        self._preview[params.session] = display
+
+                result = gateway.process_turn(
+                    params.session, command, turn_id=params.turn, user_message_id=f"msg_{params.turn}",
+                    attachments=attachments, authenticated_user_id=resolve_local_user_id(),
+                    on_answer_delta=on_answer_delta,
+                )
+                return {
+                    "answer": result.answer, "error": result.error, "mode": result.mode,
+                    "changed_files": result.changed_files, "warnings": result.warnings,
+                    "execution_id": result.execution_id,
+                    "checkpoint_available": result.checkpoint_available,
+                    "next_prompt": result.payload.get("next_prompt"),
+                }
+            finally:
+                with self._lock:
+                    self._active.pop(params.session, None)
+                    self._preview.pop(params.session, None)
+
+    def execution_preview(self, params: p.Execution) -> dict:
+        self._session(params)
+        with self._lock:
+            return {"text": self._preview.get(params.session, "") if self._active.get(params.session) == params.turn else ""}
+
+    def _active_gateway(self, params: p.Execution) -> AgentChatGateway:
+        self._session(params)
+        with self._lock:
+            if self._active.get(params.session) != params.turn:
+                raise ValueError("The selected turn is no longer active")
+            return self._gateways[params.session]
+
+    def execution_steer(self, params: p.Steer) -> dict:
+        gateway = self._active_gateway(params)
+        return gateway.submit_steering(params.session, params.instruction, request_id=params.request_id,
+                                       execution_id=params.turn)
+
+    def execution_cancel(self, params: p.Execution) -> dict:
+        return {"cancelled": self._active_gateway(params).cancel(params.session, source="desktop")}
+
+    def _task_gateway(self, params: p.Task) -> AgentChatGateway:
+        gateway = self._gateway(params)
+        store = gateway.get_lane_coordinator().execution_supervisor.store
+        task = store.get_task_or_none(params.task)
+        if task is None or task.session_id != params.session:
+            raise ValueError("The task does not belong to the selected session")
+        return gateway
+
+    def execution_pause(self, params: p.Task) -> dict:
+        return self._task_gateway(params).pause_task(params.task, reason="paused by local operator")
+
+    def execution_resume(self, params: p.Task) -> dict:
+        with workspace_writer(self._root(params.project)):
+            return self._task_gateway(params).resume_task(params.task)
+
+    def execution_approve(self, params: p.Approval) -> dict:
+        gateway = self._gateway(params)
+        if params.kind == "transactional":
+            action = gateway.transactional_action_approval_command if params.approve else gateway.deny_transactional_action_command
+            return action(params.request, session_id=params.session)
+        if params.kind == "server":
+            action = gateway.server_approval_command if params.approve else gateway.deny_server_approval_command
+        else:
+            action = gateway.api_approval_command if params.approve else gateway.deny_api_approval_command
+        return action(params.request, session_id=params.session, client_type="desktop")
+
+    def execution_respond(self, params: p.ModeResponse) -> dict:
+        from mana_agent.human_inbox.models import ResponseOperation
+
+        with workspace_writer(self._root(params.project)):
+            gateway = self._task_gateway(params)
+            workflow = gateway.mode_workflow
+            prompt = workflow.pending_prompt(params.session, params.task, params.request)
+            if not prompt or prompt.get("digest", "") != params.digest:
+                raise ValueError("The plan or clarification changed. Review the latest request.")
+            return workflow.respond(params.session, params.request, ResponseOperation(params.operation),
+                                    frontend="desktop", answer=params.answers).model_dump(mode="json")
+
+    def execution_content(self, params: p.Operation) -> dict:
+        from mana_agent.services.conversation_service import ConversationService
+        from mana_agent.services.operation_trace import operation_content
+
+        self._session(params)
+        service = ConversationService(root=self._root(params.project))
+        return operation_content(service, params.session, params.turn, params.operation, params.attempt,
+                                 operation_attempt_id=params.operation_attempt, channel=params.channel, offset=params.offset)
+
+    def execution_inspect(self, params: p.Session) -> list[dict]:
+        from mana_agent.runtime.workspace_views import execution_view
+
+        self._session(params)
+        return execution_view(params.project, params.session)
+
+    def taskboard_read(self, params: p.Workspace) -> list[dict]:
+        root = self._root(params.project)
+        store = JsonStateStore(root)
+        return [{
+            "task_id": task.task_id, "parent_task_id": task.parent_task_id, "status": task.status.value,
+            "title": safe_text(task.title, 350), "owner_agent_id": safe_text(task.owner_agent_id, 150),
+            "depends_on": task.depends_on[:40], "blockers": [safe_text(item, 500) for item in task.blockers[:15]],
+            "verification_status": task.verification_status, "aggregate_progress": safe_text(task.aggregate_progress, 500),
+            "files_touched": [safe_text(path, 350) for path in task.files_touched[:40]],
+        } for task in store.repository.list_tasks()[:100]]
+
+    def git_status(self, params: p.Workspace) -> dict:
+        root = self._root(params.project)
+        row = _run_raw_git(["--no-optional-locks", "status", "--porcelain=v1", "-z", "--branch"], cwd=root)
+        if row.returncode:
+            raise ValueError(safe_text(row.stderr))
+        log = _run_raw_git(["log", "-30", "--format=%h%x09%ad%x09%s", "--date=short"], cwd=root)
+        branches = _run_raw_git(["for-each-ref", "--format=%(refname:short)", "refs/heads"], cwd=root)
+        return {"status": row.stdout, "history": [safe_text(line) for line in log.stdout.splitlines()] if not log.returncode else [],
+                "branches": branches.stdout.splitlines() if not branches.returncode else []}
+
+    def git_diff(self, params: p.Diff) -> dict:
+        root = self._root(params.project)
+        relative = Path(params.path)
+        target = (root / relative).resolve()
+        if relative.is_absolute() or not target.is_relative_to(root):
+            raise ValueError("The file is outside the selected project")
+        args = ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv"]
+        if params.staged:
+            args.append("--cached")
+        row = _run_raw_git([*args, "--", params.path], cwd=root)
+        if row.returncode:
+            raise ValueError(safe_text(row.stderr))
+        if not params.staged and not row.stdout and target.is_file():
+            tracked = _run_raw_git(["--literal-pathspecs", "ls-files", "--error-unmatch", "--", params.path], cwd=root)
+            if tracked.returncode == 1:
+                row = _run_raw_git([*args, "--no-index", "--", os.devnull, params.path], cwd=root)
+                if row.returncode not in {0, 1}:
+                    raise ValueError(safe_text(row.stderr))
+        return {"diff": safe_text(row.stdout, 250_000)}
+
+    @staticmethod
+    def _git_args(root: Path, operation: str, value: str) -> list[str]:
+        if operation == "commit":
+            message = value.strip()
+            if not message or "\x00" in message:
+                raise ValueError("Enter a commit message.")
+            if _run_raw_git(["diff", "--cached", "--quiet"], cwd=root).returncode != 1:
+                raise ValueError("Stage changes before requesting a commit.")
+            return ["commit", "-m", message]
+        checked = _run_raw_git(["check-ref-format", "--branch", value], cwd=root)
+        if value.startswith("-") or checked.returncode or checked.stdout.strip() != value:
+            raise ValueError("Enter a valid local Git branch name.")
+        if operation == "switch_branch":
+            existing = _run_raw_git(["show-ref", "--verify", "--quiet", f"refs/heads/{value}"], cwd=root)
+            if existing.returncode:
+                raise ValueError("Choose an existing local branch.")
+            return ["switch", "--no-guess", value]
+        return ["branch", value]
+
+    def git_preview(self, params: p.GitPreview) -> dict:
+        root = self._root(params.project)
+        with workspace_writer(root):
+            args = self._git_args(root, params.operation, params.value)
+            result = dispatch_git_tool("git.generic", {"args": args, "repo_path": root},
+                                       action_context={"actor": "desktop_user"})
+        action, digest = result.get("action_id"), result.get("preview_digest")
+        if not result.get("permission_required") or not action or not digest:
+            raise ValueError(safe_text(result.get("error") or "Git did not return an approvable action."))
+        with self._lock:
+            if len(self._git_previews) >= 20:
+                self._git_previews.pop(next(iter(self._git_previews)))
+            self._git_previews[action] = (params.project, digest, args)
+        return {"action": action, "digest": digest, "message": safe_text("git " + " ".join(args))}
+
+    def git_apply(self, params: p.GitApply) -> dict:
+        from mana_agent.transactional_actions.adapters import ActionInvalidatedError
+        from mana_agent.transactional_actions.runtime import default_action_gateway
+
+        root = self._root(params.project)
+        with workspace_writer(root):
+            with self._lock:
+                pending = self._git_previews.get(params.action)
+                if not pending or pending[:2] != (params.project, params.digest):
+                    raise ValueError("Git preview expired or belongs to another project.")
+                del self._git_previews[params.action]
+            gateway = default_action_gateway(root)
+            action = gateway.store.get_action(params.action)
+            if not action or action.preview_digest != params.digest:
+                raise ValueError("Git action changed after preview.")
+            approval = gateway.approve(params.action, approved_by=getpass.getuser())
+            try:
+                result = dispatch_git_tool(
+                    "git.generic", {"args": pending[2], "repo_path": root, "action_approval_id": approval},
+                    action_context={"actor": "desktop_user"},
+                )
+            except ActionInvalidatedError as exc:
+                raise ValueError(safe_text(exc)) from exc
+            if not result.get("ok"):
+                raise ValueError(safe_text(result.get("error") or "Git could not verify the approved action."))
+            return {"ok": True, "verification": result.get("verification")}
+
+    def settings_preferences(self, params: p.Parameters) -> dict:
+        from mana_agent.runtime.workspace_preferences import read_preferences
+
+        return read_preferences()
+
+    def settings_configure(self, params: p.RuntimePreferences) -> dict:
+        from mana_agent.runtime.workspace_preferences import save_preferences
+
+        with self._lock:
+            if self._active:
+                raise WorkspaceBusyError("Finish the current run before changing runtime settings.")
+            save_preferences(params)
+            self._drop_idle_gateways()
+        return {"saved": True}
+
+    def _drop_idle_gateways(self) -> None:
+        for session, gateway in self._gateways.items():
+            gateway.close_session(session_id=session)
+        self._gateways.clear()
+        self._preferences.clear()
+
+    def settings_credential(self, params: p.Credential) -> dict:
+        from mana_agent.config.provider_credentials import CredentialStoreUnavailable, set_key
+
+        with self._lock:
+            if self._active:
+                raise WorkspaceBusyError("Finish the current run before changing provider credentials.")
+            provider = ProviderRegistry().get(params.provider)
+            try:
+                set_key(provider.api_key_env, params.key.strip())
+            except CredentialStoreUnavailable as exc:
+                raise ValueError(str(exc)) from None
+            self._drop_idle_gateways()
+        return {"saved": True}
+
+    def settings_read(self, params: p.Parameters) -> dict:
+        settings = load_effective_settings()
+        return {"providers": [{"id": item.id, "label": item.display_name,
+                                "configured": bool(settings.get(item.api_key_env))}
+                              for item in ProviderRegistry().all()],
+                "model": settings.get("LLM_MODEL"), "approval": settings.get("MANA_AGENT_APPROVAL_MODE"),
+                "coding_engine": settings.get("MANA_CODING_BACKEND")}
+
+    def close(self) -> None:
+        with self._lock:
+            self._closing = True
+            gateways = tuple(self._gateways.items())
+        for session, gateway in gateways:
+            gateway.request_shutdown(source="exit", session_id=session, reason="Desktop runtime disconnected")
+
+
+def public_payload(value):
+    """Serialize existing typed/runtime data and apply the transport redaction boundary."""
+    return redact_secrets(json_safe_tool_payload(value))
+
+
+def _public_answer_prefix(text: str, protected: tuple[str, ...]) -> str:
+    visible = re.sub(r"<(think|thinking|analysis|reasoning)\b[^>]*>[\s\S]*?(?:</\1>|$)", "", text, flags=re.I)
+    # Keep enough lookahead to redact credentials split across provider chunks.
+    boundary = max((128, *(len(secret) for secret in protected)))
+    return safe_text(visible, limit=None, protected=protected)[:-boundary]

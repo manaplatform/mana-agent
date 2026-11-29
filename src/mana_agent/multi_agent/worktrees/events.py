@@ -41,7 +41,7 @@ def emit_workspace_event(
     details: dict[str, Any] | None = None,
     agent_id: str | None = "workspace_manager",
 ) -> ChatEvent:
-    """Emit a concise workspace event into the shared CLI/chat/dashboard stream."""
+    """Emit a concise workspace event into the shared CLI/chat/Desktop stream."""
 
     normalized = str(kind or "").strip()
     if normalized not in WORKSPACE_EVENT_KINDS and not normalized.startswith("workspace."):

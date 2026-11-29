@@ -15,7 +15,7 @@ from .store import TelegramUpdateStore
 
 
 class TelegramAdminService:
-    """Dashboard-safe connector operations that never return secret values."""
+    """Desktop-safe connector operations that never return secret values."""
 
     def __init__(self, config: TelegramConfig) -> None:
         self.config = config
@@ -46,7 +46,7 @@ class TelegramAdminService:
             raise RuntimeError("Telegram connector is already running.")
         executable = shutil.which("mana-agent")
         if not executable:
-            raise RuntimeError("The mana-agent executable is not available to the dashboard process.")
+            raise RuntimeError("The mana-agent executable is not available to the Desktop process.")
         log_path = self.config.database_path.parent / "connector.log"
         log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with log_path.open("ab") as output:

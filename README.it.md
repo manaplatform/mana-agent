@@ -30,7 +30,9 @@ source .venv/bin/activate
 python -m pip install -e .
 ```
 
-Configura provider, credenziali e preferenze del modello con `mana-agent --configure`. Avvia `mana-agent` nel progetto. Per la dashboard facoltativa: `mana-agent dashboard --root-dir .`.
+Configura provider, credenziali e preferenze del modello con `mana-agent --configure`. Avvia `mana-agent` nel progetto.
+
+[Mana-Agent Desktop · Mana-Agent TUI](docs/electron-desktop.md)
 
 ## Licenza e informazioni
 

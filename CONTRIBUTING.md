@@ -36,3 +36,12 @@ If your contribution involves security-sensitive areas (authentication/authoriza
 ## License
 
 By contributing, you agree that your contributions will be licensed under the project’s existing license.
+
+
+## Desktop and standalone TUI
+
+Build and type-check Desktop with `npm --prefix apps/desktop run build` and
+`npm --prefix apps/desktop run check`. The Electron smoke test uses a real
+Python sidecar. Run it with a Core environment selected through
+`MANA_DESKTOP_PYTHON`. See [Desktop development](docs/electron-desktop.md)
+and [Release](docs/14-release.md) for packaging and validation.

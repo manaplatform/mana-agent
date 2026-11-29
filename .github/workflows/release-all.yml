@@ -1,0 +1,141 @@
+name: Release all products
+
+on:
+  workflow_dispatch:
+    inputs:
+      core_tag:
+        description: Existing core-v tag
+        required: true
+        type: string
+      desktop_tag:
+        description: Existing desktop-v tag
+        required: true
+        type: string
+      tui_tag:
+        description: Existing tui-v tag
+        required: true
+        type: string
+      publish:
+        description: Publish all verified products from the coordinated source commit
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-all-${{ inputs.core_tag }}-${{ inputs.desktop_tag }}-${{ inputs.tui_tag }}
+  cancel-in-progress: false
+
+jobs:
+  source:
+    if: github.repository == 'manaplatform/mana-agent' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    outputs:
+      commit: ${{ steps.tags.outputs.commit }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: tags
+        env:
+          CORE_TAG: ${{ inputs.core_tag }}
+          DESKTOP_TAG: ${{ inputs.desktop_tag }}
+          TUI_TAG: ${{ inputs.tui_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$CORE_TAG" =~ ^core-v[0-9][0-9a-z.]*$ ]]
+          [[ "$DESKTOP_TAG" =~ ^desktop-v[0-9][0-9a-z.\-]*$ ]]
+          [[ "$TUI_TAG" =~ ^tui-v[0-9][0-9a-z.\-]*$ ]]
+          commit=$(git rev-parse --verify "refs/tags/$CORE_TAG^{commit}")
+          [[ $(git rev-parse --verify "refs/tags/$DESKTOP_TAG^{commit}") == "$commit" ]]
+          [[ $(git rev-parse --verify "refs/tags/$TUI_TAG^{commit}") == "$commit" ]]
+          git merge-base --is-ancestor "$commit" refs/remotes/origin/main
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+  core:
+    needs: source
+    uses: ./.github/workflows/publish-pypi.yml
+    with:
+      release_tag: ${{ inputs.core_tag }}
+
+  desktop:
+    needs: source
+    uses: ./.github/workflows/release-desktop.yml
+    with:
+      release_tag: ${{ inputs.desktop_tag }}
+      sign: ${{ inputs.publish }}
+
+  tui:
+    needs: source
+    uses: ./.github/workflows/release-tui.yml
+    with:
+      release_tag: ${{ inputs.tui_tag }}
+
+  publish-core:
+    needs: [source, core, desktop, tui]
+    if: inputs.publish && needs.core.outputs.commit == needs.source.outputs.commit && needs.desktop.outputs.commit == needs.source.outputs.commit && needs.tui.outputs.commit == needs.source.outputs.commit
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: publish-core-${{ inputs.core_tag }}
+      cancel-in-progress: false
+    environment:
+      name: pypi
+      url: https://pypi.org/project/mana-agent/
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: verified-core-distributions
+      - name: Recheck integrity and stage unpublished files
+        id: stage
+        env:
+          CORE_TAG: ${{ inputs.core_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c ../core-sha256.txt)
+          python3 scripts/release/prepare_core_upload.py --tag "$CORE_TAG" --dist dist --output upload --outputs-file "$GITHUB_OUTPUT"
+      - name: Publish to PyPI with Trusted Publishing
+        if: steps.stage.outputs.upload == 'true'
+        uses: pypa/gh-action-pypi-publish@cef221092ed1bacb1cc03d23a2d87d1d172e277b
+        with:
+          packages-dir: upload/
+
+  publish-apps:
+    needs: [source, core, desktop, tui]
+    if: inputs.publish && needs.core.outputs.commit == needs.source.outputs.commit && needs.desktop.outputs.commit == needs.source.outputs.commit && needs.tui.outputs.commit == needs.source.outputs.commit
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        product: [desktop, tui]
+    concurrency:
+      group: publish-${{ matrix.product }}-${{ matrix.product == 'desktop' && inputs.desktop_tag || inputs.tui_tag }}
+      cancel-in-progress: false
+    environment: github-${{ matrix.product }}
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PRODUCT: ${{ matrix.product }}
+      RELEASE_TAG: ${{ matrix.product == 'desktop' && inputs.desktop_tag || inputs.tui_tag }}
+      VERIFIED_COMMIT: ${{ needs.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: verified-${{ matrix.product }}
+          path: release-output
+      - name: Verify, stage, and publish the complete release
+        run: python3 scripts/release/publish_github.py --product "$PRODUCT" --tag "$RELEASE_TAG" --commit "$VERIFIED_COMMIT" --assets release-output

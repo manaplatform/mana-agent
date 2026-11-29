@@ -31,7 +31,7 @@ def _local_capsule_identity_resolver(root: Path) -> Any:
     """Resolve the fixed identity for one trusted local repository host.
 
     The standalone server has no upstream identity provider.  Its process
-    owner, configured dashboard root, and repository identity are therefore
+    owner, configured API root, and repository identity are therefore
     fixed when the app starts; request data never contributes to this binding.
     Private and parent-child capsules remain unavailable because their durable
     task identities cannot be established by this local host.
@@ -73,7 +73,7 @@ def _local_capsule_bindings() -> tuple[Any, Any]:
     from mana_agent.memory import CapsuleService
     from mana_agent.memory.config import CapsuleConfig
 
-    root = Path(os.getenv("MANA_DASHBOARD_ROOT") or Path.cwd()).expanduser().resolve()
+    root = Path(os.getenv("MANA_API_ROOT") or Path.cwd()).expanduser().resolve()
     settings = load_effective_settings(include_env=True)
     service = CapsuleService(
         root,

@@ -190,7 +190,7 @@ roots are validated before execution.
 
 Calendar, notes, browser page, clipboard, and screenshot access have independent
 scopes. An `ask` decision creates a short-lived, exact-action request in the
-active trusted-local Textual/dashboard screen; remote clients cannot approve it,
+active trusted-local Textual/Desktop screen; remote clients cannot approve it,
 and an allow choice resumes the stored action without a second model decision.
 High and critical operations require a separate short-lived, single-use token
 bound to the exact action and—when requested remotely—a trusted local
@@ -281,3 +281,14 @@ Security questions or vulnerability reports:
 **root@manadev.net**
 
 Thank you for helping improve the security of Mana-Agent.
+
+
+## Desktop process boundary
+
+The Electron renderer is sandboxed and uses a local application origin. Native
+dialogs supply selected paths and confirm consequential actions. Main exposes a
+small preload API and sends typed, bounded frames to the private Python runtime.
+The embedded shell has a dedicated renderer and only receives input for the
+terminal the user opened. New provider keys use the operating system credential
+store. Desktop update downloads are checked against the selected release asset
+manifest before the installer is saved.

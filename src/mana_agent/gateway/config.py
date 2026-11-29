@@ -1,7 +1,7 @@
 """Configuration for AgentChatGateway runtime.
 
 Mirrors the runtime-relevant flags from the chat CLI so all frontends
-(console, TUI, Telegram, dashboard) can share one construction path.
+(console, TUI, Telegram, Desktop) can share one construction path.
 """
 
 from __future__ import annotations

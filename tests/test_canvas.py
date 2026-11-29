@@ -638,13 +638,7 @@ def test_canvas_rest_snapshot_and_cross_session_action_rejection(
     )
     assert response.status_code == 200
     assert response.json()["snapshot"]["surface_id"] == "plan"
-    document = client.get(
-        "/api/v1/dashboard/live-canvas",
-        params={"conversation_id": conversation.conversation_id, "root": str(root)},
-    )
-    assert document.status_code == 200
-    assert "http://127.0.0.1:*" in document.headers["Content-Security-Policy"]
-    assert "http://[::1]:*" not in document.headers["Content-Security-Policy"]
+    assert client.get("/api/v1/dashboard/live-canvas").status_code == 404
     rejected = client.post(
         f"/api/v1/conversations/{conversation.conversation_id}/canvas/surfaces/other/actions",
         json={
@@ -707,30 +701,3 @@ def test_canvas_events_use_existing_websocket_replay(
                 break
         assert canvas_replay is not None
         assert canvas_replay["metadata"]["canvas_event"]["surface_id"] == "socket-plan"
-
-
-@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is unavailable")
-def test_browser_canvas_reducer_suite() -> None:
-    root = Path(__file__).resolve().parents[1]
-    completed = subprocess.run(
-        ["node", "--test", "tests/dashboard/live_canvas_reducer.test.mjs"],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert completed.returncode == 0, completed.stdout + completed.stderr
-
-
-def test_renderer_has_safe_fallback_and_accessibility_contracts() -> None:
-    source = (
-        Path(__file__).resolve().parents[1]
-        / "src/mana_agent/dashboard/components/live_canvas.js"
-    ).read_text(encoding="utf-8")
-    assert "Unsupported component" in source
-    assert "Waiting for surface content" in source
-    assert "Surface generation did not complete" in source
-    assert 'setAttribute("role","alert")' in source
-    assert 'aria-label="Canvas surface"' in source
-    assert "eval(" not in source
-    assert "new Function" not in source

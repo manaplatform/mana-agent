@@ -30,7 +30,9 @@ source .venv/bin/activate
 python -m pip install -e .
 ```
 
-Skonfiguruj dostawcę modelu, dane uwierzytelniające i preferencje poleceniem `mana-agent --configure`. Uruchom `mana-agent` w katalogu projektu. Opcjonalny panel: `mana-agent dashboard --root-dir .`.
+Skonfiguruj dostawcę modelu, dane uwierzytelniające i preferencje poleceniem `mana-agent --configure`. Uruchom `mana-agent` w katalogu projektu.
+
+[Mana-Agent Desktop · Mana-Agent TUI](docs/electron-desktop.md)
 
 ## Licencja i informacje
 

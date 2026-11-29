@@ -30,7 +30,9 @@ source .venv/bin/activate
 python -m pip install -e .
 ```
 
-使用 `mana-agent --configure` 配置模型提供商、凭据和模型偏好。在项目目录中运行 `mana-agent`。可选仪表板可通过 `mana-agent dashboard --root-dir .` 启动。
+使用 `mana-agent --configure` 配置模型提供商、凭据和模型偏好。在项目目录中运行 `mana-agent`。
+
+[Mana-Agent Desktop · Mana-Agent TUI](docs/electron-desktop.md)
 
 ## 许可证与更多信息
 

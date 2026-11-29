@@ -646,7 +646,7 @@ def build_api_manager_tools(
                 "when the selected operation identifies its authentication scheme but the saved "
                 "integration has not bound a credential. Network-policy exceptions create the exact "
                 "trusted-local approval during preview and return permission_required; stop there "
-                "until the TUI or dashboard resolves it. Arbitrary base URL overrides are not accepted."
+                "until the TUI or Desktop resolves it. Arbitrary base URL overrides are not accepted."
             ),
             input_model=_Request,
             func=preview,

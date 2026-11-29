@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Header, Request
-from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from mana_agent.api.exceptions import ManaApiError
@@ -197,45 +196,3 @@ def close_canvas_surface(
     except CanvasStateError as exc:
         raise ManaApiError(409, "Canvas surface could not be closed.") from exc
     return {"ok": True, "snapshot": snapshot.model_dump(mode="json")}
-
-
-@router.get("/dashboard/live-canvas", response_class=HTMLResponse)
-def dashboard_live_canvas(
-    request: Request,
-    conversation_id: str,
-    root: str | None = None,
-    repository_id: str | None = None,
-    surface_id: str = "",
-    height: int = 760,
-) -> HTMLResponse:
-    _require_conversation(conversation_id, root, repository_id)
-    path, service = _canvas(root, repository_id)
-    from mana_agent.dashboard.components.live_canvas import live_canvas_html
-
-    try:
-        html = live_canvas_html(
-            conversation_id=conversation_id,
-            root=path,
-            api_base=str(request.base_url).rstrip("/"),
-            surface_id=surface_id,
-            height=max(360, min(int(height or 760), 1400)),
-            generation_timeout_seconds=service.config.generation_timeout_seconds,
-        )
-    except ValueError as exc:
-        raise ManaApiError(400, str(exc)) from exc
-    return HTMLResponse(
-        content=html,
-        headers={
-            "Cache-Control": "no-store",
-            "Content-Security-Policy": (
-                "default-src 'none'; img-src https: http://localhost:* http://127.0.0.1:*; "
-                "script-src 'unsafe-inline'; "
-                "style-src 'unsafe-inline'; connect-src 'self' ws: wss:; "
-                "form-action 'none'; frame-ancestors 'self' http://localhost:* "
-                "http://127.0.0.1:*; base-uri 'none'"
-            ),
-            "Referrer-Policy": "no-referrer",
-            "X-Content-Type-Options": "nosniff",
-            "X-Frame-Options": "SAMEORIGIN",
-        },
-    )

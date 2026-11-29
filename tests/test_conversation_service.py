@@ -148,7 +148,7 @@ def test_send_message_default_runner_invoked_cleanly(
         return {"answer": f"echo:{prompt}", "mode": "preview", "sources": []}
 
     monkeypatch.setattr(
-        "mana_agent.ui.streamlit_helpers.run_dashboard_chat", fake_dashboard_chat
+        "mana_agent.services.local_conversations.run_local_chat", fake_dashboard_chat
     )
 
     result = service.send_message(conv.conversation_id, "hello default")

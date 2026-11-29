@@ -5,7 +5,7 @@ can call into here (via model decision) to extract reusable
 skills/prompts and persist them under .mana/skills/ or skills/.
 
 All extraction must be driven by an explicit model decision object.
-No keyword or heuristic auto-extract. Dashboard or explicit post-run
+No keyword or heuristic auto-extract. Desktop or explicit post-run
 hooks may invoke the loop.
 """
 from __future__ import annotations
@@ -17,7 +17,7 @@ from typing import Any
 
 from mana_agent.workspaces.paths import repository_dir, repository_id_for_path
 
-from mana_agent.ui.streamlit_helpers import (
+from mana_agent.services.local_conversations import (
     find_mana_root,
     load_taskboard_state,
     load_recent_traces,
@@ -92,7 +92,7 @@ def run_self_improvement_loop(root: Path | None = None, limit: int = 5) -> list[
     """Scan recent successful traces + taskboard, extract + persist up to `limit` skills.
 
     Returns list of created skill metadata. Always safe (no-op on missing data).
-    Invoker (dashboard button or post-run hook) is responsible for any model decision gating.
+    Invoker (Desktop button or post-run hook) is responsible for any model decision gating.
     """
     root = find_mana_root(root) if root is not None else Path(".")
     created: list[dict[str, Any]] = []

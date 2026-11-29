@@ -1,7 +1,7 @@
 # Durable Human-in-the-Loop Inbox
 
 Mana-Agent persists approval and clarification requests independently from the
-gateway, worker, dashboard, or terminal process that created them. The inbox is
+gateway, worker, Desktop, or terminal process that created them. The inbox is
 the authority for the human request and response; transient events only notify
 clients that authoritative state should be reloaded.
 
@@ -105,7 +105,7 @@ The inbox item binds the policy decision ID, permission request ID, action inten
 ID, and canonical digest of the exact action, targets, redacted parameters,
 declared effects, risk, disclosure, reversibility, and preview. Material changes
 supersede the old item and require a new decision. Approval authorizes one attempt
-of the exact action; it is not execution evidence. Existing dashboard and TUI
+of the exact action; it is not execution evidence. Existing Desktop and TUI
 approval entry points delegate to this durable record and the existing
 single-use `ApprovalGrant` rather than creating another approval authority.
 The chat gateway also maps legacy server and remote-SSH permission request IDs
@@ -159,7 +159,7 @@ InboxRequest(
 )
 ```
 
-## CLI and dashboard
+## CLI and Desktop
 
 ```bash
 mana-agent inbox list --status pending --status delivered
@@ -175,7 +175,7 @@ repository. New requests appear as minimal, non-blocking chat-history notices;
 the notice is never the source of request state.
 
 Filters include reviewer, role, group, task, branch, request type, and status. The
-Dashboard Human Inbox page reloads persisted cards and audit history on each
+Desktop Human Inbox page reloads persisted cards and audit history on each
 render. Shared live events carry only minimal notifications and instruct clients
 to reload. The API is under `/api/v1/inbox`; a web response first requests a
 short-lived operation-specific token, then submits it with the matching
@@ -217,10 +217,10 @@ An expiring request declares what happens instead of relying on a default action
 escalation_policy=EscalationPolicy(expiry_behavior="cancel_branch")
 ```
 
-For a dashboard response, request an operation-specific token from
+For a Desktop response, request an operation-specific token from
 `POST /api/v1/inbox/<id>/response-token`, then submit it to
 `POST /api/v1/inbox/<id>/respond` with its matching `X-Mana-CSRF` header. The
-dashboard reloads the item afterward rather than treating the response event as
+Desktop reloads the item afterward rather than treating the response event as
 history.
 
 For branch-specific suspension, the item carries the child `task_id`,
