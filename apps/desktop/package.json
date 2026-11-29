@@ -47,7 +47,7 @@
       "maintainer": "Mana Platform",
       "executableName": "mana-agent-desktop"
     },
-    "icon": "../../logo.png"
+    "icon": "public/mana-midnight-navy.png"
   },
   "dependencies": {
     "@radix-ui/react-slot": "^1.5.0",

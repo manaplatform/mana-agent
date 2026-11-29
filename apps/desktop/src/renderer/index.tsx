@@ -11,12 +11,13 @@ import {
 import type {
   Activity, Approval, Attachment, ComputerDecision, ComputerRead, ComputerSettings, DesktopAPI, Execution, InboxCard, InboxOperation, Message, Mode, ModePrompt, Permission, Project, ProjectOperation, ProjectView, ProjectViewRow, RuntimePreferences, Session, SessionScope, Settings, Task, Theme, Update, UpdateChannel,
 } from '../contracts'
-import logo from '../../../../logo.png'
 import './styles.css'
 import { Button as ShadcnButton } from './components/ui/button'
+import { appearanceQuery, applyTheme, normalizeTheme, preferencesKey, type ColorScheme } from './theme'
 
 declare global { interface Window { mana: DesktopAPI } }
 const mana = window.mana
+const logo = './mana-midnight-navy.png'
 const Diff = lazy(() => import('./Diff'))
 const Terminal = lazy(() => import('./Terminal'))
 const LiveCanvas = lazy(() => import('./Canvas'))
@@ -29,12 +30,13 @@ type Preferences = {
 const usePreferences = create<Preferences>()(persist((set) => ({
   theme: 'system', left: true, right: true, width: 242, inspectorWidth: 300,
   set: (values) => set(values),
-}), { name: 'mana-desktop-preferences' }))
+}), { name: preferencesKey }))
+const initialScheme = applyTheme(normalizeTheme(usePreferences.getState().theme))
 
-function Button({ children, onClick, label, className = '', disabled = false }: {
-  children: ReactNode; onClick?: () => void; label?: string; className?: string; disabled?: boolean
+function Button({ children, onClick, label, className = '', disabled = false, current }: {
+  children: ReactNode; onClick?: () => void; label?: string; className?: string; disabled?: boolean; current?: boolean | 'page'
 }) {
-  return <ShadcnButton type="button" title={label} aria-label={label} disabled={disabled}
+  return <ShadcnButton type="button" title={label} aria-label={label} aria-current={current} disabled={disabled}
     className={className} onClick={onClick}>{children}</ShadcnButton>
 }
 
@@ -57,7 +59,7 @@ function Welcome({ projects, onOpen, onCreate, onClone, onRecent }: {
       {cloning && <form className="clone-form" onSubmit={(event) => { event.preventDefault(); onClone(url) }}>
         <input value={url} onChange={(event) => setUrl(event.target.value)} type="url" required
           placeholder="https://github.com/owner/repository.git" aria-label="Repository URL" />
-        <button type="submit">Clone</button>
+        <button type="submit" className="primary">Clone</button>
       </form>}
       {projects.length > 0 && <section className="recent">
         <h2>Recent projects</h2>
@@ -96,7 +98,7 @@ function PlanPrompt({ prompt, respond }: {
   </section>
 }
 
-function CommandOutput({ event, scope }: { event: Activity; scope: SessionScope }) {
+function CommandOutput({ event, scope, scheme }: { event: Activity; scope: SessionScope; scheme: ColorScheme }) {
   const [text, setText] = useState('')
   const [error, setError] = useState('')
   const read = async () => {
@@ -111,7 +113,7 @@ function CommandOutput({ event, scope }: { event: Activity; scope: SessionScope 
         stderr.content && 'stderr\n' + stderr.content].filter(Boolean).join('\n\n') || 'No captured output.')
     } catch (error) { setError(String(error)) }
   }
-  return <div>{text ? <Suspense fallback={<p>Opening output…</p>}><Terminal text={text}/></Suspense>
+  return <div>{text ? <Suspense fallback={<p>Opening output…</p>}><Terminal text={text} scheme={scheme} /></Suspense>
     : <Button onClick={() => void read()}>Read stdout and stderr</Button>}{error && <p role="alert">{error}</p>}</div>
 }
 
@@ -124,7 +126,7 @@ function ActivityPanel({ title, events, approve }: {
     {events.slice(-35).map((event) => {
       const pending = approvalKind(event)
       return <details key={event.event_id}>
-        <summary><span>{event.title || event.type}</span><small>{event.status ?? ''}</small></summary>
+        <summary><span>{event.title || event.type}</span><small data-tone={statusTone(event.status)}>{event.status ?? ''}</small></summary>
         {event.summary || event.message ? <p>{event.summary || event.message}</p> : null}
         {pending && <div className="approval-actions">
           <Button onClick={() => approve(event, false)}>Deny</Button>
@@ -141,6 +143,16 @@ function approvalKind(event: Activity): Approval['kind'] | undefined {
   if (event.type === 'api.waiting_approval') return 'api'
 }
 
+function statusTone(status?: string) {
+  switch (status) {
+    case 'success': case 'passed': case 'verified': case 'succeeded': return 'success'
+    case 'failed': case 'error': case 'budget_exhausted': return 'error'
+    case 'blocked': case 'waiting': case 'waiting_for_approval': case 'needs_review':
+    case 'recovery_review_required': return 'warning'
+    case 'in_progress': case 'running': case 'verifying': case 'completed_pending_verification': return 'progress'
+  }
+}
+
 function TaskList({ tasks, executions, compact = false, onPause, onResume }: {
   tasks: Task[]; executions: Map<string, Execution>; compact?: boolean;
   onPause?: (task: string) => void; onResume?: (task: string) => void
@@ -148,14 +160,14 @@ function TaskList({ tasks, executions, compact = false, onPause, onResume }: {
   return <div className="task-list">
     {tasks.length === 0 && <p className="empty">No tasks recorded for this project.</p>}
     {tasks.map((task) => <article key={task.task_id} className={task.parent_task_id ? 'nested-task' : ''}>
-      <div className="task-title"><strong>{task.title}</strong><span>{task.status.replaceAll('_', ' ')}</span></div>
-      {task.aggregate_progress && <p>{task.aggregate_progress}</p>}
-      {task.blockers?.length > 0 && <p>{task.blockers.join(' · ')}</p>}
+      <div className="task-title"><strong>{task.title}</strong><span data-tone={statusTone(task.status)}>{task.status.replaceAll('_', ' ')}</span></div>
+      {task.aggregate_progress && <p data-tone="progress">{task.aggregate_progress}</p>}
+      {task.blockers?.length > 0 && <p data-tone="warning">{task.blockers.join(' · ')}</p>}
       {!compact && <>
         {task.owner_agent_id && <small>{task.owner_agent_id}</small>}
         {task.depends_on?.length > 0 && <p>Depends on {task.depends_on.join(', ')}</p>}
-        {task.verification_status && <p>Verification {task.verification_status}</p>}
-        {executions.get(task.task_id)?.attempts.map((attempt) => <p key={attempt.id}>
+        {task.verification_status && <p data-tone={statusTone(task.verification_status)}>Verification {task.verification_status}</p>}
+        {executions.get(task.task_id)?.attempts.map((attempt) => <p key={attempt.id} data-tone={statusTone(attempt.state)}>
           Attempt {attempt.number} · {attempt.state.replaceAll('_', ' ')}</p>)}
         {task.status === 'in_progress' && onPause && <Button onClick={() => onPause(task.task_id)}>Pause</Button>}
         {['blocked', 'failed'].includes(task.status) && onResume &&
@@ -176,16 +188,16 @@ function ExecutionSummary({ executions, events, tasks, onActivity, onInbox }: {
     {executions.map((run) => {
       const files = [...new Set([...run.files, ...(taskFiles.get(run.id) ?? [])])].slice(0, 40)
       return <details key={run.id}>
-        <summary>{run.agent || 'Execution'} · {run.state.replaceAll('_', ' ')}</summary>
-        <p>Verification {run.verification.replaceAll('_', ' ')}</p>
+        <summary>{run.agent || 'Execution'} · <span data-tone={statusTone(run.state)}>{run.state.replaceAll('_', ' ')}</span></summary>
+        <p data-tone={statusTone(run.verification)}>Verification {run.verification.replaceAll('_', ' ')}</p>
         <p>{run.tokens.toLocaleString()} recorded tokens
           {run.duration_ms !== null && ` · ${(run.duration_ms / 1000).toLocaleString(undefined, { maximumFractionDigits: 1 })} s`}</p>
         {run.estimated_cost !== null && <p>Estimated {currency.format(run.estimated_cost)}</p>}
         {run.actual_cost !== null && <p>Recorded cost {currency.format(run.actual_cost)}</p>}
-        {run.waiting && <p>{run.waiting.replaceAll('_', ' ')}</p>}
+        {run.waiting && <p data-tone="warning">{run.waiting.replaceAll('_', ' ')}</p>}
         {run.waiting === 'waiting_for_approval' && <Button onClick={onInbox}>Review pending approval</Button>}
-        {run.blocker && <p>{run.blocker}</p>}
-        {run.attempts.map((attempt) => <p key={attempt.id}>Attempt {attempt.number} · {attempt.state.replaceAll('_', ' ')}</p>)}
+        {run.blocker && <p data-tone="warning">{run.blocker}</p>}
+        {run.attempts.map((attempt) => <p key={attempt.id} data-tone={statusTone(attempt.state)}>Attempt {attempt.number} · {attempt.state.replaceAll('_', ' ')}</p>)}
         {files.length > 0 && <><h3>Modified files</h3><ul>{files.map((file) => <li key={file}>{file}</li>)}</ul></>}
       </details>
     })}
@@ -197,7 +209,7 @@ function ExecutionSummary({ executions, events, tasks, onActivity, onInbox }: {
 }
 
 type ChangedFile = { key: string; path: string; state: string; staged: boolean }
-function ChangedFiles({ project, dark }: { project: Project; dark: boolean }) {
+function ChangedFiles({ project, scheme }: { project: Project; scheme: ColorScheme }) {
   const [files, setFiles] = useState<ChangedFile[]>([])
   const [history, setHistory] = useState<string[]>([])
   const [branches, setBranches] = useState<string[]>([])
@@ -272,10 +284,10 @@ function ChangedFiles({ project, dark }: { project: Project; dark: boolean }) {
           {error && <p role="alert">{error}</p>}
           {current && <><Button onClick={() => setSideBySide(!sideBySide)}>{sideBySide ? 'Inline' : 'Side by side'}</Button>
             <span className="diff-count">
-              +{patch.split('\n').filter((line) => line.startsWith('+') && !line.startsWith('+++ ')).length}
-              {' '}−{patch.split('\n').filter((line) => line.startsWith('-') && !line.startsWith('--- ')).length}
+              <span className="diff-added">+{patch.split('\n').filter((line) => line.startsWith('+') && !line.startsWith('+++ ')).length}</span>
+              {' '}<span className="diff-removed">−{patch.split('\n').filter((line) => line.startsWith('-') && !line.startsWith('--- ')).length}</span>
             </span>
-            <Suspense fallback={<p>Loading diff…</p>}><Diff patch={patch} sideBySide={sideBySide} dark={dark} /></Suspense></>}
+            <Suspense fallback={<p>Loading diff…</p>}><Diff patch={patch} sideBySide={sideBySide} scheme={scheme} /></Suspense></>}
         </div>
       </div>
       <h3>Commit history</h3>
@@ -329,7 +341,7 @@ function ComputerControls({ scope }: { scope: SessionScope }) {
           ...settings, permissions: { ...settings.permissions, [name]: event.target.value as 'denied' | 'ask' | 'always' },
         })}><option value="denied">Deny</option><option value="ask">Ask</option><option value="always">Always allow</option>
         </select></label>)}</details>
-      <button type="submit">Save computer-control policy</button>
+      <button type="submit" className="primary">Save computer-control policy</button>
     </form>}
     <Button onClick={() => void refresh()}>Refresh pending requests</Button>
     {state?.capabilities && <details><summary>Capability matrix</summary><pre className="project-details">{JSON.stringify(state.capabilities, null, 2)}</pre></details>}
@@ -337,14 +349,14 @@ function ComputerControls({ scope }: { scope: SessionScope }) {
       <p>{item.preview}</p><small>{item.permission_scope}</small>
       <div className="approval-actions">
         <Button onClick={() => void approve(item.permission_request_id, 'deny')}>Deny</Button>
-        <Button onClick={() => void approve(item.permission_request_id, 'allow_once')}>Allow once</Button>
+        <Button className="primary" onClick={() => void approve(item.permission_request_id, 'allow_once')}>Allow once</Button>
         <Button onClick={() => void approve(item.permission_request_id, 'allow_session')}>Allow for session</Button>
         <Button onClick={() => void approve(item.permission_request_id, 'always_allow')}>Always allow</Button>
       </div>
     </article>)}
     {state?.confirmations.map((item) => <article className="activity-group" key={item.confirmation_request_id}>
       <p>{item.preview}</p>
-      <Button onClick={() => void approve(item.confirmation_request_id, 'confirm')}>Approve exact action</Button>
+      <Button className="primary" onClick={() => void approve(item.confirmation_request_id, 'confirm')}>Approve exact action</Button>
     </article>)}
     {message && <p role="status">{message}</p>}
   </section>
@@ -405,7 +417,7 @@ function RuntimeSettings({ providers, refresh }: { providers: Settings['provider
       <label>Context cost log retention in days <input type="number" min={1} max={3650} value={draft.log_retention}
         onChange={(e) => set('log_retention', Number(e.target.value))}/></label>
     </section>
-    <button type="submit">Save shared settings</button>
+    <button type="submit" className="primary">Save shared settings</button>
     {status && <p role="status">{status}</p>}
   </form>
 }
@@ -460,9 +472,10 @@ function SettingsPage({ settings, theme, setTheme, refresh, scope }: {
   return <section className="page">
     <div className="page-title"><h2>Settings</h2></div>
     <div className="settings-section"><h3>Appearance</h3>
-      <label>Theme <select value={theme} onChange={(event) => setTheme(event.target.value as Theme)}>
+      <label htmlFor="appearance-theme">Theme</label>{' '}
+      <select id="appearance-theme" value={theme} onChange={(event) => setTheme(event.target.value as Theme)}>
         <option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option>
-      </select></label>
+      </select>
     </div>
     <div className="settings-section"><h3>Runtime</h3>
       <dl><dt>Model</dt><dd>{settings?.model || 'Configured by runtime'}</dd>
@@ -478,7 +491,7 @@ function SettingsPage({ settings, theme, setTheme, refresh, scope }: {
           </option>)}
         </select>
         <input name="key" type="password" autoComplete="off" required aria-label="Provider key" placeholder="Provider key" />
-        <button type="submit">Save credential</button>
+        <button type="submit" className="primary">Save credential</button>
       </form>
       {credentialStatus && <p role="status">{credentialStatus}</p>}
     </div>
@@ -535,7 +548,7 @@ function InboxPage({ scope }: { scope: SessionScope }) {
       {['delivered', 'pending', 'recorded'].includes(item.status) && <>
         <div className="approval-actions">
           {item.allowed_responses.filter((operation) => ['approve', 'deny', 'cancel'].includes(operation)).map((operation) =>
-            <Button key={operation} onClick={() => void respond(item, operation)}>{operation}</Button>)}
+            <Button key={operation} className={operation === 'approve' ? 'primary' : ''} onClick={() => void respond(item, operation)}>{operation}</Button>)}
         </div>
         {item.allowed_responses.includes('answer') && <form className="plan-form" onSubmit={(event) => {
           event.preventDefault()
@@ -547,7 +560,7 @@ function InboxPage({ scope }: { scope: SessionScope }) {
                   {field.choices.map((choice) => <option key={choice} value={choice}>{choice}</option>)}</select>
               : <input name={field.field_id} required />}
           </label>)}
-          <button type="submit">Submit answers</button>
+          <button type="submit" className="primary">Submit answers</button>
         </form>}
       </>}
     </details>)}
@@ -663,7 +676,8 @@ const navigation = [
 
 function App() {
   const prefs = usePreferences()
-  const [dark, setDark] = useState(false)
+  const theme = normalizeTheme(prefs.theme)
+  const [scheme, setScheme] = useState(initialScheme)
   const [projects, setProjects] = useState<Project[]>([])
   const [project, setProject] = useState<Project>()
   const [sessions, setSessions] = useState<Session[]>([])
@@ -725,16 +739,12 @@ function App() {
     void mana.settings().then(setSettings).catch(report)
   }, [report])
   useEffect(() => {
-    const media = matchMedia('(prefers-color-scheme: dark)')
-    const apply = () => {
-      const darkMode = prefs.theme === 'dark' || prefs.theme === 'system' && media.matches
-      document.documentElement.dataset.theme = darkMode ? 'dark' : 'light'
-      setDark(darkMode)
-    }
+    const apply = () => setScheme(applyTheme(theme))
     apply()
-    media.addEventListener('change', apply)
-    return () => media.removeEventListener('change', apply)
-  }, [prefs.theme])
+    void mana.setTheme(theme).catch(report)
+    appearanceQuery.addEventListener('change', apply)
+    return () => appearanceQuery.removeEventListener('change', apply)
+  }, [theme, report])
   useEffect(() => mana.menuEvent((action) => {
     if (action === 'open' && !running) void chooseProject(mana.openProject())
     if (action === 'session') void newSession()
@@ -898,11 +908,11 @@ function App() {
       : <div className="workspace">
         {prefs.left && <aside className="sidebar" style={{ width: prefs.width }}>
           <nav>{navigation.map(([id, label, Icon]) => <Button key={id} className={page === id ? 'selected' : ''}
-            onClick={() => setPage(id)}><Icon size={17} />{label}</Button>)}</nav>
+            current={page === id ? 'page' : undefined} onClick={() => setPage(id)}><Icon size={17} />{label}</Button>)}</nav>
           <div className="sidebar-section"><h2>Sessions</h2><Button label="New session" className="icon" disabled={!!running}
             onClick={() => void newSession()}><Plus size={16} /></Button></div>
           <div className="session-list">{sessions.map((item) => <Button key={item.session_id}
-            className={item.session_id === session?.session_id ? 'selected' : ''} disabled={!!running}
+            className={item.session_id === session?.session_id ? 'selected' : ''} current={item.session_id === session?.session_id} disabled={!!running}
             onClick={() => selectSession(item)}><Clock size={14} />{item.title}</Button>)}</div>
           <div className="resize-grip right" onPointerDown={(event) => resize('width', prefs.width, event.clientX)} />
         </aside>}
@@ -916,7 +926,7 @@ function App() {
                 {message.attachments?.map((file) => <small key={file.attachment_id}><Paperclip size={12} />{file.filename}</small>)}
               </article>)}
               {running && preview && <article className="message assistant"><strong>Mana-Agent</strong><div>{preview}</div></article>}
-              {running && <p className="run-status"><ActivityIcon size={15} />Run in progress</p>}
+              {running && <p className="run-status" data-tone="progress"><ActivityIcon size={15} />Run in progress</p>}
               {prompt && <PlanPrompt key={prompt.inbox_id} prompt={prompt} respond={(op, args) => void respond(op, args)} />}
               <ActivityPanel title="Activity" events={events.filter((event) => event.category !== 'coding')} approve={approve} />
               <ActivityPanel title="Coding activity" events={events.filter((event) => event.category === 'coding')} approve={approve} />
@@ -958,28 +968,28 @@ function App() {
               onPause={scope && ((task) => { void mana.pause({ ...scope, task }).catch(report) })}
               onResume={scope && ((task) => { void mana.resume({ ...scope, task }).catch(report) })} />
           </section>}
-          {page === 'changes' && <ChangedFiles key={project.id} project={project} dark={dark} />}
+          {page === 'changes' && <ChangedFiles key={project.id} project={project} scheme={scheme} />}
           {page === 'terminal' && <section className="page"><div className="page-title"><h2>Command history</h2>
             <Button onClick={() => void mana.nativeTerminal(project.id).catch(report)}><TerminalIcon size={16} />Open shell</Button></div>
-            <Suspense fallback={<p>Loading command history…</p>}><Terminal text={logs.length ?
+            <Suspense fallback={<p>Loading command history…</p>}><Terminal scheme={scheme} text={logs.length ?
               logs.map((item) => [item.title ?? item.type, item.metadata?.display_argv, item.metadata?.cwd,
                 item.metadata?.exit_code !== undefined ? `Exit ${item.metadata.exit_code}` : '',
                 item.duration_ms ? `${item.duration_ms} ms` : '', item.summary ?? item.message].filter(Boolean).join('  ')).join('\n\n')
               : 'Command activity from this session will appear here.'} /></Suspense>
             {scope && logs.filter((item) => item.operation_id && item.attempt_id && item.metadata?.streams)
               .slice(-15).map((item) => <details key={item.event_id}><summary>{item.title || item.type}</summary>
-                <CommandOutput event={item} scope={scope} /></details>)}
+                <CommandOutput event={item} scope={scope} scheme={scheme} /></details>)}
           </section>}
           {page === 'canvas' && scope && <Suspense fallback={<p>Opening Live Canvas…</p>}><LiveCanvas key={scope.session} scope={scope} /></Suspense>}
           {page === 'inbox' && scope && <InboxPage key={scope.session} scope={scope} />}
           {page === 'project' && <ProjectData project={project} />}
-          {page === 'settings' && <SettingsPage settings={settings} theme={prefs.theme} setTheme={(theme) => prefs.set({ theme })} refresh={async () => setSettings(await mana.settings())} scope={scope} />}
+          {page === 'settings' && <SettingsPage settings={settings} theme={theme} setTheme={(theme) => prefs.set({ theme })} refresh={async () => setSettings(await mana.settings())} scope={scope} />}
         </main>
         {prefs.right && <aside className="inspector" style={{ width: prefs.inspectorWidth }}>
           <div className="resize-grip left" onPointerDown={(event) => resize('inspectorWidth', prefs.inspectorWidth, event.clientX)} />
           <div className="sidebar-section"><h2>Execution inspector</h2><Button className="icon" label="Close execution inspector"
             onClick={() => prefs.set({ right: false })}><X size={16} /></Button></div>
-          <p className="inspector-status"><ActivityIcon size={15} />{running ? 'Running' : 'Ready'}</p>
+          <p className="inspector-status" data-tone={running ? 'progress' : undefined}><ActivityIcon size={15} />{running ? 'Running' : 'Ready'}</p>
           <ExecutionSummary executions={executions} events={events} tasks={tasks}
             onActivity={() => setPage('chat')} onInbox={() => setPage('inbox')} />
           <TaskList tasks={tasks.slice(0, 12)} executions={executionByTask} compact />

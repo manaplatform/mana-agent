@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, session } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, net, protocol, session } from 'electron'
 import type { IpcMainInvokeEvent, MenuItemConstructorOptions } from 'electron'
 import { execFile } from 'node:child_process'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
@@ -197,6 +197,12 @@ ipcMain.handle('mana:version', (event) => {
   return updates.version
 })
 
+ipcMain.handle('mana:theme', (event, theme: unknown) => {
+  verifySender(event)
+  if (theme !== 'system' && theme !== 'light' && theme !== 'dark') throw new Error('Invalid Desktop theme.')
+  nativeTheme.themeSource = theme
+})
+
 let checkingUpdate = false
 ipcMain.handle('mana:update:check', async (event, channel: unknown) => {
   verifySender(event)
@@ -335,6 +341,7 @@ async function makeWindow() {
     width: Number.isInteger(bounds.width) ? Math.max(800, Math.min(3000, bounds.width!)) : 1280,
     height: Number.isInteger(bounds.height) ? Math.max(600, Math.min(2000, bounds.height!)) : 820,
     minWidth: 800, minHeight: 600, show: false,
+    icon: join(ROOT, 'mana-midnight-navy.png'),
     webPreferences: {
       preload: join(__dirname, '../preload/preload.js'),
       nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true,

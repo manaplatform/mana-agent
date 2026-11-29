@@ -4,6 +4,10 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-11-29
 
+- Desktop and TUI now share Mana Midnight Navy. Applied the navy palette to navigation, settings, Task Board, approvals, execution activity, terminals, Git diffs, and application branding. Added Light, Dark, and System theme coverage and WCAG contrast checks. The TUI now requires Textual 0.86 or later in the 0.x series. Verify with `python -m pytest -q tests/test_midnight_navy_contrast.py` and the Electron appearance check in the [design system guide](docs/midnight-navy.md).
+
+- Release metadata: bump the project version to `0.17.0` and update current release and desktop bundling examples. User verification: `grep -n '^version = ' pyproject.toml` should print `version = "0.17.0"`. Tests, linters, builds, and verification scripts were not run.
+
 - Added the Electron workspace, its private Python sidecar, cross-process turn admission, resumable legacy session import, and a portable TUI bundler. Desktop can open projects, read and write through shared sessions, show TaskBoard progress, supervisor attempts and accounting, and Git changes, and send scoped steering and approval requests. Retired the Streamlit UI, its browser routes and startup command, and the combined release workflow. Added protected independent Core, Desktop, and TUI workflows and a coordinated release gate. Shared API and event contracts remain available. Verify with `python -m pytest -q tests/runtime tests/test_publish_pypi_workflow.py`, `npm --prefix apps/desktop run check`, and `npm --prefix apps/desktop run test:e2e`. See [Desktop development](docs/electron-desktop.md) and [writer and import regression coverage](docs/regressions/desktop-writer-and-legacy-import.md).
 
 ## Unreleased — 2026-11-20

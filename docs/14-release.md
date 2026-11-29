@@ -54,7 +54,7 @@ workflow and rolling `latest-dev` publication have been retired.
 ## Verification
 
 ```sh
-python .github/scripts/validate_release_version.py --tag core-v0.16.1 --tag-prefix core-v
+python .github/scripts/validate_release_version.py --tag core-v0.17.0 --tag-prefix core-v
 python scripts/release/desktop_release.py --tag desktop-v0.1.0
 python scripts/release/tui_release.py --tag tui-v0.1.0
 ```

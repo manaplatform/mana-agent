@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from rich.style import Style
 from rich.text import Text
 from textual import events
+from textual.color import Color
 from textual.message import Message
 from textual.widgets import Static, TextArea
 
@@ -34,7 +36,8 @@ class MessageInput(TextArea):
 
     def get_line(self, line_index: int) -> Text:
         if line_index == 0 and not self.text and not self._editing:
-            return Text("Ask Mana anything...", style="dim")
+            color = Color.parse(self.app.theme_variables["mana-muted"]).rich_color
+            return Text("Ask Mana anything...", style=Style(color=color))
         return super().get_line(line_index)
 
     def _begin_editing(self) -> None:
@@ -86,10 +89,16 @@ class MessageInput(TextArea):
             return
         start = self._selected // self.MENU_SIZE * self.MENU_SIZE
         lines = []
+        colors = self.app.theme_variables
+        selected_style = Style(
+            color=Color.parse(colors["mana-on-brand"]).rich_color,
+            bgcolor=Color.parse(colors["mana-brand"]).rich_color,
+            bold=True,
+        )
         for index, (name, description, _) in enumerate(self._choices[start:start + self.MENU_SIZE], start=start):
             marker = glyph("❯", ">") if index == self._selected else " "
             lines.append(Text(f"{marker} /{name}  {description}", no_wrap=True, overflow="ellipsis",
-                              style="bold" if index == self._selected else ""))
+                              style=selected_style if index == self._selected else ""))
         self.menu.update(Text("\n").join(lines))
 
     async def _on_key(self, event: events.Key) -> None:

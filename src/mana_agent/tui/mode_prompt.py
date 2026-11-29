@@ -8,7 +8,9 @@ from textual import on
 from textual.app import ComposeResult
 from textual.containers import HorizontalGroup, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, Label, Markdown, Select, Static
+from textual.widgets import Button, Input, Label, Select, Static
+
+from mana_agent.tui.theme import ManaMarkdown
 
 
 class ModePrompt(ModalScreen[tuple[str, Any] | None]):
@@ -22,7 +24,7 @@ class ModePrompt(ModalScreen[tuple[str, Any] | None]):
         height: 90%;
         max-height: 32;
         background: $surface;
-        border: round $primary;
+        border: round $border;
         padding: 0 1;
     }
     ModePrompt #mode-content { height: 1fr; }
@@ -39,7 +41,7 @@ class ModePrompt(ModalScreen[tuple[str, Any] | None]):
             with VerticalScroll(id="mode-content"):
                 if approval:
                     yield Label(f"Plan revision {self.prompt['revision']}")
-                    yield Markdown(self.prompt["preview"])
+                    yield ManaMarkdown(self.prompt["preview"])
                     yield Input(placeholder="Describe changes if you want a revision", id="revision-request")
                 else:
                     yield Label("Clarification")

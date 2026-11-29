@@ -19,6 +19,13 @@ MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop start
 Desktop's Git views and clone operation require Git on the system. A configured
 Codex CLI is needed when using the existing external Codex engine.
 
+## Appearance
+
+Choose System, Light, or Dark in **Settings → Appearance**. Mana Midnight Navy
+also styles captured command output, the live shell, and the Git diff viewer.
+Electron applies the appearance preference to native window chrome and dialogs
+where the operating system supports it. [Mana Midnight Navy](midnight-navy.md)
+
 ## Verify
 
 ```sh
@@ -35,6 +42,14 @@ supervisor. Usage and cost come from recorded accounting data. The inspector
 links to the conversation's Activity panel for tool output and to the inbox for
 pending approvals.
 
+On an Apple Silicon checkout, a missing execute bit on node-pty's downloaded
+helper can prevent the live shell from opening while command history still
+works. Confirm the mode with
+`test -x apps/desktop/node_modules/node-pty/prebuilds/darwin-arm64/spawn-helper`.
+If it is missing, restore it with
+`chmod u+x apps/desktop/node_modules/node-pty/prebuilds/darwin-arm64/spawn-helper`
+before rerunning the shell check.
+
 ## Build local standalone artifacts
 
 Build a Core wheel, then stage the appropriate private CPython runtime on the
@@ -42,9 +57,9 @@ target platform. The first command below expects the current Core version.
 
 ```sh
 python -m pip wheel --no-deps --wheel-dir dist .
-python scripts/release/bundle.py desktop --wheel dist/mana_agent-0.16.1-py3-none-any.whl --output apps/desktop/runtime-bundle
+python scripts/release/bundle.py desktop --wheel dist/mana_agent-0.17.0-py3-none-any.whl --output apps/desktop/runtime-bundle
 npm --prefix apps/desktop run package
-python scripts/release/bundle.py tui --wheel dist/mana_agent-0.16.1-py3-none-any.whl --output dist/tui
+python scripts/release/bundle.py tui --wheel dist/mana_agent-0.17.0-py3-none-any.whl --output dist/tui
 ```
 
 The TUI archive includes its native launcher and interpreter. Keep the runtime

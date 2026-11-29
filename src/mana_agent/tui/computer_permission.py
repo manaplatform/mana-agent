@@ -137,9 +137,9 @@ class InlineApproval(Vertical):
             yield Button("Deny", classes="inline-deny", variant="error")
             yield Button("Allow once", classes="inline-once", variant="primary")
             if self.request.transactional:
-                yield Button("Allow all matching queued", classes="inline-all", variant="success")
+                yield Button("Allow all matching queued", classes="inline-all", variant="default")
             if not self.request.server and not self.request.api and not self.request.transactional:
-                yield Button("This session", classes="inline-session", variant="success")
+                yield Button("This session", classes="inline-session", variant="default")
                 yield Button("Always", classes="inline-always", variant="warning")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:

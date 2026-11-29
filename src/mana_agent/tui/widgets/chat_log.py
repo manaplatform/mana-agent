@@ -10,7 +10,7 @@ from collections.abc import Callable
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.reactive import reactive
-from textual.widgets import Button, Markdown, Static
+from textual.widgets import Button, Static
 
 from mana_agent.chat.activity import safe_text, sanitize_legacy_envelope
 from mana_agent.chat.attachments import format_size
@@ -20,6 +20,7 @@ from mana_agent.chat.events import (
 )
 from mana_agent.chat.history import ChatHistory
 from mana_agent.tui.presentation import glyph
+from mana_agent.tui.theme import ManaMarkdown
 from mana_agent.tui.widgets.execution_panel import ExecutionPanel
 from mana_agent.tui.widgets.selectable_text import SelectableText
 
@@ -47,7 +48,7 @@ class AssistantReply(Vertical):
     def __init__(self, text: str, *, streaming: bool) -> None:
         super().__init__(classes="assistant-message")
         self.source = SelectableText(text)
-        self.markdown = Markdown(text if not streaming else "", open_links=False)
+        self.markdown = ManaMarkdown(text if not streaming else "", open_links=False)
         self.copy_mode = Button("Copy mode", classes="copy-mode")
         self._streaming = streaming
         self._copying = False
@@ -86,7 +87,7 @@ class AssistantReply(Vertical):
         if self.markdown.is_mounted:
             self.markdown.update(text)
         else:
-            self.markdown = Markdown(text, open_links=False)
+            self.markdown = ManaMarkdown(text, open_links=False)
         self.markdown.display = not self._copying
         self.source.display = self._copying
         self.copy_mode.display = True

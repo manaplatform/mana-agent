@@ -72,6 +72,7 @@ export type CanvasSurface = {
 export type UpdateChannel = 'stable' | 'prerelease'
 export type Update = { id: string; version: string; files: { name: string; sha256: string }[] }
 export type DesktopAPI = {
+  setTheme: (theme: Theme) => Promise<void>
   canvasSurfaces(scope: SessionScope): Promise<CanvasSurface[]>
   canvasAction(scope: SessionScope & { surface: string; component: string; name: string;
     action: string; context: Record<string, unknown> }): Promise<{ status: string }>

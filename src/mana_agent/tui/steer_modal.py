@@ -21,20 +21,20 @@ class SteerModal(ModalScreen[str | None]):
         width: 72;
         height: auto;
         padding: 1 2;
-        border: round #6366f1;
-        background: #111827;
+        border: round $border;
+        background: $surface;
     }
     #steer-title {
         text-style: bold;
-        color: #e2e8f0;
+        color: $text;
         margin-bottom: 1;
     }
     #steer-input {
         margin: 1 0;
-        border: tall #4f46e5;
+        border: tall $border;
     }
     #steer-hints {
-        color: #94a3b8;
+        color: $text-muted;
     }
     .steer-actions {
         margin-top: 1;

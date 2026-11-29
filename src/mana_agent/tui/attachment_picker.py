@@ -21,15 +21,15 @@ class FileAttachmentModal(ModalScreen[Path | None]):
         width: 80;
         height: 70%;
         padding: 1 2;
-        border: round #6366f1;
-        background: #111827;
+        border: round $border;
+        background: $surface;
     }
     #file-path-input {
         margin: 1 0;
     }
     #recent-files-list {
         height: 1fr;
-        border: round #334155;
+        border: round $border-blurred;
         margin-bottom: 1;
     }
     .modal-actions {

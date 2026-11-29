@@ -1,8 +1,3 @@
-Screen {
-    background: $background;
-    color: $text;
-}
-
 #body, #chat-log {
     height: 1fr;
 }
@@ -58,8 +53,9 @@ AssistantReply .copy-mode {
 }
 
 AssistantReply .copy-mode:focus {
-    background: $surface;
-    color: $text;
+    background: $mana-brand;
+    color: $mana-on-brand;
+    text-style: bold underline;
 }
 
 #live-status {
@@ -114,13 +110,13 @@ AssistantReply .copy-mode:focus {
     border-bottom: none;
 }
 
-#body Button:focus {
-    background: $panel;
-    color: $text;
-    text-style: reverse;
-}
-
 #approval-drawer {
     height: auto;
     margin: 0 1;
+}
+
+OperationRow CollapsibleTitle:focus {
+    background: $mana-brand;
+    color: $mana-on-brand;
+    text-style: bold underline;
 }

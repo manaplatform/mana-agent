@@ -5,7 +5,7 @@ import { twMerge } from 'tailwind-merge'
 import type { ComponentProps } from 'react'
 
 const buttonVariants = cva(
-  'inline-flex items-center justify-center gap-2 rounded-md text-sm font-medium focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50',
+  'inline-flex items-center justify-center gap-2 rounded-md text-sm font-medium disabled:pointer-events-none disabled:opacity-50',
   {
     variants: { variant: { default: 'primary', outline: '', ghost: 'icon' } },
     defaultVariants: { variant: 'outline' },

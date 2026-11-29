@@ -1,6 +1,7 @@
 import { Terminal } from '@xterm/xterm'
 import '@xterm/xterm/css/xterm.css'
 import './shell.css'
+import { appearanceQuery, applyTheme, preferencesKey, savedTheme, terminalTheme } from './theme'
 
 interface ProjectTerminal {
   ready(): void
@@ -13,8 +14,15 @@ interface ProjectTerminal {
 const bridge = (window as typeof window & { projectTerminal: ProjectTerminal }).projectTerminal
 const element = document.getElementById('terminal')!
 const terminal = new Terminal({
-  fontSize: 13, scrollback: 5000, theme: { background: '#161815', foreground: '#e2e5dd' },
+  fontSize: 13, scrollback: 5000, minimumContrastRatio: 4.5,
+  theme: terminalTheme(applyTheme(savedTheme())),
 })
+const refreshTheme = () => { terminal.options.theme = terminalTheme(applyTheme(savedTheme())) }
+const storageChanged = (event: StorageEvent) => {
+  if (event.key === preferencesKey || event.key === null) refreshTheme()
+}
+appearanceQuery.addEventListener('change', refreshTheme)
+window.addEventListener('storage', storageChanged)
 terminal.open(element)
 const receive = bridge.onData((text) => terminal.write(text))
 const input = terminal.onData((text) => bridge.input(text))
@@ -28,6 +36,10 @@ const resize = new ResizeObserver(() => {
 })
 resize.observe(element)
 document.getElementById('close-terminal')?.addEventListener('click', () => bridge.close())
-window.addEventListener('beforeunload', () => { resize.disconnect(); input.dispose(); receive(); terminal.dispose() })
+window.addEventListener('beforeunload', () => {
+  appearanceQuery.removeEventListener('change', refreshTheme)
+  window.removeEventListener('storage', storageChanged)
+  resize.disconnect(); input.dispose(); receive(); terminal.dispose()
+})
 terminal.focus()
 bridge.ready()
