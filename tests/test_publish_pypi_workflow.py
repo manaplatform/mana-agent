@@ -1,4 +1,4 @@
-"""Release Creator safety and recovery regression coverage."""
+"""Published-release safety and recovery regression coverage."""
 
 from __future__ import annotations
 
@@ -29,28 +29,33 @@ def modules(monkeypatch):
     ))
 
 
-def test_release_creator_is_the_only_publisher():
+def release_identity(**overrides):
+    return {"schema": 2, "repository": "manaplatform/mana-agent", "release_id": 1234,
+            "tag": "v2026.12.01.2", "source_commit": "a" * 40, "prerelease": False, **overrides}
+
+
+def test_published_release_is_the_only_publisher():
     release = workflow("release-all")
-    assert set(release["on"]) == {"workflow_dispatch", "pull_request"}
-    assert release["on"]["workflow_dispatch"]["inputs"]["operation"]["default"] == "build-only"
-    assert release["on"]["pull_request"] == {"types": ["labeled"], "branches": ["main"]}
+    assert release["on"] == {"release": {"types": ["published"]}}
     jobs = release["jobs"]
-    assert release["permissions"] == {"contents": "read"}
-    assert release["concurrency"]["cancel-in-progress"] == "false"
-    assert "mana-production-release" in release["concurrency"]["group"]
-    assert "release-build" in jobs["resolve"]["if"]
-    assert "head.repo.full_name == github.repository" in jobs["resolve"]["if"]
-    assert set(jobs["stage"]["needs"]) == {"resolve", "inventory", "attest"}
-    assert set(jobs["inventory"]["needs"]) == {"resolve", "core", "desktop", "tui"}
-    assert jobs["attest"]["permissions"] == {"contents": "read", "attestations": "write", "id-token": "write"}
-    assert set(jobs["pypi"]["needs"]) == {"resolve", "stage"}
+    assert release["permissions"] == {"contents": "read", "actions": "read"}
+    assert release["concurrency"] == {"group": "mana-production-release", "queue": "max",
+                                      "cancel-in-progress": "false"}
+    assert "manaplatform/mana-agent" in jobs["authorize"]["if"]
+    assert set(jobs["inventory"]["needs"]) == {"authorize", "resolve", "core", "desktop", "tui"}
+    assert set(jobs["freeze"]["needs"]) == {"authorize", "inventory", "attest"}
+    assert set(jobs["pypi"]["needs"]) == {"core", "inventory", "freeze"}
+    assert "pypi" in jobs["publish"]["needs"]
     assert jobs["pypi"]["environment"]["name"] == "pypi"
-    assert jobs["pypi"]["permissions"] == {"contents": "read", "id-token": "write"}
-    assert "needs.pypi.result == 'success'" in jobs["finalize"]["if"]
-    for privileged in ("attest", "stage", "pypi", "finalize"):
-        for guard in ("github.ref == 'refs/heads/main'", "github.ref_protected", "workflow_dispatch"):
-            assert guard in jobs[privileged]["if"]
+    assert {job for job, config in jobs.items() if config.get("permissions", {}).get("contents") == "write"} == {
+        "start", "freeze", "publish", "failed",
+    }
+    assert {job for job, config in jobs.items() if config.get("permissions", {}).get("id-token") == "write"} == {
+        "attest", "pypi",
+    }
+    assert "needs.authorize.result == 'success'" in jobs["failed"]["if"]
     assert not (WORKFLOWS / "release.yml").exists()
+    assert workflow("ci")["on"]["push"] == {"branches": ["**"]}
 
 
 @pytest.mark.parametrize("product", ["release-desktop", "release-tui", "publish-pypi"])
@@ -58,8 +63,8 @@ def test_build_workflows_are_native_and_read_only(product):
     config = workflow(product)
     source = (WORKFLOWS / f"{product}.yml").read_text(encoding="utf-8")
     assert set(config["on"]) == {"workflow_call"}
-    assert config["permissions"] == {"contents": "read"}
-    assert "retention-days: 3" in source
+    assert config["permissions"] == {"contents": "read", "actions": "read"}
+    assert "retention-days: 30" in source
     assert "contents: write" not in source
     assert "id-token" not in source
     assert "secrets." not in source
@@ -84,7 +89,7 @@ def test_release_actions_are_sha_pinned():
                     assert inputs["merge-multiple"] == "true"
 
 
-def test_version_authority_handles_independent_beta_and_stable(tmp_path, modules):
+def test_version_authority_uses_manifests_and_enforces_the_release_channel(tmp_path, modules):
     plan, *_ = modules
     for parent in ("apps/tui", "apps/desktop", "scripts/release"):
         (tmp_path / parent).mkdir(parents=True)
@@ -96,23 +101,36 @@ def test_version_authority_handles_independent_beta_and_stable(tmp_path, modules
     plan.write_json(tmp_path / "scripts/release/runtime_sources.json", {
         "version": "3.12.16", "release": "20261110", "sha256": dict.fromkeys(plan.TARGETS.values(), "c" * 64),
     })
-    core = plan.resolve("a" * 40, "core", "beta", tmp_path)
-    desktop = plan.resolve("a" * 40, "desktop", "stable", tmp_path)
-    assert core["releases"]["core"]["tag"] == "core-v1.2.3b4"
-    assert desktop["releases"]["desktop"]["tag"] == "desktop-v2.0.1"
-    assert core["core_version"] == desktop["core_version"]
-    with pytest.raises(ValueError, match="does not match"):
-        plan.resolve("a" * 40, "all", "beta", tmp_path)
-    plan.write_json(lock, {"version": "2.0.1", "packages": {"": {"version": "0.0.1"}}})
+    identity = release_identity(prerelease=True)
+    with pytest.raises(ValueError, match="prerelease flag"):
+        plan.resolve(identity, tmp_path)
+    version = "2.0.1-beta.3"
+    plan.write_json(tmp_path / "apps/desktop/package.json", {"version": version})
+    plan.write_json(lock, {"version": version, "packages": {"": {"version": version}}})
+    result = plan.resolve(identity, tmp_path)
+    assert result["tag"] == identity["tag"]
+    assert result["core_version"] == result["tui_version"] == "1.2.3b4"
+    assert result["desktop_version"] == version
+    with pytest.raises(ValueError, match="prerelease flag"):
+        plan.resolve(release_identity(), tmp_path)
+    plan.write_json(lock, {"version": version, "packages": {"": {"version": "0.0.1"}}})
     with pytest.raises(ValueError, match="lockfile"):
-        plan.resolve("a" * 40, "core", "beta", tmp_path)
+        plan.resolve(identity, tmp_path)
+
+
+@pytest.mark.parametrize("tag", ["v2026.02.29", "v2026.12.01.0", "v2026.12.01.02", "v2026.1.01", "core-v1.2.3"])
+def test_release_tag_validation_rejects_invalid_calendar_or_collisions(modules, tag):
+    plan, *_ = modules
+    with pytest.raises(ValueError):
+        plan.validate_identity(release_identity(tag=tag))
 
 
 def test_native_runtime_identity_rejects_a_different_wheel(modules):
     plan, *_ = modules
-    release = plan.resolve("a" * 40, "all", "auto")
+    release = plan.resolve(release_identity())
     runtime = {
         "source_commit": release["source_commit"], "core_version": release["core_version"],
+        "release_id": release["release_id"], "tag": release["tag"],
         "python_version": release["python_version"], "python_release": release["python_release"],
         "platform": "macos", "architecture": "arm64", "python_target": plan.TARGETS["macos-arm64"],
         "wheel": "core.whl", "wheel_sha256": "b" * 64,
@@ -123,6 +141,21 @@ def test_native_runtime_identity_rejects_a_different_wheel(modules):
         plan.require_runtime({**runtime, "wheel_sha256": "c" * 64}, "macos-arm64", release, core)
     with pytest.raises(ValueError, match="Bundled runtime identity"):
         plan.require_runtime(runtime, "macos-x64", release, core)
+
+
+def test_tui_archive_requires_the_exact_original_wheel(tmp_path, modules):
+    plan, *_ = modules
+    tui = importlib.import_module("tui_release")
+    archive = tmp_path / "tui.zip"
+    wheel = tmp_path / "core.whl"
+    wheel.write_bytes(b"verified wheel")
+    metadata = tmp_path / "runtime.json"
+    plan.write_json(metadata, {"wheel": wheel.name, "wheel_sha256": plan.sha256(wheel)})
+    with zipfile.ZipFile(archive, "w") as package:
+        package.write(metadata, tui.RUNTIME_METADATA)
+        package.writestr("mana-agent/runtime/core-dist/core.whl", b"tampered wheel")
+    with pytest.raises(ValueError, match="different Core wheel"):
+        tui.runtime_metadata(archive)
 
 
 def test_native_cryptography_uses_a_single_target_bound_wheel(tmp_path, modules):
@@ -169,153 +202,150 @@ def test_appimage_launcher_preserves_arguments_and_sandbox_policy(tmp_path):
 @pytest.fixture
 def transaction(tmp_path, modules):
     plan, inventory, *_ = modules
-    manifest = plan.resolve("a" * 40, "all", "auto")
+    manifest = plan.resolve(release_identity())
     folder = tmp_path / "verified"
-    folder.mkdir()
+    dist = folder / "dist"
+    dist.mkdir(parents=True)
     manifest["workflow_run_id"] = "123"
     core_files = {"core.whl": b"verified wheel", "core.tar.gz": b"verified sdist"}
-    for product, release in manifest["releases"].items():
-        product_dir = folder / product
-        product_dir.mkdir()
-        files = core_files if product == "core" else {"desktop.exe": b"verified desktop bytes"}
-        for name, data in {**files, "SHA256SUMS": b"verified checksums"}.items():
-            (product_dir / name).write_bytes(data)
-        release["files"] = {file.name: inventory.file_record(file) for file in product_dir.iterdir()}
+    for name, contents in core_files.items():
+        (dist / name).write_bytes(contents)
+    files = {path.name: inventory.file_record(path) for path in dist.iterdir()}
     manifest["core_distributions"] = {
-        "wheel": "core.whl", "sdist": "core.tar.gz", "core_version": manifest["core_version"],
-        "source_commit": manifest["source_commit"],
-        "files": {name: manifest["releases"]["core"]["files"][name] for name in core_files},
+        "schema": 2, "wheel": "core.whl", "sdist": "core.tar.gz", "files": files,
+        **{key: manifest[key] for key in ("core_version", "source_commit", "release_id", "tag")},
     }
+    native = inventory.expected_native_names(manifest)
+    record = {"sha256": "b" * 64, "size": 10}
+    manifest["files"] = {**dict.fromkeys(native | {inventory.CHECKSUMS, inventory.CORE_MANIFEST,
+                                                   *inventory.CORE_METADATA}, record), **files}
     inventory.validate_manifest(manifest)
     plan.write_json(folder / inventory.MANIFEST, manifest)
+    (folder / inventory.BUNDLE).write_bytes(b"verified bundle")
     return manifest, folder
 
 
-def test_stage_rejects_tampering_and_conflicting_tags_before_creating_drafts(transaction, modules, monkeypatch):
-    _, inventory, publisher, _ = modules
-    manifest, folder = transaction
-    manifest_file = folder / inventory.MANIFEST
-    calls = []
-    monkeypatch.setattr(publisher, "create_draft", lambda *args: calls.append(args))
-    monkeypatch.setattr(publisher, "tag_commit", lambda tag: "b" * 40 if tag.startswith("desktop-") else None)
-    with pytest.raises(ValueError, match="different source"):
-        publisher.stage(folder, manifest_file, manifest, [])
-    assert not calls
-    monkeypatch.setattr(publisher, "tag_commit", lambda tag: None)
-    (folder / "core/core.whl").write_bytes(b"tampered")
-    with pytest.raises(ValueError, match="differs from the verified inventory"):
-        publisher.stage(folder, manifest_file, manifest, [])
-    assert not calls
+def test_authorization_rejects_wrong_actor_and_moved_tag(modules, monkeypatch):
+    _, _, publisher, _ = modules
+    identity = release_identity()
+    release = {"tag_name": identity["tag"], "id": identity["release_id"], "draft": False,
+               "published_at": "2026-12-01T12:00:00Z", "prerelease": False}
+    event = {"action": "published", "sender": {"id": 17}, "release": release,
+             "repository": {"id": publisher.REPO_ID, "full_name": publisher.REPO}}
+    env = {"RELEASE_PUBLISHER_IDS": "18", "GITHUB_EVENT_NAME": "release", "GITHUB_REPOSITORY": publisher.REPO,
+           "GITHUB_ACTOR_ID": "17", "GITHUB_SHA": identity["source_commit"], "GITHUB_REF": "refs/tags/" + identity["tag"]}
+    monkeypatch.setattr(publisher, "api", lambda *args: pytest.fail("Unapproved event reached GitHub"))
+    with pytest.raises(ValueError, match="authorized"):
+        publisher.authorize(event, env)
+    env["RELEASE_PUBLISHER_IDS"] = "17, 18"
+    monkeypatch.setattr(publisher, "api", lambda *args: release)
+    monkeypatch.setattr(publisher, "tag_commit", lambda _: "b" * 40)
+    with pytest.raises(ValueError, match="changed"):
+        publisher.authorize(event, env)
 
 
-def test_stage_resumes_a_matching_partial_draft(transaction, modules, monkeypatch):
-    _, inventory, publisher, _ = modules
+def test_notes_update_preserves_maintainer_text_and_frozen_digest(modules):
+    _, _, publisher, _ = modules
+    original = "### Maintainer notes\n\nKeep these notes verbatim."
+    digest = "b" * 64
+    current = publisher.notes(original, "in-progress", digest, "Verifying")
+    current += "\n\nA later maintainer note."
+    failed = publisher.notes(current, "failed", None, "See Actions")
+    assert failed.startswith(original) and failed.endswith("A later maintainer note.")
+    assert failed.count(publisher.BEGIN) == failed.count(publisher.END) == 1
+    assert publisher.managed(failed)[1:] == ("failed", digest)
+    with pytest.raises(ValueError, match="different verified inventory"):
+        publisher.notes(failed, "complete", "c" * 64, "Ready")
+    with pytest.raises(ValueError, match="duplicate"):
+        publisher.notes(failed + publisher.END, "failed", None, "See Actions")
+
+
+def test_inventory_rejects_missing_target_and_wrong_release(transaction, modules, monkeypatch):
     manifest, folder = transaction
-    path = folder / inventory.MANIFEST
-    rows = [{"id": i, "name": release["title"], "tag_name": release["tag"], "draft": True,
-             "prerelease": release["prerelease"], "target_commitish": manifest["source_commit"]}
-            for i, release in enumerate(manifest["releases"].values(), 1)]
-    existing = inventory.file_record(path)
-    monkeypatch.setattr(publisher, "asset_rows", lambda row: {
-        inventory.MANIFEST: {"size": existing["size"], "digest": "sha256:" + existing["sha256"]},
-    })
-    monkeypatch.setattr(publisher, "tag_commit", lambda tag: None)
+    _, inventory, publisher, _ = modules
+    monkeypatch.setattr(publisher, "attest", lambda *args: pytest.fail("Wrong identity reached proof verification"))
+    with pytest.raises(ValueError, match="different release"):
+        publisher.verified_inventory(release_identity(release_id=99), "123", folder, folder / inventory.BUNDLE)
+    manifest["files"].pop("desktop-update-linux-arm64.json")
+    with pytest.raises(ValueError, match="expected release inventory"):
+        inventory.validate_manifest(manifest)
+
+
+def test_upload_resumes_same_release_without_republishing_existing_files(transaction, modules, monkeypatch):
+    manifest, folder = transaction
+    _, _, publisher, _ = modules
+    paths = {name: folder / "dist" / name for name in ("core.whl", "core.tar.gz")}
+    expected = manifest["core_distributions"]["files"]
+    rows = []
+    monkeypatch.setattr(publisher, "pages", lambda endpoint: rows.copy())
     uploads = []
-    monkeypatch.setattr(publisher, "github", lambda *args, **_: uploads.append(args))
-    publisher.stage(folder, path, manifest, rows)
-    assert len(uploads) == 2
-    assert all(command[0:2] == ("release", "upload") for command in uploads)
-    assert all(inventory.MANIFEST not in str(command) and "--clobber" not in command for command in uploads)
+
+    def github(*args, **kwargs):
+        endpoint = args[1]
+        assert f"/releases/{manifest['release_id']}/assets?" in endpoint
+        name = Path(args[-1]).name
+        uploads.append(name)
+        if name == "core.tar.gz" and uploads.count(name) == 1:
+            raise subprocess.CalledProcessError(1, args)
+        rows.append({"name": name, "state": "uploaded", "digest": "sha256:" + expected[name]["sha256"],
+                     "size": expected[name]["size"]})
+
+    monkeypatch.setattr(publisher, "github", github)
+    with pytest.raises(subprocess.CalledProcessError):
+        publisher.upload_missing(manifest, expected, paths, "123")
+    publisher.upload_missing(manifest, expected, paths, "123")
+    assert uploads.count("core.whl") == 1
+    assert uploads.count("core.tar.gz") == 2
+    assert publisher.assets(manifest, expected, "123")[0] == set(expected)
 
 
-def test_recovery_reads_the_original_distributions_from_the_draft(transaction, modules, monkeypatch, tmp_path):
+def test_conflicting_uploads_and_foreign_reservations_are_preserved(transaction, modules, monkeypatch):
     manifest, folder = transaction
-    _, inventory, publisher, _ = modules
-    releases = manifest["releases"]
-    rows = [{"id": product, "tag_name": release["tag"], "name": release["title"], "draft": True,
-             "prerelease": release["prerelease"]} for product, release in releases.items()]
-
-    def assets(row):
-        paths = [folder / inventory.MANIFEST, *(folder / row["id"]).iterdir()]
-        return {path.name: {"size": path.stat().st_size, "digest": "sha256:" + inventory.file_record(path)["sha256"],
-                            "path": path} for path in paths}
-
-    monkeypatch.setattr(publisher, "releases", lambda: rows)
-    monkeypatch.setattr(publisher, "asset_rows", assets)
-    monkeypatch.setattr(publisher, "tag_commit", lambda tag: manifest["source_commit"])
-    monkeypatch.setattr(publisher, "verify_attestation", lambda *_: None)
-    monkeypatch.setattr(publisher, "preflight", lambda *_: None)
-    monkeypatch.setattr(publisher, "snapshot", lambda *_: {})
-    monkeypatch.setattr(publisher, "download_asset", lambda asset, output: output.write_bytes(asset["path"].read_bytes()))
-    monkeypatch.setattr(publisher, "github", lambda *args: pytest.fail(f"Unexpected recovery write: {args}"))
-    recovered = tmp_path / "recovery"
-    publisher.prepare(None, releases["desktop"]["tag"], recovered)
-    assert (recovered / inventory.MANIFEST).read_bytes() == (folder / inventory.MANIFEST).read_bytes()
-    assert {file.name: file.read_bytes() for file in (recovered / "dist").iterdir()} == {
-        name: (folder / "core" / name).read_bytes() for name in manifest["core_distributions"]["files"]
-    }
+    _, _, publisher, _ = modules
+    expected = manifest["core_distributions"]["files"]
+    paths = {path.name: path for path in (folder / "dist").iterdir()}
+    row = {"id": 1, "name": "core.whl", "state": "starter", "size": 0, "digest": None,
+           "label": publisher.asset_label("124"), "uploader": {"login": "github-actions[bot]"}}
+    monkeypatch.setattr(publisher, "pages", lambda _: [row])
+    monkeypatch.setattr(publisher, "github", lambda *args, **kwargs: pytest.fail("Conflicting assets were changed"))
+    with pytest.raises(ValueError, match="conflicts"):
+        publisher.upload_missing(manifest, expected, paths, "123")
+    row["label"] = publisher.asset_label("123")
+    assert publisher.assets(manifest, expected, "123") == (set(), {"core.whl": 1})
+    row.update(state="uploaded", digest="sha256:" + "a" * 64, size=expected["core.whl"]["size"])
+    with pytest.raises(ValueError, match="conflicts"):
+        publisher.upload_missing(manifest, expected, paths, "123")
 
 
 def test_partial_pypi_upload_only_stages_missing_verified_bytes(transaction, modules, monkeypatch, tmp_path):
     manifest, folder = transaction
     _, _, _, pypi = modules
     expected = manifest["core_distributions"]["files"]
-    published = {"core.whl": {"digests": {"sha256": expected["core.whl"]["sha256"]},
-                              "size": expected["core.whl"]["size"]}}
-    (folder / "core/SHA256SUMS").unlink()
+    published = {name: {"digests": {"sha256": entry["sha256"]}, "size": entry["size"]}
+                 for name, entry in expected.items() if name == "core.whl"}
+    checked = []
     monkeypatch.setattr(pypi, "snapshot", lambda _: published)
-    assert pypi.prepare(manifest, folder / "core", tmp_path / "upload") == ["core.tar.gz"]
-    assert (tmp_path / "upload/core.tar.gz").read_bytes() == (folder / "core/core.tar.gz").read_bytes()
+    monkeypatch.setattr(pypi, "check_public_files", lambda public, _: checked.append(set(public)))
+    assert pypi.prepare(manifest, folder / "dist", tmp_path / "upload") == ["core.tar.gz"]
+    assert (tmp_path / "upload/core.tar.gz").read_bytes() == (folder / "dist/core.tar.gz").read_bytes()
+    assert checked == [{"core.whl"}]
     published["core.whl"]["size"] += 1
     with pytest.raises(ValueError, match="Published distribution conflicts"):
-        pypi.prepare(manifest, folder / "core", tmp_path / "upload-conflict")
+        pypi.prepare(manifest, folder / "dist", tmp_path / "upload-conflict")
 
 
-def test_finalizer_reconciles_one_published_release_after_partial_failure(transaction, modules, monkeypatch):
+def test_existing_exact_pypi_version_skips_both_uploads(transaction, modules, monkeypatch, tmp_path):
     manifest, folder = transaction
-    _, _, publisher, _ = modules
-    rows = {product: {**release, "draft": True, "tag_name": release["tag"]}
-            for product, release in manifest["releases"].items()}
-    monkeypatch.setattr(publisher, "verify_attestation", lambda *args: None)
-    monkeypatch.setattr(publisher, "releases", lambda: [])
-    monkeypatch.setattr(publisher, "tag_commit", lambda tag: manifest["source_commit"])
-    monkeypatch.setattr(publisher, "verify_all_drafts", lambda *_: {
-        product: (row, {}) for product, row in rows.items()
-    })
-    attempts = []
-    monkeypatch.setattr(publisher, "confirm", lambda _: attempts.append("verified-pypi"))
-
-    def publish(*args):
-        tag = args[2]
-        attempts.append(tag)
-        row, = (row for row in rows.values() if row["tag_name"] == tag)
-        if tag.startswith("desktop-") and attempts.count(tag) == 1:
-            raise subprocess.CalledProcessError(1, args)
-        row["draft"] = False
-
-    monkeypatch.setattr(publisher, "github", publish)
-    with pytest.raises(subprocess.CalledProcessError):
-        publisher.finalize(folder)
-    assert rows["core"]["draft"] is False and rows["desktop"]["draft"] is True
-    publisher.finalize(folder)
-    assert attempts == ["verified-pypi", rows["core"]["tag_name"], rows["desktop"]["tag_name"],
-                        "verified-pypi", rows["desktop"]["tag_name"]]
-    assert all(not row["draft"] for row in rows.values())
-
-
-def test_attested_inventory_rejects_missing_or_forged_assets(transaction, modules, monkeypatch):
-    manifest, folder = transaction
-    _, inventory, publisher, _ = modules
-    release = manifest["releases"]["desktop"]
-    expected = publisher.expected_assets(folder / inventory.MANIFEST, release)
-    monkeypatch.setattr(publisher, "asset_rows", lambda row: {})
-    with pytest.raises(ValueError, match="missing verified assets"):
-        publisher.verified_assets({"tag_name": release["tag"]}, expected, complete=True)
-    monkeypatch.setattr(publisher, "asset_rows", lambda row: {
-        "desktop.exe": {"digest": "sha256:" + "0" * 64, "size": len(b"verified desktop bytes")},
-    })
-    with pytest.raises(ValueError, match="differs from the attested inventory"):
-        publisher.verified_assets({"tag_name": release["tag"]}, expected, complete=False)
+    _, _, _, pypi = modules
+    expected = manifest["core_distributions"]["files"]
+    published = {name: {"digests": {"sha256": entry["sha256"]}, "size": entry["size"]}
+                 for name, entry in expected.items()}
+    checked = []
+    monkeypatch.setattr(pypi, "snapshot", lambda _: published)
+    monkeypatch.setattr(pypi, "check_public_files", lambda public, _: checked.append(set(public)))
+    assert pypi.prepare(manifest, folder / "dist", tmp_path / "upload") == []
+    pypi.confirm(manifest)
+    assert checked == [set(expected)] * 2
 
 
 @pytest.fixture

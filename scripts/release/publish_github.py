@@ -1,4 +1,4 @@
-"""Stage GitHub drafts and finish an attested transaction after PyPI reconciliation."""
+"""Authorize, update, and reconcile one maintainer-published GitHub Release."""
 
 from __future__ import annotations
 
@@ -6,19 +6,25 @@ import argparse
 import json
 import os
 from pathlib import Path
-import shutil
+import re
 import subprocess
-import tempfile
 import time
+from urllib.parse import urlencode
 
-from prepare_core_upload import confirm, missing_files, snapshot
-from release_inventory import MANIFEST, file_record, validate_manifest, verify_file
-from release_plan import CORE_VERSION, DESKTOP_VERSION, REPO, read_json
+from prepare_core_upload import confirm
+from release_inventory import BUNDLE, CHECKSUMS, MANIFEST, file_record, validate_manifest, verify_payload
+from release_plan import REPO, TAG_POLICY, TARGETS, read_json, resolve, tag_date, validate_identity
+
+REPO_ID = 1163361809
+WORKFLOW = ".github/workflows/release-all.yml"
+BASE = f"https://github.com/{REPO}"
+BEGIN = "<!-- mana-release:begin -->"
+END = "<!-- mana-release:end -->"
+STATE = re.compile(r"<!-- mana-release status=(in-progress|failed|complete) inventory=(none|[a-f0-9]{64}) -->")
 
 
-def github(*args: str, stdout=None, timeout: int = 300) -> str:
-    result = subprocess.run(["gh", *args], stdout=stdout or subprocess.PIPE, check=True, timeout=timeout)
-    return result.stdout.decode("utf-8") if stdout is None else ""
+def github(*args: str, timeout: int = 300) -> str:
+    return subprocess.run(["gh", *args], stdout=subprocess.PIPE, check=True, timeout=timeout, text=True).stdout
 
 
 def api(endpoint: str, *args: str):
@@ -29,286 +35,332 @@ def pages(endpoint: str) -> list:
     return [row for page in api(endpoint, "--paginate", "--slurp") for row in page]
 
 
-def environment(name: str) -> None:
-    info = api(f"environments/{name}")
-    protection = info["protection_rules"]
-    policy = info["deployment_branch_policy"] or {}
-    branches = (api(f"environments/{name}/deployment-branch-policies?per_page=100")["branch_policies"]
-                if policy.get("custom_branch_policies") else ())
-    if (not policy.get("custom_branch_policies")
-            or [(row["name"], row["type"]) for row in branches] != [("main", "branch")]
-            or not any(rule["type"] == "required_reviewers" and rule["reviewers"] for rule in protection)):
-        raise ValueError(f"Configure the {name} environment for main with required reviewers")
-
-
-def tag_protection(products) -> None:
-    rulesets = pages("rulesets?per_page=100")
-    patterns = set()
-    for ruleset in rulesets:
-        if ruleset["target"] != "tag" or ruleset["enforcement"] != "active":
-            continue
-        details = api(f"rulesets/{ruleset['id']}")
-        conditions = details["conditions"]["ref_name"]
-        if not conditions["exclude"] and {"update", "deletion"} <= {rule["type"] for rule in details["rules"]}:
-            patterns.update(conditions["include"])
-    for product in products:
-        if f"refs/tags/{product}-v*" not in patterns:
-            raise ValueError(f"Configure an active tag ruleset preventing changes to {product}-v*")
-
-
-def preflight(products) -> None:
-    branch = api("rules/branches/main")
-    if not any(rule["type"] == "pull_request" and rule["parameters"]["required_approving_review_count"] > 0
-               for rule in branch) or not any(rule["type"] == "required_status_checks"
-                                             and rule["parameters"]["required_status_checks"] for rule in branch):
-        raise ValueError("Configure reviewed pull requests and required CI checks on main")
-    environment("github-release")
-    if "core" in products:
-        environment("pypi")
-    tag_protection(products)
-
-
-def releases() -> list:
-    return pages("releases?per_page=100")
-
-
-def lookup(rows: list, tag: str):
-    matches = [row for row in rows if row["tag_name"] == tag]
-    if len(matches) > 1:
-        raise ValueError(f"Multiple GitHub releases for {tag}")
-    return next(iter(matches), None)
-
-
-def tag_commit(tag: str) -> str | None:
+def tag_commit(tag: str) -> str:
     reference = f"refs/tags/{tag}"
-    objects = [row["object"] for row in api(f"git/matching-refs/tags/{tag}") if row["ref"] == reference]
-    if not objects:
-        return None
-    obj, = objects
-    for _ in range(5):
-        if obj["type"] == "commit":
-            return obj["sha"]
-        if obj["type"] != "tag":
-            break
-        obj = api(f"git/tags/{obj['sha']}")["object"]
-    raise ValueError(f"Tag {tag} does not resolve to a Git commit")
+    matches = [row["object"] for row in api(f"git/matching-refs/tags/{tag}") if row["ref"] == reference]
+    if len(matches) == 1:
+        obj, = matches
+        for _ in range(5):
+            if obj["type"] == "commit":
+                return obj["sha"]
+            if obj["type"] != "tag":
+                break
+            obj = api(f"git/tags/{obj['sha']}")["object"]
+    raise ValueError(f"Tag {tag} does not resolve to one Git commit")
 
 
-def asset_rows(release: dict) -> dict:
-    assets = {}
-    for row in pages(f"releases/{release['id']}/assets?per_page=100"):
-        name = row["name"]
-        digest = row.get("digest")
-        if name in assets or row["state"] != "uploaded" or not isinstance(digest, str) or not digest.startswith("sha256:"):
-            raise ValueError(f"GitHub has an incomplete or conflicting asset: {name}")
-        assets[name] = row
-    return assets
+def live_release(identity: dict) -> dict:
+    validate_identity(identity)
+    row = api(f"releases/{identity['release_id']}")
+    if (row["id"] != identity["release_id"] or row["tag_name"] != identity["tag"]
+            or row["draft"] is not False or not row["published_at"]
+            or row["prerelease"] is not identity["prerelease"]
+            or tag_commit(identity["tag"]) != identity["source_commit"]):
+        raise ValueError("The published GitHub Release, tag, or source changed")
+    return row
 
 
-def verified_assets(release: dict, expected: dict, *, complete: bool) -> dict:
-    assets = asset_rows(release)
-    for name, row in assets.items():
-        if expected.get(name) != {"sha256": row["digest"].removeprefix("sha256:"), "size": row["size"]}:
-            raise ValueError(f"GitHub release asset differs from the attested inventory: {name}")
-    if complete and set(assets) != set(expected):
-        raise ValueError(f"GitHub draft {release['tag_name']} is missing verified assets")
-    return assets
+def authorize(event: dict, env: dict) -> tuple[dict, dict]:
+    actors = {part.strip() for part in env["RELEASE_PUBLISHER_IDS"].split(",")}
+    sender = str(event["sender"]["id"])
+    if (env["GITHUB_EVENT_NAME"] != "release" or event["action"] != "published"
+            or env["GITHUB_REPOSITORY"] != REPO or event["repository"]["full_name"] != REPO
+            or event["repository"]["id"] != REPO_ID
+            or not all(re.fullmatch(r"[1-9][0-9]*", actor) for actor in actors)
+            or sender != env["GITHUB_ACTOR_ID"] or sender not in actors):
+        raise ValueError("This event did not come from an authorized Mana-Agent release publisher")
+    release = event["release"]
+    tag = release["tag_name"]
+    identity = {
+        "schema": 2, "repository": REPO, "release_id": release["id"], "tag": tag,
+        "source_commit": env["GITHUB_SHA"], "prerelease": release["prerelease"],
+    }
+    validate_identity(identity)
+    if release["draft"] is not False or env["GITHUB_REF"] != f"refs/tags/{tag}":
+        raise ValueError("The event does not identify a published release at the workflow tag")
+    row = live_release(identity)
+    if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != identity["source_commit"]:
+        raise ValueError("The checkout differs from the release event commit")
+    subprocess.run(["git", "merge-base", "--is-ancestor", identity["source_commit"], "refs/remotes/origin/main"],
+                   check=True)
+    rules = api("rules/branches/main")
+    if not any(rule["type"] == "pull_request" and rule["parameters"]["required_approving_review_count"] > 0
+               for rule in rules) or not any(rule["type"] == "required_status_checks"
+                                             and rule["parameters"]["required_status_checks"] for rule in rules):
+        raise ValueError("Configure required PR reviews and CI checks on main")
+    protections = set()
+    for ruleset in pages("rulesets?includes_parents=true&per_page=100"):
+        if ruleset["target"] == "tag" and ruleset["enforcement"] == "active":
+            details = api(f"rulesets/{ruleset['id']}")
+            condition = details["conditions"]["ref_name"]
+            if not condition["exclude"] and f"refs/tags/{TAG_POLICY}" in condition["include"]:
+                protections.update(rule["type"] for rule in details["rules"])
+    if not {"creation", "update", "deletion"} <= protections:
+        raise ValueError("Configure active creation, update, and deletion rules for release tags")
+    return identity, row
 
 
-def verify_attestation(manifest: dict, path: Path) -> None:
+def require_environment(name: str) -> None:
+    info = api(f"environments/{name}")
+    policy = info["deployment_branch_policy"] or {}
+    selected = api(f"environments/{name}/deployment-branch-policies?per_page=100")
+    if (not policy.get("custom_branch_policies") or selected["total_count"] != 1
+            or [(row["name"], row["type"]) for row in selected["branch_policies"]] != [(TAG_POLICY, "tag")]
+            or any(rule["type"] != "branch_policy" for rule in info["protection_rules"])):
+        raise ValueError(f"Configure {name} for the protected date-tag pattern without approval or wait rules")
+
+
+def managed(body: str) -> tuple[tuple[int, int] | None, str | None, str | None]:
+    if BEGIN not in body and END not in body:
+        return None, None, None
+    if body.count(BEGIN) != 1 or body.count(END) != 1:
+        raise ValueError("Release notes have duplicate or incomplete managed markers")
+    start = body.index(BEGIN)
+    end = body.index(END)
+    section = body[start:end].splitlines()
+    if len(section) < 2 or section[0] != BEGIN or not section[1].startswith("<!-- mana-release "):
+        raise ValueError("Release notes have an invalid managed section")
+    state = STATE.fullmatch(section[1])
+    if state is None:
+        raise ValueError("Release notes have an invalid managed status")
+    status, digest = state.groups()
+    if status == "complete" and digest == "none":
+        raise ValueError("Completed release is missing its inventory hash")
+    return (start, end + len(END)), status, None if digest == "none" else digest
+
+
+def notes(body: str, status: str, inventory: str | None, content: str) -> str:
+    span, _, frozen = managed(body)
+    if frozen is not None and inventory is not None and frozen != inventory:
+        raise ValueError("This release is already bound to a different verified inventory")
+    block = f"{BEGIN}\n<!-- mana-release status={status} inventory={inventory or frozen or 'none'} -->\n\n{content}\n\n{END}"
+    if span is None:
+        return f"{body}\n\n{block}" if body else block
+    return body[:span[0]] + block + body[span[1]:]
+
+
+def set_status(identity: dict, status: str, content: str, *, inventory: str | None = None,
+               title: str | None = None, latest: bool = False) -> None:
+    row = live_release(identity)
+    body = row.get("body") or ""
+    _, previous, frozen = managed(body)
+    if previous == "complete" and status == "in-progress":
+        if inventory is not None and frozen != inventory:
+            raise ValueError("This release is already bound to a different verified inventory")
+        return
+    payload = notes(body, status, inventory, content)
+    params = ["--method", "PATCH", "-f", f"body={payload}", "-f", f"make_latest={'true' if latest else 'false'}"]
+    if title is not None:
+        params.extend(("-f", f"name={title}"))
+    updated = api(f"releases/{identity['release_id']}", *params)
+    if updated["body"] != payload or (title is not None and updated["name"] != title):
+        raise RuntimeError("GitHub did not store the expected release title and notes")
+
+
+def attest(manifest: dict, path: Path, bundle: Path) -> None:
+    ref = f"refs/tags/{manifest['tag']}"
     for delay in (0, 3, 8):
         if delay:
             time.sleep(delay)
         try:
-            github("attestation", "verify", str(path), "--repo", REPO, "--deny-self-hosted-runners",
-                   "--signer-workflow", f"{REPO}/.github/workflows/release-all.yml",
-                   "--source-ref", "refs/heads/main", "--source-digest", manifest["source_commit"])
+            github("attestation", "verify", str(path), "--repo", REPO, "--bundle", str(bundle),
+                   "--deny-self-hosted-runners",
+                   "--cert-identity", f"{BASE}/{WORKFLOW}@{ref}", "--source-ref", ref,
+                   "--source-digest", manifest["source_commit"], "--predicate-type", "https://slsa.dev/provenance/v1")
             return
         except subprocess.CalledProcessError:
             if delay == 8:
                 raise
 
 
-def expected_assets(manifest_path: Path, release: dict) -> dict:
-    return {**release["files"], MANIFEST: file_record(manifest_path)}
-
-
-def verify_release(row: dict, release: dict, commit: str) -> str | None:
-    tag = release["tag"]
-    tagged = tag_commit(tag)
-    if ((tagged and tagged != commit) or (not tagged and row["target_commitish"] != commit)
-            or row["name"] != release["title"] or row["prerelease"] != release["prerelease"]):
-        raise ValueError(f"GitHub release {tag} points to a different source or release identity")
-    if not row["draft"] and (not row["immutable"] or not tagged):
-        raise ValueError(f"Published release {tag} is missing its immutable tag or release protection")
-    return tagged
-
-
-def create_draft(release: dict, commit: str, previous: str | None) -> None:
-    tag = release["tag"]
-    args = ["--method", "POST", "-f", f"tag_name={tag}", "-f", f"target_commitish={commit}"]
-    if previous:
-        args.extend(("-f", f"previous_tag_name={previous}"))
-    generated = api("releases/generate-notes", *args)["body"]
-    notes = (f"{generated.strip()}\n\nBuilt from commit `{commit}`.\n\n"
-             "See `SHA256SUMS` and the release manifest for asset verification. "
-             "Verify the installer or archive before opening it.\n")
-    with tempfile.TemporaryDirectory(prefix="mana-release-notes-") as scratch:
-        file = Path(scratch) / "release-notes.md"
-        file.write_text(notes, encoding="utf-8")
-        options = ["--prerelease"] if release["prerelease"] else []
-        github("release", "create", tag, "--repo", REPO, "--draft", "--latest=false", "--target", commit,
-               "--title", release["title"], "--notes-file", str(file), *options)
-
-
-def download_asset(row: dict, output: Path) -> None:
-    with output.open("xb") as handle:
-        github("api", f"repos/{REPO}/releases/assets/{row['id']}", "-H", "Accept: application/octet-stream", stdout=handle)
-
-
-def verify_all_drafts(manifest_path: Path, manifest: dict, rows: list) -> dict:
-    verified = {}
-    for product, release in manifest["releases"].items():
-        row = lookup(rows, release["tag"])
-        if row is None:
-            raise ValueError(f"GitHub release {release['tag']} is missing")
-        verify_release(row, release, manifest["source_commit"])
-        assets = verified_assets(row, expected_assets(manifest_path, release), complete=True)
-        verified[product] = (row, assets)
-    return verified
-
-
-def stage(inventory: Path, manifest_path: Path, manifest: dict, rows: list) -> None:
-    commit = manifest["source_commit"]
-    for product, release in manifest["releases"].items():
-        folder = inventory / product
-        if {path.name for path in folder.iterdir()} != set(release["files"]):
-            raise ValueError(f"Local {product} inventory has unexpected or missing assets")
-        for name, entry in release["files"].items():
-            verify_file(folder / name, entry)
-        tag = release["tag"]
-        tagged = tag_commit(tag)
-        if tagged and tagged != commit:
-            raise ValueError(f"Release tag {tag} already points to a different source commit")
-        if (row := lookup(rows, tag)) is not None:
-            verify_release(row, release, commit)
-            verified_assets(row, expected_assets(manifest_path, release), complete=not row["draft"])
-    for product, release in manifest["releases"].items():
-        tag = release["tag"]
-        row = lookup(rows, tag)
-        if row is None:
-            previous = next((row["tag_name"] for row in rows if not row["draft"]
-                             and row["tag_name"].startswith(f"{product}-v")
-                             and (release["prerelease"] or not row["prerelease"])), None)
-            create_draft(release, commit, previous)
-            row = lookup(releases(), tag)
-            if row is None:
-                raise RuntimeError(f"New GitHub draft {tag} is unavailable")
-        verify_release(row, release, commit)
-        assets = verified_assets(row, expected_assets(manifest_path, release), complete=False)
-        candidates = [manifest_path, *(inventory / product / name for name in sorted(release["files"]))]
-        missing = [str(path) for path in candidates if path.name not in assets]
-        if missing:
-            if not row["draft"]:
-                raise ValueError(f"The published release {tag} is incomplete")
-            github("release", "upload", tag, *missing, "--repo", REPO, timeout=1800)
-
-
-def prepare(inventory: Path | None, recovery: str | None, handoff: Path) -> None:
-    handoff.mkdir(exist_ok=False)
-    manifest_path = handoff / MANIFEST
-    rows = releases()
-    if inventory:
-        shutil.copyfile(inventory / MANIFEST, manifest_path)
-    else:
-        pattern = CORE_VERSION if recovery.startswith("core-v") else DESKTOP_VERSION
-        product, _, version = recovery.partition("-v")
-        if product not in ("core", "desktop") or not pattern.fullmatch(version):
-            raise ValueError("Recovery requires an existing core-v or desktop-v release tag")
-        row = lookup(rows, recovery)
-        if row is None:
-            raise ValueError(f"No staged GitHub release exists for {recovery}")
-        asset = asset_rows(row).get(MANIFEST)
-        if asset is None or not 0 < asset["size"] < 1024 * 1024:
-            raise ValueError("Recovery needs the original attested release manifest")
-        download_asset(asset, manifest_path)
-
-    manifest = read_json(manifest_path)
-    validate_manifest(manifest)
-    if recovery and recovery not in {release["tag"] for release in manifest["releases"].values()}:
-        raise ValueError("Recovery tag differs from the attested transaction")
-    verify_attestation(manifest, manifest_path)
-    preflight(manifest["releases"])
-    selected_core = "core" in manifest["releases"]
-    if selected_core:
-        published = snapshot(manifest["core_version"])
-        missing_files(manifest["core_distributions"]["files"], published)
-    if inventory:
-        stage(inventory, manifest_path, manifest, rows)
-
-    verified = verify_all_drafts(manifest_path, manifest, releases())
-    commit = manifest["source_commit"]
-    if selected_core:
-        dist = handoff / "dist"
-        dist.mkdir()
-        for name, entry in manifest["core_distributions"]["files"].items():
-            download_asset(verified["core"][1][name], dist / name)
-            verify_file(dist / name, entry)
-
-    for release in manifest["releases"].values():
-        tag = release["tag"]
-        if tag_commit(tag) is None:
-            github("api", f"repos/{REPO}/git/refs", "--method", "POST", "-f", f"ref=refs/tags/{tag}", "-f", f"sha={commit}")
-        if tag_commit(tag) != commit:
-            raise RuntimeError(f"GitHub did not reserve {tag} at the verified commit")
-
-
-def finalize(handoff: Path) -> None:
-    path = handoff / MANIFEST
+def verified_inventory(identity: dict, run_id: str, metadata: Path, bundle: Path) -> tuple[dict, dict]:
+    path = metadata / MANIFEST
     manifest = read_json(path)
     validate_manifest(manifest)
-    verify_attestation(manifest, path)
-    verified = verify_all_drafts(path, manifest, releases())
-    for release in manifest["releases"].values():
-        if tag_commit(release["tag"]) != manifest["source_commit"]:
-            raise ValueError(f"Release tag {release['tag']} moved after staging")
-    if "core" in verified:
-        confirm(manifest)
-    for product, (row, _) in verified.items():
-        if row["draft"]:
-            latest = product == "core" and not row["prerelease"]
-            github("release", "edit", row["tag_name"], "--repo", REPO, "--draft=false",
-                   f"--latest={'true' if latest else 'false'}")
-    final = verify_all_drafts(path, manifest, releases())
-    if any(row["draft"] for row, _ in final.values()):
-        raise RuntimeError("A selected release remains a draft")
+    if any(manifest[key] != value for key, value in identity.items()) or manifest["workflow_run_id"] != run_id:
+        raise ValueError("The inventory belongs to a different release, commit, or workflow run")
+    attest(manifest, path, bundle)
+    return manifest, {**manifest["files"], MANIFEST: file_record(path), BUNDLE: file_record(bundle)}
+
+
+def asset_label(run_id: str) -> str:
+    return f"Mana-Agent release run {run_id}"
+
+
+def own_reservation(row: dict, run_id: str) -> bool:
+    return (row["state"] == "starter" and row["size"] == 0 and not row.get("digest")
+            and row.get("label") == asset_label(run_id)
+            and (row.get("uploader") or {}).get("login") == "github-actions[bot]")
+
+
+def assets(identity: dict, expected: dict, run_id: str) -> tuple[set[str], dict]:
+    present = set()
+    reserved = {}
+    for row in pages(f"releases/{identity['release_id']}/assets?per_page=100"):
+        name = row["name"]
+        if name in present or name in reserved or name not in expected:
+            raise ValueError(f"Unexpected or duplicate GitHub release asset: {name}")
+        if own_reservation(row, run_id):
+            reserved[name] = row["id"]
+        elif (row["state"] == "uploaded" and row.get("digest") == f"sha256:{expected[name]['sha256']}"
+              and row["size"] == expected[name]["size"]):
+            present.add(name)
+        else:
+            raise ValueError(f"GitHub release asset {name} conflicts with the attested inventory")
+    return present, reserved
+
+
+def upload_missing(identity: dict, expected: dict, paths: dict[str, Path], run_id: str) -> None:
+    present, reserved = assets(identity, expected, run_id)
+    endpoint = f"https://uploads.github.com/repos/{REPO}/releases/{identity['release_id']}/assets"
+    for name, path in paths.items():
+        if name in present:
+            continue
+        if name in reserved:
+            settled, pending = assets(identity, expected, run_id)
+            if name in settled:
+                continue
+            if name in pending:
+                print(f"Retrying empty workflow upload reservation for {name}")
+                github("api", f"repos/{REPO}/releases/assets/{pending[name]}", "--method", "DELETE")
+        query = urlencode({"name": name, "label": asset_label(run_id)})
+        try:
+            github("api", f"{endpoint}?{query}", "--method", "POST",
+                   "-H", "Content-Type: application/octet-stream", "--input", str(path), timeout=1800)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            # GitHub may have saved the complete file before the response failed.
+            if name not in assets(identity, expected, run_id)[0]:
+                raise
+
+
+def complete_notes(manifest: dict, provenance_url: str) -> str:
+    from desktop_release import FORMATS, expected_name
+
+    tag = manifest["tag"]
+    base = f"{BASE}/releases/download/{tag}"
+    core, desktop = manifest["core_version"], manifest["desktop_version"]
+    install = f"pip install {'--pre ' if manifest['prerelease'] else ''}mana-agent=={core}"
+    desktop_rows = []
+    tui_rows = []
+    for target in TARGETS:
+        system, arch = target.rsplit("-", 1)
+        formats = [f"[{fmt}]({base}/{expected_name(desktop, system, arch, fmt)})" for fmt in FORMATS[system]]
+        extension = "zip" if system == "windows" else "tar.gz"
+        portable = f"mana-agent-tui-{core}-{target}.{extension}"
+        label = {"macos": "macOS", "windows": "Windows", "linux": "Linux"}[system]
+        desktop_rows.append(f"| {label} {arch} | {' · '.join(formats)} |")
+        tui_rows.append(f"| {label} {arch} | [{extension}]({base}/{portable}) |")
+    return "\n".join([
+        "## Verified downloads",
+        "",
+        f"Desktop **{desktop}** bundles Core **{core}**. Standalone TUI and PyPI both use **{core}**.",
+        f"Source commit: [`{manifest['source_commit']}`]({BASE}/commit/{manifest['source_commit']}).",
+        "",
+        "### Desktop",
+        "",
+        "| Operating system | Installers |",
+        "| --- | --- |",
+        *desktop_rows,
+        "",
+        "### Standalone TUI",
+        "",
+        "| Operating system | Archive |",
+        "| --- | --- |",
+        *tui_rows,
+        "",
+        f"**PyPI:** `{install}` · [mana-agent {core}](https://pypi.org/project/mana-agent/{core}/)",
+        "",
+        f"[SHA-256 checksums]({base}/{CHECKSUMS}) · [Release manifest]({base}/{MANIFEST}) · "
+        f"[Sigstore bundle]({base}/{BUNDLE}) · [Build provenance]({provenance_url})",
+        "",
+        "macOS packages are ad-hoc signed. Windows installers are unsigned. Verify the checksum before opening a package.",
+    ])
+
+
+def is_latest_stable(release: dict) -> bool:
+    if release["prerelease"]:
+        return False
+    order = (release["published_at"], release["id"])
+    for row in pages("releases?per_page=100"):
+        if row["draft"] or row["prerelease"] or (row["published_at"], row["id"]) <= order:
+            continue
+        try:
+            tag_date(row["tag_name"])
+            if managed(row.get("body") or "")[1] == "complete":
+                return False
+        except ValueError:
+            continue
+    return True
+
+
+def output(**values) -> None:
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as target:
+        for key, value in values.items():
+            target.write(f"{key}={value}\n")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("preflight", "stage", "recover", "finalize"))
-    parser.add_argument("--inventory", type=Path)
-    parser.add_argument("--tag")
-    parser.add_argument("--handoff", type=Path)
-    parser.add_argument("--plan")
+    parser.add_argument("operation", choices=("authorize", "start", "resolve", "freeze", "publish", "fail"))
+    parser.add_argument("--identity", default=os.getenv("RELEASE_IDENTITY"))
+    parser.add_argument("--core", type=Path, default=Path("core-artifact"))
+    parser.add_argument("--native", type=Path, default=Path("native"))
+    parser.add_argument("--metadata", type=Path, default=Path("release-metadata"))
+    parser.add_argument("--bundle", type=Path, default=Path("release-proof") / BUNDLE)
     args = parser.parse_args()
-    if os.getenv("GH_REPO") != REPO:
+    if os.environ["GITHUB_REPOSITORY"] != REPO:
         parser.error(f"This publisher targets {REPO}")
-    if args.operation == "preflight":
-        preflight(json.loads(args.plan)["releases"] if args.plan else ())
+    run_id = os.environ["GITHUB_RUN_ID"]
+    run_url = f"{BASE}/actions/runs/{run_id}"
+    if args.operation == "authorize":
+        identity, row = authorize(read_json(Path(os.environ["GITHUB_EVENT_PATH"])), os.environ)
+        _, _, frozen = managed(row.get("body") or "")
+        output(identity=json.dumps(identity, separators=(",", ":")), frozen=str(frozen is not None).lower())
         return
-    if args.handoff is None:
-        parser.error(f"{args.operation} requires --handoff")
-    if args.operation == "finalize":
-        finalize(args.handoff)
-    elif args.operation == "stage":
-        if args.inventory is None:
-            parser.error("stage requires --inventory")
-        prepare(args.inventory, None, args.handoff)
-    else:
-        if not args.tag:
-            parser.error("recover requires --tag")
-        prepare(None, args.tag, args.handoff)
+
+    identity = json.loads(args.identity)
+    row = live_release(identity)
+    if args.operation == "start":
+        set_status(identity, "in-progress", f"Builds and verification are in progress. [Actions run]({run_url})")
+        return
+    if args.operation == "fail":
+        set_status(identity, "failed", f"Build or publication is incomplete. [Inspect or rerun the Actions run]({run_url}).")
+        return
+    if row["immutable"]:
+        raise ValueError("The GitHub Release is immutable. Its assets cannot be added after publication.")
+    if args.operation == "resolve":
+        require_environment("github-release")
+        require_environment("pypi")
+        output(plan=json.dumps(resolve(identity), separators=(",", ":")))
+        return
+
+    manifest, expected = verified_inventory(identity, run_id, args.metadata, args.bundle)
+    digest = expected[MANIFEST]["sha256"]
+    _, _, frozen = managed(row.get("body") or "")
+    if frozen is not None and frozen != digest:
+        raise ValueError("The retained inventory differs from the one recorded before publication")
+    if args.operation == "freeze":
+        assets(identity, expected, run_id)
+        set_status(identity, "in-progress", f"Builds verified. Publication is in progress. [Actions run]({run_url})",
+                   inventory=digest)
+        output(digest=digest)
+        return
+
+    if frozen != digest:
+        raise ValueError("GitHub release has no matching inventory recorded before PyPI publication")
+    confirm(manifest)
+    paths = verify_payload(manifest, args.core, args.native, args.metadata)
+    live_release(identity)
+    upload_missing(identity, expected, {**paths, MANIFEST: args.metadata / MANIFEST, BUNDLE: args.bundle}, run_id)
+    present, _ = assets(identity, expected, run_id)
+    if present != set(expected):
+        raise RuntimeError(f"GitHub release is missing verified assets: {', '.join(sorted(expected.keys() - present))}")
+    title = f"Mana-Agent {identity['tag']} · Desktop {manifest['desktop_version']} · Core and TUI {manifest['core_version']}"
+    url = args.bundle.with_name("attestation-url.txt").read_text(encoding="ascii").strip()
+    if not re.fullmatch(re.escape(f"{BASE}/attestations/") + r"[A-Za-z0-9_-]+", url):
+        raise ValueError("Invalid URL for the GitHub build attestation")
+    set_status(identity, "complete", complete_notes(manifest, url),
+               inventory=digest, title=title, latest=is_latest_stable(row))
 
 
 if __name__ == "__main__":

@@ -78,6 +78,15 @@ def verify_installed_python(binary: Path, metadata: dict) -> None:
          metadata["python_version"], metadata["core_version"]], cwd=binary.parent)
 
 
+def verify_bundled_wheel(runtime: Path, metadata: dict) -> None:
+    name = metadata["wheel"]
+    if Path(name).name != name or not name.endswith(".whl"):
+        raise ValueError("Invalid bundled wheel filename")
+    wheel = runtime / "core-dist" / name
+    if wheel.is_symlink() or sha256(wheel) != metadata["wheel_sha256"]:
+        raise ValueError("Bundled wheel differs from the verified Core wheel")
+
+
 def archive_tui(work: Path, output: Path, system: str, arch: str, metadata: dict) -> Path:
     version = read_json(ROOT / "apps/tui/release.json")["version"]
     if version != metadata["core_version"]:
@@ -109,6 +118,7 @@ def archive_tui(work: Path, output: Path, system: str, arch: str, metadata: dict
         with tarfile.open(archive) as bundle:
             bundle.extractall(extracted, filter="data")
     unpacked = extracted / work.name
+    verify_bundled_wheel(unpacked / "runtime", metadata)
     env = {key: value for key, value in os.environ.items()
            if key.upper() not in {"PATH", "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "MANA_HOME"}}
     env.update(PATH=str(extracted), MANA_HOME=str(extracted / "mana-home"))
@@ -139,7 +149,7 @@ def main() -> None:
             parser.error("--core-artifact requires --plan and --target")
         manifest = read_json(args.core_artifact / "core-distributions.json")
         wheel, = (args.core_artifact / "dist").glob("*.whl")
-        if (manifest["source_commit"] != plan["source_commit"] or manifest["core_version"] != plan["core_version"]
+        if (any(manifest[key] != plan[key] for key in ("source_commit", "core_version", "release_id", "tag"))
                 or manifest["core_version"] != core_version or manifest["wheel"] != wheel.name
                 or manifest["files"].get(wheel.name) != {"sha256": sha256(wheel), "size": wheel.stat().st_size}):
             raise ValueError("Core wheel differs from the verified distribution for this release")
@@ -173,8 +183,13 @@ def main() -> None:
             replace_lock(crypto_wheel, native_crypto["wheel_sha256"], requirements)
             shutil.copyfile(args.native_crypto / LICENSE, runtime / LICENSE)
         verify_runtime(binary, wheel, work, requirements)
+        wheel_directory = runtime / "core-dist"
+        wheel_directory.mkdir()
+        shutil.copyfile(wheel, wheel_directory / wheel.name)
         metadata = {
             "source_commit": manifest["source_commit"] if manifest else None,
+            "release_id": manifest["release_id"] if manifest else None,
+            "tag": manifest["tag"] if manifest else None,
             "core_version": core_version, "python_version": source["version"], "python_release": source["release"],
             "platform": system, "architecture": arch, "python_target": triple,
             "wheel": wheel.name, "wheel_sha256": sha256(wheel),

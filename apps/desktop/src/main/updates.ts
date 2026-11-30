@@ -6,10 +6,14 @@ import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { dirname, join } from 'node:path'
 import type { Update, UpdateChannel } from '../contracts'
+import { object, releaseBundle, releaseManifest, verifyListedAsset, verifyReleaseProvenance } from './release-provenance'
 
 const repo = 'manaplatform/mana-agent'
 const hosts = new Set(['github.com', 'api.github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com'])
 const versionShape = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(alpha|beta|rc)\.(0|[1-9]\d*))?$/
+const dateTag = /^v(\d{4})\.(\d{2})\.(\d{2})(?:\.[1-9]\d*)?$/
+const begin = '<!-- mana-release:begin -->'
+const end = '<!-- mana-release:end -->'
 type Installer = { name: string; sha256: string; url: string }
 type Candidate = Update & { downloads: Installer[] }
 
@@ -44,7 +48,7 @@ async function github(url: URL, allowRedirects = true, redirects = 0): Promise<R
   return response
 }
 
-async function json(url: URL, maximum: number, digest?: string): Promise<unknown> {
+async function readBytes(url: URL, maximum: number, digest?: string): Promise<Buffer> {
   const response = await github(url, digest !== undefined)
   if (!response.body) throw new Error('GitHub did not return release metadata.')
   const reader = response.body.getReader()
@@ -65,7 +69,11 @@ async function json(url: URL, maximum: number, digest?: string): Promise<unknown
   if (digest && createHash('sha256').update(bytes).digest('hex') !== digest) {
     throw new Error('Update manifest differs from its GitHub release asset.')
   }
-  return JSON.parse(bytes.toString('utf-8')) as unknown
+  return bytes
+}
+
+async function json(url: URL, maximum: number, digest?: string): Promise<unknown> {
+  return JSON.parse((await readBytes(url, maximum, digest)).toString('utf8'))
 }
 
 const formatByOS = {
@@ -74,7 +82,8 @@ const formatByOS = {
   linux: { id: 'linux', formats: ['AppImage', 'deb'] },
 }
 
-export function releaseDownloads(manifest: unknown, version: string, platform: string, architecture: string, formats: string[]): Installer[] {
+export function releaseDownloads(manifest: unknown, version: string, platform: string, architecture: string,
+    formats: string[], tag = 'desktop-v' + version): Installer[] {
   if (!manifest || typeof manifest !== 'object' || !('schema' in manifest) || manifest.schema !== 1 ||
       !('version' in manifest) || manifest.version !== version ||
       !('platform' in manifest) || manifest.platform !== platform ||
@@ -83,7 +92,8 @@ export function releaseDownloads(manifest: unknown, version: string, platform: s
     throw new Error('Release metadata does not match this Desktop installation.')
   }
   const installments = manifest.installers as Record<string, unknown>
-  const base = `https://github.com/${repo}/releases/download/desktop-v${version}/`
+  if (tag !== 'desktop-v' + version && !validDateTag(tag)) throw new Error('Invalid Desktop release tag.')
+  const base = `https://github.com/${repo}/releases/download/${tag}/`
   return formats.map((format) => {
     const asset = installments[format]
     const name = `mana-agent-desktop-${version}-${platform}-${architecture}.${format}`
@@ -96,6 +106,7 @@ export function releaseDownloads(manifest: unknown, version: string, platform: s
 }
 
 type GitHubRelease = { version: string; assets: unknown[] }
+type DatedRelease = GitHubRelease & { tag: string; id: number; prerelease: boolean; digest: string }
 
 export function immutableRelease(value: unknown, channel: UpdateChannel): GitHubRelease | undefined {
   if (!value || typeof value !== 'object' || !('tag_name' in value) || typeof value.tag_name !== 'string' ||
@@ -119,6 +130,68 @@ export function releaseAssetDigest(assets: unknown[], name: string): string {
   return asset.digest.slice('sha256:'.length)
 }
 
+function validDateTag(tag: string): boolean {
+  const date = dateTag.exec(tag)
+  if (!date || date[1] === '0000') return false
+  const day = date.slice(1, 4).join('-')
+  const timestamp = Date.parse(day + 'T00:00:00.000Z')
+  return Number.isFinite(timestamp) && new Date(timestamp).toISOString().slice(0, 10) === day
+}
+
+export function completedRelease(value: unknown, channel: UpdateChannel, platform: string,
+    architecture: string, format: string): DatedRelease | undefined {
+  const row = object(value)
+  if (typeof row.tag_name !== 'string' || !validDateTag(row.tag_name) || row.draft !== false ||
+      typeof row.id !== 'number' || !Number.isSafeInteger(row.id) || row.id <= 0 ||
+      typeof row.prerelease !== 'boolean' || (channel === 'stable' && row.prerelease) ||
+      typeof row.body !== 'string' || !Array.isArray(row.assets)) return
+  const sections = row.body.split(begin)
+  if (sections.length !== 2 || sections[0].includes(end)) return
+  const block = sections[1].split(end)
+  if (block.length !== 2) return
+  const state = /^\r?\n<!-- mana-release status=complete inventory=([a-f0-9]{64}) -->\r?\n/.exec(block[0])
+  if (!state) return
+
+  const prefix = 'mana-agent-desktop-'
+  const suffix = '-' + platform + '-' + architecture + '.' + format
+  const installers = row.assets.map(asset => object(asset).name).filter((name): name is string =>
+    typeof name === 'string' && name.startsWith(prefix) && name.endsWith(suffix))
+  if (installers.length !== 1) return
+  const version = installers[0].slice(prefix.length, -suffix.length)
+  if (!versionParts(version) || row.prerelease !== version.includes('-')) return
+  return { version, assets: row.assets, tag: row.tag_name, id: row.id, prerelease: row.prerelease, digest: state[1] }
+}
+
+async function verifyTagSource(tag: string, source: string): Promise<void> {
+  const base = `https://api.github.com/repos/${repo}/git`
+  let target = object(object(await json(new URL(base + '/ref/tags/' + tag), 64 * 1024)).object)
+  for (let depth = 0; depth < 5; depth += 1) {
+    if (target.type === 'commit' && target.sha === source) return
+    if (target.type !== 'tag' || typeof target.sha !== 'string' || !/^[a-f0-9]{40}$/.test(target.sha)) break
+    target = object(object(await json(new URL(base + '/tags/' + target.sha), 64 * 1024)).object)
+  }
+  throw new Error('GitHub release tag no longer points to the attested source commit.')
+}
+
+async function verifyDatedRelease(release: DatedRelease, base: string): Promise<void> {
+  if (releaseAssetDigest(release.assets, releaseManifest) !== release.digest) {
+    throw new Error('GitHub release asset differs from the completed manifest.')
+  }
+  const [manifest, bundle] = await Promise.all([
+    readBytes(new URL(base + releaseManifest), 1024 * 1024, release.digest),
+    json(new URL(base + releaseBundle), 512 * 1024, releaseAssetDigest(release.assets, releaseBundle)),
+  ])
+  const { source, files } = await verifyReleaseProvenance(manifest, bundle, release,
+    join(app.getPath('userData'), 'release-trust'))
+  const names = Object.keys(files)
+  if (release.assets.length !== names.length + 2) throw new Error('GitHub release asset inventory is incomplete.')
+  const byName = new Map(release.assets.map(asset => [object(asset).name, object(asset)]))
+  for (const name of names) {
+    verifyListedAsset(files, name, releaseAssetDigest(release.assets, name), byName.get(name)?.size)
+  }
+  await verifyTagSource(release.tag, source)
+}
+
 export class Updates {
   private candidate?: Candidate
 
@@ -129,22 +202,34 @@ export class Updates {
     const system = formatByOS[process.platform as keyof typeof formatByOS]
     const arch = process.arch
     if (!system || !['x64', 'arm64'].includes(arch)) throw new Error('No Desktop installer is provided for this platform.')
-    let selected: GitHubRelease | undefined
+    let candidate: { release: GitHubRelease | DatedRelease; published: number; id: number } | undefined
     for (let page = 1; page <= 3; page += 1) {
       const response = await json(new URL(`https://api.github.com/repos/${repo}/releases?per_page=30&page=${page}`), 4 * 1024 * 1024)
       if (!Array.isArray(response)) throw new Error('GitHub returned invalid Desktop release data.')
       for (const row of response) {
-        const release = immutableRelease(row, channel)
+        const release = immutableRelease(row, channel) || completedRelease(row, channel, system.id, arch, system.formats[0])
         if (!release || compareReleases(release.version, this.version) <= 0) continue
-        if (!selected || compareReleases(release.version, selected.version) > 0) selected = release
+        const info = object(row)
+        const published = typeof info.published_at === 'string' ? Date.parse(info.published_at) || 0 : 0
+        const id = typeof info.id === 'number' ? info.id : 0
+        const order = candidate ? compareReleases(release.version, candidate.release.version) : 1
+        if (!candidate || order > 0 || (order === 0 &&
+            (published > candidate.published || (published === candidate.published && id > candidate.id)))) {
+          candidate = { release, published, id }
+        }
       }
       if (response.length < 30) break
     }
-    if (!selected) return null
+    if (!candidate) return null
+    const selected = candidate.release
+    const dated = 'tag' in selected ? selected as DatedRelease : undefined
+    const tag = dated?.tag || 'desktop-v' + selected.version
+    const base = `https://github.com/${repo}/releases/download/${tag}/`
+    if (dated) await verifyDatedRelease(dated, base)
     const manifestName = `desktop-update-${system.id}-${arch}.json`
-    const manifestURL = new URL(`https://github.com/${repo}/releases/download/desktop-v${selected.version}/${manifestName}`)
+    const manifestURL = new URL(base + manifestName)
     const manifest = await json(manifestURL, 64 * 1024, releaseAssetDigest(selected.assets, manifestName))
-    const downloads = releaseDownloads(manifest, selected.version, system.id, arch, system.formats)
+    const downloads = releaseDownloads(manifest, selected.version, system.id, arch, system.formats, tag)
     for (const installer of downloads) {
       if (releaseAssetDigest(selected.assets, installer.name) !== installer.sha256) {
         throw new Error(`Update manifest and GitHub disagree about ${installer.name}.`)

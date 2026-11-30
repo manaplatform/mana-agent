@@ -76,7 +76,8 @@ def inspect(directory: Path, plan: dict) -> dict:
         if direct != dependencies:
             raise ValueError(f"Distribution dependencies disagree with pyproject.toml in {path.name}")
         files[path.name] = {"sha256": sha256(path), "size": path.stat().st_size}
-    return {"schema": 1, "source_commit": plan["source_commit"], "core_version": plan["core_version"],
+    return {"schema": 2, "source_commit": plan["source_commit"], "core_version": plan["core_version"],
+            "release_id": plan["release_id"], "tag": plan["tag"],
             "requires_python": expected["requires-python"], "wheel": wheel.name, "sdist": sdist.name, "files": files}
 
 

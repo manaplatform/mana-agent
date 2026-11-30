@@ -6,6 +6,9 @@ on:
       source:
         required: true
         type: string
+      frozen:
+        required: true
+        type: string
       plan:
         required: true
         type: string
@@ -15,6 +18,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   build:
@@ -40,25 +44,32 @@ jobs:
         with:
           ref: ${{ inputs.source }}
           persist-credentials: false
+      - id: cached
+        uses: ./.github/actions/find-release-artifact
+        with:
+          name: tui-${{ matrix.id }}
+          frozen: ${{ inputs.frozen }}
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        if: steps.cached.outputs.artifact-id == ''
         with:
           python-version: '3.12'
           architecture: ${{ matrix.arch }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: steps.cached.outputs.artifact-id == ''
         with:
           artifact-ids: ${{ inputs.core_artifact }}
           merge-multiple: true
           path: core-artifact
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        if: env.NATIVE_CRYPTO_DIR != ''
+        if: steps.cached.outputs.artifact-id == '' && env.NATIVE_CRYPTO_DIR != ''
         with:
           name: release-deps-${{ matrix.id }}
           path: native-crypto
       - name: Build and smoke-test the portable TUI
-        if: runner.os != 'Windows'
+        if: steps.cached.outputs.artifact-id == '' && runner.os != 'Windows'
         run: python scripts/release/bundle.py tui --core-artifact core-artifact --target "$TARGET" --output release-output
       - name: Build and smoke-test the portable TUI with MSVC
-        if: runner.os == 'Windows'
+        if: steps.cached.outputs.artifact-id == '' && runner.os == 'Windows'
         env:
           COMPILER_ARCH: ${{ matrix.msvc }}
         shell: cmd
@@ -70,8 +81,9 @@ jobs:
           python scripts/release/bundle.py tui --core-artifact core-artifact --target "%TARGET%" --output release-output
           if errorlevel 1 exit /b 1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: steps.cached.outputs.artifact-id == ''
         with:
           name: tui-${{ matrix.id }}
           path: release-output/
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 30

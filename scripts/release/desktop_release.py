@@ -75,18 +75,17 @@ def verify_set(version: str, folder: Path, plan: dict, core: dict) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", required=True)
+    parser.add_argument("--version", required=True)
     parser.add_argument("--stage", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--runtime", type=Path, default=ROOT / "apps/desktop/runtime-bundle/mana-runtime.json")
     args = parser.parse_args()
-    tag = args.tag
-    version = tag.removeprefix("desktop-v")
-    if not tag.startswith("desktop-v") or not DESKTOP_VERSION.fullmatch(version):
-        parser.error("expected desktop-vMAJOR.MINOR.PATCH or desktop-vMAJOR.MINOR.PATCH-beta.N")
+    version = args.version
+    if not DESKTOP_VERSION.fullmatch(version):
+        parser.error("expected MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-beta.N")
     package = read_json(ROOT / "apps/desktop/package.json")
     if package["version"] != version:
-        parser.error("Desktop tag and package.json version disagree")
+        parser.error("Desktop version and package.json version disagree")
     if args.stage:
         if args.output is None:
             parser.error("--stage requires --output")

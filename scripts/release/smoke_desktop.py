@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 
-from bundle import runtime_target, verify_installed_python
+from bundle import runtime_target, verify_bundled_wheel, verify_installed_python
 from desktop_release import expected_name
 from native_check import MACHO, check_runtime
 from release_plan import ROOT, read_json, write_json
@@ -72,6 +72,7 @@ def smoke(binary: Path, resources: Path, package_root: Path, scratch: Path,
         mac_signature(package_root, runtime)
     if read_json(runtime / "mana-runtime.json") != manifest["runtime"]:
         raise ValueError("The packaged Desktop runtime differs from its verified input")
+    verify_bundled_wheel(runtime, manifest["runtime"])
     python = runtime / ("python.exe" if system == "windows" else "bin/python3")
     verify_installed_python(python, manifest["runtime"])
     unpacked = resources / "app.asar.unpacked"
@@ -124,10 +125,10 @@ def record_supply_chain(output: Path, target: str, version: str, runtime: Path, 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", required=True)
+    parser.add_argument("--version", required=True)
     parser.add_argument("--artifacts", type=Path, required=True)
     args = parser.parse_args()
-    version = args.tag.removeprefix("desktop-v")
+    version = args.version
     system, arch, _ = runtime_target()
     artifacts = args.artifacts.resolve(strict=True)
     target = f"{system}-{arch}"
