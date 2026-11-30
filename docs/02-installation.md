@@ -13,10 +13,10 @@ toolchain and OpenSSL libraries. The standalone TUI ships the native
 dependency already built. [Cryptography build requirements](https://cryptography.io/en/latest/installation/)
 
 **Desktop.** Download the DMG, EXE, AppImage, or DEB for your system and
-architecture from a `desktop-v…` release. Desktop includes its own Python and
+architecture from a completed, date-tagged release. Desktop includes its own Python and
 Electron runtimes.
 
-**Standalone TUI.** Download the matching archive from a `core-v…` release.
+**Standalone TUI.** Download the matching archive from the same release.
 Extract the whole archive and keep `runtime` next to the `mana-agent` launcher.
 Start the launcher from a terminal. The archive includes its own Python.
 
@@ -26,16 +26,16 @@ Choose an asset from [Mana-Agent GitHub Releases](https://github.com/manaplatfor
 With GitHub CLI, verify the local file and its build provenance:
 
 ```sh
-gh release verify-asset RELEASE_TAG ./DOWNLOADED_FILE -R manaplatform/mana-agent
 gh attestation verify ./DOWNLOADED_FILE -R manaplatform/mana-agent \
   --signer-workflow manaplatform/mana-agent/.github/workflows/release-all.yml \
-  --source-ref refs/heads/main --deny-self-hosted-runners
+  --source-ref refs/tags/RELEASE_TAG --deny-self-hosted-runners
 ```
 
 Compare the output of `shasum -a 256 DOWNLOADED_FILE` (macOS),
 `sha256sum DOWNLOADED_FILE` (Linux), or
 `Get-FileHash DOWNLOADED_FILE -Algorithm SHA256` (PowerShell) with the
-matching entry in the verified release's `SHA256SUMS`.
+matching entry in the verified release's `SHA256SUMS`. Historical immutable
+Desktop releases also support `gh release verify-asset`.
 
 ### Desktop platform notes
 

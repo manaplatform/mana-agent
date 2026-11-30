@@ -87,11 +87,11 @@ python scripts/release/bundle.py tui --wheel dist/mana_agent-0.17.0-py3-none-any
 ```
 
 To exercise the packaged Desktop installers on the current machine, use the
-tag for the Desktop version in `package.json`:
+Desktop version in `package.json`.
 
 ```sh
-python scripts/release/desktop_release.py --tag desktop-v0.1.0 --stage apps/desktop/artifacts --output dist/desktop
-python scripts/release/smoke_desktop.py --tag desktop-v0.1.0 --artifacts dist/desktop
+python scripts/release/desktop_release.py --version 0.1.0 --stage apps/desktop/artifacts --output dist/desktop
+python scripts/release/smoke_desktop.py --version 0.1.0 --artifacts dist/desktop
 ```
 
 The TUI archive includes its native launcher and interpreter. Keep the runtime

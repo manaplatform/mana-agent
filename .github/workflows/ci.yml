@@ -2,6 +2,7 @@ name: ci
 
 on:
   push:
+    branches: ['**']
   pull_request:
 
 # Least-privilege defaults for all jobs (CodeQL: actions/missing-workflow-permissions).

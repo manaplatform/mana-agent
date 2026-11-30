@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import tarfile
@@ -16,12 +17,29 @@ RUNTIME_METADATA = "mana-agent/runtime/mana-runtime.json"
 def runtime_metadata(archive: Path) -> dict:
     if archive.suffix == ".zip":
         with zipfile.ZipFile(archive) as bundle:
-            return json.loads(bundle.read(RUNTIME_METADATA))
+            return verify_archive_wheel(json.loads(bundle.read(RUNTIME_METADATA)), bundle.open)
     with tarfile.open(archive, "r:gz") as bundle:
         member = bundle.extractfile(RUNTIME_METADATA)
         if member is None:
             raise ValueError(f"Missing runtime metadata in {archive.name}")
-        return json.load(member)
+        with member:
+            return verify_archive_wheel(json.load(member), bundle.extractfile)
+
+
+def verify_archive_wheel(runtime: dict, open_member) -> dict:
+    wheel = runtime["wheel"]
+    if Path(wheel).name != wheel or not wheel.endswith(".whl"):
+        raise ValueError("Invalid portable TUI wheel filename")
+    member = open_member(f"mana-agent/runtime/core-dist/{wheel}")
+    if member is None:
+        raise ValueError("Missing verified Core wheel in the portable TUI")
+    digest = hashlib.sha256()
+    with member:
+        for block in iter(lambda: member.read(1024 * 1024), b""):
+            digest.update(block)
+    if digest.hexdigest() != runtime["wheel_sha256"]:
+        raise ValueError("Portable TUI contains a different Core wheel")
+    return runtime
 
 
 def verify(version: str, directory: Path, plan: dict, core: dict) -> None:

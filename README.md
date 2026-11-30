@@ -119,7 +119,7 @@ Mana-Agent is designed to support both focused questions and multi-step workflow
 | **Mana-Agent Desktop — Graphical application** | Use the installer for your operating system and architecture. Desktop bundles Python. |
 | **Mana-Agent TUI — Terminal application** | Extract the portable archive and run its `mana-agent` launcher. The archive bundles Python. |
 
-Download Desktop from a `desktop-v…` release and portable TUI from a `core-v…` release on [GitHub Releases](https://github.com/manaplatform/mana-agent/releases).
+Download Desktop and the portable TUI from the **Verified downloads** table of a completed release on [GitHub Releases](https://github.com/manaplatform/mana-agent/releases).
 See [installation and download verification](docs/02-installation.md), [Desktop development](docs/electron-desktop.md), and the [release runbook](docs/14-release.md).
 
 

@@ -1,0 +1,35 @@
+name: Find an original release artifact
+description: Reuse an immutable artifact from an earlier attempt of this release run.
+inputs:
+  name:
+    required: true
+    description: Exact artifact name within the current workflow run
+  frozen:
+    required: true
+    description: Whether the original bytes have been recorded for publication
+outputs:
+  artifact-id:
+    value: ${{ steps.find.outputs.artifact-id }}
+    description: ID of the available original artifact
+runs:
+  using: composite
+  steps:
+    - id: find
+      shell: bash
+      env:
+        ARTIFACT_NAME: ${{ inputs.name }}
+        FROZEN: ${{ inputs.frozen }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        ids=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+          --method GET -f name="$ARTIFACT_NAME" --paginate --jq '.artifacts[] | select(.expired == false) | .id')
+        if [[ -n "$ids" && ! "$ids" =~ ^[1-9][0-9]*$ ]]; then
+          echo "::error::Multiple or invalid retained artifacts named $ARTIFACT_NAME."
+          exit 1
+        fi
+        if [[ -z "$ids" && "$FROZEN" == true ]]; then
+          echo "::error::The original artifact $ARTIFACT_NAME is unavailable after the release inventory was frozen."
+          exit 1
+        fi
+        printf 'artifact-id=%s\n' "$ids" >> "$GITHUB_OUTPUT"

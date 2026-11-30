@@ -1,151 +1,149 @@
 # Release
 
-| Distribution | Version source | GitHub release |
+A maintainer publishes one GitHub Release. The **Mana-Agent release** workflow
+builds and tests the tagged source, publishes Core to PyPI, verifies the
+downloads, and updates that GitHub Release. Every native package includes
+private Python and uses the same Core wheel.
+
+| Distribution | Version source | Packages |
 | --- | --- | --- |
-| Core and PyPI | `pyproject.toml` | `core-v<VERSION>` |
-| Standalone TUI | Core version, mirrored in `apps/tui/release.json` | The same Core release |
-| Desktop | `apps/desktop/package.json` and matching lockfile | `desktop-v<VERSION>` |
+| Core | `pyproject.toml` | PyPI wheel and sdist |
+| Standalone TUI | Core version, mirrored in `apps/tui/release.json` | Windows ZIP or macOS and Linux tar.gz |
+| Desktop | `apps/desktop/package.json` and its lockfile | macOS DMG and ZIP, Windows NSIS EXE, Linux AppImage and DEB |
 
-**Mana-Agent Release Creator** is the publishing workflow. A run selects
-`all`, `desktop`, or `core`. Core includes the standalone TUI and production
-PyPI. Prepare manifest versions and a changelog entry in a reviewed PR.
-Stable releases use `X.Y.Z`. For beta releases, use PEP 440 `X.Y.ZbN` in Core
-and TUI and SemVer `X.Y.Z-beta.N` in Desktop. Coordinated publishing requires
-both selected versions to match the requested channel. A Desktop-only run
-builds its verified Core wheel from the same commit and may bundle a different
-Core version. A Core beta is available through `pip install --pre mana-agent`.
+Each native product covers ARM64 and x64 on macOS, Windows, and Linux. Stable
+versions use `X.Y.Z`. For a prerelease, use PEP 440 `X.Y.ZbN` for Core and TUI
+and SemVer `X.Y.Z-beta.N` for Desktop, and mark the GitHub Release as a
+prerelease. Desktop has its own version number and uses it for upgrade
+selection. Prepare manifest versions and the changelog in a reviewed PR.
 
-Historical releases and tags remain available. New source tags are generated
-by the controller after verification. Stable Core can become GitHub's Latest
-release. Desktop and beta releases use their product tags.
+## Publish a release
 
-## Build and publish
+1. In GitHub Releases, choose **Draft a new release**. In **Choose a tag**,
+   create `vYYYY.MM.DD` and select `main` as the target. Use `vYYYY.MM.DD.1`,
+   `vYYYY.MM.DD.2`, and so on if the date tag already exists.
+2. Enter the release notes. Clear **Set as the latest release** if shown and
+   select **This is a pre-release** for beta manifests.
+3. Choose **Publish release**. Follow the Actions run from the managed status
+   section in the release notes. Wait for **Verified downloads** before
+   installing a package. The workflow promotes the newest completed stable
+   release to Latest.
 
-Create the repository label `release-build` if needed. Apply it to a
-same-repository PR targeting `main` to exercise all six native targets for
-each product before merge. The run builds the PR merge commit with read-only
-permissions and uploads verified artifacts. Remove and re-add the label
-after changes that need another native run.
+The tag identifies a release and its source. Product versions come from the
+manifests at that commit. The workflow builds Core once, runs the two native
+matrices in parallel, and verifies the complete inventory before publishing.
+The original release notes stay outside the managed section. Checksums, SBOMs,
+license notices, build reports, the manifest, and provenance accompany the
+packages. [Installation and download verification](02-installation.md)
 
-Once the workflow is on the default branch, dispatch a build-only run:
-
-```sh
-gh workflow run release-all.yml -R manaplatform/mana-agent --ref main \
-  -f operation=build-only -f products=all -f channel=stable
-gh run list -R manaplatform/mana-agent --workflow release-all.yml
-```
-
-Review the verified inventory, bundled Core digest, native smoke results, and
-Core wheel and sdist installation results. For an authorized publication:
-
-```sh
-gh workflow run release-all.yml -R manaplatform/mana-agent --ref main \
-  -f operation=publish -f products=all -f channel=stable
-```
-
-The workflow pins the dispatch commit, builds Core once, and verifies the selected
-Desktop and TUI packages against the same wheel digest. It generates build-provenance
-attestations, product manifests, checksum lists, SBOMs, and license notices.
-
-The pinned `cryptography` release has no published wheel for Intel macOS or
-Windows ARM64. The Core workflow builds one dependency wheel on each of those
-native targets from the hash-pinned source and statically linked OpenSSL. Its
-artifact is shared by the Desktop, TUI, and Core install smoke jobs for that
-target. The dependency digest is recorded alongside the Core digest.
-
-GitHub publication first stages and verifies every selected draft and reserves
-its tag at the verified commit. PyPI then receives any missing verified
-distributions. The workflow checks the public PyPI download bytes before
-finalizing the GitHub releases. Follow the protected GitHub staging and
-finalization approvals and the PyPI approval when Core is selected. Production
-dispatches share one concurrency group, with one running and one pending
-dispatch. Submit another dispatch after the active one finishes.
+The public repository uses standard GitHub-hosted runners. macOS builds are
+ad-hoc signed. Windows installers are unsigned. The installation guide
+describes Gatekeeper, SmartScreen, and Linux compatibility.
 
 ## One-time maintainer setup
 
-1. Enable immutable releases in repository Settings. Confirm it with
+1. Keep **Immutable releases** disabled in repository settings. GitHub locks
+   the asset list of an immutable release when the maintainer publishes it.
+   Check the setting with
    `gh api repos/manaplatform/mana-agent/immutable-releases --jq .enabled`
-   using a repository admin account. The endpoint requires admin access, so
-   the GitHub release reviewer confirms this setting before approving staging.
-2. Use an active `main` branch ruleset with required PR approval and CI
-   status checks. Add an active tag ruleset with `refs/tags/core-v*` and
-   `refs/tags/desktop-v*` and rules to restrict updates and deletion. Keep tag
-   creation available to the workflow's GitHub token.
-3. Create `github-release` and `pypi` environments with required reviewers.
-   Under deployment branches and tags, select an explicit branch rule for
-   `main` in each environment.
-4. In the `mana-agent` PyPI project, register a GitHub Trusted Publisher for
-   owner `manaplatform`, repo `mana-agent`, workflow `release-all.yml`, and
-   environment `pypi`. Retire the former `publish-pypi.yml` binding after its
-   legacy runs have drained. The release creator uses short-lived OIDC credentials.
+   using a repository admin account. The workflow signs its own manifest and
+   rejects a changed or conflicting asset.
+2. Apply an active ruleset to `main` that requires a reviewed PR and
+   successful CI checks. Retain deletion and force-push protection. Require
+   at least one approving review. The existing `ubuntu-latest / Python 3.12`
+   and `Desktop / ubuntu-24.04` jobs can supply the required CI checks.
+3. Create two active tag rulesets covering
+   `refs/tags/v[0-9][0-9][0-9][0-9].*` in the REST ruleset conditions. In
+   the tag rule editor use `v[0-9][0-9][0-9][0-9].*` as the tag pattern.
+   Enable **Restrict creations** in one ruleset and grant **Always allow**
+   bypass only to the release maintainers' team so they can create the tag
+   from the release form. Enable **Restrict updates** and **Restrict
+   deletions** in the other ruleset and leave its bypass list empty.
+   Set the repository Actions variable `RELEASE_PUBLISHER_IDS` to those
+   maintainers' comma-separated numeric GitHub user IDs. Resolve an ID with
+   `gh api users/LOGIN --jq .id`. A rerun retains the original publisher's
+   identity.
+4. Create the `github-release` and `pypi` environments. In each, select
+   **Selected branches and tags** and add a single **Tag** rule
+   `v[0-9][0-9][0-9][0-9].*`. Leave required reviewers, wait timers, and
+   custom deployment gates off. Keep GitHub Actions token permissions
+   read-only by default. The workflow grants write access only to its
+   publication and attestation jobs.
+5. In the `mana-agent` project on PyPI, set up Trusted Publishing for
+   owner `manaplatform`, repo `mana-agent`, workflow `release-all.yml`,
+   environment `pypi`. Remove the old `publish-pypi.yml` binding after any
+   legacy runs have drained. The job uses a short-lived OIDC credential.
 
-This setup uses standard GitHub-hosted runners in the public repository.
-Desktop distribution uses ad-hoc-signed macOS packages and unsigned Windows
-installers. See [Installation](02-installation.md) for platform security prompts.
+After merging the workflow to `main` and applying these settings, publish
+the first release from a commit containing the new workflow. Use an available
+Core version or a verified byte-for-byte match to an existing PyPI version.
 
 ## Recover a partial publication
 
-If the verified set exists in all selected GitHub releases, dispatch recovery
-using any tag from that transaction:
-
-```sh
-gh workflow run release-all.yml -R manaplatform/mana-agent --ref main \
-  -f operation=recover -f recovery_tag=core-v0.17.0
-```
-
-Recovery verifies the original attestation, commit, and exact GitHub asset
-inventory. It checks the public PyPI files and uploads only the missing files
-from the verified draft. It then finalizes remaining drafts. Complete drafts
-hold the original bytes even after the three-day Actions artifact retention
-period. A version conflict, moved tag, mismatched digest, or unexpected asset
-blocks publication.
-
-If staging stopped before the drafts were complete, rerun the failed jobs of
-the **original** run while its verified assets are available:
+Open the Actions link in the failed release notes and rerun the failed jobs.
+The workflow uses the original release ID, tag, source SHA, and Actions run
+ID. It reuses retained Core, native, and attestation artifacts. Once frozen,
+the original inventory hash is carried in the release notes across failures.
+Do not remove the managed section during recovery.
 
 ```sh
 gh run rerun RUN_ID --failed -R manaplatform/mana-agent
 ```
 
-If the original bytes expired or GitHub left an incomplete upload reservation,
-first inspect the draft manifest, tags, and PyPI inventory. Escalate any public
-or ambiguous state to a maintainer. An incomplete draft with no public upload
-can be abandoned through an explicitly approved maintainer cleanup. Use the
-original verified bytes whenever a public file or release already exists.
+If PyPI succeeded before a GitHub upload failed, the rerun checks the public
+PyPI distributions by size and SHA-256 and continues with missing GitHub
+files. If only one of the two PyPI files exists, its bytes must match before
+the other can be uploaded. GitHub uploads skip matching files. A moved tag,
+different file or checksum, unknown upload reservation, or missing original
+artifact blocks the run. Failed or incomplete releases do not offer verified
+download links or Desktop updates.
 
-## Verification
+GitHub Actions keeps release artifacts for up to 30 days, subject to
+repository retention settings. If an original artifact has expired or been
+deleted after the inventory was frozen, recover the original bytes before
+continuing. A new build cannot stand in for previously published bytes.
+
+## Verification and regressions
 
 ```sh
-actionlint .github/workflows/{release-all,release-desktop,release-tui,publish-pypi}.yml
-python -m pytest -q tests/test_publish_pypi_workflow.py tests/test_package_version.py tests/runtime
+python -m pytest -q tests/test_publish_pypi_workflow.py
+actionlint -ignore 'unexpected key "queue" for "concurrency" section' \
+  .github/workflows/{ci,release-all,release-desktop,release-tui,publish-pypi}.yml
+npm --prefix apps/desktop ci
 npm --prefix apps/desktop run check
+npm --prefix apps/desktop run test:e2e -- updates.spec.ts
 ```
 
-To check the release and build provenance from a downloaded file, see
-[Installation](02-installation.md). For local native packaging, see
-[Desktop development](electron-desktop.md).
+On the first authorized release, confirm 12 native jobs, 10 Desktop packages,
+six TUI archives, both PyPI downloads, and the verified asset inventory on the
+original ID. Compare the installed Desktop and bundled Core versions to the
+manifest. Confirm a Desktop client with the date-tag verifier can discover a
+newer completed release. Older Desktop clients discover only the legacy
+immutable product tags and need one manual download to gain this support.
 
-## Release regression checks
+Separate product tags and dispatches previously created overlapping
+publication routes and required staging drafts. The published event now
+authorizes one transaction for both products, and the frozen inventory
+separates verified bytes from retries. The tests cover tag identity, missing
+targets, conflicting assets, and interrupted publication. CI runs on branch
+pushes and PRs so creating a release tag does not trigger a second Core build.
+The actionlint filter applies to its outdated concurrency schema. GitHub
+supports the [release queue](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency).
+The v4 download
+action nests a single artifact by name unless the destination is selected with
+`merge-multiple: true`. Keep native artifacts separate until name collisions
+and the complete matrix have been checked.
 
-The former tag and dispatch entry points overlapped. Each native builder also
-made a separate wheel, so matching source SHAs did not establish byte identity.
-The controller now validates the source, wheel digest, and full selected
-inventory, then waits for GitHub staging and PyPI verification in that order.
-The recovery tests cover tampering, tag conflicts, and retries after partial
-publication. The pinned download action stores downloads by ID under a named
-directory by default. A single-artifact download explicitly selects the
-requested destination with `merge-multiple: true`; native matrix artifacts
-stay in separate directories until duplicate names are checked.
+The pinned `cryptography` release lacks binaries for Intel macOS and
+Windows ARM64. The Core workflow builds one dependency wheel per affected
+target from hash-pinned source and statically linked OpenSSL, then shares it
+with Core install smoke, Desktop, and TUI. The Intel macOS builder pins Rust
+1.99 because Rust 1.95 with SDK 27 produced a Mach-O string table that was
+rejected at import. The macOS TUI launcher passes the target architecture to
+the C compiler explicitly.
 
-An Intel macOS source wheel built with Rust 1.95 and SDK 27 had a 4-byte
-aligned Mach-O string table. The loader rejected the extension at import.
-The dependency builder pins Rust 1.99, preserves the linked macOS layout,
-and exercises an import and encryption round trip before upload. OpenSSL
-builds its providers into the static library so the extension stays usable
-after the build directory is removed. The macOS TUI launcher passes the target
-architecture explicitly to the C compiler.
-
-**Do not reintroduce** tag-triggered packaging, per-product Core wheel builds,
-or asset replacement during recovery. Keep source builds of native
-dependencies scoped to architectures with verified wheel gaps, and keep the
-original locked source and generated wheel digests in the release record.
+**Do not reintroduce** product-tag or dispatch publishing, per-product Core
+wheel builds, or replacement of conflicting public assets. Build every native
+runtime from the same verified Core wheel and keep the original inventory on
+recovery. Date-tag Desktop updates require a valid attestation and matching
+installer bytes.

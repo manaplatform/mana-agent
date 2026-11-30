@@ -12,8 +12,8 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 from urllib.request import urlopen
 
-from release_inventory import MANIFEST, validate_manifest, verify_file
-from release_plan import read_json
+from release_inventory import validate_manifest, verify_file
+from release_plan import read_json, sha256
 
 
 def snapshot(version: str) -> dict:
@@ -78,7 +78,9 @@ def prepare(manifest: dict, dist: Path, output: Path) -> list[str]:
         raise ValueError("PyPI handoff distribution inventory differs from the verified files")
     for name, entry in files.items():
         verify_file(dist / name, entry)
-    missing = missing_files(files, snapshot(manifest["core_version"]))
+    published = snapshot(manifest["core_version"])
+    missing = missing_files(files, published)
+    check_public_files(published, files)
     output.mkdir(exist_ok=False)
     for name in missing:
         shutil.copyfile(dist / name, output / name)
@@ -88,20 +90,22 @@ def prepare(manifest: dict, dist: Path, output: Path) -> list[str]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=("prepare", "confirm"))
-    parser.add_argument("--handoff", required=True, type=Path)
+    parser.add_argument("--manifest", required=True, type=Path)
+    parser.add_argument("--digest", required=True)
+    parser.add_argument("--dist", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--outputs-file", type=Path)
     args = parser.parse_args()
-    manifest = read_json(args.handoff / MANIFEST)
+    if sha256(args.manifest) != args.digest:
+        raise ValueError("PyPI handoff differs from the inventory verified before publication")
+    manifest = read_json(args.manifest)
     validate_manifest(manifest)
-    if "core" not in manifest["releases"]:
-        parser.error("This transaction does not publish Core")
     if args.operation == "confirm":
         confirm(manifest)
         return
-    if args.output is None or args.outputs_file is None:
-        parser.error("prepare requires --output and --outputs-file")
-    missing = prepare(manifest, args.handoff / "dist", args.output)
+    if args.dist is None or args.output is None or args.outputs_file is None:
+        parser.error("prepare requires --dist, --output, and --outputs-file")
+    missing = prepare(manifest, args.dist, args.output)
     with args.outputs_file.open("a", encoding="utf-8") as outputs:
         outputs.write("upload=" + ("true" if missing else "false") + "\n")
     print(f"{len(missing)} verified files remain to be uploaded.")
