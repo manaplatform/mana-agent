@@ -1,7 +1,7 @@
 {
   "name": "mana-agent-desktop",
   "productName": "Mana-Agent Desktop",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "main": "dist/main/main.js",
   "scripts": {
@@ -43,7 +43,7 @@
       "maintainer": "Mana Platform",
       "executableName": "mana-agent-desktop"
     },
-    "icon": "public/mana-midnight-navy.png"
+    "icon": "public/mana-icon.png"
   },
   "dependencies": {
     "@radix-ui/react-slot": "^1.5.0",

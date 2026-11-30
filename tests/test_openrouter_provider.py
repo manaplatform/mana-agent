@@ -8,7 +8,13 @@ import pytest
 from mana_agent.config.catalog_service import ModelCatalogService
 from mana_agent.config.inference_provider import resolve_inference_connection
 from mana_agent.config.model_catalog import ModelCapability, ModelPurpose, filter_models
-from mana_agent.config.provider_registry import CodexTransport, PROVIDERS, split_qualified_model_id
+from mana_agent.config.provider_registry import (
+    CodexTransport,
+    PROVIDERS,
+    model_id_for_provider,
+    qualify_model_id,
+    split_qualified_model_id,
+)
 from mana_agent.config.session import ConfigurationDraft
 from mana_agent.config.settings import Settings
 from mana_agent.config import user_config
@@ -33,6 +39,15 @@ def test_openrouter_is_first_class_provider() -> None:
     assert provider.supports_responses_api is False
     assert provider.codex_transport is CodexTransport.RESPONSES_BRIDGE
     assert split_qualified_model_id("openrouter/anthropic/claude-sonnet") == ("openrouter", "anthropic/claude-sonnet")
+
+
+@pytest.mark.parametrize("upstream", ["openrouter/auto", "openai/gpt-fixture", "~fixture"])
+def test_openrouter_catalog_id_round_trips_to_the_inference_request(upstream: str) -> None:
+    qualified = qualify_model_id("openrouter", upstream)
+    assert qualified == f"openrouter/{upstream}"
+    assert split_qualified_model_id(qualified, default_provider="openrouter") == ("openrouter", upstream)
+    assert model_id_for_provider("openrouter", qualified) == upstream
+    assert model_id_for_provider("openrouter", upstream) == upstream
 
 
 def test_openrouter_catalog_preserves_ids_and_capabilities() -> None:

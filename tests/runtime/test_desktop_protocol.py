@@ -75,6 +75,8 @@ def test_sidecar_handshake_validation_and_project_access(tmp_path, monkeypatch):
             assert call("runtime.health")["error"]["code"] == "not_initialized"
             assert call("runtime.hello", protocol=9)["error"]["code"] == "protocol_mismatch"
             assert call("runtime.hello", protocol=1)["result"]["protocol"] == 1
+            assert call("settings.models", provider="openai", base_url="https://example.test")["error"]["code"] == "invalid_parameters"
+            assert call("settings.models", provider="openai")["error"]["code"] == "request_failed"
             assert call("project.open", directory=str(project), shell=True)["error"]["code"] == "invalid_parameters"
             assert call("terminal.execute")["error"]["code"] == "unknown_method"
             assert call("session.list", project="unselected")["error"]["code"] == "request_failed"

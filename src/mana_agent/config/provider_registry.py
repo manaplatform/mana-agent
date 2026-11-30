@@ -138,7 +138,7 @@ class ProviderRegistry:
 PROVIDERS = ProviderRegistry()
 
 # Providers whose upstream catalog IDs are usually bare model names (not org/model).
-_SIMPLE_UPSTREAM_PROVIDERS = frozenset({"openai", "custom", "openrouter", "anthropic", "xai", "x-ai"})
+_SIMPLE_UPSTREAM_PROVIDERS = frozenset({"openai", "custom", "anthropic", "xai", "x-ai"})
 
 
 def _known_provider_ids() -> set[str]:
@@ -151,12 +151,12 @@ def _known_provider_ids() -> set[str]:
 def qualify_model_id(provider: str, model_id: str) -> str:
     """Build a Mana-qualified model identity ``provider/upstream_id``.
 
-    Upstream NVIDIA Build IDs may themselves contain slashes and may even
-    begin with ``nvidia/`` (for models published under the NVIDIA org). Those
-    must round-trip as::
+    Upstream NVIDIA Build and OpenRouter IDs may use the provider's own
+    namespace. Those IDs must round-trip as::
 
         nvidia/nemotron-x  →  nvidia/nvidia/nemotron-x
         deepseek-ai/x      →  nvidia/deepseek-ai/x
+        openrouter/auto    →  openrouter/openrouter/auto
 
     Already-qualified Mana IDs remain idempotent.
     """
@@ -196,9 +196,9 @@ def split_qualified_model_id(
     as the upstream model under the default provider.
 
     When the first segment equals the default provider and the remainder has
-    no further slash, providers that publish under their own org name
-    (NVIDIA) keep the full string as the upstream model ID so
-    ``nvidia/nemotron-x`` is not reduced to ``nemotron-x``.
+    no further slash, NVIDIA and OpenRouter keep the full string as the
+    upstream model ID. OpenRouter's tilde aliases retain their own routing
+    syntax.
     """
     text = str(value or "").strip()
     try:
@@ -225,9 +225,9 @@ def split_qualified_model_id(
     if head_canonical == default:
         if "/" in rest:
             return default, rest
-        if default in _SIMPLE_UPSTREAM_PROVIDERS:
+        if default in _SIMPLE_UPSTREAM_PROVIDERS or (default == "openrouter" and rest.startswith("~")):
             return default, rest
-        # Nested catalog namespaces that share the provider name (nvidia/*).
+        # Catalog namespaces that share the provider name.
         return default, text
     # Different known Mana provider prefix.
     # provider/org/model is always a fully qualified Mana identity.
@@ -246,7 +246,10 @@ def model_id_for_provider(provider: str, value: str) -> str:
     prefix = f"{definition.id}/"
     if model.startswith(prefix):
         remainder = model[len(prefix):]
-        if "/" in remainder or definition.id in _SIMPLE_UPSTREAM_PROVIDERS:
+        if (
+            "/" in remainder or definition.id in _SIMPLE_UPSTREAM_PROVIDERS
+            or (definition.id == "openrouter" and remainder.startswith("~"))
+        ):
             return remainder
     if definition.id in {"openrouter", "nvidia", "custom"}:
         return model

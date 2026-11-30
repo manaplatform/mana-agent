@@ -1,0 +1,141 @@
+import { test, expect, _electron as electron } from '@playwright/test'
+import { execFileSync } from 'node:child_process'
+import { once } from 'node:events'
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import type { DesktopAPI } from '../src/contracts'
+import { desktopEnvironment } from './release-environment'
+
+test('Desktop loads the selected provider catalog and shares Configure model settings', async () => {
+  test.setTimeout(120_000)
+  const scratch = await mkdtemp(join(tmpdir(), 'mana-model-selector-'))
+  const folder = join(scratch, 'Model project')
+  const root = resolve('../..')
+  const packaged = process.env.MANA_DESKTOP_E2E_EXECUTABLE
+  const bundledPython = process.env.MANA_DESKTOP_E2E_PYTHON
+  const python = bundledPython || process.env.MANA_DESKTOP_PYTHON || 'python3'
+  const env = desktopEnvironment({
+    MANA_HOME: join(scratch, 'mana-home'), PYTHONPATH: join(root, 'src'), NO_PROXY: '127.0.0.1', no_proxy: '127.0.0.1',
+  })
+  const requests: string[] = []
+  let holdOpenAI = false
+  let releaseOpenAI: (() => void) | undefined
+  const server = createServer((request, response) => {
+    const provider = request.url === '/openai/v1/models' ? 'openai' :
+      request.url === '/nvidia/v1/models' ? 'nvidia' : undefined
+    if (!provider || request.headers.authorization !== `Bearer fixture-${provider}-saved-key`) {
+      response.writeHead(401).end()
+      return
+    }
+    requests.push(provider)
+    const send = () => {
+      const ids = provider === 'openai' ? [holdOpenAI ? 'fixture-openai-late' : 'fixture-openai-live'] :
+        ['nvidia/fixture-main', 'nvidia/fixture-coding']
+      response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+        data: ids.map((id) => ({ id, output_modalities: ['text'] })),
+      }))
+    }
+    if (provider === 'openai' && holdOpenAI) {
+      releaseOpenAI = () => {
+        releaseOpenAI = undefined
+        send()
+      }
+    } else send()
+  })
+  let application
+  try {
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('Missing local catalog fixture address')
+    await mkdir(folder)
+    execFileSync(python, [...(bundledPython ? ['-I', '-B'] : []), '-c', `
+import sys
+from mana_agent.config.session import ConfigurationDraft
+
+draft = ConfigurationDraft.load()
+for provider in ("openai", "nvidia"):
+    draft.values[f"{provider.upper()}_BASE_URL"] = f"{sys.argv[1]}/{provider}/v1"
+    draft.set_secret(f"{provider.upper()}_API_KEY", f"fixture-{provider}-saved-key")
+draft.set_models(provider="openai", high="fixture-openai-saved", coding="", fast="")
+draft.save()
+`, `http://127.0.0.1:${address.port}`], { cwd: root, env })
+    application = await electron.launch({
+      executablePath: packaged,
+      chromiumSandbox: Boolean(process.env.MANA_DESKTOP_E2E_PATH),
+      args: [...(packaged ? [] : ['.']), `--user-data-dir=${join(scratch, 'electron')}`], env,
+    })
+    const page = await application.firstWindow()
+    await application.evaluate(({ dialog }, directory) => {
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [directory] })
+      dialog.showMessageBox = async () => ({ response: 1, checkboxChecked: false })
+    }, folder)
+    await page.locator('.welcome').getByRole('button', { name: 'Open project' }).click()
+    await page.getByRole('button', { name: 'Settings', exact: true }).click()
+    const settingsProvider = page.getByLabel('Inference provider', { exact: true })
+    const main = page.getByRole('combobox', { name: 'Main model', exact: true })
+    await expect(main.locator('option[value="fixture-openai-live"]')).toHaveCount(1)
+    await expect(main).toHaveValue('fixture-openai-saved')
+    await expect(page.getByText('Provider key saved')).toBeVisible()
+    await expect(page.getByLabel('Provider key', { exact: true })).toHaveCount(0)
+    expect(new Set(requests)).toEqual(new Set(['openai']))
+
+    await settingsProvider.selectOption('nvidia')
+    await expect(main.locator('option[value="nvidia/fixture-main"]')).toHaveCount(1)
+    await expect(main.locator('option[value="fixture-openai-live"]')).toHaveCount(0)
+    await expect(main).toHaveValue('')
+    const save = page.getByRole('button', { name: 'Save shared settings' })
+    await expect(save).toBeDisabled()
+    await main.selectOption('nvidia/fixture-main')
+    await page.getByRole('combobox', { name: 'Coding model', exact: true }).selectOption('nvidia/fixture-coding')
+    await save.click()
+    await expect(page.getByText('Shared settings saved.')).toBeVisible()
+    const saved = await page.evaluate(() => (window as unknown as { mana: DesktopAPI }).mana.preferences())
+    expect(saved).toMatchObject({
+      provider: 'nvidia', model: 'nvidia/fixture-main', coding_model: 'nvidia/fixture-coding', fast_model: 'nvidia/fixture-main',
+    })
+
+    await page.getByRole('button', { name: 'Workspace', exact: true }).click()
+    const chatProvider = page.getByLabel('Model provider', { exact: true })
+    const chatModel = page.getByRole('combobox', { name: 'Model', exact: true })
+    await expect(chatProvider.locator('option:checked')).toContainText('NVIDIA / nvidia/fixture-main')
+    holdOpenAI = true
+    await chatProvider.selectOption('openai')
+    await expect.poll(() => Boolean(releaseOpenAI)).toBe(true)
+    await chatProvider.selectOption('nvidia')
+    await expect(chatModel.locator('option[value="nvidia/fixture-main"]')).toHaveCount(1)
+    releaseOpenAI?.()
+    await expect.poll(async () => readFile(join(env.MANA_HOME, 'model_cache.json'), 'utf-8')).toContain('fixture-openai-late')
+    await expect(chatModel.locator('option[value="fixture-openai-late"]')).toHaveCount(0)
+
+    const draft = page.getByRole('textbox', { name: 'Message', exact: true })
+    const send = page.getByRole('button', { name: 'Send message' })
+    const attachment = join(scratch, 'selection-notes.txt')
+    await writeFile(attachment, 'Keep this attachment')
+    await application.evaluate(({ dialog }, path) => {
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] })
+    }, attachment)
+    await page.getByRole('button', { name: 'Add attachment' }).click()
+    const attached = page.getByRole('button', { name: 'selection-notes.txt' })
+    await expect(attached).toBeVisible()
+    await draft.fill('Keep this draft')
+    await expect(send).toBeDisabled()
+    await page.locator('form.composer').evaluate((form) => (form as HTMLFormElement).requestSubmit())
+    await expect(draft).toHaveValue('Keep this draft')
+    await expect(attached).toBeVisible()
+    await chatModel.selectOption('nvidia/fixture-main')
+    await expect(send).toBeEnabled()
+    await chatProvider.selectOption('')
+    await expect(send).toBeEnabled()
+  } finally {
+    releaseOpenAI?.()
+    try { await application?.close() }
+    finally {
+      server.closeAllConnections()
+      await new Promise<void>((done) => server.close(() => done()))
+      await rm(scratch, { recursive: true, force: true })
+    }
+  }
+})

@@ -26,6 +26,11 @@ also styles captured command output, the live shell, and the Git diff viewer.
 Electron applies the appearance preference to native window chrome and dialogs
 where the operating system supports it. [Mana Midnight Navy](midnight-navy.md)
 
+Desktop bundles the repository's [Mana-Agent logo](../logo.png) for the
+welcome screen. The [emblem](../apps/desktop/public/mana-icon.png) is used in the
+header, as the window icon, and by Electron Builder for the macOS, Windows,
+and Linux packages. Checkout launches also use the emblem in the macOS Dock.
+
 ## Verify
 
 ```sh
@@ -81,17 +86,17 @@ target platform. The first command below expects the current Core version.
 
 ```sh
 python -m pip wheel --no-deps --wheel-dir dist .
-python scripts/release/bundle.py desktop --wheel dist/mana_agent-0.17.0-py3-none-any.whl --output apps/desktop/runtime-bundle
+python scripts/release/bundle.py desktop --wheel dist/mana_agent-0.17.1-py3-none-any.whl --output apps/desktop/runtime-bundle
 npm --prefix apps/desktop run package
-python scripts/release/bundle.py tui --wheel dist/mana_agent-0.17.0-py3-none-any.whl --output dist/tui
+python scripts/release/bundle.py tui --wheel dist/mana_agent-0.17.1-py3-none-any.whl --output dist/tui
 ```
 
 To exercise the packaged Desktop installers on the current machine, use the
 Desktop version in `package.json`.
 
 ```sh
-python scripts/release/desktop_release.py --version 0.1.0 --stage apps/desktop/artifacts --output dist/desktop
-python scripts/release/smoke_desktop.py --version 0.1.0 --artifacts dist/desktop
+python scripts/release/desktop_release.py --version 0.1.1 --stage apps/desktop/artifacts --output dist/desktop
+python scripts/release/smoke_desktop.py --version 0.1.1 --artifacts dist/desktop
 ```
 
 The TUI archive includes its native launcher and interpreter. Keep the runtime
@@ -128,12 +133,47 @@ Desktop reads the same durable activity journal as the terminal. The supervisor
 still owns attempt leases and publication fencing. The supervisor still fences background and recovered attempts independently of the frontend connection.
 
 
-## Credentials and updates
+## Provider credentials and models
 
-Save a provider key from Desktop Settings. Desktop and standalone TUI use the
-system credential store. A Python-only installation can install
-`mana-agent[secure-storage]` to resolve the same stored keys. Desktop reports
-that the store is unavailable if a secure system backend cannot be opened.
+In **Settings → Models**, select an inference provider and choose Main,
+Coding, and Fast/Tool models from its fetched catalog. **Refresh models**
+reloads that provider's models. Coding and Fast/Tool can inherit the Main model.
+Saving the selection updates the shared configuration used by
+`mana-agent configure`. The chat composer uses that configuration by default
+and supports an explicit provider and model override.
+
+Desktop uses the same `MANA_HOME` configuration, saved base URLs, and provider
+credentials as Configure. When a key is already saved, Desktop displays its
+status and fetches the catalog with the saved key. Use Desktop Settings to save
+or replace a key in the system credential store. A Python-only installation can
+install `mana-agent[secure-storage]` to resolve keys from that store. Desktop
+reports when a secure system backend is unavailable.
+
+### Incomplete provider and model selection
+
+Selecting a provider in chat and sending with an empty model used to clear the
+draft before the sidecar raised `Enter a model ID for the selected provider`.
+The free-text composer and Settings fields could also retain a model entered
+for an earlier provider. Configure already had provider-scoped discovery, but
+the Desktop bridge exposed only preferences and credential status.
+
+The sidecar now exposes the shared catalog for the selected provider, and
+Desktop clears old selections on provider changes. The composer preserves
+text and attachments until the selected override has a model. Settings saves
+all role fields consumed by Configure and the runtime. Model qualification
+preserves provider-owned catalog IDs such as `nvidia/nemotron-…` and
+`openrouter/auto` through to inference.
+
+**Do not reintroduce** submission of a partial provider and model override,
+reuse a catalog response after the selected provider changes, or strip the
+upstream namespace from a provider-owned catalog ID.
+
+Verify with `python -m pytest -q tests/runtime tests/test_openrouter_provider.py` and
+`npm --prefix apps/desktop run check`. After building Desktop, run
+`npm --prefix apps/desktop run test:e2e -- model-selector.spec.ts`. The Electron
+test uses a local catalog and fixture credentials saved through Configure.
+
+## Desktop updates
 
 Settings can check the stable or prerelease channel and download the matching
 Desktop installer. Electron Main checks the immutable release and asset digests

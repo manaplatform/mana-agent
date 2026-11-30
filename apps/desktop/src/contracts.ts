@@ -34,8 +34,10 @@ export type Approval = SessionScope & { request: string; kind: 'transactional' |
 export type Health = { ready: boolean; git: boolean; codex: boolean; desktopVersion: string; coreVersion: string }
 export type Settings = {
   providers: { id: string; label: string; configured: boolean }[]
-  model: string; approval: string; coding_engine: string
+  provider: string; model: string; approval: string; coding_engine: string
 }
+export type CatalogModel = { id: string; capabilities: string[] }
+export type ProviderModels = { provider: string; models: CatalogModel[] }
 export type ProjectView = 'evidence' | 'memory' | 'automations' | 'observability' | 'connectors' | 'fleet' | 'processes' | 'reports' | 'skills'
 export type RuntimePreferences = {
   activity: 'minimal' | 'normal' | 'verbose'; provider: string; model: string; coding_model: string; fast_model: string
@@ -121,6 +123,7 @@ export type DesktopAPI = {
   gitAction(params: Scope & { operation: 'create_branch' | 'switch_branch' | 'commit'; value: string }): Promise<{ ok?: boolean; dismissed?: boolean }>
   gitDiff(params: Scope & { path: string; staged: boolean }): Promise<{ diff: string }>
   settings(): Promise<Settings>
+  models(provider: string): Promise<ProviderModels>
   preferences(): Promise<RuntimePreferences>
   configureRuntime(values: RuntimePreferences): Promise<{ saved?: boolean }>
   saveCredential(provider: string, key: string): Promise<{ saved?: boolean }>

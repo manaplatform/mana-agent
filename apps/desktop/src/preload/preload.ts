@@ -45,6 +45,7 @@ const api: DesktopAPI = {
   gitStatus: (project) => remote('git.status', { project }),
   gitDiff: (params) => remote('git.diff', params),
   settings: () => remote('settings.read'),
+  models: (provider) => remote('settings.models', { provider }),
   preferences: () => remote('settings.preferences'),
   configureRuntime: (values) => ipcRenderer.invoke('mana:settings:configure', values),
   saveCredential: (provider, key) => ipcRenderer.invoke('mana:credential', provider, key),
