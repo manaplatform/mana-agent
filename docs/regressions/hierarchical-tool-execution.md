@@ -18,7 +18,7 @@ enforce a repository-wide hierarchy.
 Tool completion callbacks omitted actual results. Commands buffered output until
 exit; file results commonly contained hashes/ranges without applied diffs. Public
 projection removed cwd, exit status, and diff details. Reducers replaced metadata
-on updates, and the dashboard rebuilt the timeline. Those verified mechanisms
+on updates, and the former web client rebuilt the timeline. Those verified mechanisms
 explain why adding descriptive labels alone could not restore execution evidence.
 Older tests concentrated on the original transport and final events rather than
 the common authority/evidence boundary.
@@ -164,7 +164,7 @@ guard and root/conversation scope apply; expired output is unavailable.
 Main Activity and Coding Activity remain the only activity containers. Coding
 rows expand to exact commands/cwd, streams, outcomes, applied diffs, and paged
 retained output. Clipboard actions copy redacted visible text. TUI rows and
-dashboard keyed nodes preserve expansion and selection; active operations remain
+former web client keyed nodes preserve expansion and selection; active operations remain
 beside bounded recent history. The 250 ms presentation target and full live
 steering/scroll/reconnection behavior require interactive acceptance.
 
@@ -187,15 +187,15 @@ steering/scroll/reconnection behavior require interactive acceptance.
 These commands were **not run by the agent**. Run from the repository root:
 
 ```bash
-venv/bin/python -m pytest tests/coding/test_tool_runner_execution.py tests/gateway/test_execution_hierarchy.py tests/dashboard/test_operation_trace_api.py tests/test_operation_rows.py -q
+venv/bin/python -m pytest tests/coding/test_tool_runner_execution.py tests/gateway/test_execution_hierarchy.py tests/test_operation_trace_api.py tests/test_operation_rows.py -q
 venv/bin/python -m pytest tests/test_programmatic_tool_calling.py tests/test_parallel_tool_scheduler.py tests/test_coding_engine_modes.py tests/test_tool_worker_process.py tests/test_small_direct_edit.py tests/test_agent_work_queue.py tests/test_tools_manager.py tests/test_agent_orchestrator.py tests/test_multi_agent_core.py tests/test_shell_executor.py tests/test_activity_stream.py tests/test_execution_trace.py tests/test_codex_coding_visibility.py -q
 venv/bin/python -m pytest tests/gateway tests/execution tests/execution_supervisor tests/coding tests/test_full_access_mode.py tests/test_execution_modes.py tests/test_tui_live_tools_scroll.py tests/test_tui_approval_realtime.py tests/test_dashboard_live_chat.py tests/test_api_conversations.py -q
-node --test tests/dashboard/*.test.mjs
+npm --prefix apps/desktop run test:e2e
 venv/bin/python -m pytest -q
 ```
 
 Manually exercise a long command, concurrent streams, actual and partial edits,
 approval wait, live steering, cancellation, and reconnect spanning multiple replay
-pages in terminal and dashboard. Confirm stable expansion/selection, redacted
+pages in terminal and former web client. Confirm stable expansion/selection, redacted
 copying, retained details after refresh, both coding backends, and Plan Mode.
 Acceptance remains pending until supplied evidence demonstrates these invariants.

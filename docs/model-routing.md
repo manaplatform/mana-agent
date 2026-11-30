@@ -1,6 +1,6 @@
 # Evidence-based model routing
 
-Mana-Agent selects inference models through the existing `mana_agent.model_routing.ModelRouter`. `GatewayRoutingAuthority` owns that router for CLI, TUI, API, dashboard, protocol, automation, and Codex execution. It adds task/session/workspace identity, persists every request/decision pair to `~/.mana/routing/decisions.jsonl`, and emits routing lifecycle events. Logical model levels and explicitly configured role models remain profile hints only. A missing, invalid, or unpersistable decision stops execution; there is no default-model bypass.
+Mana-Agent selects inference models through the existing `mana_agent.model_routing.ModelRouter`. `GatewayRoutingAuthority` owns that router for CLI, TUI, API, Desktop, protocol, automation, and Codex execution. It adds task/session/workspace identity, persists every request/decision pair to `~/.mana/routing/decisions.jsonl`, and emits routing lifecycle events. Logical model levels and explicitly configured role models remain profile hints only. A missing, invalid, or unpersistable decision stops execution; there is no default-model bypass.
 
 Spirit is resolved before this router runs and is bound to the selected
 provider/model afterward. Curious, bold, and calm are identity, not routing

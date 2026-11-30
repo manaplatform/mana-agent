@@ -49,7 +49,7 @@ measured models or their token profiles.
 The CLI's opt-in `/context` or `/context last` displays the most recent
 governor admission, `/context history` lists retained invocation identifiers,
 and `/context show <invocation-id>` selects one. These commands work in the
-classic chat CLI and local Textual chat, not remote API, dashboard, or Telegram
+classic chat CLI and local Textual chat, not remote API, Desktop, or Telegram
 frontends. The display is quiet until requested. Recording occurs in memory
 while the governor is enabled; the classic CLI clears it on a session switch.
 The local Textual command only reads snapshots matching the active session,

@@ -311,7 +311,7 @@ DEFAULT_USER_CONFIG: dict[str, Any] = {
     "computer_control": {
         "enabled": False,
         "provider": "auto",
-        "allowed_clients": ["local_cli", "tui", "dashboard"],
+        "allowed_clients": ["local_cli", "tui", "desktop", "local_api"],
         "allow_remote_control": False,
         "remote_sensitive_scopes": [],
         "require_local_confirmation_for_high_risk": True,
@@ -960,11 +960,25 @@ def save_user_config(values: dict[str, Any], *, merge: bool = True) -> None:
 
 
 def save_user_secrets(values: dict[str, Any], *, merge: bool = True) -> None:
+    from mana_agent.config.provider_credentials import managed_key_names, read_keys, remove_key, set_key
+
+    managed = managed_key_names()
+    supplied = {key: values[key] for key in managed if key in values}
+    if supplied:
+        stored = read_keys()
+        for name, value in supplied.items():
+            if not value:
+                remove_key(name)
+            elif str(value) != stored.get(name):
+                set_key(name, str(value))
     existing = load_user_secrets()
     current = existing if merge else {
         key: value for key, value in existing.items() if key in MANAGED_SECRET_KEYS
     }
-    current.update({key: value for key, value in values.items() if key in SECRET_KEYS})
+    for name, value in supplied.items():
+        if not value:
+            current.pop(name, None)
+    current.update({key: value for key, value in values.items() if key in SECRET_KEYS and key not in managed})
     _write_toml(secrets_file(), current, mode=0o600)
 
 
@@ -1198,7 +1212,9 @@ def load_effective_settings(*, include_env: bool = False) -> dict[str, Any]:
     values = dict(DEFAULT_USER_CONFIG)
     user_values = load_user_config()
     values.update(user_values)
-    secret_values = load_user_secrets()
+    from mana_agent.config.provider_credentials import read_keys
+
+    secret_values = {**load_user_secrets(), **read_keys()}
     values.update(secret_values)
     if include_env:
         explicit = {**user_values, **secret_values}

@@ -20,8 +20,8 @@ class SessionAction:
 class SessionPickerScreen(ModalScreen[SessionAction | None]):
     CSS = """
     SessionPickerScreen { align: center middle; }
-    #session-dialog { width: 88; height: 82%; padding: 1 2; border: round #6366f1; background: #111827; }
-    #session-list { height: 1fr; border: round #334155; }
+    #session-dialog { width: 88; height: 82%; padding: 1 2; border: round $border; background: $surface; }
+    #session-list { height: 1fr; border: round $border-blurred; }
     .actions { height: 3; align-horizontal: right; }
     .actions Button { margin-left: 1; }
     """
@@ -109,7 +109,7 @@ class TelegramSetup:
 class TelegramSetupScreen(ModalScreen[TelegramSetup | None]):
     CSS = """
     TelegramSetupScreen { align: center middle; }
-    #telegram-dialog { width: 84; height: auto; padding: 1 2; border: round #22c55e; background: #111827; }
+    #telegram-dialog { width: 84; height: auto; padding: 1 2; border: round $border; background: $surface; }
     .actions { height: 3; align-horizontal: right; }
     """
 
@@ -129,7 +129,7 @@ class TelegramSetupScreen(ModalScreen[TelegramSetup | None]):
             yield Select([("OS keyring", "keyring"), ("Environment variable", "environment")], value="keyring", id="telegram-secret-source")
             yield Static("The token is validated but never added to chat history or events.", id="telegram-note")
             with Horizontal(classes="actions"):
-                yield Button("Connect", id="telegram-connect", variant="success")
+                yield Button("Connect", id="telegram-connect", variant="primary")
                 yield Button("Cancel", id="telegram-cancel")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:

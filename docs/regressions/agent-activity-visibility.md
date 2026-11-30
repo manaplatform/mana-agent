@@ -11,7 +11,7 @@ source changes, not a production deployment or a verified acceptance result.
 
 ## Symptoms and causes
 
-The affected surfaces are the Textual chat, Rich terminal chat, and dashboard.
+The affected surfaces are the Textual chat, Rich terminal chat, and former web client.
 The following mechanisms were found by source inspection:
 
 | Trigger | Previous behavior and failed invariant | Corrected boundary |
@@ -86,7 +86,7 @@ user configuration, with `normal` as the default. `/activity` shows recent
 activity in terminal chat; `/activity minimal`, `/activity normal`, and
 `/activity verbose` change presentation. TUI **Ctrl+End** returns to latest
 activity. Textual chat shows general and coding operations in one inline stream
-per turn with earlier rows paged inside that stream. Dashboard activity uses its
+per turn with earlier rows paged inside that stream. former web client activity uses its
 existing views. Durable cursor pagination remains available to recovery and API
 clients.
 
@@ -120,8 +120,8 @@ old journal is suppressed on replay, not rewritten on disk. Previously missing
 records cannot be reconstructed from a corrupted/unavailable journal; degraded
 stream warnings make that limitation explicit.
 
-Cross-process observation works through shared journals. Dashboard steering
-requires the API/dashboard runtime to hold the cached gateway that owns the live
+Cross-process observation works through shared journals. former web client steering
+requires the API/former web client runtime to hold the cached gateway that owns the live
 session; it does not create a remote execution-control transport. External Codex
 retains its own inner coding loop and supported steering boundaries. Public
 summaries may be absent. Arbitrary unknown sensitive prose cannot be reliably
@@ -135,30 +135,30 @@ following checks and manual scenarios are performed.
 ## 2026-11-09: consolidate activity presentation
 
 The first activity implementation added an archive button and expander beside
-TUI activity boxes and a separate archive section inside each dashboard box.
+TUI activity boxes and a separate archive section inside each former web client box.
 Those extra surfaces duplicated activity presentation. At the user's request,
-the TUI archive widgets/handler, dashboard archive renderer/cache/fetch path,
+the TUI archive widgets/handler, former web client archive renderer/cache/fetch path,
 and CLI backward-page shortcut are removed. Main Activity and Coding Activity
 continue to render their existing live projections and retain their bounded
-state, including internal coding events. The dashboard's Show all control
+state, including internal coding events. The former web client's Show all control
 expands retained operations within those same boxes. No stored activity is
 deleted and the hub's durable replay and REST cursor contracts remain unchanged.
 
 Regression coverage checks both containers still receive the correct events,
 that no archive UI is mounted, and that the CLI no longer offers backward-page
-navigation. The dashboard DOM fixture supplies the selection-listener APIs used
+navigation. The former web client DOM fixture supplies the selection-listener APIs used
 by the current renderer. Runtime verification is pending; not run by the agent.
 User-owned checks for this change:
 
 ```bash
 venv/bin/python -m pytest tests/test_execution_trace.py tests/test_chat_command_dispatcher.py -q
-node --test tests/dashboard/live_chat_approval_ui.test.mjs
+npm --prefix apps/desktop run test:e2e
 ```
 
 ## Do not reintroduce
 
 - Keep activity in its turn-scoped stream. Keep the Textual earlier-operation
-  control inside that stream and preserve the dashboard’s existing containers.
+  control inside that stream and preserve the former web client’s existing containers.
 - Do not expose bridge `reasoning_content`, raw reasoning deltas, encrypted state,
   prompts, or arbitrary invocation arguments under any summary or verbosity label.
 - Do not drop ownership when normalizing `type`/`event_type`, deduplicate lifecycle
@@ -179,7 +179,7 @@ The first pair covers projection, privacy, correlation, replay, and reducer pari
 
 ```bash
 venv/bin/python -m pytest tests/test_activity_stream.py tests/test_execution_trace.py tests/test_codex_coding_visibility.py -q
-node --test tests/dashboard/live_chat_reducer.test.mjs
+npm --prefix apps/desktop run test:e2e
 ```
 
 Runtime boundaries, UI lifecycle, endpoint authentication, and terminal behavior:
@@ -192,7 +192,7 @@ Preserved execution, cancellation, approvals, steering, and supervision gates:
 
 ```bash
 venv/bin/python -m pytest tests/execution/test_live_steering_integration.py tests/execution/test_unified_autonomous_loop.py tests/execution/test_autonomous_loop_taskboard.py tests/execution_supervisor/test_supervisor_core.py tests/execution_supervisor/test_checkpoint_lifecycle_races.py tests/test_execution_modes.py tests/test_tui_approval_realtime.py -q
-node --test tests/dashboard/live_chat_reducer.test.mjs tests/dashboard/live_chat_approval_ui.test.mjs
+npm --prefix apps/desktop run test:e2e
 ```
 
 Manually run an authorized long read-only task in each interface: confirm progress
@@ -242,7 +242,7 @@ venv/bin/python -m pytest tests/test_tui_*.py tests/test_codex_tui_lifecycle.py 
   tests/test_activity_stream_integration.py tests/test_execution_trace.py tests/test_chat_command_dispatcher.py \
   tests/execution/test_live_steering_integration.py tests/execution/test_unified_autonomous_loop.py \
   tests/test_computer_control.py tests/human_inbox/test_approval_equivalence.py tests/test_api_conversations.py -q
-node --test tests/dashboard/live_chat_reducer.test.mjs tests/dashboard/live_chat_approval_ui.test.mjs
+npm --prefix apps/desktop run test:e2e
 venv/bin/mana-agent chat --tui
 ```
 

@@ -56,20 +56,19 @@ def read_project_metadata(pyproject_path: Path) -> tuple[str, str]:
     return name.strip(), version_text
 
 
-def validate_tag_name(tag: str) -> None:
+def validate_tag_name(tag: str, *, prefix: str = "v") -> None:
     """Require a non-empty GitHub release tag with the standard v prefix."""
     tag = tag.strip()
     if not tag:
         raise ValueError("Release tag is missing or empty")
-    if not tag.startswith("v"):
-        raise ValueError(f"Release tag {tag!r} must start with 'v'")
+    if not tag.startswith(prefix):
+        raise ValueError(f"Release tag {tag!r} must start with {prefix!r}")
 
 
-def validate_tag(tag: str, package_version: str) -> None:
+def validate_tag(tag: str, package_version: str, *, prefix: str = "v") -> None:
     """Require the tag, with at most one leading v removed, to match exactly."""
-    validate_tag_name(tag)
-    tag = tag.strip()
-    tag_version = tag[1:] if tag.startswith("v") else tag
+    validate_tag_name(tag, prefix=prefix)
+    tag_version = tag.strip()[len(prefix):]
     if not tag_version:
         raise ValueError(f"Release tag {tag!r} does not contain a version")
     if tag_version != package_version:
@@ -106,6 +105,7 @@ def ensure_version_is_unpublished(package_name: str, package_version: str) -> No
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag", required=True, help="GitHub Release tag to validate")
+    parser.add_argument("--tag-prefix", choices=("v", "core-v"), default="v")
     parser.add_argument("--pyproject", type=Path, default=Path("pyproject.toml"))
     parser.add_argument(
         "--allow-tag-version-mismatch",
@@ -122,9 +122,9 @@ def main() -> int:
     try:
         name, version = read_project_metadata(args.pyproject)
         if args.allow_tag_version_mismatch:
-            validate_tag_name(args.tag)
+            validate_tag_name(args.tag, prefix=args.tag_prefix)
         else:
-            validate_tag(args.tag, version)
+            validate_tag(args.tag, version, prefix=args.tag_prefix)
         if args.check_pypi:
             ensure_version_is_unpublished(name, version)
     except ValueError as exc:

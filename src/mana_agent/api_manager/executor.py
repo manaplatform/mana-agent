@@ -265,7 +265,7 @@ class PendingApiApprovalBroker:
         session_id: str,
         client_type: str,
     ) -> tuple[BuiltApiRequest, RequestPreview]:
-        if client_type not in {"local_cli", "tui", "dashboard"}:
+        if client_type not in {"local_cli", "tui", "desktop", "local_api"}:
             raise PermissionError("API approvals must come from a trusted local client.")
         now = datetime.now(timezone.utc)
         with self._lock:
@@ -361,7 +361,7 @@ class PendingApiApprovalBroker:
             return self._receipts.get(receipt_id)
 
     def deny(self, request_id: str, *, session_id: str, client_type: str) -> None:
-        if client_type not in {"local_cli", "tui", "dashboard"}:
+        if client_type not in {"local_cli", "tui", "desktop", "local_api"}:
             raise PermissionError("API approvals must come from a trusted local client.")
         with self._lock:
             pending = self._pending.get(request_id)

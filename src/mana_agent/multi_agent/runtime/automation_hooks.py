@@ -3,7 +3,7 @@
 Exposes a minimal, explicit registry for automation triggers.
 Hooks are invoked only:
 - After explicit model decision (e.g. decision.selected_route or context mentions automation)
-- Or from external explicit callers (dashboard trigger buttons, CLI)
+- Or from external explicit callers (Desktop trigger buttons, CLI)
 
 No auto-execution, no keyword fallbacks. Complements src.mana_agent.automations.
 
@@ -36,7 +36,7 @@ def list_triggers() -> list[str]:
 def invoke_automation(trigger_name: str, context: dict[str, Any], *, decision: DecisionRecord | None = None) -> dict[str, Any] | None:
     """Invoke if registered.
 
-    The caller (work queue post-success, dashboard, etc.) must ensure the invocation
+    The caller (work queue post-success, Desktop, etc.) must ensure the invocation
     is backed by a validated model decision or explicit user action.
     """
     fn = _AUTOMATION_TRIGGERS.get(trigger_name)

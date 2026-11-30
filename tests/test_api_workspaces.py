@@ -38,11 +38,3 @@ def test_workspace_api_enforces_allowed_roots_and_searches(tmp_path: Path, monke
         json={"path": str(tmp_path / "outside")},
     )
     assert blocked.status_code == 403
-
-
-def test_packaged_dashboard_module_is_discoverable() -> None:
-    import importlib.util
-
-    spec = importlib.util.find_spec("mana_agent.dashboard.app")
-    assert spec is not None
-    assert spec.origin and spec.origin.replace("\\", "/").endswith("mana_agent/dashboard/app.py")

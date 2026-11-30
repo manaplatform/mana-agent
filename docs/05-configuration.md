@@ -148,7 +148,7 @@ capability inventory are still required.
 ## Computer control
 
 Computer control is disabled by default and configured through the Textual
-Settings → Computer control tab, Dashboard → Computer Control, or the
+Settings → Computer control tab, Desktop → Computer Control, or the
 `[computer_control]` table. Permission scopes, allowed filesystem roots, remote
 restrictions, exact-action confirmations, audit retention, defaults, and the
 complete example are documented in
@@ -467,7 +467,7 @@ timeout_seconds = 1800
 allowed_models = ["openai/gpt-4.1"]
 ```
 
-Coordinator events are written to the existing taskboard/event history. Normal clients show concise lane/lock progress; `lane.*`, `lock.*`, and `resource.*` metadata is intended for verbose diagnostics and the dashboard.
+Coordinator events are written to the existing taskboard/event history. Normal clients show concise lane/lock progress; `lane.*`, `lock.*`, and `resource.*` metadata is intended for verbose diagnostics and the Desktop.
 
 ### Codex coding runtime
 

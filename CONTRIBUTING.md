@@ -23,7 +23,7 @@ If your contribution involves security-sensitive areas (authentication/authoriza
 - Prefer small, well-scoped pull requests.
 - New pull requests load `.github/pull_request_template.md`. The `pr-autofill` workflow then replaces empty/template bodies with commits, changed files, inferred change types, and related issue refs. Edit the result and complete testing/checklist items yourself.
 - Update `CHANGELOG.md` for user-visible or repository behavior changes.
-- For versioned releases, see [docs/14-release.md](docs/14-release.md). The stable GitHub Release tag is derived from the application version by `.github/workflows/release.yml`; its version-tag trigger must match.
+- For versioned releases, update the appropriate manifest and changelog. Add `release-build` to a same-repository PR to request the native build-only matrix. See the [release runbook](docs/14-release.md) for the release creator, protected environments, and recovery.
 
 ## Pull request tips
 
@@ -36,3 +36,12 @@ If your contribution involves security-sensitive areas (authentication/authoriza
 ## License
 
 By contributing, you agree that your contributions will be licensed under the project’s existing license.
+
+
+## Desktop and standalone TUI
+
+Build and type-check Desktop with `npm --prefix apps/desktop run build` and
+`npm --prefix apps/desktop run check`. The Electron smoke test uses a real
+Python sidecar. Run it with a Core environment selected through
+`MANA_DESKTOP_PYTHON`. See [Desktop development](docs/electron-desktop.md)
+and [Release](docs/14-release.md) for packaging and validation.

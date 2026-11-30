@@ -255,7 +255,7 @@ redaction, packaging, platform diagnostics, application service, CLI, API, and
 model tools. Protocols cover event recorders, accessibility/browser sources,
 normalizers, compilers, executors, verifiers, selector repair, sensitive-data
 detection, storage, and packaging. Progress uses the shared execution event hub,
-so TUI, dashboard WebSockets, and gateway consumers receive `teach.*` events.
+so TUI, Desktop WebSockets, and gateway consumers receive `teach.*` events.
 
 Future gallery work should consume privacy-previewed Flow Card and package
 interfaces. It must not add automatic publication or weaken local validation.

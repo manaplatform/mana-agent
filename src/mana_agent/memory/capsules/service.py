@@ -65,7 +65,7 @@ def _content_text(capsule: MemoryCapsule) -> str:
 
 
 class CapsuleService:
-    """Single service boundary used by gateway, agents, API, CLI, and dashboard."""
+    """Single service boundary used by gateway, agents, API, CLI, and Desktop."""
 
     def __init__(
         self,

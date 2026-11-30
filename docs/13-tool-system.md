@@ -50,21 +50,16 @@ inspection, file patching, file writing, and verification steps.
    anchors → rebuild → bounded retry. Ambiguous locations fail without writing.
 5. Run checks to confirm the change, using `run_script_once` for grouped checks.
 
-## Dashboard Chat and Events
+## Desktop chat and events
 
-The optional Streamlit dashboard uses multipage navigation and canonical
-workspace session history under `~/.mana/sessions/<session_id>/`.
-Runtime activity is the same normalized `ChatEvent` model used by the CLI/TUI,
-published through `ExecutionEventHub` and persisted for durable timeline
-recovery. `mana-agent dashboard` starts a loopback API beside Streamlit and
-serves the live chat reducer from that same origin. The reducer subscribes
-before submission, renders optimistic user messages, updates correlated tool
-cards in place, and resumes the WebSocket
-(`/api/v1/ws/conversations/{id}`) from its last persisted sequence after
-reconnect. Direct `streamlit run` development requires a separately configured
-API through `MANA_DASHBOARD_API_BASE`.
-Analyze from the dashboard starts `ProjectAnalyzeService` jobs (not a separate
-pipeline) and surfaces repository analysis artifacts.
+Desktop reads canonical workspace sessions under `~/.mana/sessions/<session_id>/`.
+The Python sidecar exposes redacted `ExecutionEventHub` activity over the private
+Electron bridge. The Desktop uses the same TaskBoard and approval services as
+the terminal. Independent API clients can still use the conversation event
+WebSocket and its replay cursor.
+
+Desktop repository analysis invokes the same `ProjectAnalyzeService` as the CLI.
+See [Desktop development](electron-desktop.md).
 
 ## Available Tool Categories
 

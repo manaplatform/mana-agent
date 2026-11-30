@@ -1,6 +1,6 @@
 """Canonical chat attachment models, validation, and storage for Mana-Agent.
 
-Provides a single shared attachment pipeline for TUI, Dashboard, API,
+Provides a single shared attachment pipeline for TUI, Desktop, API,
 gateway, and session persistence.
 """
 
@@ -404,7 +404,7 @@ class AttachmentStore:
         safe_att_id = re.sub(r"[^a-zA-Z0-9_-]", "", attachment_id)
         base = (cls.get_session_attachments_dir(session_id) / safe_att_id).resolve()
         path = (base / sanitized_filename).resolve()
-        if not str(path).startswith(str(base)):
+        if not path.is_relative_to(base):
             raise ValueError("Path traversal detected")
         return path
 

@@ -686,7 +686,7 @@ class ApiManagerService:
             title="API request awaiting trusted local approval",
             summary=(
                 "A redacted API request preview is waiting for approval in the active "
-                "trusted TUI or dashboard. This inbox record does not grant approval."
+                "trusted TUI or Desktop. This inbox record does not grant approval."
             ),
             risk_level=RiskLevel.MEDIUM,
             minimal_context={

@@ -18,7 +18,7 @@ def setup_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root = tmp_path / "repo"
     root.mkdir()
     (root / "README.md").write_text("# demo\n", encoding="utf-8")
-    monkeypatch.setenv("MANA_DASHBOARD_ROOT", str(root))
+    monkeypatch.setenv("MANA_API_ROOT", str(root))
     return root
 
 

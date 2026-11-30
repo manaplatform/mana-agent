@@ -40,7 +40,7 @@ and pressing **Enter** without requiring separate shortcut combinations or modal
 
 ## Public delivery and acknowledgement
 
-TUI and dashboard render a pending user steering message immediately, keyed by
+TUI and Desktop render a pending user steering message immediately, keyed by
 `request_id` and anchored to the active turn. Admission is session-scoped; an
 explicit execution target must match that session's active task or admitted turn.
 The gateway does not fall back to tasks belonging to another session. Queued,

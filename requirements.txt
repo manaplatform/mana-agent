@@ -1,7 +1,7 @@
 # Core requirements mirror pyproject.toml; optional integrations use package extras.
 typer>=0.6.0,<1.0.0
 rich>=12.0,<15.0
-textual>=0.80.0,<1.0.0
+textual>=0.86.0,<1.0.0
 prompt_toolkit>=3.0,<4.0
 fastapi>=0.110,<1.0
 uvicorn>=0.27,<1.0

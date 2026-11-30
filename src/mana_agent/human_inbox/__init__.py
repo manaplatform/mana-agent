@@ -38,7 +38,7 @@ from .approval_tools import (
     request_user_approval,
     wait_for_approval,
 )
-from .notifications import DashboardNotificationAdapter, NotificationAdapter
+from .notifications import ActivityNotificationAdapter, NotificationAdapter
 from .repository import InboxConcurrentUpdateError, LocalInboxRepository
 from .service import HumanInboxService
 from .tokens import ResponseTokenSigner
@@ -161,7 +161,7 @@ def default_human_inbox_service(*, branch_controller: Any | None = None) -> Huma
         identities=FileIdentityDirectory(root / "identities.json"),
         token_signer=ResponseTokenSigner(root / "response-signing.key"),
         branch_controller=branch_controller,
-        notification_adapters=[DashboardNotificationAdapter(publish)],
+        notification_adapters=[ActivityNotificationAdapter(publish)],
         event_sink=publish,
         terminal_response_handler=_reconcile_transactional_action,
         action_digest_resolver=_current_action_digest,

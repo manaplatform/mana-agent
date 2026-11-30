@@ -80,9 +80,9 @@ class ModelManagementScreen(ModalScreen[ModelSelection | None]):
 
     CSS = """
     ModelManagementScreen { align: center middle; }
-    #model-dialog { width: 82; height: 85%; padding: 1 2; border: round #6366f1; background: #111827; }
-    #model-list { height: 1fr; border: round #334155; }
-    #model-details { min-height: 5; color: #cbd5e1; }
+    #model-dialog { width: 82; height: 85%; padding: 1 2; border: round $border; background: $surface; }
+    #model-list { height: 1fr; border: round $border-blurred; }
+    #model-details { min-height: 5; color: $text; }
     .actions { height: 3; align-horizontal: right; }
     .actions Button { margin-left: 1; }
     """
@@ -106,7 +106,7 @@ class ModelManagementScreen(ModalScreen[ModelSelection | None]):
             with Horizontal(classes="actions"):
                 yield Button("Refresh catalog", id="refresh-models")
                 yield Button("Use for this session", id="use-session", variant="primary")
-                yield Button("Save as default", id="save-default", variant="success")
+                yield Button("Save as default", id="save-default", variant="primary")
                 yield Button("Close", id="close-models")
 
     def on_mount(self) -> None:

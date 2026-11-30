@@ -16,7 +16,7 @@ never treats demonstrated control as permanent replay permission.
 
 Mana-Agent has an optional, provider-neutral computer-control integration for
 local desktop and installed-application actions. It is **disabled by default**.
-All clients use the same `ComputerControlService`; CLI chat, Textual, dashboard,
+All clients use the same `ComputerControlService`; CLI chat, Textual, Desktop,
 gateway, and remote connectors do not execute operating-system automation
 directly.
 
@@ -51,7 +51,7 @@ content was accessed without duplicating it.
 
 ## Enable and configure
 
-Use Settings → Computer control in the Textual configuration UI, or Dashboard →
+Use Settings → Computer control in the Textual configuration UI, or Desktop →
 Computer Control for the complete permission editor and live capability matrix.
 The equivalent `~/.mana/config.toml` section is:
 
@@ -61,7 +61,7 @@ MANA_COMPUTER_CONTROL_ENABLED = true
 [computer_control]
 enabled = true
 provider = "auto"
-allowed_clients = ["local_cli", "tui", "dashboard"]
+allowed_clients = ["local_cli", "tui", "Desktop"]
 allow_remote_control = false
 remote_sensitive_scopes = []
 require_local_confirmation_for_high_risk = true
@@ -110,8 +110,8 @@ Model-routed computer actions first pass through the shared transactional action
 pipeline, whose exact approval is persisted in the durable human inbox. The
 computer permission service then treats that one bound action as authorized; it
 does not create a second approval authority or let the model broaden parameters.
-Textual opens an in-chat permission modal, the Dashboard chat timeline renders
-an actionable permission card, and Dashboard → Computer Control also shows it with
+Textual opens an in-chat permission modal, the Desktop chat timeline renders
+an actionable permission card, and Desktop → Computer Control also shows it with
 **Deny**, **Allow once**, **This session**, and **Always** choices. Approval
 immediately executes the stored action; the model cannot alter or approve it.
 The local CLI equivalent is
@@ -136,7 +136,7 @@ complete action—including execution ID, target, operation, arguments, risk,
 permission, and source model decision. A token cannot authorize a changed
 target or a later action. Critical actions are never silently chained.
 The tool initially returns only a pending request ID; it is unusable until the
-user presses **Approve exact action** in Dashboard → Computer Control or runs
+user presses **Approve exact action** in Desktop → Computer Control or runs
 `/computer-confirm <request-id>` in a trusted local CLI/Textual client. Approval
 executes the stored exact action directly; it does not ask the model to recreate
 or alter it. The model cannot approve its own request.
@@ -201,7 +201,7 @@ inspection.
 The service emits capability discovery, permission check, waiting permission,
 waiting confirmation,
 adapter selected, action start/completion/denial/cancellation/failure events into
-the existing chat event stream. The same stream reaches Textual and dashboard
+the existing chat event stream. The same stream reaches Textual and Desktop
 clients. `/cancel` cancels the active provider process and prevents later
 workflow actions. Every action has a validated timeout.
 

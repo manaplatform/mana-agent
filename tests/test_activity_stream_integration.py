@@ -135,12 +135,12 @@ def test_steering_message_is_visible_before_admission_returns(tmp_path):
 
 
 def test_dashboard_steering_uses_existing_gateway_without_starting_turn(tmp_path, monkeypatch):
-    from mana_agent.ui.streamlit_helpers import submit_dashboard_steering
+    from mana_agent.services.local_conversations import submit_local_steering
     gateway = MagicMock()
     gateway.submit_steering.return_value = {"request_id": "steer-one", "status": "pending"}
-    monkeypatch.setattr("mana_agent.ui.streamlit_helpers._dashboard_gateway_cache",
+    monkeypatch.setattr("mana_agent.services.local_conversations._local_gateway_cache",
         lambda: {(str(tmp_path.resolve()), "session_activity"): gateway})
-    result = submit_dashboard_steering("session_activity", root=tmp_path,
+    result = submit_local_steering("session_activity", root=tmp_path,
         execution_id="turn_activity", request_id="steer-one", text="Use the existing event hub")
     assert result["status"] == "pending"
     gateway.process_turn.assert_not_called()

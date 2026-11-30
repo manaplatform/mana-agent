@@ -55,7 +55,7 @@ class CommandDefinition(BaseModel):
     argument_model: type[BaseModel] = CommandArguments
     free_text_arguments: bool = False
     required_capability: str = "chat"
-    frontends: frozenset[str] = frozenset({"cli", "tui", "dashboard", "api", "telegram"})
+    frontends: frozenset[str] = frozenset({"cli", "tui", "desktop", "local_api", "api", "telegram"})
     confirmation_required: bool = False
     confirmation_actions: frozenset[str] = frozenset()
     accepts_secrets: bool = False

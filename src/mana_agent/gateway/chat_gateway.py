@@ -2,7 +2,7 @@
 
 Responsibilities:
 - Own construction of the chat / coding-agent stack for a repository.
-- Provide a single point that TUI, Telegram, Dashboard, and CLI use to reach agents.
+- Provide a single point that TUI, Telegram, Desktop, and CLI use to reach agents.
 - Simple path (send/ask) for connectors.
 - Rich path (get_rich_context / process_turn) for full auto-chat + coding agent parity.
 
@@ -34,6 +34,7 @@ from urllib.parse import urlsplit
 from mana_agent.config.settings import Settings, mana_home
 from mana_agent._version import get_runtime_git_sha, get_version
 from mana_agent.gateway.config import ChatGatewayConfig
+from mana_agent.runtime.ownership import requires_workspace_writer
 from mana_agent.gateway.conversation_context import recent_conversation_context
 from mana_agent.batch.policy import TaskExecutionPolicy, BatchPending
 from mana_agent.chat.mode_display import mode_reply_metadata
@@ -2655,7 +2656,7 @@ class AgentChatGateway:
             },
         }
 
-        if client_type != "dashboard":
+        if client_type != "local_api":
             try:
                 self._append_session_message(
                     session_id,
@@ -4755,7 +4756,7 @@ class AgentChatGateway:
         return text
 
     # ------------------------------------------------------------------
-    # Simple path (Telegram, basic dashboard, API)
+    # Simple path (Telegram, basic Desktop, API)
     # ------------------------------------------------------------------
 
     def handle_control_command(self, text: str, *, session_id: str = "") -> str | None:
@@ -5852,6 +5853,7 @@ class AgentChatGateway:
     # Full turn engine (auto-chat + coding agent + model decision)
     # ------------------------------------------------------------------
 
+    @requires_workspace_writer
     @authenticated_computer_client
     @activity_turn
     def process_turn(
@@ -5893,7 +5895,7 @@ class AgentChatGateway:
             plan_task = self.mode_workflow.active(session_id)
             session = self._session(session_id)
             if plan_task or session.get("execution_mode") == "plan":
-                local = session.get("frontend") in {"cli", "tui"}
+                local = session.get("frontend") in {"cli", "tui", "desktop"}
                 actor = str(options.get("authenticated_user_id") or "") or (None if local else "")
                 rendered = self.mode_workflow.receive(session_id, text, task=plan_task,
                     read_only=bool(options.get("protocol_read_only")), actor_id=actor,
@@ -9781,6 +9783,8 @@ class AgentChatGateway:
                 for att in attachments_data
             ]
             kwargs["multimodal_content"] = normalize_multimodal_content(execution_text, att_objs)
+        if callable(options.get("on_answer_delta")) and "on_answer_delta" in parameters:
+            kwargs["on_answer_delta"] = options["on_answer_delta"]
         try:
             return ask_conversation(execution_text, **kwargs)
         except RuntimeError as exc:
@@ -13385,7 +13389,7 @@ class AgentChatGateway:
                 }
                 # MCP workers may be isolated from the active frontend process.
                 # Re-emit the structured, durable approval request in this
-                # process so the connected TUI and dashboard receive the same
+                # process so the connected TUI and Desktop receive the same
                 # modal/inbox signal as other transactional actions.
                 from mana_agent.chat.events import CodingActivityEvent
                 from mana_agent.chat.history import get_history
@@ -13564,7 +13568,7 @@ class AgentChatGateway:
             "private content. Never request or construct raw shell, AppleScript, PowerShell, D-Bus, "
             "COM, JavaScript, accessibility, mouse, or keyboard commands. If a tool returns "
             "permission_required or transactional_approval_required, stop: the active trusted local "
-            "TUI or dashboard will show the exact-action approval prompt and resume the stored action "
+            "TUI or Desktop will show the exact-action approval prompt and resume the stored action "
             "after approval. If it returns "
             "confirmation_required, show its preview and confirmation_request_id and stop; only a "
             "trusted local user can approve it. Stop the sequence after any denial, cancellation, "

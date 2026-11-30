@@ -7,6 +7,8 @@ from rich.console import Console, Group
 from rich.panel import Panel
 from rich.text import Text
 
+from mana_agent.ui.palette import terminal_palette
+
 
 _BANNER = """███╗   ███╗ █████╗ ███╗   ██╗ █████╗
 ████╗ ████║██╔══██╗████╗  ██║██╔══██╗
@@ -19,18 +21,20 @@ _BANNER = """███╗   ███╗ █████╗ ███╗   █�
 def render_banner(console: Console | None = None) -> None:
     """Render the full Mana Agent banner."""
     target = console or Console()
-    art = Text(_BANNER, style="bold cyan")
-    subtitle = Text("Mana Agent · Codebase AI Assistant", style="bold magenta")
+    colors = terminal_palette()
+    art = Text(_BANNER, style=f"bold {colors['accent-text']}")
+    subtitle = Text("Mana Agent · Codebase AI Assistant", style=colors["muted"])
     target.print(Align.center(Group(art, subtitle)))
 
 
 def render_small_banner(console: Console | None = None) -> None:
     """Render a compact banner for narrow mode screens."""
     target = console or Console()
+    accent = terminal_palette()["accent-text"]
     target.print(
         Panel(
-            Align.center(Text("Mana Agent\nAI Codebase Assistant", style="bold cyan")),
-            border_style="cyan",
+            Align.center(Text("Mana Agent\nAI Codebase Assistant", style=f"bold {accent}")),
+            border_style=accent,
             padding=(1, 4),
         )
     )
@@ -39,8 +43,8 @@ def render_small_banner(console: Console | None = None) -> None:
 def render_mode_header(mode: str, description: str = "", console: Console | None = None) -> None:
     """Render a compact Rich panel for a CLI mode."""
     target = console or Console()
-    body = Text(description or mode, style="white")
-    target.print(Panel(body, title=f"[bold cyan]{mode} Mode[/bold cyan]", border_style="cyan"))
+    accent = terminal_palette()["accent-text"]
+    target.print(Panel(Text(description or mode), title=Text(f"{mode} Mode", style=f"bold {accent}"), border_style=accent))
 
 
 def render_repository(root: str | Path, console: Console | None = None) -> None:
@@ -51,6 +55,6 @@ def render_repository(root: str | Path, console: Console | None = None) -> None:
         shown = "~/" + str(path.relative_to(Path.home()))
     except ValueError:
         shown = str(path)
-    target.print(Text("Repository:", style="bold cyan"))
-    target.print(Text(shown, style="white"))
+    target.print(Text("Repository:", style=f"bold {terminal_palette()['accent-text']}"))
+    target.print(Text(shown))
 

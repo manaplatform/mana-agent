@@ -32,8 +32,8 @@ class NotificationAdapter(Protocol):
     def deliver(self, notification: InboxNotification) -> NotificationResult: ...
 
 
-class DashboardNotificationAdapter:
-    name = "dashboard"
+class ActivityNotificationAdapter:
+    name = "activity"
 
     def __init__(self, event_sink: Callable[[dict[str, Any]], None]) -> None:
         self.event_sink = event_sink

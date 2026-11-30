@@ -30,7 +30,9 @@ source .venv/bin/activate
 python -m pip install -e .
 ```
 
-`mana-agent --configure` দিয়ে মডেল প্রদানকারী, শংসাপত্র ও পছন্দ নির্ধারণ করুন। প্রকল্পের ডিরেক্টরিতে `mana-agent` চালান। ঐচ্ছিক ড্যাশবোর্ডের জন্য `mana-agent dashboard --root-dir .` ব্যবহার করুন।
+`mana-agent --configure` দিয়ে মডেল প্রদানকারী, শংসাপত্র ও পছন্দ নির্ধারণ করুন। প্রকল্পের ডিরেক্টরিতে `mana-agent` চালান।
+
+[Mana-Agent Desktop · Mana-Agent TUI](docs/electron-desktop.md)
 
 ## লাইসেন্স ও আরও তথ্য
 

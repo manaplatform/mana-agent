@@ -30,7 +30,9 @@ source .venv/bin/activate
 python -m pip install -e .
 ```
 
-اضبط مقدم النموذج وبيانات الاعتماد والتفضيلات باستخدام `mana-agent --configure`، ثم انتقل إلى مشروعك وشغّل `mana-agent`. لتشغيل لوحة التحكم الاختيارية استخدم `mana-agent dashboard --root-dir .`.
+اضبط مقدم النموذج وبيانات الاعتماد والتفضيلات باستخدام `mana-agent --configure`، ثم انتقل إلى مشروعك وشغّل `mana-agent`.
+
+[Mana-Agent Desktop · Mana-Agent TUI](docs/electron-desktop.md)
 
 ## الترخيص والمزيد
 

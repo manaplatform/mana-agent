@@ -33,7 +33,7 @@ parent write locks that conflict with child leases, or prose cleanup on exact
 patch content. Passing verification must come from executed checks, with
 coordinator authority for runtime integration.
 
-Run `venv/bin/python -m pytest -q tests/gateway/test_entry_routing.py tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_chat_gateway.py tests/gateway/test_codex_session_lifecycle.py tests/test_codex_integration.py` for routing, supervised execution, legacy checkpoint recovery and Codex protocol fixtures. Run `node --test tests/dashboard/live_chat_reducer.test.mjs` for the dashboard activity reducer.
+Run `venv/bin/python -m pytest -q tests/gateway/test_entry_routing.py tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_chat_gateway.py tests/gateway/test_codex_session_lifecycle.py tests/test_codex_integration.py` for routing, supervised execution, legacy checkpoint recovery and Codex protocol fixtures. Run `node --test tests/former web client/live_chat_reducer.test.mjs` for the former web client activity reducer.
 
 The full CLI smoke suite still contains fixtures for the removed console
 auto-execute pipeline and for its response rendering and flow state. Review

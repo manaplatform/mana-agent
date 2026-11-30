@@ -77,7 +77,7 @@ def run(coro):
 def settings(tmp_path: Path, **updates) -> ComputerControlSettings:
     values = {
         "enabled": True,
-        "allowed_clients": {"local_cli", "tui", "dashboard"},
+        "allowed_clients": {"local_cli", "tui", "desktop", "local_api"},
         "permissions": {scope: "always" for scope in {
             spec.permission_scope for spec in ACTION_SPECS.values()
         }},
@@ -330,7 +330,7 @@ def test_remote_client_cannot_approve_pending_permission(tmp_path: Path) -> None
     config = settings(
         tmp_path,
         permissions={spec.permission_scope: "ask" for spec in ACTION_SPECS.values()},
-        allowed_clients={"local_cli", "tui", "dashboard", "telegram"},
+        allowed_clients={"local_cli", "tui", "local_api", "telegram"},
         allow_remote_control=True,
     )
     fake = FakeComputerControlProvider()
@@ -361,7 +361,7 @@ def test_permission_approval_executes_stored_screenshot_action(tmp_path: Path) -
     result = run(control.approve_permission_and_execute(
         raised.value.permission_request_id,
         decision=PermissionDecision.ALLOW_SESSION,
-        client_type="dashboard",
+        client_type="local_api",
     ))
     assert result.operation == "screenshots.capture"
     assert fake.executed == [request]
@@ -461,7 +461,7 @@ def test_remote_control_and_sensitive_scope_are_separately_restricted(tmp_path: 
     config = settings(
         tmp_path,
         allow_remote_control=True,
-        allowed_clients={"local_cli", "tui", "dashboard", "telegram"},
+        allowed_clients={"local_cli", "tui", "local_api", "telegram"},
     )
     remote = service(tmp_path, config=config)
     with pytest.raises(RemoteControlDenied):
@@ -472,7 +472,7 @@ def test_allowlisted_remote_high_risk_action_waits_for_local_approval(tmp_path: 
     config = settings(
         tmp_path,
         allow_remote_control=True,
-        allowed_clients={"local_cli", "tui", "dashboard", "telegram"},
+        allowed_clients={"local_cli", "tui", "local_api", "telegram"},
     )
     fake = FakeComputerControlProvider()
     control = service(tmp_path, provider=fake, config=config)
@@ -482,7 +482,7 @@ def test_allowlisted_remote_high_risk_action_waits_for_local_approval(tmp_path: 
     assert fake.executed == []
     result = run(control.approve_and_execute(
         raised.value.confirmation_request_id,
-        client_type="dashboard",
+        client_type="local_api",
         explicitly_confirmed=True,
     ))
     assert result.state.value == "completed"
@@ -901,7 +901,7 @@ def test_local_permission_command_executes_pending_action(tmp_path: Path, monkey
     assert result.data["result"]["operation"] == "screenshots.capture"
 
 
-def test_dashboard_chat_permission_decision_executes_and_emits_result(
+def test_local_api_chat_permission_decision_executes_and_emits_result(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -929,7 +929,7 @@ def test_dashboard_chat_permission_decision_executes_and_emits_result(
         run(control.execute(
             action("screenshots.capture"),
             session_id=conversation_id,
-            client_type="dashboard",
+            client_type="local_api",
         ))
     response = client.post(
         f"/api/v1/conversations/{conversation_id}/computer-permissions/"

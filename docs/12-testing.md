@@ -2,8 +2,20 @@
 
 The deterministic Fleet smoke suite is `python -m pytest tests/fleet -q`. It
 uses fake/local providers and temporary Git repositories; it requires no public
-network, cloud account, or remote host. Normal CI runs the project on Ubuntu
-with Python 3.10, 3.12, and 3.14, plus Windows and macOS with Python 3.12.
+network, cloud account, or remote host. CI runs the project on Ubuntu with
+Python 3.10 through 3.15, plus Windows and macOS with Python 3.12.
+
+The Ubuntu Python 3.15 job installs `libxml2-dev` and `libxslt1-dev` before pip
+resolves dependencies. When `python-docx` selected `lxml` 6.2.1 without a
+compatible wheel, installation failed before tests could start because the
+runner lacked these headers. The job now supplies them when pip selects the
+source distribution. [Failed install](https://github.com/manaplatform/mana-agent/actions/runs/46303571512/job/141473737238),
+[lxml build requirements](https://lxml.de/installation.html)
+
+**Do not reintroduce** a Python 3.15 install job that assumes a compatible
+`lxml` wheel is available on every release. Verify in the Ubuntu Python 3.15
+job or run `python -m pip install --no-binary=lxml ".[dev]" build twine`
+with Python 3.15 after installing the headers. The updated job has yet to run.
 
 `mana-agent` should be tested at the unit, integration, and smoke-test levels
 so repository changes can be validated with confidence.

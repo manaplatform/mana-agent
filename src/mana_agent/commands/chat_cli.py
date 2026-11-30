@@ -2495,7 +2495,7 @@ def chat(
                 continue
 
             # Every ordinary console turn uses the same durable gateway as
-            # TUI, dashboard and protocol clients. Keep frontend rendering here.
+            # TUI, Desktop and protocol clients. Keep frontend rendering here.
             gateway_activity = LiveToolActivity(spinner_text="Working...", show_all_logs=_cli_verbose_enabled())
             def console_gateway_event(event_type: str, title: str = "", **event_kwargs: Any) -> None:
                 metadata = dict(event_kwargs.get("metadata") or {})

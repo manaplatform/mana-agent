@@ -30,7 +30,9 @@ source .venv/bin/activate
 python -m pip install -e .
 ```
 
-Налаштуйте постачальника моделі, облікові дані та параметри за допомогою `mana-agent --configure`. Запустіть `mana-agent` у каталозі проєкту. Необов'язкова панель: `mana-agent dashboard --root-dir .`.
+Налаштуйте постачальника моделі, облікові дані та параметри за допомогою `mana-agent --configure`. Запустіть `mana-agent` у каталозі проєкту.
+
+[Mana-Agent Desktop · Mana-Agent TUI](docs/electron-desktop.md)
 
 ## Ліцензія та інформація
 

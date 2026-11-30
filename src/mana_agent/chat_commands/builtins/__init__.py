@@ -31,7 +31,7 @@ def _sessions(context: CommandContext, args: list[str]) -> CommandResult:
         )
         data = [row.model_dump(mode="json") for row in rows]
         lines = [f"{'*' if row.current else ' '} {row.short_id}  {row.title}  {row.status}  {row.message_count} messages" for row in rows]
-        events = [{"type": "session.picker", "sessions": data}] if context.frontend in {"tui", "dashboard"} else []
+        events = [{"type": "session.picker", "sessions": data}] if context.frontend in {"tui", "desktop", "local_api"} else []
         return CommandResult(status="success", message="\n".join(lines) or "No sessions found.", data={"sessions": data}, events=events)
     if action == "current":
         row = context.sessions.workspaces.store.get_session(context.session_id)
@@ -267,7 +267,7 @@ def _computer_confirm(context: CommandContext, args: list[str]) -> CommandResult
         )
     if len(args) != 1:
         raise ValueError("Usage: /computer-confirm [list|<confirmation-request-id>]")
-    client_type = {"cli": "local_cli", "tui": "tui", "dashboard": "dashboard"}[context.frontend]
+    client_type = {"cli": "local_cli", "tui": "tui", "desktop": "desktop", "local_api": "local_api"}[context.frontend]
     result = approve_computer_action(args[0], client_type=client_type)
     return CommandResult(
         status="success",
@@ -300,7 +300,7 @@ def _computer_permission(context: CommandContext, args: list[str]) -> CommandRes
         raise ValueError(
             "Usage: /computer-permission [list|<permission-request-id> deny|once|session|always]"
         )
-    client_type = {"cli": "local_cli", "tui": "tui", "dashboard": "dashboard"}[context.frontend]
+    client_type = {"cli": "local_cli", "tui": "tui", "desktop": "desktop", "local_api": "local_api"}[context.frontend]
     request_id, choice = args
     if choice == "deny":
         deny_computer_permission(request_id, client_type=client_type)
@@ -615,7 +615,7 @@ def definitions() -> list[CommandDefinition]:
             description="List or explicitly approve a pending exact computer action.",
             argument_schema="[list|<confirmation-request-id>]",
             required_capability="gateway",
-            frontends=frozenset({"cli", "tui", "dashboard"}),
+            frontends=frozenset({"cli", "tui", "desktop", "local_api"}),
             handler=_computer_confirm,
         ),
         CommandDefinition(
@@ -623,7 +623,7 @@ def definitions() -> list[CommandDefinition]:
             description="List or decide a pending computer permission in this local client.",
             argument_schema="[list|<permission-request-id> deny|once|session|always]",
             required_capability="gateway",
-            frontends=frozenset({"cli", "tui", "dashboard"}),
+            frontends=frozenset({"cli", "tui", "desktop", "local_api"}),
             handler=_computer_permission,
         ),
         CommandDefinition(
@@ -631,7 +631,7 @@ def definitions() -> list[CommandDefinition]:
             description="List or respond to durable approval and clarification requests.",
             argument_schema="[list|show <id>|approve <id> [comment]|deny <id> [comment]|answer <id> '<json>']",
             required_capability="gateway",
-            frontends=frozenset({"cli", "tui", "dashboard"}),
+            frontends=frozenset({"cli", "tui", "desktop", "local_api"}),
             handler=_human_inbox,
         ),
         CommandDefinition(canonical_name="id", description="Show connector identity details.", required_capability="gateway", frontends=frozenset({"telegram"}), handler=_identity),

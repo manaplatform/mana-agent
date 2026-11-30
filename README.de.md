@@ -30,7 +30,9 @@ source .venv/bin/activate
 python -m pip install -e .
 ```
 
-Konfigurieren Sie Modellanbieter, Zugangsdaten und Einstellungen mit `mana-agent --configure`. Starten Sie `mana-agent` im Projektverzeichnis. Das optionale Dashboard starten Sie mit `mana-agent dashboard --root-dir .`.
+Konfigurieren Sie Modellanbieter, Zugangsdaten und Einstellungen mit `mana-agent --configure`. Starten Sie `mana-agent` im Projektverzeichnis.
+
+[Mana-Agent Desktop · Mana-Agent TUI](docs/electron-desktop.md)
 
 ## Lizenz und weitere Informationen
 

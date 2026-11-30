@@ -30,7 +30,9 @@ source .venv/bin/activate
 python -m pip install -e .
 ```
 
-Kefluniit ar pourvezer model, an titouroù anaout hag ar gwellvezioù gant `mana-agent --configure`. En ho raktres, loc'hit `mana-agent`. Evit an daolenn-stur diret: `mana-agent dashboard --root-dir .`.
+Kefluniit ar pourvezer model, an titouroù anaout hag ar gwellvezioù gant `mana-agent --configure`. En ho raktres, loc'hit `mana-agent`.
+
+[Mana-Agent Desktop · Mana-Agent TUI](docs/electron-desktop.md)
 
 ## Aotre-implij ha muioc'h
 

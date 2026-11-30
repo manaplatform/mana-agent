@@ -1,4 +1,4 @@
-"""Process-local live event stream shared by CLI, TUI, dashboard, and gateway."""
+"""Process-local live event stream shared by CLI, TUI, Desktop, and gateway."""
 
 from __future__ import annotations
 

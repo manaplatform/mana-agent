@@ -107,7 +107,7 @@ This follows OpenAI's [reasoning continuation contract](https://developers.opena
 
 ## Conversation continuity and recovery
 
-CLI, TUI, dashboard, API, ACP and A2A share durable gateway history. Each incoming
+CLI, TUI, Desktop, API, ACP and A2A share durable gateway history. Each incoming
 turn refreshes that history, preserving both user and visible assistant messages.
 Bounded recent exchanges, source IDs and explicit truncation indicators are shared
 with routing and execution. Exact message-ID retrieval reads complete turns in

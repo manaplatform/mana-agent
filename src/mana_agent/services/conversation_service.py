@@ -1,7 +1,7 @@
-"""Persistent dashboard/API conversations integrated with Mana-Agent chat.
+"""Persistent API conversations integrated with Mana-Agent chat.
 
 Conversations are stored under:
-  ~/.mana/repositories/<repository_id>/dashboard/conversations/
+  ~/.mana/sessions/<session_id>/
 
 Each conversation keeps:
   meta.json          — conversation metadata
@@ -28,7 +28,8 @@ from mana_agent.services.execution_event_hub import (
 )
 from mana_agent.workspaces.paths import repository_id_for_path
 from mana_agent.sessions import SessionService
-from mana_agent.sessions.migration import DashboardConversationMigration
+from mana_agent.runtime.ownership import requires_workspace_writer
+from mana_agent.sessions.migration import LegacyConversationMigration, legacy_conversation_session_id
 
 
 def _utc_now() -> str:
@@ -71,7 +72,7 @@ class ConversationRecord:
 
 
 class ConversationService:
-    """CRUD + message log + chat execution for dashboard/API conversations."""
+    """CRUD + message log + chat execution for API conversations."""
 
     def __init__(self, root: str | Path | None = None, *, repository_id: str | None = None) -> None:
         if root is not None:
@@ -85,7 +86,7 @@ class ConversationService:
         self._lock = threading.RLock()
         self._hub = get_execution_event_hub()
         self._sessions = SessionService()
-        DashboardConversationMigration(self._sessions.workspaces, self._sessions.history).run()
+        LegacyConversationMigration(self._sessions.workspaces, self._sessions.history).run()
 
     @property
     def base_dir(self) -> Path:
@@ -104,7 +105,7 @@ class ConversationService:
         return self._conversation_dir(conversation_id) / "messages.jsonl"
 
     def create(self, *, title: str = "", metadata: dict[str, Any] | None = None) -> ConversationRecord:
-        session = self._sessions.create(self.root, frontend="dashboard")
+        session = self._sessions.create(self.root, frontend="local_api")
         if title:
             session = self._sessions.rename(session.session_id, title)
         return self._from_session(session)
@@ -118,17 +119,20 @@ class ConversationService:
         ][:limit]
 
     def get(self, conversation_id: str) -> ConversationRecord:
-        record = self._sessions.workspaces.store.get_session(conversation_id)
+        if not re.fullmatch(r"(?:session|conv)_[a-zA-Z0-9_-]{1,140}", conversation_id):
+            raise FileNotFoundError(conversation_id)
+        canonical_id = legacy_conversation_session_id(conversation_id) if conversation_id.startswith("conv_") else conversation_id
+        record = self._sessions.workspaces.store.get_session(canonical_id)
         if record.primary_repository_id != self.repository_id:
             raise FileNotFoundError(conversation_id)
         return self._from_session(record)
 
     def rename(self, conversation_id: str, title: str) -> ConversationRecord:
-        self.get_or_raise(conversation_id)
+        conversation_id = self.get_or_raise(conversation_id).conversation_id
         return self._from_session(self._sessions.rename(conversation_id, title))
 
     def delete(self, conversation_id: str) -> None:
-        self.get_or_raise(conversation_id)
+        conversation_id = self.get_or_raise(conversation_id).conversation_id
         self._sessions.delete(conversation_id)
 
     def _save(self, record: ConversationRecord) -> ConversationRecord:
@@ -142,7 +146,7 @@ class ConversationService:
             raise FileNotFoundError(conversation_id) from exc
 
     def list_messages(self, conversation_id: str, *, limit: int = 500) -> list[ConversationMessage]:
-        self.get_or_raise(conversation_id)
+        conversation_id = self.get_or_raise(conversation_id).conversation_id
         return [ConversationMessage(
             message_id=row.message_id, role=row.role, content=row.content,
             created_at=row.created_at, execution_id=row.turn_id, metadata=row.metadata,
@@ -160,7 +164,7 @@ class ConversationService:
         message_id: str | None = None,
         attachments: list[Any] | tuple[Any, ...] | None = None,
     ) -> ConversationMessage:
-        self.get_or_raise(conversation_id)
+        conversation_id = self.get_or_raise(conversation_id).conversation_id
         row = self._sessions.history.append(
             conversation_id, role=role, content=content,
             turn_id=execution_id, metadata=metadata, message_id=message_id,
@@ -185,7 +189,7 @@ class ConversationService:
         before_sequence: int = 0,
         forward: bool = False,
     ) -> list[dict[str, Any]]:
-        self.get_or_raise(conversation_id)
+        conversation_id = self.get_or_raise(conversation_id).conversation_id
         return self._hub.history(
             conversation_id=conversation_id,
             execution_id=execution_id,
@@ -222,6 +226,7 @@ class ConversationService:
             "events": self.list_events(conversation_id, limit=event_limit),
         }
 
+    @requires_workspace_writer
     def send_message(
         self,
         conversation_id: str,
@@ -234,7 +239,7 @@ class ConversationService:
     ) -> dict[str, Any]:
         """Append a user message, run chat, append assistant reply, emit runtime events.
 
-        ``chat_runner`` defaults to ``run_dashboard_chat``. When provided, it must accept
+        ``chat_runner`` defaults to ``run_local_chat``. When provided, it must accept
         ``(prompt, root=..., conversation_id=..., execution_id=..., event_sink=...)`` and optional
         keyword arguments (such as ``user_message_id`` and ``attachments``).
         """
@@ -245,7 +250,7 @@ class ConversationService:
         ]
         if not prompt and not normalized_attachments:
             raise ValueError("message content or attachment is required")
-        self.get_or_raise(conversation_id)
+        conversation_id = self.get_or_raise(conversation_id).conversation_id
         requested_message_id = str(client_message_id or "").strip()
         if requested_message_id and (
             len(requested_message_id) > 128
@@ -291,7 +296,7 @@ class ConversationService:
 
             record = self._sessions.workspaces.store.get_session(conversation_id)
             context = CommandContext(
-                frontend="dashboard",
+                frontend="local_api",
                 session_id=conversation_id,
                 workspace_id=record.workspace_id,
                 repository_id=record.primary_repository_id,
@@ -424,9 +429,9 @@ class ConversationService:
 
         runner = chat_runner
         if runner is None:
-            from mana_agent.ui.streamlit_helpers import run_dashboard_chat
+            from mana_agent.services.local_conversations import run_local_chat
 
-            runner = run_dashboard_chat
+            runner = run_local_chat
 
         runner_kwargs: dict[str, Any] = {
             "root": self.root,

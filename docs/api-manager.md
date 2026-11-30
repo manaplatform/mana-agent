@@ -43,7 +43,7 @@ which outcomes (such as `api_target_resolved`, `api_execution_verified`, and `us
 must be proven by authoritative runtime evidence. The gateway records completion when verified evidence
 exists for every required outcome, independent of which specific authorized tool or capability was chosen.
 A discovered operation without authoritative execution evidence returns `api_workflow_incomplete`; an exact
-pending mutation remains awaiting TUI/dashboard approval. Documentation inspection, import, search, and
+pending mutation remains awaiting TUI/Desktop approval. Documentation inspection, import, search, and
 preview are capabilities used when needed, not universally mandatory fixed stages. Safe read-only requests
 (`GET`, `HEAD`, `OPTIONS`) may skip preview; mutations (`POST`, `PUT`, `PATCH`, `DELETE`) require preview
 and approval before execution. Calling an already-saved suitable integration executes directly without
@@ -84,7 +84,7 @@ Import this pasted API documentation as an ephemeral one-time integration.
 
 Formal specifications are imported directly. For prose, Mana-Agent first produces and validates a
 semantic definition. Durable records use stable integration and operation identifiers and remain
-available after CLI, gateway, or dashboard restart. Refreshing documentation appends a version
+available after CLI, gateway, or Desktop restart. Refreshing documentation appends a version
 record; it does not silently replace the integration identity. When an imported stable identity
 already exists, the model must explicitly retry the import with that exact identity as
 `refresh_integration_id`; the registry does not silently convert a create into a refresh.
@@ -152,7 +152,7 @@ it is not declared as an OpenAPI operation parameter. The base URL always comes 
 operation.
 
 All calls receive a redacted preview after validation. Create, update, delete, and unknown/high-risk
-calls additionally return a session-bound approval request. The trusted TUI or dashboard
+calls additionally return a session-bound approval request. The trusted TUI or Desktop
 can approve that exact request once; the stored method, URL, headers, and body fingerprint must
 still match before execution.
 
@@ -202,7 +202,7 @@ that exact hostname; a trusted network exception permits only the listed CIDR.
 
 Imports, integration lifecycle changes, operation selection, validation, approval requests, calls,
 retries, rate limits, completion, and failures publish structured events to the shared
-CLI/API/dashboard event stream. Safe events include integration ID, operation ID, method, redacted
+CLI/API/Desktop event stream. Safe events include integration ID, operation ID, method, redacted
 host/path, status, latency, and routing evidence where available. They never include credential
 values or raw sensitive bodies.
 

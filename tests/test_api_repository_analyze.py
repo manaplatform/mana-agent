@@ -20,7 +20,7 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient,
     root.mkdir()
     (root / "README.md").write_text("# demo\n", encoding="utf-8")
     (root / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
-    monkeypatch.setenv("MANA_DASHBOARD_ROOT", str(root))
+    monkeypatch.setenv("MANA_API_ROOT", str(root))
     return TestClient(create_app()), root
 
 

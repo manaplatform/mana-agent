@@ -1,0 +1,174 @@
+# Mana-Agent Desktop development
+
+The Electron workspace uses the Python runtime shipped by Mana-Agent. The Python
+sidecar reads and writes the existing workspace, session, TaskBoard, activity,
+and approval stores. Desktop starts no web dashboard server. It can import older web conversations into canonical sessions without changing the source files.
+
+## Run from a checkout
+
+Install the Core dependencies in a local Python environment and install the
+Desktop's Node dependencies. Point Desktop at the interpreter that has the
+Core dependencies.
+
+```sh
+npm --prefix apps/desktop ci
+npm --prefix apps/desktop run build
+MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop start
+```
+
+Desktop's Git views and clone operation require Git on the system. A configured
+Codex CLI is needed when using the existing external Codex engine.
+
+## Appearance
+
+Choose System, Light, or Dark in **Settings → Appearance**. Mana Midnight Navy
+also styles captured command output, the live shell, and the Git diff viewer.
+Electron applies the appearance preference to native window chrome and dialogs
+where the operating system supports it. [Mana Midnight Navy](midnight-navy.md)
+
+## Verify
+
+```sh
+python -m pytest -q tests/runtime
+npm --prefix apps/desktop run check
+MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e
+```
+
+The Electron smoke test opens a real workspace, checks renderer isolation,
+rejects Git access to an unselected project, and reads persisted session,
+TaskBoard, execution, and Git data through the Python process. The execution
+inspector reads attempts, blockers, and verification status from the existing
+supervisor. Usage and cost come from recorded accounting data. The inspector
+links to the conversation's Activity panel for tool output and to the inbox for
+pending approvals.
+
+### Desktop smoke regressions
+
+The macOS smoke tests opened projects and reached **Open shell**, but the
+terminal view never appeared. The locked node-pty 1.1.0 release ships its
+macOS `spawn-helper` prebuilds without execute permission. Desktop's
+`postinstall` sets the execute bits on both prebuilt macOS architectures, so a
+clean `npm ci` prepares the helpers before a build or smoke run. Source-built
+helpers retain the permissions set by their build. [node-pty issue](https://github.com/microsoft/node-pty/issues/850)
+
+On Windows, both smoke tests stalled before the project workspace appeared.
+Project registration starts Git subprocesses while the sidecar reads its
+request pipe. The sidecar previously exposed that pipe as standard input, and
+Git for Windows probes inherited pipe handles at startup. Probing a Windows
+pipe with a pending read can block. The sidecar now holds both protocol pipes
+on private descriptors and supplies EOF on default subprocess stdin. The
+failure logs did not include a Git stack trace, so this diagnosis still needs
+confirmation with the Windows smoke run. [CI run](https://github.com/manaplatform/mana-agent/actions/runs/46303571512),
+[Git for Windows implementation](https://github.com/git-for-windows/git/blob/v2.56.1.windows.1/compat/winansi.c)
+
+**Do not reintroduce** inheritable protocol pipes or rely on manual permission
+changes in `node_modules`. The runtime regression test checks that a child
+process sees EOF, a request still reaches the sidecar, and diagnostics stay on
+stderr. The Desktop smoke tests cover opening a new and a recent project,
+opening the shell, checking live appearance changes, and reading a marker that
+only appears after a shell command has run. CI preserves Playwright's error
+context as an artifact for a failed smoke run.
+
+Verify the transport with `python -m pytest -q tests/runtime/test_desktop_protocol.py`.
+Use a fresh Desktop install and run `npm --prefix apps/desktop run test:e2e -- theme.spec.ts workspace.spec.ts`
+after building on macOS and Windows. These checks are pending on the modified
+source.
+
+## Build local standalone artifacts
+
+Build a Core wheel, then stage the appropriate private CPython runtime on the
+target platform. The first command below expects the current Core version.
+
+```sh
+python -m pip wheel --no-deps --wheel-dir dist .
+python scripts/release/bundle.py desktop --wheel dist/mana_agent-0.17.0-py3-none-any.whl --output apps/desktop/runtime-bundle
+npm --prefix apps/desktop run package
+python scripts/release/bundle.py tui --wheel dist/mana_agent-0.17.0-py3-none-any.whl --output dist/tui
+```
+
+To exercise the packaged Desktop installers on the current machine, use the
+tag for the Desktop version in `package.json`:
+
+```sh
+python scripts/release/desktop_release.py --tag desktop-v0.1.0 --stage apps/desktop/artifacts --output dist/desktop
+python scripts/release/smoke_desktop.py --tag desktop-v0.1.0 --artifacts dist/desktop
+```
+
+The TUI archive includes its native launcher and interpreter. Keep the runtime
+folder beside the launcher. Install Git separately for coding workspaces. The
+bundler validates the Python archive against
+the pinned source checksum and smoke-tests the resulting CLI with a private
+runtime. Local packaging does not publish artifacts.
+
+The packaging command uses the native Node.js architecture. It creates
+ad-hoc-signed macOS bundles and unsigned Windows installers by default.
+Use an unused output path when staging a fresh runtime. Set
+`MANA_DESKTOP_PACKAGE_RUNTIME` and `MANA_DESKTOP_PACKAGE_OUTPUT` to use
+dedicated local packaging directories. Hosted releases use the immutable
+Core artifact described in the [release runbook](14-release.md).
+
+On Intel macOS and Windows ARM64, build the locked dependencies with
+`python scripts/release/native_cryptography.py --target TARGET --commit SHA --output DIRECTORY`
+using the native compiler. Pass the output directory to the bundler with
+`--native-crypto DIRECTORY` for either Desktop or TUI.
+
+## Runtime boundaries
+
+The sandboxed renderer sees an allowlisted preload API. Electron Main validates
+its origin and active project, owns native file selection, and invokes the
+sidecar over bounded, versioned stdio frames. The sidecar forwards operations
+to the shared Python services and returns redacted activity. A disconnected
+sidecar can reopen the selected project, while execution and approval requests
+require a fresh user action.
+
+The project writer lock covers gateway turns, Desktop Git operations, and the
+embedded shell. Open the shell explicitly from the Terminal view. It runs in a
+dedicated sandboxed renderer.
+Desktop reads the same durable activity journal as the terminal. The supervisor
+still owns attempt leases and publication fencing. The supervisor still fences background and recovered attempts independently of the frontend connection.
+
+
+## Credentials and updates
+
+Save a provider key from Desktop Settings. Desktop and standalone TUI use the
+system credential store. A Python-only installation can install
+`mana-agent[secure-storage]` to resolve the same stored keys. Desktop reports
+that the store is unavailable if a secure system backend cannot be opened.
+
+Settings can check the stable or prerelease channel and download the matching
+Desktop installer. Electron Main checks the immutable release and asset digests
+through the official GitHub API, verifies the manifest bytes, and verifies the
+download before saving it. Run the verified installer to apply the update.
+Settings and runtime diagnostics show the independent Desktop version and the
+Core version reported by the sidecar.
+
+## Signed bundle regression
+
+The macOS package must pass strict signature verification before and after
+the packaged UI and terminal smoke tests. In the initial release smoke run,
+running bundled Python with bytecode caching enabled modified the sealed
+application resources. The app verified before that launch and failed strict
+verification afterward. Packaged Python entry points now use isolated mode
+with `-B`. The native smoke launches both the DMG and ZIP with a clean
+application `PATH`, exercises the terminal and sidecar, and verifies the seal
+again.
+
+**Do not reintroduce** writes by the private interpreter into the packaged
+application resources or rebuild Core from a native matrix job. Use the
+[release verification commands](14-release.md#verification) and confirm that
+both macOS formats report a valid signature after launch.
+
+In the translated Intel smoke run, the Changes view showed the patch counts
+while the lazy Monaco editor was still absent at the default assertion
+deadline. The workspace smoke gives the editor a bounded 30-second window
+and continues to require the real diff to become visible.
+
+## AppImage sandbox regression
+
+Electron Builder 26 can add a sandbox bypass in the legacy AppImage desktop
+entry and the generated launcher. The release build supplies an AppRun that
+passes arguments directly to Electron and uses a desktop entry with no sandbox
+override. Packaged Linux Desktop rejects an explicit sandbox bypass. The Linux
+smoke test checks the extracted launcher and starts the packaged app through
+it with sandboxing active. **Do not reintroduce** a fallback that launches
+Electron with the sandbox disabled when the host denies user namespaces.

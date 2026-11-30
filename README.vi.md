@@ -30,7 +30,9 @@ source .venv/bin/activate
 python -m pip install -e .
 ```
 
-Cấu hình nhà cung cấp mô hình, thông tin xác thực và tùy chọn bằng `mana-agent --configure`. Chạy `mana-agent` trong thư mục dự án. Bảng điều khiển tùy chọn: `mana-agent dashboard --root-dir .`.
+Cấu hình nhà cung cấp mô hình, thông tin xác thực và tùy chọn bằng `mana-agent --configure`. Chạy `mana-agent` trong thư mục dự án.
+
+[Mana-Agent Desktop · Mana-Agent TUI](docs/electron-desktop.md)
 
 ## Giấy phép và thông tin
 

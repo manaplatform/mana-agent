@@ -1,4 +1,4 @@
-"""Authenticated authoritative API for dashboard inbox clients."""
+"""Authenticated authoritative API for Desktop inbox clients."""
 
 from __future__ import annotations
 
@@ -155,7 +155,7 @@ def respond(
             inbox_item_id=inbox_item_id,
             operation=body.operation,
             actor_id=actor_id,
-            channel="dashboard",
+            channel="local_api",
             idempotency_key=body.idempotency_key,
             answer=body.answer,
             comment=body.comment,

@@ -56,7 +56,7 @@ ToolsManager retains the existing repository-safe commands and blocks dangerous 
 
 ## Gateway specialist lanes
 
-The production `AgentChatGateway` is the outer resource owner for CLI, TUI, dashboard, API, connector, and automation turns. It coordinates the `artifact`, `media`, `canvas`, `coding`, `research`, `review`, `verify`, `release`, and `operations` lanes before dispatching into the existing agent/taskboard/queue runtime. There is no second orchestration entry point.
+The production `AgentChatGateway` is the outer resource owner for CLI, TUI, Desktop, API, connector, and automation turns. It coordinates the `artifact`, `media`, `canvas`, `coding`, `research`, `review`, `verify`, `release`, and `operations` lanes before dispatching into the existing agent/taskboard/queue runtime. There is no second orchestration entry point.
 
 Lane contracts define ownership, handoffs, tool capabilities, model restrictions, per-lane concurrency, subagent limits, token/cost budgets, priority, repository/write requirements, lock policy, timeout, and retry policy. The coordinator also applies global, provider/model, repository-mutation, and per-session limits. Capacity-constrained work remains queued and interactive priority precedes background priority without changing task identity.
 
@@ -91,7 +91,7 @@ Independent read-only children may overlap. Dependencies wait for successful
 prerequisites, mutations remain lock-serialized, and capability failures or
 approval waits remain local to the owning child. The root aggregates structured
 child status and never reports full success after partial completion. `/tasks`,
-`/task`, dashboard/TUI events, WebSocket events, and traces use the same persisted
+`/task`, Desktop/TUI events, WebSocket events, and traces use the same persisted
 root/child identities. No second task store, scheduler, frontend path, or public
 orchestration entry point is introduced.
 

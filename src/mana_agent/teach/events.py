@@ -1,4 +1,4 @@
-"""Sanitized Teach Mode progress events for CLI, TUI, dashboard and gateway."""
+"""Sanitized Teach Mode progress events for CLI, TUI, Desktop and gateway."""
 
 from __future__ import annotations
 

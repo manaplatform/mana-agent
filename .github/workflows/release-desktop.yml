@@ -1,0 +1,86 @@
+name: Build native Desktop installers
+
+on:
+  workflow_call:
+    inputs:
+      source:
+        required: true
+        type: string
+      plan:
+        required: true
+        type: string
+      core_artifact:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Desktop / ${{ matrix.id }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, id: macos-arm64, arch: arm64 }
+          - { runner: macos-15-intel, id: macos-x64, arch: x64 }
+          - { runner: windows-2025, id: windows-x64, arch: x64 }
+          - { runner: windows-11-arm, id: windows-arm64, arch: arm64 }
+          - { runner: ubuntu-24.04, id: linux-x64, arch: x64 }
+          - { runner: ubuntu-24.04-arm, id: linux-arm64, arch: arm64 }
+    env:
+      RELEASE_PLAN: ${{ inputs.plan }}
+      RELEASE_TAG: ${{ fromJSON(inputs.plan).releases.desktop.tag }}
+      TARGET: ${{ matrix.id }}
+      NATIVE_CRYPTO_DIR: ${{ contains(fromJSON('["macos-x64","windows-arm64"]'), matrix.id) && 'native-crypto' || '' }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ inputs.source }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.arch }}
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          architecture: ${{ matrix.arch }}
+          package-manager-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ inputs.core_artifact }}
+          merge-multiple: true
+          path: core-artifact
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: env.NATIVE_CRYPTO_DIR != ''
+        with:
+          name: release-deps-${{ matrix.id }}
+          path: native-crypto
+      - name: Prepare Linux display and packaging dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y apparmor xvfb xauth libgtk-3-0t64 libnss3 libasound2t64 libgbm1 libfuse2t64
+      - name: Bundle the verified Core wheel and private Python
+        run: python scripts/release/bundle.py desktop --core-artifact core-artifact --target "${{ matrix.id }}" --output apps/desktop/runtime-bundle
+      - name: Build the native packages
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          npm run check
+          npm run package
+      - name: Stage and smoke-test the Desktop packages
+        shell: bash
+        run: |
+          python scripts/release/desktop_release.py --tag "$RELEASE_TAG" --stage apps/desktop/artifacts --output release-output
+          python scripts/release/smoke_desktop.py --tag "$RELEASE_TAG" --artifacts release-output
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: desktop-${{ matrix.id }}
+          path: release-output/
+          if-no-files-found: error
+          retention-days: 3

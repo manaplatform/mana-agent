@@ -609,7 +609,7 @@ coding toolbox, activity rendering, entry routing, and Batch compatibility.
 
 ```sh
 venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/test_internal_coding_engine_workflow.py tests/coding/test_investigation_engines.py tests/test_coding_tool_system.py tests/execution/test_coding_research_recovery.py tests/test_operation_rows.py tests/gateway/test_entry_routing.py tests/test_openai_batch_coding_engine.py tests/gateway/test_coding_lifecycle_observability.py
-node --check src/mana_agent/dashboard/components/live_chat.js
+npm --prefix apps/desktop run check
 ```
 
 The gateway fixtures provide deterministic model actions. Verification

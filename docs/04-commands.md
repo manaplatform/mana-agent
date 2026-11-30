@@ -41,12 +41,12 @@ mana-agent memory capsules staged
 mana-agent memory capsules review <staged-id> --strategy append --reason "Evidence reviewed"
 ```
 
-Set `MANA_API_BASE` (or pass `--api-base`) and the existing `MANA_API_TOKEN`. `mana-agent api` and the local dashboard install a fixed local process identity for the current OS user and repository, which permits authorized project and user capsule reads. Dashboard chat passes that same identity to its gateway, so successful task results are persisted as task-private capsules for model-selected follow-ups; the dashboard does not expose those task-private records broadly. A deployed host should install its own authenticated capsule identity resolver for broader, task-aware access. Principal, project, team, and namespace overrides are intentionally unavailable. See [Scoped shared-memory capsules](30-scoped-memory-capsules.md).
+Set `MANA_API_BASE` (or pass `--api-base`) and the existing `MANA_API_TOKEN`. `mana-agent api` and the local Desktop install a fixed local process identity for the current OS user and repository, which permits authorized project and user capsule reads. Desktop chat passes that same identity to its gateway, so successful task results are persisted as task-private capsules for model-selected follow-ups; the Desktop does not expose those task-private records broadly. A deployed host should install its own authenticated capsule identity resolver for broader, task-aware access. Principal, project, team, and namespace overrides are intentionally unavailable. See [Scoped shared-memory capsules](30-scoped-memory-capsules.md).
 
 ## Durable tasks
 
 `mana-agent tasks` reads and controls the durable execution state shared by the
-gateway, TUI, API, and dashboard:
+gateway, TUI, API, and Desktop:
 
 The same command group is shown as `mana-agent runs` in root help. `tasks`
 remains a supported hidden alias so existing operator instructions and scripts
@@ -102,7 +102,7 @@ local fallback is inferred. See [Mana Fleet](24-fleet.md).
 ## Computer permission and confirmation
 
 When a computer permission is configured as `ask`, the active Textual chat opens
-a decision modal and the Dashboard chat timeline displays an actionable card
+a decision modal and the Desktop chat timeline displays an actionable card
 with deny, once, session, and always choices. A local terminal can make the same
 decision explicitly:
 

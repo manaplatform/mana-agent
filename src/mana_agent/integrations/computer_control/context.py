@@ -113,7 +113,7 @@ def computer_transactional_runtime_scope(runtime: Any):
 def _normalized_frontend(frontend: str) -> str:
     return {
         "cli": "local_cli", "console": "local_cli", "tui": "tui",
-        "dashboard": "dashboard", "telegram": "telegram", "api": "remote_api",
+        "desktop": "desktop", "local_api": "local_api", "telegram": "telegram", "api": "remote_api",
         "a2a": "a2a", "acp": "remote_api",
     }.get(frontend, frontend or "untrusted")
 

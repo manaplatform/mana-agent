@@ -1,4 +1,4 @@
-"""HTTP surface for Teach Mode dashboard and agents."""
+"""HTTP surface for Teach Mode Desktop and agents."""
 
 from __future__ import annotations
 

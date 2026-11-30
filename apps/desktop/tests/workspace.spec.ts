@@ -1,0 +1,132 @@
+import { test, expect, _electron as electron } from '@playwright/test'
+import { execFileSync } from 'node:child_process'
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import type { DesktopAPI } from '../src/contracts'
+import { desktopEnvironment } from './release-environment'
+
+test('Electron opens a real project and reads Python sessions, Git and TaskBoard', async () => {
+  test.setTimeout(180_000)
+  const scratch = await mkdtemp(join(tmpdir(), 'mana-electron-'))
+  const folder = join(scratch, 'Smoke project')
+  await mkdir(folder)
+  const root = resolve('../..')
+  const packaged = process.env.MANA_DESKTOP_E2E_EXECUTABLE
+  const bundledPython = process.env.MANA_DESKTOP_E2E_PYTHON
+  const binary = bundledPython || process.env.MANA_DESKTOP_PYTHON || 'python3'
+  const env = {
+    ...process.env, MANA_HOME: join(scratch, 'mana-home'), PYTHONPATH: join(root, 'src'),
+  } as Record<string, string>
+  let application
+  try {
+    execFileSync('git', ['init', '-q', folder])
+    await writeFile(join(folder, 'smoke.txt'), 'before\n')
+    execFileSync('git', ['add', '--', 'smoke.txt'], { cwd: folder })
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+      'commit', '--no-gpg-sign', '-qm', 'Initial commit'], { cwd: folder })
+    await writeFile(join(folder, 'smoke.txt'), 'after\n')
+    execFileSync(binary, [...(bundledPython ? ['-I', '-B'] : []), '-c', `
+from pathlib import Path
+import sys
+from mana_agent.canvas import CanvasService
+from mana_agent.canvas.config import CanvasConfig
+from mana_agent.canvas.models import OwnerRef
+from mana_agent.config.settings import mana_home
+from mana_agent.execution_supervisor.models import ExecutionState, TaskRecord, VerificationStatus
+from mana_agent.execution_supervisor.store import LocalExecutionStore
+from mana_agent.workspaces.service import WorkspaceService
+
+root = Path(sys.argv[1])
+workspace = WorkspaceService()
+record = workspace.create_session(root)
+session = record.session_id
+canvas = CanvasService(config=CanvasConfig(enabled=True), repository_id=record.primary_repository_id)
+canvas.create_surface(session_id=session, conversation_id=session, surface_id="portable",
+    owner=OwnerRef(agent_id="test"), correlation_id="test")
+canvas.update_components(session_id=session, conversation_id=session, surface_id="portable",
+    components=[{"id":"root","component":"Text","text":"Native canvas snapshot"}], correlation_id="test")
+LocalExecutionStore(mana_home() / "execution").create_task(TaskRecord(
+    session_id=session, repository_id=record.primary_repository_id, assigned_agent="lane:coding",
+    state=ExecutionState.COMPLETED, verification_status=VerificationStatus.PASSED, token_usage=42))
+`, folder], { env, cwd: root })
+    application = await electron.launch({
+      executablePath: packaged,
+      chromiumSandbox: Boolean(process.env.MANA_DESKTOP_E2E_PATH),
+      args: [...(packaged ? [] : ['.']), `--user-data-dir=${join(scratch, 'electron')}`], env: desktopEnvironment(env),
+    })
+    const page = await application.firstWindow()
+    await expect(page.getByRole('heading', { name: 'Mana-Agent' })).toBeVisible()
+    await page.getByRole('button', { name: /Smoke project/ }).click()
+    await expect(page.getByRole('heading', { name: 'Sessions' })).toBeVisible()
+    const core = process.env.MANA_DESKTOP_E2E_CORE_VERSION
+    const desktop = process.env.MANA_DESKTOP_E2E_DESKTOP_VERSION
+    if (core && desktop) {
+      const diagnostics = await page.evaluate(() => (window as unknown as { mana: DesktopAPI }).mana.health())
+      expect(diagnostics).toMatchObject({ ready: true, desktopVersion: desktop, coreVersion: core })
+      expect(await application.evaluate(() => process.argv.includes('--no-sandbox'))).toBe(false)
+    }
+
+    const isolation = await page.evaluate(() => {
+      const exposed = globalThis as typeof globalThis & { mana: DesktopAPI; require?: unknown; process?: unknown }
+      return [typeof exposed.require, typeof exposed.process, Object.keys(exposed.mana).includes('execute')]
+    })
+    expect(isolation).toEqual(['undefined', 'undefined', false])
+    const declined = await page.evaluate(async () => {
+      const exposed = globalThis as typeof globalThis & { mana: DesktopAPI }
+      return exposed.mana.gitStatus('other_project').then(() => false, () => true)
+    })
+    expect(declined).toBe(true)
+
+    await page.getByRole('button', { name: 'Changes', exact: true }).click()
+    await expect(page.getByRole('heading', { name: 'Commit history' })).toBeVisible()
+    await expect(page.getByText('Initial commit')).toBeVisible()
+    await page.getByRole('button', { name: /smoke.txt/ }).click()
+    await expect(page.getByLabel('Changes diff')).toBeVisible({ timeout: 30_000 })
+    await page.getByRole('button', { name: 'Task Board' }).click()
+    await expect(page.getByRole('main').getByText('No tasks recorded for this project.')).toBeVisible()
+    await page.getByText('coding · completed').click()
+    await expect(page.getByText('42 recorded tokens')).toBeVisible()
+    await page.getByRole('button', { name: 'Live Canvas', exact: true }).click()
+    await expect(page.getByText('Native canvas snapshot')).toBeVisible()
+
+    const namespace = await page.evaluate(() => typeof (window as unknown as Record<string, unknown>).projectTerminal)
+    expect(namespace).toBe('undefined')
+    await application.evaluate(({ dialog }) => {
+      // Replace only the native user interaction. PTY and runtime admission stay real.
+      dialog.showMessageBox = async () => ({ response: 1, checkboxChecked: false })
+    })
+    await page.getByRole('button', { name: 'Terminal', exact: true }).click()
+    await page.getByRole('button', { name: 'Open shell' }).click()
+    const getTerminal = () => application!.evaluate(({ webContents }) =>
+      webContents.getAllWebContents().some((view) => view.getURL() === 'mana://app/terminal.html'))
+    await expect.poll(getTerminal).toBe(true)
+    const output = await application.evaluate(async ({ webContents }, command) => {
+      const view = webContents.getAllWebContents().find((item) => item.getURL() === 'mana://app/terminal.html')
+      if (!view) return ''
+      return view.executeJavaScript(`
+        new Promise((resolve) => {
+          let received = ''
+          const stop = window.projectTerminal.onData((chunk) => {
+            received += chunk
+            if (received.includes('MANA_PTY_OK')) {
+              stop()
+              resolve(received)
+            }
+          })
+          setTimeout(() => { stop(); resolve(received) }, 12000)
+          window.projectTerminal.input(${JSON.stringify(command)})
+        })
+      `)
+    }, process.platform === 'win32' ? 'echo MANA_PTY_O^K\r' : "printf 'MANA_PTY_%s\\n' OK\r")
+    expect(output).toContain('MANA_PTY_OK')
+    await application.evaluate(async ({ webContents }) => {
+      const view = webContents.getAllWebContents().find((item) => item.getURL() === 'mana://app/terminal.html')
+      await view?.executeJavaScript('window.projectTerminal.close()').catch(() => undefined)
+    })
+    await expect.poll(getTerminal).toBe(false)
+  } finally {
+    await application?.close()
+    await rm(scratch, { recursive: true, force: true })
+  }
+})

@@ -6,7 +6,7 @@ import os
 import asyncio
 from typing import Any
 
-from textual.app import App, ComposeResult
+from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
@@ -26,6 +26,7 @@ from mana_agent.config.provider_registry import PROVIDERS, provider_credential_e
 from mana_agent.config.session import ConfigurationDraft
 from mana_agent.config.user_config import migrate_legacy_config
 from mana_agent.search.registry import SEARCH_PROVIDERS
+from mana_agent.tui.theme import ManaThemeApp
 
 
 def validate_memory_connection(values: dict[str, Any]) -> None:
@@ -96,23 +97,22 @@ class DiscardChangesScreen(ModalScreen[bool]):
         self.dismiss(event.button.id == "discard")
 
 
-class ManaConfigurationApp(App[bool]):
+class ManaConfigurationApp(ManaThemeApp[bool]):
     """Full-screen configuration editor; credentials never enter widget output."""
 
     TITLE = "Mana-Agent Configuration"
     CSS = """
-    Screen { background: #0f1117; color: #e5e7eb; }
-    Header, Footer { background: #1a1d27; color: #a5b4fc; }
+    Header, Footer { background: $panel; color: $accent; }
     TabbedContent { height: 1fr; }
     TabPane { padding: 1 2; overflow-y: auto; }
-    .section-title { text-style: bold; color: #a5b4fc; margin-bottom: 1; }
-    .hint { color: #94a3b8; margin-bottom: 1; }
-    .status { min-height: 1; color: #86efac; margin: 1 0; }
+    .section-title { text-style: bold; color: $accent; margin-bottom: 1; }
+    .hint { color: $text-muted; margin-bottom: 1; }
+    .status { min-height: 1; color: $text; margin: 1 0; }
     Input, Select { margin-bottom: 1; }
     .actions { height: 3; dock: bottom; align-horizontal: right; }
     .actions Button { margin-left: 1; }
-    #discard-dialog { width: 60; height: 9; padding: 1 2; border: round #6366f1; background: #1a1d27; }
-    #overview-grid { padding: 1; border: round #334155; }
+    #discard-dialog { width: 60; height: 9; padding: 1 2; border: round $border; background: $panel; }
+    #overview-grid { padding: 1; border: round $border-blurred; }
     """
     BINDINGS = [Binding("escape", "cancel", "Cancel"), Binding("ctrl+s", "save", "Save")]
 
@@ -401,7 +401,7 @@ class ManaConfigurationApp(App[bool]):
                     id="computer-paths",
                 )
                 yield Static(
-                    "Fine-grained permission decisions and the live supported/unsupported capability matrix are available in Dashboard → Computer Control.",
+                    "Fine-grained permission decisions and the live supported/unsupported capability matrix are available in Desktop → Computer Control.",
                     classes="hint",
                 )
             with TabPane("Review and save", id="review"):
@@ -412,7 +412,7 @@ class ManaConfigurationApp(App[bool]):
             yield Button("Back", id="back")
             yield Button("Continue", id="continue", variant="primary")
             yield Button("Cancel", id="cancel")
-            yield Button("Save", id="save", variant="success")
+            yield Button("Save", id="save", variant="primary")
         yield Footer()
 
     def on_mount(self) -> None:

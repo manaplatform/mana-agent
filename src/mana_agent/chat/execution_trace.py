@@ -1,6 +1,6 @@
 """Normalized runtime execution trace model for turn-level execution stats.
 
-Provides a unified step-by-step trace representation shared by TUI, Dashboard,
+Provides a unified step-by-step trace representation shared by TUI, Desktop,
 and testing suites. Each chat turn tracks its chronological progression
 (routing, context preparation, coding, tools, model calls, completion, failure)
 with idempotent step updates and clean running-state transitions.

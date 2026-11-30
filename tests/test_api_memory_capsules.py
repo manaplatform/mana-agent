@@ -17,7 +17,7 @@ def test_standalone_api_binds_local_identity_for_user_capsules(
     monkeypatch,
 ) -> None:
     monkeypatch.setenv("MANA_HOME", str(tmp_path / "mana_home"))
-    monkeypatch.setenv("MANA_DASHBOARD_ROOT", str(tmp_path / "repo"))
+    monkeypatch.setenv("MANA_API_ROOT", str(tmp_path / "repo"))
     monkeypatch.delenv("MANA_API_TOKEN", raising=False)
     root = tmp_path / "repo"
     root.mkdir()

@@ -29,3 +29,10 @@ mana-agent.*.json
 *.pyc
 .claude/
 __pycache__/
+
+# Desktop dependency and build outputs
+/apps/desktop/node_modules/
+/apps/desktop/dist/
+/apps/desktop/artifacts/
+/apps/desktop/runtime-bundle/
+/apps/desktop/test-results/

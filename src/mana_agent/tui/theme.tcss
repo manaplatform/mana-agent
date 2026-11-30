@@ -1,0 +1,93 @@
+Screen {
+    background: $background;
+    color: $text;
+}
+
+Button {
+    color: $text;
+    background: $surface;
+    border-top: tall $mana-control-border;
+    border-bottom: tall $mana-control-border;
+}
+
+Button:hover, Button.-active {
+    background: $mana-hover;
+    border-top: tall $mana-control-border;
+    border-bottom: tall $mana-control-border;
+    tint: transparent;
+}
+
+Button.-primary, Button.-primary.-active {
+    background: $mana-brand;
+    color: $mana-on-brand;
+    border-top: tall $mana-brand-edge;
+    border-bottom: tall $mana-brand-edge;
+}
+
+Button.-primary:hover {
+    background: $mana-brand-hover;
+    border-top: tall $mana-brand-edge;
+}
+
+Button.-warning, Button.-warning:hover, Button.-warning.-active {
+    background: $surface;
+    color: $warning;
+    border-top: tall $warning;
+    border-bottom: tall $warning;
+}
+
+Button.-error, Button.-error:hover, Button.-error.-active {
+    background: $surface;
+    color: $error;
+    border-top: tall $error;
+    border-bottom: tall $error;
+}
+
+Button:focus, Button.-primary:focus, Button.-warning:focus, Button.-error:focus {
+    text-style: bold underline;
+    background-tint: transparent;
+    border-top: tall $border;
+    border-bottom: tall $border;
+}
+
+Input, TextArea, SelectCurrent, OptionList, Switch {
+    background: $mana-input;
+}
+
+SelectableText { background: transparent; }
+
+Input > .input--placeholder {
+    color: $text-muted;
+}
+
+TextArea > .text-area--selection {
+    background: $mana-selection;
+    color: $text;
+}
+
+TextArea > .text-area--cursor {
+    background: $input-cursor-background;
+    color: $input-cursor-foreground;
+}
+
+SelectableText.-read-only > .text-area--cursor { background: transparent; }
+
+Tab { color: $text-muted; }
+Tab.-active, Tabs:focus Tab.-active {
+    background: $mana-brand;
+    color: $mana-on-brand;
+    text-style: bold;
+}
+Tabs:focus Tab.-active { text-style: bold underline; }
+Underline > .underline--bar { color: $mana-progress; }
+
+Switch .switch--slider, Switch:hover > .switch--slider {
+    color: $mana-control-border;
+    background: $mana-input;
+}
+Switch.-on .switch--slider, Switch.-on:hover > .switch--slider { color: $accent; }
+
+Bar > .bar--bar, Bar > .bar--indeterminate { color: $mana-progress; }
+MarkdownBullet, MarkdownBullet:light { color: $accent; }
+MarkdownBlockQuote, MarkdownBlockQuote:light { border-left: outer $border; }
+MarkdownFence { color: $text; }

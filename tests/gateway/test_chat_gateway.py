@@ -1354,7 +1354,7 @@ def test_gateway_persists_same_session_history_without_duplicate_current_message
     assert {message["conversation_id"] for message in messages} == {session_id}
 
 
-@pytest.mark.parametrize("frontend", ["cli", "tui", "dashboard", "api", "acp", "a2a"])
+@pytest.mark.parametrize("frontend", ["cli", "tui", "desktop", "local_api", "api", "acp", "a2a"])
 def test_frontends_refresh_assistant_context_after_external_append(tmp_path, frontend):
     histories = []
 

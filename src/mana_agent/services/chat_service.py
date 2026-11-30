@@ -105,6 +105,7 @@ class ChatService:
         context_tools: Sequence[Any] | None = None,
         recent_history: Sequence[Any] | None = None,
         multimodal_content: Any | None = None,
+        on_answer_delta: Any | None = None,
     ) -> Any:
         """Execute a model-selected conversational turn without a second router."""
         qna_chain = getattr(self._ask_service, "qna_chain", None)
@@ -141,6 +142,8 @@ class ChatService:
             item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters.values()
         ):
             kwargs["multimodal_content"] = multimodal_content
+        if on_answer_delta is not None and "on_answer_delta" in parameters:
+            kwargs["on_answer_delta"] = on_answer_delta
         answer = chat(payload, **kwargs)
         # Direct service clients share the same user/assistant continuity. An
         # explicit history (including []) remains authoritative for gateways.

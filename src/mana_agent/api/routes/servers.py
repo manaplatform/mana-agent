@@ -1,4 +1,4 @@
-"""Read-only server registry and audit API for dashboard clients."""
+"""Read-only server registry and audit API for Desktop clients."""
 
 from __future__ import annotations
 

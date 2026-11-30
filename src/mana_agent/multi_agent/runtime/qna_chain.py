@@ -5,11 +5,11 @@ import logging
 import re
 import uuid
 from time import perf_counter
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from mana_agent.llm.messages import AssistantMessage, UserMessage, SystemMessage, ToolResultMessage
 from mana_agent.llm.prompts import MessageTemplate
-from mana_agent.llm.engine import create_model
+from mana_agent.llm.engine import NativeLLMEngine, create_model
 
 from mana_agent.multi_agent.runtime.prompts import (
     CONVERSATION_SYSTEM_PROMPT,
@@ -121,6 +121,7 @@ class QnAChain:
         context_tools: Sequence[Any] | None = None,
         recent_history: Sequence[Any] | None = None,
         multimodal_content: Any | None = None,
+        on_answer_delta: Callable[[str], None] | None = None,
     ) -> str:
         """Answer from the session transcript after the routed Self is bound, executing bounded retrieval if needed."""
         current = runtime_self or compose_runtime_self(
@@ -159,6 +160,22 @@ class QnAChain:
             messages.extend(messages_from_records(recent_history))
         user_content = multimodal_content if multimodal_content is not None else question
         messages.append(UserMessage(content=user_content))
+
+        if on_answer_delta and not tool_map and isinstance(active_llm, NativeLLMEngine) and active_llm.profile().supports("streaming"):
+            from mana_agent.execution.manager import run_sync
+
+            async def stream_answer() -> str:
+                final = None
+                async for event in active_llm.stream(messages):
+                    if event.type == "text.delta":
+                        on_answer_delta(event.delta)
+                    elif event.type == "completed":
+                        final = event.response
+                if final is None:
+                    raise RuntimeError("The conversational response stream did not complete.")
+                return extract_model_text(final.content)
+
+            return run_sync(stream_answer())
 
         continuation = None
         max_retrieval_rounds = 2

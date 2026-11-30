@@ -111,7 +111,7 @@ isolated managed worktree under Mana's state directory.
 - `mana_agent.integrations.codex` owns the app-server process, protocol,
   prompts, event mapping, result parsing, health checks, per-run provider
   configuration/environment isolation, and backend.
-- The gateway stack is the shared CLI, TUI, API, and dashboard selection surface.
+- The gateway stack is the shared CLI, TUI, API, and Desktop selection surface.
 - `CodexCodingAgentShim` provides the frontend coding-agent surface and publishes
   the normalized live event contract.
 - `CodexWorkerPool` bounds concurrency and serializes tasks whose declared file

@@ -353,7 +353,7 @@ mana-agent tasks recover
 ```
 
 The authenticated API mirrors these operations under `/api/v1/tasks` and
-publishes live events at `/api/v1/tasks/ws/events`. The dashboard Taskboard view
+publishes live events at `/api/v1/tasks/ws/events`. The Desktop Taskboard view
 shows the same task/attempt IDs, leases, heartbeats, budgets, checkpoints,
 children, artifacts, failures, and recovery reasons. Frequent heartbeat events
 remain durable in execution logs and are aggregated to at most one live UI

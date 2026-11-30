@@ -342,10 +342,10 @@ def build_computer_tools(service: ComputerControlService | None = None) -> list[
                 "error_code": "transactional_approval_required",
                 "message": (
                     "This computer filesystem action is waiting for task-wide approval in the "
-                    "active local TUI or dashboard. After approval, later compatible file and "
+                    "active local TUI or Desktop. After approval, later compatible file and "
                     "folder creates under the same durable task will not re-prompt."
                     if task_wide
-                    else "This exact computer action is waiting for approval in the active local TUI or dashboard."
+                    else "This exact computer action is waiting for approval in the active local TUI or Desktop."
                 ),
                 "permission_request_id": exc.inbox_item_id,
                 "permission_scope": (

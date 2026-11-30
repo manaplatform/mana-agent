@@ -18,7 +18,7 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     root = tmp_path / "repo"
     root.mkdir()
     (root / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
-    monkeypatch.setenv("MANA_DASHBOARD_ROOT", str(root))
+    monkeypatch.setenv("MANA_API_ROOT", str(root))
     return TestClient(create_app())
 
 
@@ -88,7 +88,7 @@ def test_conversation_create_list_get_and_message(
     assert roles == ["user", "assistant"]
 
 
-def test_dashboard_server_approval_endpoint_resumes_cached_exact_action(
+def test_local_api_server_approval_endpoint_resumes_cached_exact_action(
     client: TestClient,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -114,7 +114,7 @@ def test_dashboard_server_approval_endpoint_resumes_cached_exact_action(
         }
 
     monkeypatch.setattr(
-        "mana_agent.ui.streamlit_helpers.decide_dashboard_server_approval",
+        "mana_agent.services.local_conversations.decide_local_server_approval",
         decide,
     )
 
@@ -148,7 +148,7 @@ def test_dashboard_server_approval_endpoint_resumes_cached_exact_action(
     assert completed[-1]["metadata"]["content"] == "Approved server action completed."
 
 
-def test_dashboard_server_approval_requires_a_completion_summary(
+def test_local_api_server_approval_requires_a_completion_summary(
     client: TestClient,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -160,7 +160,7 @@ def test_dashboard_server_approval_requires_a_completion_summary(
     )
     conversation_id = created.json()["conversation"]["conversation_id"]
     monkeypatch.setattr(
-        "mana_agent.ui.streamlit_helpers.decide_dashboard_server_approval",
+        "mana_agent.services.local_conversations.decide_local_server_approval",
         lambda *_args, **_kwargs: {"status": "succeeded"},
     )
 
@@ -177,7 +177,7 @@ def test_dashboard_server_approval_requires_a_completion_summary(
     assert history.json()["messages"] == []
 
 
-def test_dashboard_api_approval_endpoint_resumes_cached_exact_request(
+def test_local_api_api_approval_endpoint_resumes_cached_exact_request(
     client: TestClient,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -218,7 +218,7 @@ def test_dashboard_api_approval_endpoint_resumes_cached_exact_request(
         }
 
     monkeypatch.setattr(
-        "mana_agent.ui.streamlit_helpers.decide_dashboard_api_approval",
+        "mana_agent.services.local_conversations.decide_local_api_approval",
         decide,
     )
     response = client.post(
@@ -245,32 +245,8 @@ def test_missing_conversation_returns_404(client: TestClient, tmp_path: Path) ->
     assert response.status_code == 404
 
 
-def test_live_chat_document_hydrates_same_origin_reducer(
-    client: TestClient,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("MANA_DASHBOARD_API_TOKEN", "dashboard-secret")
-    root = str(tmp_path / "repo")
-    created = client.post(
-        "/api/v1/conversations",
-        json={"title": "Live", "root": root},
-    ).json()
-    conversation_id = created["conversation"]["conversation_id"]
-    response = client.get(
-        "/api/v1/dashboard/live-chat",
-        params={"conversation_id": conversation_id, "root": root},
-    )
-    assert response.status_code == 200
-    assert response.headers["cache-control"] == "no-store"
-    assert "Content-Security-Policy" in response.headers
-    assert "http://127.0.0.1:*" in response.headers["Content-Security-Policy"]
-    assert "http://[::1]:*" not in response.headers["Content-Security-Policy"]
-    assert "ManaLiveChat.init" in response.text
-    assert '"token": "dashboard-secret"' in response.text
-    assert "&token=${encodeURIComponent(config.token)}" in response.text
-    assert conversation_id in response.text
-    assert "/api/v1/ws/conversations/" in response.text
+def test_retired_web_chat_route_is_unavailable(client: TestClient) -> None:
+    assert client.get("/api/v1/dashboard/live-chat").status_code == 404
 
 
 def test_event_serialization_shape(client: TestClient, tmp_path: Path) -> None:
@@ -315,7 +291,7 @@ def test_event_serialization_shape(client: TestClient, tmp_path: Path) -> None:
     assert event["execution_id"] == "exec_1"
 
 
-def test_dashboard_transactional_action_endpoint_by_action_id(
+def test_local_api_transactional_action_endpoint_by_action_id(
     client: TestClient,
     tmp_path: Path,
 ) -> None:
@@ -364,7 +340,7 @@ def test_steering_endpoint_authenticates_and_targets_existing_execution(client, 
     def submit(conversation_id, **fields):
         calls.append((conversation_id, fields))
         return {"request_id": fields["request_id"], "status": "pending"}
-    monkeypatch.setattr("mana_agent.ui.streamlit_helpers.submit_dashboard_steering", submit)
+    monkeypatch.setattr("mana_agent.services.local_conversations.submit_local_steering", submit)
     monkeypatch.setenv("MANA_API_TOKEN", "fixture-token")
     payload = {"root": root, "execution_id": "turn_active", "request_id": "steer-one", "text": "Inspect the contract"}
     assert client.post(f"/api/v1/conversations/{conversation}/steering", json=payload).status_code == 401
@@ -384,7 +360,7 @@ def test_steering_endpoint_rejects_non_owned_or_inactive_execution(client, tmp_p
     conversation = created.json()["conversation"]["conversation_id"]
     def reject(*args, **kwargs):
         raise ValueError("Steering target does not belong to the active turn in this session")
-    monkeypatch.setattr("mana_agent.ui.streamlit_helpers.submit_dashboard_steering", reject)
+    monkeypatch.setattr("mana_agent.services.local_conversations.submit_local_steering", reject)
     response = client.post(f"/api/v1/conversations/{conversation}/steering", json={"root": root,
         "execution_id": "other_session_turn", "request_id": "steer-one", "text": "Inspect"})
     assert response.status_code == 409

@@ -59,12 +59,12 @@ Add capabilities to an existing enrollment only through the explicit
 typed tool catalog and asks for confirmation unless `--yes` is supplied.
 
 Consequential chat actions return a session-bound one-time approval request
-with the exact command preview. The TUI and dashboard render approval controls
+with the exact command preview. The TUI and Desktop render approval controls
 in their shared pending-approval toasts; both offer only
 **Reject** and **Approve**.
 Before either prompt is emitted, the gateway persists a durable inbox item whose
 protected context contains the exact validated decision and argv. The legacy
-request ID, TUI toast, dashboard toast, and `/inbox` command all delegate to that
+request ID, TUI toast, Desktop toast, and `/inbox` command all delegate to that
 item; a gateway restart reconstructs the pending intent from it. Approval resumes
 only that exact decision and cannot be reused or submitted from another session.
 
@@ -103,7 +103,7 @@ mana-agent server remove api-1
 The CLI `inspect` command shows safe enrollment metadata. Ask in chat for live
 health collection; the `server_inspect` tool records exact evidence from the OS,
 load, memory, disks, failed systemd services, and listening sockets. Registry and
-audit data are also available to the dashboard through `/api/v1/servers` and
+audit data are also available to the Desktop through `/api/v1/servers` and
 `/api/v1/servers/{server_id}/audit` without exposing credential references or
 host-key paths.
 
@@ -173,7 +173,7 @@ verification path. Do not create a parallel cron or scheduler.
 
 The gateway advertises a first-class `server` route and tool catalog. Operations
 run in the Operations lane, and A2A advertises `server-management` only when the
-deployment enables that skill. Telegram, TUI, dashboard, Live Canvas, and other
+deployment enables that skill. Telegram, TUI, Desktop, Live Canvas, and other
 gateway clients consume the same normalized lifecycle events.
 
 ## Troubleshooting

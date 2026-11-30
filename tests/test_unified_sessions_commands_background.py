@@ -78,7 +78,7 @@ def test_shared_registry_is_identical_and_requires_delete_confirmation(monkeypat
     )
     results = [
         dispatcher.dispatch("/sessions list", CommandContext(frontend=frontend, **base))
-        for frontend in ("cli", "tui", "dashboard", "api", "telegram")
+        for frontend in ("cli", "tui", "desktop", "local_api", "api", "telegram")
     ]
     assert all(result and result.data == results[0].data for result in results)
     pending = dispatcher.dispatch(

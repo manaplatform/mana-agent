@@ -97,7 +97,7 @@ def _provider(account_id: str | None) -> GmailProvider:
 def _run(coro: Any) -> Any:
     """Run a provider coroutine from synchronous tool execution.
 
-    Dashboard/API turns execute synchronous native tools on an active event
+    Desktop/API turns execute synchronous native tools on an active event
     loop thread.  In that case the coroutine needs its own thread and loop;
     ordinary CLI tool calls can use ``asyncio.run`` directly.
     """

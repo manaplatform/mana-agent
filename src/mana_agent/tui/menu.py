@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 from prompt_toolkit.shortcuts import radiolist_dialog
 
+from mana_agent.tui.dialog_style import dialog_style
+
 
 @dataclass(frozen=True, slots=True)
 class MenuOption:
@@ -55,6 +57,7 @@ def select_option(
         text=text,
         values=[(option.value, option.label) for option in items],
         default=default or items[0].value,
+        style=dialog_style(),
     ).run()
     if selected is None:
         raise KeyboardInterrupt

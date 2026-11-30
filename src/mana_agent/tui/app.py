@@ -8,7 +8,6 @@ from datetime import datetime, timezone
 import getpass
 import json
 import logging
-import os
 from pathlib import Path
 import threading
 from typing import Any
@@ -17,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 from rich.text import Text
 from textual import events
-from textual.app import App, ComposeResult
+from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.reactive import reactive
@@ -36,15 +35,16 @@ from mana_agent.chat.activity import delivery_key, project_activity, safe_text
 from mana_agent.chat.mode_display import mode_reply_metadata, mode_transcript_text
 from mana_agent.chat_commands.models import CommandResult
 from mana_agent.tui.presentation import glyph
+from mana_agent.tui.theme import ManaThemeApp
 from mana_agent.tui.widgets.attachment_bar import AttachmentBar
 from mana_agent.tui.widgets.chat_log import ChatLog
 from mana_agent.tui.widgets.message_input import MessageInput
 
 
-class ManaChatApp(App):
+class ManaChatApp(ManaThemeApp):
     """Main Textual application for the enhanced mana-agent chat TUI."""
 
-    CSS_PATH = "app.tcss"
+    CSS_PATH = ["theme.tcss", "app.tcss"]
 
     BINDINGS = [
         Binding("ctrl+c", "quit", "Quit", show=False),
@@ -278,8 +278,6 @@ class ManaChatApp(App):
         self.input.set_commands(rows)
 
     def on_mount(self) -> None:
-        if not os.environ.get("COLORTERM") and os.environ.get("TERM") in {"linux", "vt100", "ansi", "xterm", "dumb"}:
-            self.theme = "textual-ansi"
         self._ui_thread_id = threading.get_ident()
         if self.input:
             self.input.menu = self.query_one("#command-menu", Static)

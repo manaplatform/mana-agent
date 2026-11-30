@@ -3,7 +3,7 @@
 Approval-required decisions now create a persisted human inbox item before any
 UI prompt is surfaced. The record binds the policy decision ID, exact action and
 preview digest, reviewer assignment, disclosed snapshot, expiry, and existing
-permission request ID. Dashboard/TUI compatibility endpoints delegate into that
+permission request ID. Desktop/TUI compatibility endpoints delegate into that
 record and the existing single-use `ApprovalGrant`; they are not a second source
 of approval truth. Denial and expiration remain distinct human/action states.
 See [Durable Human-in-the-Loop Inbox](32-durable-human-inbox.md#binary-action-approval).
@@ -77,7 +77,7 @@ The model-tool dispatch boundary default-denies every tool that is neither expli
 
 ## Events and audit
 
-Transactional events use the shared execution-event envelope, so CLI, TUI, dashboard, gateway clients, and logs can render proposal, preview, policy, approval, execution, verification, commit, compensation, and manual-recovery phases. Redacted durable audit JSONL is stored under:
+Transactional events use the shared execution-event envelope, so CLI, TUI, Desktop, gateway clients, and logs can render proposal, preview, policy, approval, execution, verification, commit, compensation, and manual-recovery phases. Redacted durable audit JSONL is stored under:
 
 ```text
 ~/.mana/transactional_actions/audit/actions.jsonl

@@ -102,9 +102,9 @@ types must not escape the adapter.
   See: `src/mana_agent/commands/analyze_formats.py:1-174`.
 
 Interactive commands are defined once in `mana_agent.chat_commands` and rendered
-by CLI, Textual, dashboard/API, and connector adapters. `SessionService` owns the
+by CLI, Textual, Desktop/API, and connector adapters. `SessionService` owns the
 canonical workspace-session identity and `BackgroundProcessManager` owns
-persistent registered services. The dashboard `ConversationService` is now a
+persistent registered services. The Desktop `ConversationService` is now a
 compatibility adapter over canonical sessions; its legacy storage is migrated
 once and is not maintained in parallel.
 
@@ -132,7 +132,7 @@ reconciled under the same preparation lock. Codex receives the repository root
 and selected working directory separately and only performs defensive Git
 validation; it does not initialize repositories itself.
 
-Frontends (CLI flags/I/O, TUI, Telegram, dashboard) collect config and render
+Frontends (CLI flags/I/O, TUI, Telegram, Desktop) collect config and render
 results; they should not rebuild CodingAgent independently.
 
 ### Adaptive model-routing boundary
@@ -463,7 +463,7 @@ src/mana_agent/
 ## Public activity projection
 
 The existing `ExecutionEventHub` is the public activity publication path for
-Textual, Rich, dashboard, REST, and WebSocket consumers. `chat/activity.py`
+Textual, Rich, Desktop, REST, and WebSocket consumers. `chat/activity.py`
 normalizes aliases, preserves ownership and operation correlation, and filters
 and redacts public fields before delivery and journaling. `activity_context.py`
 carries original attempt authorization; parent-side IPC callbacks validate that
