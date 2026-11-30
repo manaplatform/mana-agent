@@ -26,7 +26,7 @@ export class TerminalHost {
     try {
       const env: Record<string, string> = {}
       for (const [name, value] of Object.entries(shell.env)) if (value !== undefined) env[name] = value
-      this.process = spawn(shell.binary, [...(shell.isolated ? ['-I'] : []), '-m', 'mana_agent.runtime.terminal'], {
+      this.process = spawn(shell.binary, [...(shell.isolated ? ['-I', '-B'] : []), '-m', 'mana_agent.runtime.terminal'], {
         cwd: project, env, name: 'xterm-256color', cols: 80, rows: 14,
       })
     } catch {

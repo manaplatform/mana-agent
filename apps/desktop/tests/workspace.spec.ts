@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { DesktopAPI } from '../src/contracts'
+import { desktopEnvironment } from './release-environment'
 
 test('Electron opens a real project and reads Python sessions, Git and TaskBoard', async () => {
   test.setTimeout(180_000)
@@ -11,7 +12,9 @@ test('Electron opens a real project and reads Python sessions, Git and TaskBoard
   const folder = join(scratch, 'Smoke project')
   await mkdir(folder)
   const root = resolve('../..')
-  const binary = process.env.MANA_DESKTOP_PYTHON || 'python3'
+  const packaged = process.env.MANA_DESKTOP_E2E_EXECUTABLE
+  const bundledPython = process.env.MANA_DESKTOP_E2E_PYTHON
+  const binary = bundledPython || process.env.MANA_DESKTOP_PYTHON || 'python3'
   const env = {
     ...process.env, MANA_HOME: join(scratch, 'mana-home'), PYTHONPATH: join(root, 'src'),
   } as Record<string, string>
@@ -23,7 +26,7 @@ test('Electron opens a real project and reads Python sessions, Git and TaskBoard
     execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.org',
       'commit', '--no-gpg-sign', '-qm', 'Initial commit'], { cwd: folder })
     await writeFile(join(folder, 'smoke.txt'), 'after\n')
-    execFileSync(binary, ['-c', `
+    execFileSync(binary, [...(bundledPython ? ['-I', '-B'] : []), '-c', `
 from pathlib import Path
 import sys
 from mana_agent.canvas import CanvasService
@@ -47,15 +50,22 @@ LocalExecutionStore(mana_home() / "execution").create_task(TaskRecord(
     session_id=session, repository_id=record.primary_repository_id, assigned_agent="lane:coding",
     state=ExecutionState.COMPLETED, verification_status=VerificationStatus.PASSED, token_usage=42))
 `, folder], { env, cwd: root })
-    const packaged = process.env.MANA_DESKTOP_E2E_EXECUTABLE
     application = await electron.launch({
       executablePath: packaged,
-      args: [...(packaged ? [] : ['.']), `--user-data-dir=${join(scratch, 'electron')}`], env,
+      chromiumSandbox: Boolean(process.env.MANA_DESKTOP_E2E_PATH),
+      args: [...(packaged ? [] : ['.']), `--user-data-dir=${join(scratch, 'electron')}`], env: desktopEnvironment(env),
     })
     const page = await application.firstWindow()
     await expect(page.getByRole('heading', { name: 'Mana-Agent' })).toBeVisible()
     await page.getByRole('button', { name: /Smoke project/ }).click()
     await expect(page.getByRole('heading', { name: 'Sessions' })).toBeVisible()
+    const core = process.env.MANA_DESKTOP_E2E_CORE_VERSION
+    const desktop = process.env.MANA_DESKTOP_E2E_DESKTOP_VERSION
+    if (core && desktop) {
+      const diagnostics = await page.evaluate(() => (window as unknown as { mana: DesktopAPI }).mana.health())
+      expect(diagnostics).toMatchObject({ ready: true, desktopVersion: desktop, coreVersion: core })
+      expect(await application.evaluate(() => process.argv.includes('--no-sandbox'))).toBe(false)
+    }
 
     const isolation = await page.evaluate(() => {
       const exposed = globalThis as typeof globalThis & { mana: DesktopAPI; require?: unknown; process?: unknown }
@@ -72,7 +82,7 @@ LocalExecutionStore(mana_home() / "execution").create_task(TaskRecord(
     await expect(page.getByRole('heading', { name: 'Commit history' })).toBeVisible()
     await expect(page.getByText('Initial commit')).toBeVisible()
     await page.getByRole('button', { name: /smoke.txt/ }).click()
-    await expect(page.getByLabel('Changes diff')).toBeVisible()
+    await expect(page.getByLabel('Changes diff')).toBeVisible({ timeout: 30_000 })
     await page.getByRole('button', { name: 'Task Board' }).click()
     await expect(page.getByRole('main').getByText('No tasks recorded for this project.')).toBeVisible()
     await page.getByText('coding · completed').click()
@@ -108,7 +118,7 @@ LocalExecutionStore(mana_home() / "execution").create_task(TaskRecord(
           window.projectTerminal.input(${JSON.stringify(command)})
         })
       `)
-    }, process.platform === 'win32' ? 'echo MANA_PTY_OK\r' : "printf '%s\\n' MANA_PTY_OK\r")
+    }, process.platform === 'win32' ? 'echo MANA_PTY_O^K\r' : "printf 'MANA_PTY_%s\\n' OK\r")
     expect(output).toContain('MANA_PTY_OK')
     await application.evaluate(async ({ webContents }) => {
       const view = webContents.getAllWebContents().find((item) => item.getURL() === 'mana://app/terminal.html')

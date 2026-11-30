@@ -1,38 +1,125 @@
-"""Install or extract Desktop artifacts in an isolated directory and exercise the packaged UI."""
+"""Install or extract Desktop packages and exercise their private runtime and UI."""
 
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 
-from bundle import ROOT, runtime_target
+from bundle import runtime_target, verify_installed_python
 from desktop_release import expected_name
+from native_check import MACHO, check_runtime
+from release_plan import ROOT, read_json, write_json
+from supply_chain import component, desktop_components, runtime_components, write_supply_chain
 
 APP_NAME = "Mana-Agent Desktop"
 APP_ROOT = ROOT / "apps/desktop"
 
 
 def run(args, **options):
-    return subprocess.run(args, check=True, timeout=300, **options)
+    return subprocess.run(args, check=True, timeout=600, **options)
 
 
-def smoke(binary: Path) -> None:
+@contextmanager
+def sandbox_profile(binary: Path, scratch: Path):
+    apparmor = Path("/sys/module/apparmor/parameters/enabled")
+    restriction = Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+    if (sys.platform != "linux" or os.getenv("GITHUB_ACTIONS") != "true"
+            or not apparmor.exists() or apparmor.read_text().strip() != "Y"
+            or not restriction.exists() or restriction.read_text().strip() != "1"):
+        yield
+        return
+    profile = scratch / "mana-agent-apparmor"
+    profile.write_text(
+        f"abi <abi/4.0>,\nprofile mana-agent-release {json.dumps(str(binary.resolve()))} "
+        "flags=(unconfined) {\n  userns,\n}\n",
+        encoding="utf-8",
+    )
+    run(["sudo", "apparmor_parser", "-r", profile])
+    try:
+        yield
+    finally:
+        run(["sudo", "apparmor_parser", "-R", profile])
+
+
+def mac_signature(app: Path, runtime: Path) -> None:
+    run(["codesign", "--verify", "--deep", "--strict", "--verbose=2", app])
+    identity = run(["codesign", "--display", "--verbose=2", app], capture_output=True, text=True)
+    if "Signature=adhoc" not in identity.stderr:
+        raise ValueError("The macOS package does not carry the expected ad-hoc signature")
+    for path in runtime.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            with path.open("rb") as handle:
+                if handle.read(4) not in MACHO:
+                    continue
+            run(["codesign", "--verify", "--strict", path])
+
+
+def smoke(binary: Path, resources: Path, package_root: Path, scratch: Path,
+          manifest: dict, launcher: Path | None = None) -> tuple[str | None, Path]:
     if not binary.is_file():
         raise FileNotFoundError(binary)
-    env = {**os.environ, "MANA_DESKTOP_PYTHON": sys.executable,
-           "MANA_DESKTOP_E2E_EXECUTABLE": str(binary)}
-    npm = shutil.which("npm.cmd" if sys.platform == "win32" else "npm")
-    if not npm:
-        raise RuntimeError("npm is required for packaged Desktop smoke tests")
+    system, arch, _ = runtime_target()
+    runtime = resources / "runtime"
+    if system == "macos":
+        mac_signature(package_root, runtime)
+    if read_json(runtime / "mana-runtime.json") != manifest["runtime"]:
+        raise ValueError("The packaged Desktop runtime differs from its verified input")
+    python = runtime / ("python.exe" if system == "windows" else "bin/python3")
+    verify_installed_python(python, manifest["runtime"])
+    unpacked = resources / "app.asar.unpacked"
+    prebuild = ({"macos": "darwin", "windows": "win32", "linux": "linux"}[system] + "-" + arch)
+    native_modules = [path for path in unpacked.rglob("*.node")
+                      if "prebuilds" not in path.parts or prebuild in path.parts]
+    if not any("node-pty" in path.parts for path in native_modules):
+        raise ValueError("Packaged node-pty is missing the native module for this architecture")
+    library_names = ("chrome-sandbox", "chrome_crashpad_handler")
+    desktop_libraries = [path for path in binary.parent.iterdir() if path.is_file() and
+                         (path.suffix in {".dll", ".so"} or path.name in library_names)]
+    glibc = check_runtime(runtime, system, arch, [binary, *native_modules, *desktop_libraries])
+
+    npm = shutil.which("npm.cmd" if system == "windows" else "npm")
+    git = shutil.which("git")
+    if npm is None or git is None:
+        raise RuntimeError("The smoke harness requires npm and Git on the runner")
+    if system == "windows":
+        isolated_path = Path(git).parent
+    else:
+        isolated_path = scratch / "desktop-smoke-bin"
+        isolated_path.mkdir(exist_ok=True)
+        link = isolated_path / "git"
+        if not link.exists():
+            link.symlink_to(Path(git).resolve())
+    if any(shutil.which(tool, path=str(isolated_path)) for tool in ("node", "python", "python3")):
+        raise RuntimeError("The packaged smoke environment must not expose system Python or Node")
+    env = {**os.environ, "MANA_DESKTOP_E2E_PYTHON": str(python),
+           "MANA_DESKTOP_E2E_EXECUTABLE": str(launcher or binary), "MANA_DESKTOP_E2E_PATH": str(isolated_path),
+           "MANA_DESKTOP_E2E_CORE_VERSION": manifest["runtime"]["core_version"],
+           "MANA_DESKTOP_E2E_DESKTOP_VERSION": manifest["version"]}
+    if launcher:
+        env["APPDIR"] = str(package_root)
     command = [npm, "run", "test:e2e"]
-    if sys.platform == "linux" and not os.environ.get("DISPLAY"):
+    if system == "linux" and not os.environ.get("DISPLAY"):
         command = ["xvfb-run", "-a", *command]
-    run(command, cwd=APP_ROOT, env=env)
+    with sandbox_profile(binary, scratch):
+        run(command, cwd=APP_ROOT, env=env)
+    if system == "macos":
+        run(["codesign", "--verify", "--deep", "--strict", "--verbose=2", package_root])
+    return glibc, runtime
+
+
+def record_supply_chain(output: Path, target: str, version: str, runtime: Path, package_root: Path) -> None:
+    packages, notices = runtime_components(runtime, read_json(runtime / "mana-runtime.json"))
+    npm = desktop_components(APP_ROOT, package_root, notices)
+    write_supply_chain(output, f"desktop-{target}", component("mana-agent-desktop", version, "generic"),
+                       [*packages, *npm], notices)
 
 
 def main() -> None:
@@ -43,12 +130,22 @@ def main() -> None:
     version = args.tag.removeprefix("desktop-v")
     system, arch, _ = runtime_target()
     artifacts = args.artifacts.resolve(strict=True)
+    target = f"{system}-{arch}"
+    manifest = read_json(artifacts / f"desktop-update-{target}.json")
+    formats = {}
 
     def package(extension):
         return artifacts / expected_name(version, system, arch, extension)
 
     with tempfile.TemporaryDirectory(prefix="mana-desktop-release-") as scratch:
-        root = Path(scratch)
+        root = Path(scratch).resolve()
+
+        def verify(extension, binary, resources, package_root, launcher=None):
+            glibc, runtime = smoke(binary, resources, package_root, root, manifest, launcher)
+            if not formats:
+                record_supply_chain(artifacts, target, version, runtime, package_root)
+            formats[extension] = glibc
+
         if system == "macos":
             mounted = root / "mounted"
             mounted.mkdir()
@@ -58,15 +155,19 @@ def main() -> None:
                 run(["ditto", mounted / app.name, app])
             finally:
                 run(["hdiutil", "detach", mounted])
-            smoke(app / "Contents/MacOS" / APP_NAME)
+            verify("dmg", app / "Contents/MacOS" / APP_NAME, app / "Contents/Resources", app)
             expanded = root / "update"
             run(["ditto", "-x", "-k", package("zip"), expanded])
-            smoke(expanded / app.name / "Contents/MacOS" / APP_NAME)
+            app = expanded / app.name
+            verify("zip", app / "Contents/MacOS" / APP_NAME, app / "Contents/Resources", app)
         elif system == "windows":
             install = root / "installation"
+            run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                 "if ((Get-AuthenticodeSignature -LiteralPath $env:MANA_SMOKE_INSTALLER).Status -ne 'NotSigned') { exit 1 }"],
+                env={**os.environ, "MANA_SMOKE_INSTALLER": str(package("exe"))})
             run([package("exe"), "/S", f"/D={install}"])
             try:
-                smoke(install / f"{APP_NAME}.exe")
+                verify("exe", install / f"{APP_NAME}.exe", install / "resources", install)
             finally:
                 run([install / f"Uninstall {APP_NAME}.exe", "/S"])
             if (install / f"{APP_NAME}.exe").exists():
@@ -75,11 +176,33 @@ def main() -> None:
             image = package("AppImage")
             image.chmod(0o755)
             run([image, "--appimage-extract"], cwd=root, stdout=subprocess.DEVNULL)
-            smoke(root / "squashfs-root" / "mana-agent-desktop")
+            expanded = root / "squashfs-root"
+            launcher = expanded / "AppRun"
+            original = APP_ROOT / "scripts/appimage-launcher.sh"
+            desktop_entry, = expanded.glob("*.desktop")
+            if (launcher.read_bytes() != original.read_bytes() or not (expanded / ".DirIcon").is_file()
+                    or "--no-sandbox" in desktop_entry.read_text()):
+                raise ValueError("AppImage does not preserve the release sandbox policy")
+            verify("AppImage", expanded / "mana-agent-desktop", expanded / "resources", expanded, launcher)
             deb = root / "deb"
+            expected_arch = {"arm64": "arm64", "x64": "amd64"}[arch]
+            field = run(["dpkg-deb", "--field", package("deb"), "Architecture"], capture_output=True, text=True)
+            if field.stdout.strip() != expected_arch:
+                raise ValueError("DEB package declares an incompatible architecture")
             run(["dpkg-deb", "--extract", package("deb"), deb])
             binary, = (deb / "opt").glob("*/mana-agent-desktop")
-            smoke(binary)
+            if not list((deb / "usr/share/applications").glob("*.desktop")) or not list((deb / "usr/share/icons").rglob("*.png")):
+                raise ValueError("Linux package lacks desktop integration or an application icon")
+            verify("deb", binary, binary.parent / "resources", binary.parent)
+    floors = [floor for floor in formats.values() if floor]
+    glibc = max(floors, key=lambda version: tuple(map(int, version.split("."))), default=None)
+    distro = None
+    if system == "linux":
+        release = Path("/etc/os-release").read_text(encoding="utf-8")
+        distro = re.search(r"^PRETTY_NAME=(.*)$", release, re.M)[1].strip('"')
+    write_json(artifacts / f"desktop-build-{target}.json", {
+        "runtime": manifest["runtime"], "formats": formats, "glibc_minimum": glibc, "tested_distribution": distro,
+    })
 
 
 if __name__ == "__main__":

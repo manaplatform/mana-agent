@@ -1,141 +1,304 @@
-name: Release all products
+name: Mana-Agent Release Creator
 
 on:
   workflow_dispatch:
     inputs:
-      core_tag:
-        description: Existing core-v tag
-        required: true
+      products:
+        description: Products for a new release
+        type: choice
+        options: [all, desktop, core]
+        default: all
+      channel:
+        description: Version channel for a new release
+        type: choice
+        options: [stable, beta]
+        default: stable
+      operation:
+        description: Build, publish, or recover an existing staged transaction
+        type: choice
+        options: [build-only, publish, recover]
+        default: build-only
+      recovery_tag:
+        description: Existing core-v or desktop-v tag for recovery
         type: string
-      desktop_tag:
-        description: Existing desktop-v tag
-        required: true
-        type: string
-      tui_tag:
-        description: Existing tui-v tag
-        required: true
-        type: string
-      publish:
-        description: Publish all verified products from the coordinated source commit
-        default: false
-        type: boolean
+  pull_request:
+    types: [labeled]
+    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-all-${{ inputs.core_tag }}-${{ inputs.desktop_tag }}-${{ inputs.tui_tag }}
+  group: ${{ github.event_name == 'workflow_dispatch' && (inputs.operation == 'publish' || inputs.operation == 'recover') && 'mana-production-release' || format('mana-build-{0}', github.run_id) }}
   cancel-in-progress: false
 
 jobs:
-  source:
-    if: github.repository == 'manaplatform/mana-agent' && github.ref == 'refs/heads/main' && github.ref_protected
+  resolve:
+    if: >-
+      ${{ github.repository == 'manaplatform/mana-agent' &&
+          (github.event_name == 'workflow_dispatch' ||
+           (github.event_name == 'pull_request' && github.event.label.name == 'release-build' &&
+            github.event.pull_request.head.repo.full_name == github.repository)) }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
-      commit: ${{ steps.tags.outputs.commit }}
+      source: ${{ steps.plan.outputs.source }}
+      plan: ${{ steps.plan.outputs.plan }}
+      core_selected: ${{ steps.plan.outputs.core_selected }}
+      desktop_selected: ${{ steps.plan.outputs.desktop_selected }}
+    steps:
+      - name: Require an explicit production dispatch from protected main
+        shell: bash
+        env:
+          OPERATION: ${{ inputs.operation }}
+          PROTECTED: ${{ github.ref_protected }}
+          RECOVERY_TAG: ${{ inputs.recovery_tag }}
+        run: |
+          set -euo pipefail
+          if [[ "$OPERATION" == publish || "$OPERATION" == recover ]]; then
+            if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$GITHUB_REF" != refs/heads/main || "$PROTECTED" != true ]]; then
+              echo '::error::Publishing and recovery require a manual dispatch from protected main.'
+              exit 1
+            fi
+          fi
+          if [[ "$OPERATION" == recover && -z "$RECOVERY_TAG" || "$OPERATION" != recover && -n "$RECOVERY_TAG" ]]; then
+            echo '::error::Provide a recovery tag only for a recovery operation.'
+            exit 1
+          fi
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: plan
+        name: Read versions from the immutable source commit
+        shell: bash
+        env:
+          PRODUCTS: ${{ inputs.products }}
+          CHANNEL: ${{ inputs.channel }}
+          OPERATION: ${{ inputs.operation }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          source=$(git rev-parse --verify HEAD)
+          [[ "$source" == "$GITHUB_SHA" ]]
+          printf 'source=%s\n' "$source" >> "$GITHUB_OUTPUT"
+          if [[ "$OPERATION" == recover ]]; then
+            python3 scripts/release/publish_github.py preflight
+            exit 0
+          fi
+          plan=$(python3 scripts/release/release_plan.py --commit "$source" --products "${PRODUCTS:-all}" --channel "${CHANNEL:-auto}")
+          if [[ "$OPERATION" == publish ]]; then
+            python3 scripts/release/publish_github.py preflight --plan "$plan"
+          fi
+          printf 'plan=%s\n' "$plan" >> "$GITHUB_OUTPUT"
+          printf 'core_selected=%s\n' "$(jq -r '.releases | has("core")' <<< "$plan")" >> "$GITHUB_OUTPUT"
+          printf 'desktop_selected=%s\n' "$(jq -r '.releases | has("desktop")' <<< "$plan")" >> "$GITHUB_OUTPUT"
+
+  core:
+    needs: resolve
+    if: inputs.operation != 'recover'
+    uses: ./.github/workflows/publish-pypi.yml
+    with:
+      source: ${{ needs.resolve.outputs.source }}
+      plan: ${{ needs.resolve.outputs.plan }}
+
+  desktop:
+    needs: [resolve, core]
+    if: needs.resolve.outputs.desktop_selected == 'true'
+    uses: ./.github/workflows/release-desktop.yml
+    with:
+      source: ${{ needs.resolve.outputs.source }}
+      plan: ${{ needs.resolve.outputs.plan }}
+      core_artifact: ${{ needs.core.outputs.artifact_id }}
+
+  tui:
+    needs: [resolve, core]
+    if: needs.resolve.outputs.core_selected == 'true'
+    uses: ./.github/workflows/release-tui.yml
+    with:
+      source: ${{ needs.resolve.outputs.source }}
+      plan: ${{ needs.resolve.outputs.plan }}
+      core_artifact: ${{ needs.core.outputs.artifact_id }}
+
+  inventory:
+    needs: [resolve, core, desktop, tui]
+    if: >-
+      ${{ !cancelled() && needs.resolve.result == 'success' && needs.core.result == 'success' &&
+          (needs.resolve.outputs.desktop_selected == 'false' || needs.desktop.result == 'success') &&
+          (needs.resolve.outputs.core_selected == 'false' || needs.tui.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          fetch-depth: 0
+          ref: ${{ needs.resolve.outputs.source }}
           persist-credentials: false
-      - id: tags
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.core.outputs.artifact_id }}
+          merge-multiple: true
+          path: core-artifact
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: needs.resolve.outputs.desktop_selected == 'true'
+        with:
+          pattern: desktop-*
+          path: native/desktop
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: needs.resolve.outputs.core_selected == 'true'
+        with:
+          pattern: tui-*
+          path: native/tui
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Verify selected assets and build the release manifest
         env:
-          CORE_TAG: ${{ inputs.core_tag }}
-          DESKTOP_TAG: ${{ inputs.desktop_tag }}
-          TUI_TAG: ${{ inputs.tui_tag }}
+          RELEASE_PLAN: ${{ needs.resolve.outputs.plan }}
+        run: |
+          python -m pip install packaging==26.4
+          python scripts/release/release_inventory.py --plan "$RELEASE_PLAN" --run-id "$GITHUB_RUN_ID" --core core-artifact --native native --output release-set
+      - id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: verified-release
+          path: release-set/
+          if-no-files-found: error
+          retention-days: 3
+
+  attest:
+    needs: [resolve, inventory]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected && inputs.operation == 'publish'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.inventory.outputs.artifact_id }}
+          merge-multiple: true
+          path: release-set
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: |
+            release-set/release-manifest.json
+            release-set/*/*
+
+  stage:
+    needs: [resolve, inventory, attest]
+    if: >-
+      ${{ !cancelled() && github.event_name == 'workflow_dispatch' &&
+          github.ref == 'refs/heads/main' && github.ref_protected && needs.resolve.result == 'success' &&
+          ((inputs.operation == 'publish' && needs.inventory.result == 'success' && needs.attest.result == 'success') ||
+           inputs.operation == 'recover') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    environment: github-release
+    permissions:
+      contents: write
+      actions: read
+      attestations: read
+    outputs:
+      core_selected: ${{ steps.stage.outputs.core_selected }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ needs.resolve.outputs.source }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: inputs.operation == 'publish'
+        with:
+          artifact-ids: ${{ needs.inventory.outputs.artifact_id }}
+          merge-multiple: true
+          path: release-set
+      - id: stage
+        name: Stage or reconcile the attested GitHub drafts
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RECOVERY_TAG: ${{ inputs.recovery_tag }}
+          OPERATION: ${{ inputs.operation }}
         run: |
           set -euo pipefail
-          [[ "$CORE_TAG" =~ ^core-v[0-9][0-9a-z.]*$ ]]
-          [[ "$DESKTOP_TAG" =~ ^desktop-v[0-9][0-9a-z.\-]*$ ]]
-          [[ "$TUI_TAG" =~ ^tui-v[0-9][0-9a-z.\-]*$ ]]
-          commit=$(git rev-parse --verify "refs/tags/$CORE_TAG^{commit}")
-          [[ $(git rev-parse --verify "refs/tags/$DESKTOP_TAG^{commit}") == "$commit" ]]
-          [[ $(git rev-parse --verify "refs/tags/$TUI_TAG^{commit}") == "$commit" ]]
-          git merge-base --is-ancestor "$commit" refs/remotes/origin/main
-          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          if [[ "$OPERATION" == recover ]]; then
+            python3 scripts/release/publish_github.py recover --tag "$RECOVERY_TAG" --handoff publish-handoff
+          else
+            python3 scripts/release/publish_github.py stage --inventory release-set --handoff publish-handoff
+          fi
+          printf 'core_selected=%s\n' "$(jq -r '.releases | has("core")' publish-handoff/release-manifest.json)" >> "$GITHUB_OUTPUT"
+      - id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: publish-handoff
+          path: publish-handoff/
+          if-no-files-found: error
+          retention-days: 3
 
-  core:
-    needs: source
-    uses: ./.github/workflows/publish-pypi.yml
-    with:
-      release_tag: ${{ inputs.core_tag }}
-
-  desktop:
-    needs: source
-    uses: ./.github/workflows/release-desktop.yml
-    with:
-      release_tag: ${{ inputs.desktop_tag }}
-      sign: ${{ inputs.publish }}
-
-  tui:
-    needs: source
-    uses: ./.github/workflows/release-tui.yml
-    with:
-      release_tag: ${{ inputs.tui_tag }}
-
-  publish-core:
-    needs: [source, core, desktop, tui]
-    if: inputs.publish && needs.core.outputs.commit == needs.source.outputs.commit && needs.desktop.outputs.commit == needs.source.outputs.commit && needs.tui.outputs.commit == needs.source.outputs.commit
+  pypi:
+    needs: [resolve, stage]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected && needs.stage.outputs.core_selected == 'true'
     runs-on: ubuntu-24.04
-    concurrency:
-      group: publish-core-${{ inputs.core_tag }}
-      cancel-in-progress: false
+    timeout-minutes: 15
     environment:
       name: pypi
       url: https://pypi.org/project/mana-agent/
     permissions:
-      id-token: write
       contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
+          ref: ${{ needs.resolve.outputs.source }}
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: verified-core-distributions
-      - name: Recheck integrity and stage unpublished files
-        id: stage
-        env:
-          CORE_TAG: ${{ inputs.core_tag }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          (cd dist && sha256sum -c ../core-sha256.txt)
-          python3 scripts/release/prepare_core_upload.py --tag "$CORE_TAG" --dist dist --output upload --outputs-file "$GITHUB_OUTPUT"
-      - name: Publish to PyPI with Trusted Publishing
-        if: steps.stage.outputs.upload == 'true'
+          artifact-ids: ${{ needs.stage.outputs.artifact_id }}
+          merge-multiple: true
+          path: publish-handoff
+      - id: missing
+        run: python3 scripts/release/prepare_core_upload.py prepare --handoff publish-handoff --output upload --outputs-file "$GITHUB_OUTPUT"
+      - name: Publish missing Core distributions to PyPI using OIDC
+        if: steps.missing.outputs.upload == 'true'
         uses: pypa/gh-action-pypi-publish@cef221092ed1bacb1cc03d23a2d87d1d172e277b
         with:
           packages-dir: upload/
+      - name: Verify the public PyPI files
+        run: python3 scripts/release/prepare_core_upload.py confirm --handoff publish-handoff
 
-  publish-apps:
-    needs: [source, core, desktop, tui]
-    if: inputs.publish && needs.core.outputs.commit == needs.source.outputs.commit && needs.desktop.outputs.commit == needs.source.outputs.commit && needs.tui.outputs.commit == needs.source.outputs.commit
+  finalize:
+    needs: [resolve, stage, pypi]
+    if: >-
+      ${{ !cancelled() && github.event_name == 'workflow_dispatch' &&
+          github.ref == 'refs/heads/main' && github.ref_protected && needs.stage.result == 'success' &&
+          (needs.stage.outputs.core_selected == 'false' || needs.pypi.result == 'success') }}
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        product: [desktop, tui]
-    concurrency:
-      group: publish-${{ matrix.product }}-${{ matrix.product == 'desktop' && inputs.desktop_tag || inputs.tui_tag }}
-      cancel-in-progress: false
-    environment: github-${{ matrix.product }}
+    timeout-minutes: 25
+    environment: github-release
     permissions:
       contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      PRODUCT: ${{ matrix.product }}
-      RELEASE_TAG: ${{ matrix.product == 'desktop' && inputs.desktop_tag || inputs.tui_tag }}
-      VERIFIED_COMMIT: ${{ needs.source.outputs.commit }}
+      attestations: read
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
+          ref: ${{ needs.resolve.outputs.source }}
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: verified-${{ matrix.product }}
-          path: release-output
-      - name: Verify, stage, and publish the complete release
-        run: python3 scripts/release/publish_github.py --product "$PRODUCT" --tag "$RELEASE_TAG" --commit "$VERIFIED_COMMIT" --assets release-output
+          artifact-ids: ${{ needs.stage.outputs.artifact_id }}
+          merge-multiple: true
+          path: publish-handoff
+      - name: Publish the verified GitHub drafts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 scripts/release/publish_github.py finalize --handoff publish-handoff

@@ -426,6 +426,7 @@ function SettingsPage({ settings, theme, setTheme, refresh, scope }: {
   settings?: Settings; theme: Theme; setTheme: (theme: Theme) => void; refresh: () => Promise<void>; scope?: SessionScope
 }) {
   const [version, setVersion] = useState('')
+  const [coreVersion, setCoreVersion] = useState('')
   const [channel, setChannel] = useState<UpdateChannel>(
     localStorage.getItem('mana-desktop-update-channel') === 'prerelease' ? 'prerelease' : 'stable')
   const [update, setUpdate] = useState<Update | null>(null)
@@ -448,7 +449,10 @@ function SettingsPage({ settings, theme, setTheme, refresh, scope }: {
       }
     } catch (error) { setCredentialStatus(String(error)) }
   }
-  useEffect(() => { void mana.version().then(setVersion) }, [])
+  useEffect(() => {
+    void mana.version().then(setVersion)
+    void mana.health().then((health) => setCoreVersion(health.coreVersion), () => setCoreVersion('Unavailable'))
+  }, [])
   const check = async () => {
     setWorking(true)
     setStatus('')
@@ -515,7 +519,7 @@ function SettingsPage({ settings, theme, setTheme, refresh, scope }: {
       {status && <p role="status">{status}</p>}
     </div>
     {scope && <ComputerControls key={scope.session} scope={scope} />}
-    <div className="settings-section"><h3>About</h3><p>Mana-Agent Desktop {version}</p></div>
+    <div className="settings-section"><h3>About</h3><p>Mana-Agent Desktop {version}</p><p>Mana-Agent Core {coreVersion}</p></div>
   </section>
 }
 

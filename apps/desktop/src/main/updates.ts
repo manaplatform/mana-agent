@@ -31,19 +31,21 @@ export function compareReleases(a: string, b: string): number {
   return 0
 }
 
-async function github(url: URL, redirects = 0): Promise<Response> {
+async function github(url: URL, allowRedirects = true, redirects = 0): Promise<Response> {
   if (url.protocol !== 'https:' || !hosts.has(url.hostname) || url.username || url.password || url.port || redirects > 3) {
     throw new Error('Invalid GitHub release URL.')
   }
   const response = await net.fetch(url.toString(), { redirect: 'manual', signal: AbortSignal.timeout(120_000) })
   const location = response.headers.get('location')
-  if (response.status >= 300 && response.status < 400 && location) return github(new URL(location, url), redirects + 1)
+  if (allowRedirects && response.status >= 300 && response.status < 400 && location) {
+    return github(new URL(location, url), true, redirects + 1)
+  }
   if (!response.ok) throw new Error(`GitHub release request failed (HTTP ${response.status}).`)
   return response
 }
 
-async function json(url: URL, maximum: number): Promise<unknown> {
-  const response = await github(url)
+async function json(url: URL, maximum: number, digest?: string): Promise<unknown> {
+  const response = await github(url, digest !== undefined)
   if (!response.body) throw new Error('GitHub did not return release metadata.')
   const reader = response.body.getReader()
   let length = 0
@@ -59,7 +61,11 @@ async function json(url: URL, maximum: number): Promise<unknown> {
   } finally {
     await reader.cancel()
   }
-  return JSON.parse(Buffer.concat(chunks).toString('utf-8')) as unknown
+  const bytes = Buffer.concat(chunks)
+  if (digest && createHash('sha256').update(bytes).digest('hex') !== digest) {
+    throw new Error('Update manifest differs from its GitHub release asset.')
+  }
+  return JSON.parse(bytes.toString('utf-8')) as unknown
 }
 
 const formatByOS = {
@@ -89,6 +95,30 @@ export function releaseDownloads(manifest: unknown, version: string, platform: s
   })
 }
 
+type GitHubRelease = { version: string; assets: unknown[] }
+
+export function immutableRelease(value: unknown, channel: UpdateChannel): GitHubRelease | undefined {
+  if (!value || typeof value !== 'object' || !('tag_name' in value) || typeof value.tag_name !== 'string' ||
+      !value.tag_name.startsWith('desktop-v') || !('draft' in value) || value.draft !== false ||
+      !('immutable' in value) || value.immutable !== true || !('prerelease' in value) ||
+      !('assets' in value) || !Array.isArray(value.assets)) return
+  const version = value.tag_name.slice('desktop-v'.length)
+  if (!versionParts(version) || value.prerelease !== version.includes('-') ||
+      (channel === 'stable' && value.prerelease)) return
+  return { version, assets: value.assets }
+}
+
+export function releaseAssetDigest(assets: unknown[], name: string): string {
+  const matches = assets.filter((asset) => asset && typeof asset === 'object' && 'name' in asset && asset.name === name)
+  const asset = matches[0]
+  if (matches.length !== 1 || !asset || typeof asset !== 'object' || !('state' in asset) || asset.state !== 'uploaded' ||
+      !('digest' in asset) || typeof asset.digest !== 'string' ||
+      !/^sha256:[a-f0-9]{64}$/.test(asset.digest)) {
+    throw new Error(`GitHub did not report a verified digest for ${name}.`)
+  }
+  return asset.digest.slice('sha256:'.length)
+}
+
 export class Updates {
   private candidate?: Candidate
 
@@ -99,24 +129,28 @@ export class Updates {
     const system = formatByOS[process.platform as keyof typeof formatByOS]
     const arch = process.arch
     if (!system || !['x64', 'arm64'].includes(arch)) throw new Error('No Desktop installer is provided for this platform.')
-    let selected = ''
+    let selected: GitHubRelease | undefined
     for (let page = 1; page <= 3; page += 1) {
       const response = await json(new URL(`https://api.github.com/repos/${repo}/releases?per_page=30&page=${page}`), 4 * 1024 * 1024)
       if (!Array.isArray(response)) throw new Error('GitHub returned invalid Desktop release data.')
-      for (const release of response) {
-        if (typeof release?.tag_name !== 'string' || !release.tag_name.startsWith('desktop-v') ||
-            release.draft !== false || (channel === 'stable' && release.prerelease !== false)) continue
-        const version = release.tag_name.slice('desktop-v'.length)
-        if (!versionParts(version) || (channel === 'stable' && version.includes('-')) ||
-            compareReleases(version, this.version) <= 0) continue
-        if (!selected || compareReleases(version, selected) > 0) selected = version
+      for (const row of response) {
+        const release = immutableRelease(row, channel)
+        if (!release || compareReleases(release.version, this.version) <= 0) continue
+        if (!selected || compareReleases(release.version, selected.version) > 0) selected = release
       }
       if (response.length < 30) break
     }
     if (!selected) return null
-    const manifest = await json(new URL(`https://github.com/${repo}/releases/download/desktop-v${selected}/desktop-update-${system.id}-${arch}.json`), 64 * 1024)
-    const downloads = releaseDownloads(manifest, selected, system.id, arch, system.formats)
-    const result = { version: selected, id: randomUUID(), files: downloads.map(({ name, sha256 }) => ({ name, sha256 })) }
+    const manifestName = `desktop-update-${system.id}-${arch}.json`
+    const manifestURL = new URL(`https://github.com/${repo}/releases/download/desktop-v${selected.version}/${manifestName}`)
+    const manifest = await json(manifestURL, 64 * 1024, releaseAssetDigest(selected.assets, manifestName))
+    const downloads = releaseDownloads(manifest, selected.version, system.id, arch, system.formats)
+    for (const installer of downloads) {
+      if (releaseAssetDigest(selected.assets, installer.name) !== installer.sha256) {
+        throw new Error(`Update manifest and GitHub disagree about ${installer.name}.`)
+      }
+    }
+    const result = { version: selected.version, id: randomUUID(), files: downloads.map(({ name, sha256 }) => ({ name, sha256 })) }
     this.candidate = { ...result, downloads }
     return result
   }

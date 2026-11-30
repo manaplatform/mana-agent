@@ -4,6 +4,7 @@ import io
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -21,11 +22,41 @@ def test_frame_round_trip_and_truncated_input():
         read_frame(io.BytesIO(b"\xff\xff\xff\xff"))
 
 
+def test_sidecar_subprocess_cannot_read_the_protocol_pipe():
+    script = """
+import os
+import subprocess
+import sys
+from mana_agent.runtime import __main__ as runtime
+
+def probe(source, destination):
+    child = subprocess.run(
+        [sys.executable, "-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"],
+        check=True, capture_output=True, timeout=10,
+    )
+    assert child.stdout == b""
+    os.write(1, b"child-tool diagnostics\\n")
+    destination.write(runtime.encode_frame({"frame": runtime.read_frame(source).decode("utf-8")}))
+    return 0
+
+runtime.run = probe
+raise SystemExit(runtime.main())
+"""
+    frame = encode_frame({"id": "request", "method": "runtime.health", "params": {}})
+    child = subprocess.run(
+        [sys.executable, "-c", script], input=frame, capture_output=True, timeout=20,
+        env={**os.environ, "PYTHONPATH": os.path.abspath("src")},
+    )
+    assert child.returncode == 0, child.stderr.decode(errors="replace")
+    assert b"child-tool diagnostics" in child.stderr
+    assert child.stdout == encode_frame({"frame": frame[4:].decode("utf-8")})
+
+
 def test_sidecar_handshake_validation_and_project_access(tmp_path, monkeypatch):
     monkeypatch.setenv("MANA_HOME", str(tmp_path / "home"))
     project = tmp_path / "project"
     project.mkdir()
-    with subprocess.Popen(
+    with ThreadPoolExecutor(max_workers=1) as reader, subprocess.Popen(
         [sys.executable, "-m", "mana_agent.runtime"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         env={**os.environ, "PYTHONPATH": os.path.abspath("src")},
@@ -36,7 +67,9 @@ def test_sidecar_handshake_validation_and_project_access(tmp_path, monkeypatch):
         def call(method, **params):
             child.stdin.write(encode_frame({"id": "request", "method": method, "params": params}))
             child.stdin.flush()
-            return json.loads(read_frame(child.stdout))
+            response = reader.submit(read_frame, child.stdout).result(timeout=30)
+            assert response is not None, f"Desktop sidecar exited before replying to {method}"
+            return json.loads(response)
 
         try:
             assert call("runtime.health")["error"]["code"] == "not_initialized"
@@ -56,6 +89,7 @@ def test_sidecar_handshake_validation_and_project_access(tmp_path, monkeypatch):
                 child.wait(timeout=20)
             except subprocess.TimeoutExpired:
                 child.kill()
+                child.wait()
                 raise
         assert child.returncode == 0
 

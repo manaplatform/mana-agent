@@ -2,18 +2,62 @@
 
 ## Install a distribution
 
-**Core.** Run `pip install mana-agent` from a Python environment.
+**Core and TUI from PyPI.** Use `pip install mana-agent` in a supported Python
+environment, or `pipx install mana-agent` for an isolated CLI installation. Both
+expose the `mana-agent` command. Use `pip install --pre mana-agent` to opt into beta
+releases.
 
-**Desktop.** Download the DMG, EXE, AppImage, or DEB that matches your system and
-architecture. Open the installer or launch the AppImage after setting its
-executable bit. Desktop bundles Python.
+On Intel macOS and Windows ARM64, PyPI may build the pinned `cryptography`
+dependency from source. Source builds require a compatible C and Rust
+toolchain and OpenSSL libraries. The standalone TUI ships the native
+dependency already built. [Cryptography build requirements](https://cryptography.io/en/latest/installation/)
 
-**Standalone TUI.** Download and extract the matching archive. Keep the
-`runtime` directory beside the native `mana-agent` launcher and start it from
-your terminal. The TUI bundles Python.
+**Desktop.** Download the DMG, EXE, AppImage, or DEB for your system and
+architecture from a `desktop-v…` release. Desktop includes its own Python and
+Electron runtimes.
 
-Desktop and TUI artifacts are published on [GitHub Releases](https://github.com/manaplatform/mana-agent/releases).
-Verify the release checksum before installation.
+**Standalone TUI.** Download the matching archive from a `core-v…` release.
+Extract the whole archive and keep `runtime` next to the `mana-agent` launcher.
+Start the launcher from a terminal. The archive includes its own Python.
+
+### Verify a GitHub download
+
+Choose an asset from [Mana-Agent GitHub Releases](https://github.com/manaplatform/mana-agent/releases).
+With GitHub CLI, verify the local file and its build provenance:
+
+```sh
+gh release verify-asset RELEASE_TAG ./DOWNLOADED_FILE -R manaplatform/mana-agent
+gh attestation verify ./DOWNLOADED_FILE -R manaplatform/mana-agent \
+  --signer-workflow manaplatform/mana-agent/.github/workflows/release-all.yml \
+  --source-ref refs/heads/main --deny-self-hosted-runners
+```
+
+Compare the output of `shasum -a 256 DOWNLOADED_FILE` (macOS),
+`sha256sum DOWNLOADED_FILE` (Linux), or
+`Get-FileHash DOWNLOADED_FILE -Algorithm SHA256` (PowerShell) with the
+matching entry in the verified release's `SHA256SUMS`.
+
+### Desktop platform notes
+
+- **macOS.** After verifying the DMG or ZIP, put the app in Applications and
+  try opening it. If Gatekeeper blocks the verified ad-hoc build, use **Open
+  Anyway** in **System Settings → Privacy & Security** where available. That
+  grants a per-app exception. [Apple instructions](https://support.apple.com/en-us/102445)
+- **Windows.** Verify the unsigned installer first. SmartScreen can show a
+  warning. Where policy allows, **More info → Run anyway** grants permission
+  for that installer. Smart App Control or managed policy may block it. Ask your
+  administrator about the approved installation path on a managed device.
+  [Microsoft SmartScreen guidance](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)
+- **Linux.** Ubuntu 24.04 LTS with glibc 2.39 is the target verification
+  baseline. Each Linux Desktop release includes a `desktop-build-linux-*.json`
+  report with the measured glibc floor and runner distribution. Use
+  `sudo apt install ./DOWNLOADED_FILE.deb` on supported Debian-family systems
+  or `chmod u+x DOWNLOADED_FILE.AppImage` and launch it on a host with
+  AppImage/FUSE support. The Desktop renderer uses the Electron sandbox. If the
+  host restricts namespaces for mounted AppImages, use the DEB or extract the
+  AppImage to a stable directory. An administrator can apply an AppArmor
+  profile to the extracted executable, then users launch `AppRun` there.
+  The portable TUI records its glibc floor in `runtime/mana-runtime.json`.
 
 ## Install from source
 

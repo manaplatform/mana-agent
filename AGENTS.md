@@ -258,6 +258,12 @@ Check the standard library and installed packages first. When a dependency is ne
 ### Rule 71 — Treat release and deployment as separate approvals
 Agent-authored file changes do not imply shipping. Preserve build provenance, compatibility, changelog, CI gates, rollback steps, and secrets controls. Never auto-publish a package, deploy infrastructure, merge a PR, or tag a release without the required explicit authorization and verified prerequisites.
 
+Use Mana-Agent Release Creator for new releases. Build once from an immutable
+source commit and carry the verified Core wheel through Desktop, standalone
+TUI, and PyPI. Require the protected publish path and reconcile partial
+publication against the original attested inventory. Follow the
+[release runbook](docs/14-release.md).
+
 ### Rule 72 — Use an evidence-based final response
 A finished response must identify **Implemented**, **Files changed**, **Verification** (including “not run by the agent” when applicable, and exact suggested commands), **Risks/remaining work**, and **Git/deployment status**. State clearly when something is only proposed, locally created, uncommitted, untested, blocked, or not deployed.
 

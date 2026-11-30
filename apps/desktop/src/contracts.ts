@@ -31,7 +31,7 @@ export type Scope = { project: string }
 export type SessionScope = Scope & { session: string }
 export type ExecutionScope = SessionScope & { turn: string }
 export type Approval = SessionScope & { request: string; kind: 'transactional' | 'server' | 'api'; approve: boolean }
-export type Health = { ready: boolean; git: boolean; codex: boolean }
+export type Health = { ready: boolean; git: boolean; codex: boolean; desktopVersion: string; coreVersion: string }
 export type Settings = {
   providers: { id: string; label: string; configured: boolean }[]
   model: string; approval: string; coding_engine: string

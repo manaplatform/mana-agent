@@ -5,10 +5,12 @@
   "private": true,
   "main": "dist/main/main.js",
   "scripts": {
+    "postinstall": "node scripts/prepare-node-pty.cjs",
     "build": "tsc -p tsconfig.main.json && vite build",
     "check": "tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
     "start": "electron .",
-    "package": "npm run build && electron-builder --publish never",
+    "package": "npm run build && npm run package:installer",
+    "package:installer": "node scripts/package-desktop.cjs",
     "test:e2e": "playwright test --workers 1"
   },
   "build": {
@@ -19,12 +21,6 @@
     "files": [
       "dist/**/*",
       "package.json"
-    ],
-    "extraResources": [
-      {
-        "from": "runtime-bundle",
-        "to": "runtime"
-      }
     ],
     "mac": {
       "target": [

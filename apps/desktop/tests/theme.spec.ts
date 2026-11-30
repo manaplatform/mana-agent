@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import tokens from '../../../src/mana_agent/ui/midnight-navy.json'
+import { desktopEnvironment } from './release-environment'
 
 const rgb = (hex: string) => 'rgb(' + [1, 3, 5].map((index) => parseInt(hex.slice(index, index + 2), 16)).join(', ') + ')'
 
@@ -16,8 +17,9 @@ test('Midnight Navy applies contrast tokens to the Electron workspace and live s
     await mkdir(folder)
     application = await electron.launch({
       executablePath: packaged,
+      chromiumSandbox: Boolean(process.env.MANA_DESKTOP_E2E_PATH),
       args: [...(packaged ? [] : ['.']), `--user-data-dir=${join(scratch, 'electron')}`],
-      env: { ...process.env, MANA_HOME: join(scratch, 'mana-home') } as Record<string, string>,
+      env: desktopEnvironment({ MANA_HOME: join(scratch, 'mana-home') }),
     })
     const page = await application.firstWindow()
     await page.emulateMedia({ colorScheme: 'dark' })
@@ -32,6 +34,10 @@ test('Midnight Navy applies contrast tokens to the Electron workspace and live s
     await openProject.click()
     const settings = page.getByRole('button', { name: 'Settings', exact: true })
     await settings.click()
+    if (packaged && process.env.MANA_DESKTOP_E2E_CORE_VERSION) {
+      await expect(page.getByText(`Mana-Agent Core ${process.env.MANA_DESKTOP_E2E_CORE_VERSION}`, { exact: true })).toBeVisible()
+      await expect(page.getByText(`Mana-Agent Desktop ${process.env.MANA_DESKTOP_E2E_DESKTOP_VERSION}`, { exact: true })).toBeVisible()
+    }
     const theme = page.getByLabel('Theme', { exact: true })
     await expect(settings).toHaveCSS('background-color', rgb(tokens.shared['brand-hover']))
     await page.mouse.move(0, 0)

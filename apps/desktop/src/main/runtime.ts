@@ -11,7 +11,7 @@ export class Runtime {
     process: ChildProcessWithoutNullStreams
     pending: Map<string, Pending>
     buffer: Buffer
-    ready?: Promise<void>
+    ready?: Promise<string>
   }
 
   constructor(
@@ -25,10 +25,17 @@ export class Runtime {
     return this.request(child, method, params)
   }
 
+  async version(): Promise<string> {
+    const child = this.state ?? this.start()
+    const version = await child.ready
+    if (!version) throw new Error('The Mana-Agent runtime is unavailable.')
+    return version
+  }
+
   private start() {
     const { binary, env, cwd, isolated } = this.launch()
     if (!binary) throw new Error('The bundled Mana-Agent runtime is missing.')
-    const process = spawn(binary, [...(isolated ? ['-I'] : []), '-m', 'mana_agent.runtime'], { cwd, env, windowsHide: true, stdio: 'pipe' })
+    const process = spawn(binary, [...(isolated ? ['-I', '-B'] : []), '-m', 'mana_agent.runtime'], { cwd, env, windowsHide: true, stdio: 'pipe' })
     const state: NonNullable<Runtime['state']> = { process, pending: new Map(), buffer: Buffer.alloc(0) }
     this.state = state
     const fail = () => this.disconnect(state)
@@ -56,6 +63,9 @@ export class Runtime {
       if (typeof result !== 'object' || result === null || !('protocol' in result) || result.protocol !== PROTOCOL) {
         throw new Error('Desktop and the bundled runtime use different protocol versions.')
       }
+      if (!('runtime_version' in result) || typeof result.runtime_version !== 'string' || !result.runtime_version) {
+        throw new Error('The Mana-Agent runtime did not report its Core version.')
+      }
       const project = this.selectedProject()
       if (project) {
         const restored = await this.request(state, 'project.open', { directory: project.directory })
@@ -63,6 +73,7 @@ export class Runtime {
           throw new Error('The saved project cannot be restored. Select the project again.')
         }
       }
+      return result.runtime_version
     }).catch((error: unknown) => {
       process.kill()
       fail()

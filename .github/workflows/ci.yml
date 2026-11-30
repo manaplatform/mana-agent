@@ -64,6 +64,12 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
 
+      - name: Install native headers for Python 3.15 dependencies
+        if: runner.os == 'Linux' && matrix.python == '3.15'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxml2-dev libxslt1-dev
+
       - name: Install
         run: |
           python -m pip install --upgrade pip packaging
@@ -133,3 +139,10 @@ jobs:
       - name: Desktop workspace smoke tests on macOS and Windows
         if: runner.os != 'Linux'
         run: npm --prefix apps/desktop run test:e2e
+      - name: Upload Desktop smoke failure context
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: desktop-smoke-failures-${{ matrix.os }}
+          path: apps/desktop/test-results/**/error-context.md
+          if-no-files-found: ignore

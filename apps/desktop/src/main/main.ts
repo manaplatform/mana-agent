@@ -10,6 +10,11 @@ import { Updates } from './updates'
 import { TerminalHost } from './terminal'
 import type { Project } from '../contracts'
 
+if (app.isPackaged && process.platform === 'linux' &&
+    (app.commandLine.hasSwitch('no-sandbox') || process.env.ELECTRON_DISABLE_SANDBOX === '1')) {
+  throw new Error('The packaged Linux application requires the Electron sandbox.')
+}
+
 const ORIGIN = 'mana://app'
 const ROOT = resolve(__dirname, '../renderer')
 const launchGit = promisify(execFile)
@@ -226,6 +231,10 @@ ipcMain.handle('mana:runtime', async (event, method: unknown, values: unknown) =
   verifySender(event)
   if (typeof method !== 'string' || !allowed.has(method)) throw new Error('This Desktop operation is unavailable.')
   const params = object(values)
+  if (method === 'runtime.health') {
+    const health = object(await runtime.call(method, params))
+    return { ...health, desktopVersion: app.getVersion(), coreVersion: await runtime.version() }
+  }
   if (!['runtime.health', 'project.list', 'settings.read', 'settings.preferences'].includes(method)) verifyProject(params)
   if (method === 'execution.start' && params.permission === 'full_access') {
     const result = await dialog.showMessageBox(window, {

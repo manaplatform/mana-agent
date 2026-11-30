@@ -100,11 +100,18 @@ def run(source, destination) -> int:
 
 
 def main() -> int:
-    # Child tools and library prints must never share the framed stdout stream.
-    descriptor = os.dup(sys.stdout.fileno())
-    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
-    with os.fdopen(descriptor, "wb") as transport:
-        return run(sys.stdin.buffer, transport)
+    # Keep both protocol pipes private. In particular, Git for Windows probes
+    # inherited stdin at startup, which can hang while the sidecar reads it.
+    stdin_fd = sys.stdin.fileno()
+    stdout_fd = sys.stdout.fileno()
+    with (
+        os.fdopen(os.dup(stdin_fd), "rb") as source,
+        os.fdopen(os.dup(stdout_fd), "wb") as destination,
+    ):
+        with open(os.devnull, "rb") as empty_input:
+            os.dup2(empty_input.fileno(), stdin_fd)
+        os.dup2(sys.stderr.fileno(), stdout_fd)
+        return run(source, destination)
 
 
 if __name__ == "__main__":
