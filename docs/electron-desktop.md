@@ -196,9 +196,17 @@ no matching message appear in session activity. The smoke test checks replay of
 interleaved events, a late update to an earlier turn, and preservation of an
 expanded activity row.
 
+A follow-up CI run failed on Linux, macOS, and Windows when the test counted
+every activity row in the timeline. The separate Live Canvas fixture writes
+`createSurface` and `updateComponents` events to the same session journal, so
+the two valid session rows changed the transcript assertion's count. The test
+now checks exact message and turn-activity order and asserts the session
+diagnostic independently. [Desktop CI run](https://github.com/manaplatform/mana-agent/actions/runs/46690564412)
+
 **Do not reintroduce** conversation-wide panels for events with a matching turn.
 Keep those panels anchored by turn identity as transcript and activity reads
-arrive independently. Verify with `npm --prefix apps/desktop run build` and
+arrive independently. Scope the turn-order test to messages and their panels.
+Verify with `npm --prefix apps/desktop run build` and
 `MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- workspace.spec.ts`.
 
 
@@ -241,6 +249,21 @@ Verify with `python -m pytest -q tests/runtime tests/test_openrouter_provider.py
 `npm --prefix apps/desktop run check`. After building Desktop, run
 `npm --prefix apps/desktop run test:e2e -- model-selector.spec.ts`. The Electron
 test uses a local catalog and fixture credentials saved through Configure.
+
+### Model catalog readiness in Desktop CI
+
+One macOS smoke run did not show the live OpenAI fixture option within five
+seconds. Another run of the same commit reached the workspace smoke test with
+the model-selector test passing. The failure artifact has no renderer snapshot,
+so it does not identify which part of the initial load was slow. The smoke test
+now waits for the workspace, for the saved provider to load in Settings, and for
+the loopback fixture to receive the authenticated OpenAI request before checking
+the live option. The waits are bounded and the credentials and provider-change
+assertions still run. [Failed macOS job](https://github.com/manaplatform/mana-agent/actions/runs/46690564412/job/142796485284)
+
+**Do not reintroduce** a single short option assertion as the readiness check
+for workspace startup and catalog discovery. Run `npm --prefix apps/desktop run build`
+and `MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- model-selector.spec.ts`.
 
 ## Desktop updates
 

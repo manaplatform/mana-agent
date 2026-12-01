@@ -87,10 +87,19 @@ URL methods before widgets queue worker parses. The modal test uses a fresh
 `ChatHistory`, and a cold-cache test mounts several transcript messages with
 links and checks that both lookup tables were initialized before worker use.
 
+A later Windows Python 3.12 run observed zero Markdown paragraphs immediately
+after `pilot.pause()`. `ChatLog` replays the transcript after a refresh and
+Textual mounts the parsed Markdown blocks asynchronously. The test now uses
+the shared widget readiness fixture to wait for all three laid-out paragraphs
+before checking both cold-cache tables. The guarded lookups still reject first
+use from a worker thread. [Windows CI failure](https://github.com/manaplatform/mana-agent/actions/runs/46690564412/job/142796485469)
+
 **Do not reintroduce** worker-side initialization of the shared Markdown URL
-caches or process-global history in the isolated modal test. Verify with
-`python -m pytest -q tests/test_chat_first_configuration.py` and run
-`python -m pytest -q` on Ubuntu with Python 3.12 to check the full CI case.
+caches, process-global history in the isolated modal test, or a single idle
+pause as a substitute for mounted Markdown paragraphs. Verify with
+`python -m pytest -q tests/test_chat_first_configuration.py -k warms_markdown_url_caches`
+and run `python -m pytest -q` on Windows and Ubuntu with Python 3.12 to check
+the full CI cases.
 
 ## Browser Integration
 

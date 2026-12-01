@@ -270,7 +270,7 @@ def test_models_slash_command_opens_modal() -> None:
     asyncio.run(run())
 
 
-def test_chat_warms_markdown_url_caches_before_worker_parses(monkeypatch) -> None:
+def test_chat_warms_markdown_url_caches_before_worker_parses(monkeypatch, wait_for_tui_widgets) -> None:
     import asyncio
     from threading import get_ident
 
@@ -305,9 +305,7 @@ def test_chat_warms_markdown_url_caches_before_worker_parses(monkeypatch) -> Non
             history.add(AssistantMessageEvent(content=text))
         chat = ManaChatApp(history=history, model="gpt-4.1-mini")
         async with chat.run_test() as pilot:
-            await pilot.pause()
-            paragraphs = list(chat.query("MarkdownParagraph"))
-            assert len(paragraphs) == 3
+            await wait_for_tui_widgets(pilot, "AssistantReply MarkdownParagraph", count=3)
             assert encode_cache and all(len(table) == 128 for table in encode_cache.values())
             assert decode_cache and all(len(table) == 128 for table in decode_cache.values())
 

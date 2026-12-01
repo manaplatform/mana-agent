@@ -101,17 +101,18 @@ LocalExecutionStore(mana_home() / "execution").create_task(TaskRecord(
     expect(declined).toBe(true)
 
     const timeline = page.locator('.timeline')
-    const transcript = timeline.locator('.message > div, .activity-group summary')
+    const general = timeline.getByRole('region', { name: 'Activity', exact: true })
+    const coding = timeline.getByRole('region', { name: 'Coding activity', exact: true })
+    const transcript = timeline.locator('.message > div').or(general.or(coding).locator('summary'))
     await expect(transcript).toHaveText([
       'First request', /First routing/, /First file read/, 'First reply',
-      'Second request', /Second routing/, 'Second reply', /Workspace diagnostic/,
+      'Second request', /Second routing/, 'Second reply',
     ])
-    const general = timeline.getByRole('region', { name: 'Activity', exact: true })
     const firstActivity = general.filter({ hasText: 'First routing' })
-    const coding = timeline.getByRole('region', { name: 'Coding activity', exact: true })
     await expect(general).toHaveCount(2)
     await expect(coding.getByText('First file read', { exact: true })).toBeVisible()
-    await expect(timeline.getByRole('region', { name: 'Session activity', exact: true })).toContainText('Workspace diagnostic')
+    const sessionActivity = timeline.getByRole('region', { name: 'Session activity', exact: true })
+    await expect(sessionActivity.getByText('Workspace diagnostic', { exact: true })).toBeVisible()
     await firstActivity.getByText('First routing', { exact: true }).click()
 
     runPython(`
@@ -124,7 +125,7 @@ ExecutionEventHub().emit("agent.completed", title="First routing completed", sta
 `)
     await expect(transcript).toHaveText([
       'First request', /^First routing\s*running$/, /First routing completed/, /First file read/, 'First reply',
-      'Second request', /Second routing/, 'Second reply', /Workspace diagnostic/,
+      'Second request', /Second routing/, 'Second reply',
     ])
     await expect(general).toHaveCount(2)
     await expect(firstActivity.locator('details').first()).toHaveJSProperty('open', true)
