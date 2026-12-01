@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import importlib
+import io
+import json
+from hashlib import sha256
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tarfile
 import zipfile
 
 import pytest
@@ -22,8 +27,12 @@ def workflow(name):
 
 
 @pytest.fixture
-def modules(monkeypatch):
+def release_scripts(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "scripts/release"))
+
+
+@pytest.fixture
+def modules(release_scripts):
     return tuple(importlib.import_module(name) for name in (
         "release_plan", "release_inventory", "publish_github", "prepare_core_upload",
     ))
@@ -87,6 +96,105 @@ def test_release_actions_are_sha_pinned():
                 inputs = step.get("with", {})
                 if "artifact-ids" in inputs:
                     assert inputs["merge-multiple"] == "true"
+
+
+def test_linux_desktop_package_declares_debian_metadata():
+    package = json.loads((ROOT / "apps/desktop/package.json").read_text(encoding="utf-8"))
+
+    assert package["homepage"] == "https://github.com/manaplatform/mana-agent"
+    assert package["build"]["linux"]["maintainer"]
+    assert set(package["build"]["linux"]["target"]) == {"AppImage", "deb"}
+
+
+def pe_image(machine: int) -> bytes:
+    return b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0" + machine.to_bytes(2, "little")
+
+
+@pytest.mark.parametrize(("target", "redist_kind"), [
+    ("windows-arm64", "known-arm64ec"),
+    ("windows-arm64", "unknown-x64"),
+    ("windows-arm64", "native-arm64"),
+    ("windows-arm64", "missing"),
+    ("windows-x64", "known-arm64ec"),
+])
+def test_stage_windows_runtime_only_removes_the_known_arm64ec_redist(
+    tmp_path, monkeypatch, release_scripts, target, redist_kind,
+):
+    bundle = importlib.import_module("bundle")
+    native_check = importlib.import_module("native_check")
+    triple = bundle.TARGETS[target]
+    known_redist = pe_image(0x8664) + b"known"
+    native = pe_image(0xAA64 if target == "windows-arm64" else 0x8664)
+    redist = {
+        "known-arm64ec": known_redist,
+        "unknown-x64": pe_image(0x8664) + b"unknown",
+        "native-arm64": native,
+    }.get(redist_kind)
+    entries = {"python.exe": native, "vcruntime140.dll": native}
+    if redist is not None:
+        entries["vcruntime140_1.dll"] = redist
+
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+        for name, data in entries.items():
+            member = tarfile.TarInfo(f"python/{name}")
+            member.size = len(data)
+            tar.addfile(member, io.BytesIO(data))
+    payload = archive.getvalue()
+    sources = tmp_path / "sources.json"
+    sources.write_text(json.dumps({"release": "1", "version": "3.12.16",
+                                   "sha256": {triple: sha256(payload).hexdigest()}}), encoding="utf-8")
+    monkeypatch.setattr(bundle, "SOURCES", sources)
+    monkeypatch.setattr(bundle, "ARM64EC_VCRUNTIME140_1_SHA256", sha256(known_redist).hexdigest())
+    monkeypatch.setattr(bundle, "urlopen", lambda url, timeout: io.BytesIO(payload))
+
+    runtime = tmp_path / "runtime"
+    bundle.stage_runtime(runtime, triple)
+    staged = runtime / "vcruntime140_1.dll"
+
+    if redist_kind == "missing" or (target == "windows-arm64" and redist_kind == "known-arm64ec"):
+        assert not staged.exists()
+    else:
+        assert staged.read_bytes() == redist
+    assert (runtime / "vcruntime140.dll").read_bytes() == native
+    if redist_kind == "unknown-x64":
+        with pytest.raises(ValueError, match="vcruntime140_1.dll"):
+            native_check.check_runtime(runtime, "windows", "arm64", [])
+    else:
+        assert native_check.check_runtime(runtime, "windows", target.removeprefix("windows-"), []) is None
+
+
+@pytest.mark.parametrize("result", ["removed", "remains", "nonzero"])
+def test_windows_desktop_waits_for_the_uninstaller(tmp_path, monkeypatch, release_scripts, result):
+    smoke = importlib.import_module("smoke_desktop")
+    scratch = tmp_path / "smoke workspace"
+    install = scratch / "desktop installation"
+    install.mkdir(parents=True)
+    (install / f"{smoke.APP_NAME}.exe").touch()
+    (install / f"Uninstall {smoke.APP_NAME}.exe").write_bytes(b"uninstaller fixture")
+    uninstaller = scratch / "desktop-uninstaller.exe"
+
+    def run(command, *, executable, cwd):
+        assert command == f'"{uninstaller}" /S _?={install}'
+        assert executable == uninstaller
+        assert cwd == scratch
+        assert executable.read_bytes() == b"uninstaller fixture"
+        if result == "removed":
+            shutil.rmtree(install)
+        elif result == "nonzero":
+            raise subprocess.CalledProcessError(2, command)
+
+    monkeypatch.setattr(smoke, "run", run)
+    if result == "remains":
+        with pytest.raises(RuntimeError, match="remains after uninstallation"):
+            smoke.uninstall_windows(install, scratch)
+    elif result == "nonzero":
+        with pytest.raises(subprocess.CalledProcessError) as exc:
+            smoke.uninstall_windows(install, scratch)
+        assert exc.value.returncode == 2
+    else:
+        smoke.uninstall_windows(install, scratch)
+        assert not install.exists()
 
 
 def test_version_authority_uses_manifests_and_enforces_the_release_channel(tmp_path, modules):

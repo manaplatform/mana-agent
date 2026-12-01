@@ -253,11 +253,12 @@ def test_search_and_github_connection_tests_use_existing_provider_layers(monkeyp
 
 def test_models_slash_command_opens_modal() -> None:
     import asyncio
+    from mana_agent.chat.history import ChatHistory
     from mana_agent.tui.app import ManaChatApp
     from mana_agent.tui.model_management import ModelManagementScreen
 
     async def run() -> None:
-        chat = ManaChatApp(model="gpt-4.1-mini")
+        chat = ManaChatApp(history=ChatHistory(), model="gpt-4.1-mini")
         async with chat.run_test() as pilot:
             await pilot.pause()
             input_widget = chat.query_one("#chat-input")
@@ -267,3 +268,51 @@ def test_models_slash_command_opens_modal() -> None:
             assert isinstance(chat.screen, ModelManagementScreen)
 
     asyncio.run(run())
+
+
+def test_chat_warms_markdown_url_caches_before_worker_parses(monkeypatch) -> None:
+    import asyncio
+    from threading import get_ident
+
+    from mdurl import _decode, _encode
+
+    from mana_agent.chat.events import AssistantMessageEvent
+    from mana_agent.chat.history import ChatHistory
+    from mana_agent.tui.app import ManaChatApp
+    from mana_agent.tui.theme import _initialize_markdown_url_caches
+
+    ui_thread = get_ident()
+
+    def guard_initialization(module, cache_name, getter_name):
+        cold_cache = {}
+        get_table = getattr(module, getter_name)
+
+        def get_warmed_table(exclude):
+            if exclude not in cold_cache:
+                assert get_ident() == ui_thread, f"{cache_name} first used by a Markdown worker"
+            return get_table(exclude)
+
+        monkeypatch.setattr(module, cache_name, cold_cache)
+        monkeypatch.setattr(module, getter_name, get_warmed_table)
+        return cold_cache
+
+    encode_cache = guard_initialization(_encode, "encode_cache", "get_encode_cache")
+    decode_cache = guard_initialization(_decode, "decode_cache", "get_decode_cache")
+
+    async def run() -> None:
+        history = ChatHistory()
+        for text in ("See other.py", "<https://example.invalid/%61>", "[Docs](https://example.invalid/%62)"):
+            history.add(AssistantMessageEvent(content=text))
+        chat = ManaChatApp(history=history, model="gpt-4.1-mini")
+        async with chat.run_test() as pilot:
+            await pilot.pause()
+            paragraphs = list(chat.query("MarkdownParagraph"))
+            assert len(paragraphs) == 3
+            assert encode_cache and all(len(table) == 128 for table in encode_cache.values())
+            assert decode_cache and all(len(table) == 128 for table in decode_cache.values())
+
+    _initialize_markdown_url_caches.cache_clear()
+    try:
+        asyncio.run(run())
+    finally:
+        _initialize_markdown_url_caches.cache_clear()

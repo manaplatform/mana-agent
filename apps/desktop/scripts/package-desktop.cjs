@@ -1,5 +1,5 @@
 const { resolve } = require('node:path')
-const { existsSync } = require('node:fs')
+const { existsSync, writeSync } = require('node:fs')
 const { chmod, copyFile } = require('node:fs/promises')
 const { Arch, Platform, build } = require('electron-builder')
 
@@ -41,6 +41,6 @@ async function main() {
 }
 
 main().catch((error) => {
-  console.error(error)
-  process.exitCode = 1
+  writeSync(process.stderr.fd, `${error?.stack || error}\n`)
+  process.exit(1)
 })

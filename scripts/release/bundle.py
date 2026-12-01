@@ -23,6 +23,7 @@ from supply_chain import component, runtime_components, write_supply_chain
 SOURCES = Path(__file__).with_name("runtime_sources.json")
 RUNTIME_REQUIREMENTS = Path(__file__).with_name("runtime-requirements.txt")
 TRIPLES = {"Darwin": "apple-darwin", "Linux": "unknown-linux-gnu", "Windows": "pc-windows-msvc"}
+ARM64EC_VCRUNTIME140_1_SHA256 = "60c70e34e2e156f8bd214b92c2125c252e17d86ac8a25799ea1a4ecabde1d97c"
 
 
 def runtime_target() -> tuple[str, str, str]:
@@ -51,7 +52,13 @@ def stage_runtime(destination: Path, triple: str) -> Path:
             raise RuntimeError("The standalone Python archive does not match its pinned checksum.")
         with tarfile.open(archive, "r:gz") as bundle:
             bundle.extractall(work, filter="data")
-        shutil.move(work / "python", destination)
+        runtime = work / "python"
+        if triple == TARGETS["windows-arm64"]:
+            # The pinned archive includes this ARM64EC redistributable, which native Python cannot load.
+            redist = runtime / "vcruntime140_1.dll"
+            if redist.is_file() and sha256(redist) == ARM64EC_VCRUNTIME140_1_SHA256:
+                redist.unlink()
+        shutil.move(runtime, destination)
     return destination / ("python.exe" if sys.platform == "win32" else "bin/python3")
 
 

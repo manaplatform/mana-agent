@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 from functools import cache
+from threading import Lock
 from typing import Any, TypeVar
 
+from markdown_it import MarkdownIt
 from pygments.style import Style as PygmentsStyle
 from pygments.token import Comment, Generic, Keyword, Name, Number, String, Token
 from rich.syntax import PygmentsSyntaxTheme
@@ -17,6 +19,7 @@ from mana_agent.ui.palette import ColorScheme, PALETTES, THEME_MODES, terminal_c
 
 _Return = TypeVar("_Return")
 _PREFIX = "mana-midnight-navy-"
+_MARKDOWN_URL_CACHE_LOCK = Lock()
 
 
 def _mana_theme(mode: str) -> Theme:
@@ -88,8 +91,19 @@ def _syntax_theme(scheme: ColorScheme) -> PygmentsSyntaxTheme:
     return PygmentsSyntaxTheme(MidnightNavySyntax)
 
 
+@cache
+def _initialize_markdown_url_caches() -> None:
+    # mdurl exposes its lookup tables before filling them. Warm both before Textual parses on workers.
+    parser = MarkdownIt()
+    url = "https://example.invalid/%61"
+    parser.normalizeLink(url)
+    parser.normalizeLinkText(url)
+
+
 class ManaMarkdown(Markdown):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
+        with _MARKDOWN_URL_CACHE_LOCK:
+            _initialize_markdown_url_caches()
         super().__init__(*args, **kwargs)
         # Textual forwards these settings to Rich Syntax, which accepts theme objects.
         self.set_reactive(Markdown.code_dark_theme, _syntax_theme("dark"))  # type: ignore[arg-type]
