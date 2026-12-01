@@ -26,7 +26,9 @@ test('Electron opens a real project and reads Python sessions, Git and TaskBoard
     execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.org',
       'commit', '--no-gpg-sign', '-qm', 'Initial commit'], { cwd: folder })
     await writeFile(join(folder, 'smoke.txt'), 'after\n')
-    execFileSync(binary, [...(bundledPython ? ['-I', '-B'] : []), '-c', `
+    const runPython = (script: string) => execFileSync(binary,
+      [...(bundledPython ? ['-I', '-B'] : []), '-c', script, folder], { env, cwd: root })
+    runPython(`
 from pathlib import Path
 import sys
 from mana_agent.canvas import CanvasService
@@ -35,12 +37,27 @@ from mana_agent.canvas.models import OwnerRef
 from mana_agent.config.settings import mana_home
 from mana_agent.execution_supervisor.models import ExecutionState, TaskRecord, VerificationStatus
 from mana_agent.execution_supervisor.store import LocalExecutionStore
+from mana_agent.services.chat_session_history import ChatSessionHistory
+from mana_agent.services.execution_event_hub import ExecutionEventHub
 from mana_agent.workspaces.service import WorkspaceService
 
 root = Path(sys.argv[1])
 workspace = WorkspaceService()
-record = workspace.create_session(root)
+record = workspace.create_session(root, session_id="session_desktop_smoke")
 session = record.session_id
+history = ChatSessionHistory(session)
+for turn, user, reply in (
+    ("first-turn", "First request", "First reply"),
+    ("second-turn", "Second request", "Second reply"),
+):
+    history.append(role="user", content=user, turn_id=turn)
+    history.append(role="assistant", content=reply, turn_id=turn)
+hub = ExecutionEventHub()
+scope = dict(conversation_id=session, repository_id=record.primary_repository_id)
+hub.emit("agent.started", title="First routing", execution_id="first-turn", **scope)
+hub.emit("agent.started", title="Second routing", execution_id="second-turn", **scope)
+hub.emit("file.read", title="First file read", execution_id="first-turn", status="success", **scope)
+hub.emit("warning", title="Workspace diagnostic", **scope)
 canvas = CanvasService(config=CanvasConfig(enabled=True), repository_id=record.primary_repository_id)
 canvas.create_surface(session_id=session, conversation_id=session, surface_id="portable",
     owner=OwnerRef(agent_id="test"), correlation_id="test")
@@ -49,7 +66,7 @@ canvas.update_components(session_id=session, conversation_id=session, surface_id
 LocalExecutionStore(mana_home() / "execution").create_task(TaskRecord(
     session_id=session, repository_id=record.primary_repository_id, assigned_agent="lane:coding",
     state=ExecutionState.COMPLETED, verification_status=VerificationStatus.PASSED, token_usage=42))
-`, folder], { env, cwd: root })
+`)
     application = await electron.launch({
       executablePath: packaged,
       chromiumSandbox: Boolean(process.env.MANA_DESKTOP_E2E_PATH),
@@ -82,6 +99,35 @@ LocalExecutionStore(mana_home() / "execution").create_task(TaskRecord(
       return exposed.mana.gitStatus('other_project').then(() => false, () => true)
     })
     expect(declined).toBe(true)
+
+    const timeline = page.locator('.timeline')
+    const transcript = timeline.locator('.message > div, .activity-group summary')
+    await expect(transcript).toHaveText([
+      'First request', /First routing/, /First file read/, 'First reply',
+      'Second request', /Second routing/, 'Second reply', /Workspace diagnostic/,
+    ])
+    const general = timeline.getByRole('region', { name: 'Activity', exact: true })
+    const firstActivity = general.filter({ hasText: 'First routing' })
+    const coding = timeline.getByRole('region', { name: 'Coding activity', exact: true })
+    await expect(general).toHaveCount(2)
+    await expect(coding.getByText('First file read', { exact: true })).toBeVisible()
+    await expect(timeline.getByRole('region', { name: 'Session activity', exact: true })).toContainText('Workspace diagnostic')
+    await firstActivity.getByText('First routing', { exact: true }).click()
+
+    runPython(`
+from mana_agent.services.execution_event_hub import ExecutionEventHub
+from mana_agent.workspaces.service import WorkspaceService
+
+record = WorkspaceService().store.get_session("session_desktop_smoke")
+ExecutionEventHub().emit("agent.completed", title="First routing completed", status="success",
+    conversation_id=record.session_id, repository_id=record.primary_repository_id, execution_id="first-turn")
+`)
+    await expect(transcript).toHaveText([
+      'First request', /^First routing\s*running$/, /First routing completed/, /First file read/, 'First reply',
+      'Second request', /Second routing/, 'Second reply', /Workspace diagnostic/,
+    ])
+    await expect(general).toHaveCount(2)
+    await expect(firstActivity.locator('details').first()).toHaveJSProperty('open', true)
 
     await page.getByRole('button', { name: 'Changes', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Commit history' })).toBeVisible()

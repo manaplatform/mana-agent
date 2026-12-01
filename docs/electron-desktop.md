@@ -54,6 +54,20 @@ npm --prefix apps/desktop run build
 MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- settings.spec.ts model-selector.spec.ts theme.spec.ts
 ```
 
+### Shared settings load after reload
+
+The macOS Desktop smoke test navigated to Tools & Permissions, reloaded the
+window, and reopened Settings from Welcome. The failure snapshot showed the
+General heading and **Loading shared settings…** after the five-second assertion
+expired. The heading renders from the current route while the Python sidecar
+loads preferences asynchronously. The test checks the route and then waits up
+to 20 seconds for a shared preference control after reload, reopen, or history
+navigation that remounts Settings. [macOS CI failure](https://github.com/manaplatform/mana-agent/actions/runs/46688019776/job/142787294896)
+
+**Do not reintroduce** a readiness assertion that treats the heading as evidence
+that preferences have loaded. Verify with `npm --prefix apps/desktop run build`
+and `MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- settings.spec.ts`.
+
 ## Appearance
 
 Choose System, Light, or Dark in **Settings → Appearance**. Mana Midnight Navy
@@ -166,6 +180,26 @@ embedded shell. Open the shell explicitly from the Terminal view. It runs in a
 dedicated sandboxed renderer.
 Desktop reads the same durable activity journal as the terminal. The supervisor
 still owns attempt leases and publication fencing. The supervisor still fences background and recovered attempts independently of the frontend connection.
+
+### Activity under each message
+
+Desktop used to render the entire session's events at the bottom of the chat
+using one Activity panel and one Coding activity panel. After a second message,
+both turns' events appeared in the same panels even though the sidecar returned
+each event's turn identity.
+
+Desktop matches loaded events to the chat turn and places the panels directly
+after its user message, ahead of the reply. Live updates and events from earlier
+turns use the same placement as saved events. When the prompt is outside the
+loaded transcript, matching activity appears above the saved reply. Events with
+no matching message appear in session activity. The smoke test checks replay of
+interleaved events, a late update to an earlier turn, and preservation of an
+expanded activity row.
+
+**Do not reintroduce** conversation-wide panels for events with a matching turn.
+Keep those panels anchored by turn identity as transcript and activity reads
+arrive independently. Verify with `npm --prefix apps/desktop run build` and
+`MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- workspace.spec.ts`.
 
 
 ## Provider credentials and models

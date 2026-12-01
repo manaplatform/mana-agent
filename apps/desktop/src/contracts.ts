@@ -6,6 +6,7 @@ export type Message = {
 }
 export type Activity = {
   event_id: string; execution_id: string; sequence?: number; type: string
+  turn_id?: string
   operation_id?: string; attempt_id?: string; operation_attempt_id?: string
   title?: string; message?: string; summary?: string; status?: string; category?: string
   started_at?: string; duration_ms?: number; metadata?: Record<string, unknown>

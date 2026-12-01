@@ -25,6 +25,8 @@ test('Desktop settings retain drafts, guard history, and keep project state', as
     const settings = page.getByRole('button', { name: 'Settings', exact: true })
     const link = (name: string) => page.getByRole('link', { name, exact: true })
     const heading = (name: string) => page.getByRole('heading', { name, exact: true, level: 1 })
+    const activity = page.getByRole('combobox', { name: 'Activity detail', exact: true })
+    const sharedSettings = { timeout: 20_000 }
     const discard = page.getByRole('dialog', { name: 'Discard changes?' })
     await settings.click()
     await expect(heading('General')).toBeFocused()
@@ -47,12 +49,14 @@ test('Desktop settings retain drafts, guard history, and keep project state', as
     await expect(heading('Tools & Permissions')).toBeVisible()
     await page.reload()
     await expect(heading('Tools & Permissions')).toBeVisible()
+    // The route renders before the Python sidecar returns the shared preferences.
+    await expect(page.getByRole('combobox', { name: 'Shared approval policy' })).toBeVisible(sharedSettings)
     await page.getByRole('button', { name: 'Back to Welcome' }).click()
     await expect(page.locator('.welcome')).toBeVisible()
 
     await settings.click()
-    const activity = page.getByLabel('Activity detail', { exact: true })
-    await expect(activity).toBeVisible()
+    await expect(heading('General')).toBeFocused()
+    await expect(activity).toBeVisible(sharedSettings)
     const original = await activity.inputValue()
     const changed = original === 'verbose' ? 'normal' : 'verbose'
     await activity.selectOption(changed)
@@ -105,13 +109,13 @@ test('Desktop settings retain drafts, guard history, and keep project state', as
     await discard.getByRole('button', { name: 'Discard changes' }).click()
     await expect(settings).toBeFocused()
     await settings.click()
-    await expect(activity).toHaveValue(changed)
+    await expect(activity).toHaveValue(changed, sharedSettings)
     await activity.selectOption(original)
     await page.evaluate(() => history.back())
     await discard.getByRole('button', { name: 'Discard changes' }).click()
     await expect(page.locator('.welcome')).toBeVisible()
     await page.evaluate(() => history.forward())
-    await expect(activity).toHaveValue(changed)
+    await expect(activity).toHaveValue(changed, sharedSettings)
     await page.getByRole('button', { name: 'Back to Welcome' }).click()
     await application.evaluate(({ dialog }, directory) => {
       dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [directory] })

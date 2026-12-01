@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { Fragment, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { create } from 'zustand'
@@ -125,7 +125,7 @@ function ActivityPanel({ title, events, approve }: {
   title: string; events: Activity[]; approve: (event: Activity, approved: boolean) => void
 }) {
   if (!events.length) return null
-  return <section className="activity-group">
+  return <section className="activity-group" aria-label={title}>
     <h3><ActivityIcon size={16} />{title}</h3>
     {events.slice(-35).map((event) => {
       const pending = approvalKind(event)
@@ -139,6 +139,60 @@ function ActivityPanel({ title, events, approve }: {
       </details>
     })}
   </section>
+}
+
+function TranscriptActivity({ events, approve, sessionLevel = false }: {
+  events: Activity[]; approve: (event: Activity, approved: boolean) => void; sessionLevel?: boolean
+}) {
+  return <>
+    <ActivityPanel title={sessionLevel ? 'Session activity' : 'Activity'}
+      events={events.filter((event) => event.category !== 'coding')} approve={approve} />
+    <ActivityPanel title={sessionLevel ? 'Session coding activity' : 'Coding activity'}
+      events={events.filter((event) => event.category === 'coding')} approve={approve} />
+  </>
+}
+
+function ChatTranscript({ messages, events, approve }: {
+  messages: Message[]; events: Activity[]; approve: (event: Activity, approved: boolean) => void
+}) {
+  const anchors = new Map<string, Message>()
+  for (const message of messages) {
+    const anchor = anchors.get(message.turn_id)
+    if (message.turn_id && (!anchor || (anchor.role !== 'user' && message.role === 'user'))) {
+      anchors.set(message.turn_id, message)
+    }
+  }
+
+  const eventsByMessage = new Map<Message, Activity[]>()
+  const sessionEvents: Activity[] = []
+  for (const event of events) {
+    const anchor = anchors.get(event.execution_id || event.turn_id || '')
+    if (!anchor) {
+      sessionEvents.push(event)
+      continue
+    }
+    const group = eventsByMessage.get(anchor)
+    if (group) group.push(event)
+    else eventsByMessage.set(anchor, [event])
+  }
+
+  return <>
+    {messages.length === 0 && <div className="chat-start"><MessageSquare size={28} /><h2>What are we working on?</h2></div>}
+    {messages.map((message) => {
+      const group = eventsByMessage.get(message)
+      const activity = group && <TranscriptActivity events={group} approve={approve} />
+      return <Fragment key={message.message_id}>
+        {message.role !== 'user' && activity}
+        <article className={'message ' + message.role}>
+          <strong>{message.role === 'user' ? 'You' : 'Mana-Agent'}</strong>
+          <div>{message.content}</div>
+          {message.attachments?.map((file) => <small key={file.attachment_id}><Paperclip size={12} />{file.filename}</small>)}
+        </article>
+        {message.role === 'user' && activity}
+      </Fragment>
+    })}
+    {sessionEvents.length > 0 && <TranscriptActivity events={sessionEvents} approve={approve} sessionLevel />}
+  </>
 }
 
 function approvalKind(event: Activity): Approval['kind'] | undefined {
@@ -491,7 +545,8 @@ function App() {
   const [permission, setPermission] = useState<Permission>('default')
   const [prompt, setPrompt] = useState<ModePrompt>()
   const [files, setFiles] = useState<Attachment[]>([])
-  const [running, setRunning] = useState<string>()
+  const [pendingMessage, setPendingMessage] = useState<Message>()
+  const running = pendingMessage?.turn_id
   const [preview, setPreview] = useState('')
   const [notice, setNotice] = useState('')
   const cursor = useRef(0)
@@ -652,7 +707,8 @@ function App() {
     }
     if (!modelReady) return
     const turn = crypto.randomUUID()
-    setRunning(turn)
+    setPendingMessage({ message_id: `msg_${turn}`, role: 'user', content: text, turn_id: turn,
+      attachments: files.map((file) => ({ attachment_id: file.id, filename: file.name })) })
     setNotice('')
     setText('')
     setFiles([])
@@ -667,7 +723,7 @@ function App() {
       }
     } catch (error) {
       report(error)
-    } finally { setRunning(undefined) }
+    } finally { setPendingMessage(undefined) }
   }
   const respond = async (operation: 'approve' | 'deny' | 'answer', answers: Record<string, string> = {}) => {
     if (!prompt || !scope) return
@@ -701,6 +757,13 @@ function App() {
 
   const logs = events.filter((event) => event.type.startsWith('command.') || event.metadata?.display_argv)
   const executionByTask = new Map(executions.map((execution) => [execution.id, execution]))
+  let transcript = messages
+  if (pendingMessage && !messages.some((message) => message.role === 'user' && message.turn_id === running)) {
+    const replyIndex = messages.findIndex((message) => message.turn_id === running)
+    transcript = [...messages]
+    transcript.splice(replyIndex < 0 ? transcript.length : replyIndex, 0, pendingMessage)
+  }
+  const hasReply = running && messages.some((message) => message.role === 'assistant' && message.turn_id === running)
   return <div className="app">
     <div className="app-workspace" hidden={settingsOpen}>
     <header className="top">
@@ -736,17 +799,10 @@ function App() {
         <main className="work-area">
           {page === 'chat' && <>
             <div className="timeline" ref={timeline}>
-              {messages.length === 0 && <div className="chat-start"><MessageSquare size={28} /><h2>What are we working on?</h2></div>}
-              {messages.map((message) => <article className={'message ' + message.role} key={message.message_id}>
-                <strong>{message.role === 'user' ? 'You' : 'Mana-Agent'}</strong>
-                <div>{message.content}</div>
-                {message.attachments?.map((file) => <small key={file.attachment_id}><Paperclip size={12} />{file.filename}</small>)}
-              </article>)}
-              {running && preview && <article className="message assistant"><strong>Mana-Agent</strong><div>{preview}</div></article>}
+              <ChatTranscript messages={transcript} events={events} approve={approve} />
+              {running && preview && !hasReply && <article className="message assistant"><strong>Mana-Agent</strong><div>{preview}</div></article>}
               {running && <p className="run-status" data-tone="progress"><ActivityIcon size={15} />Run in progress</p>}
               {prompt && <PlanPrompt key={prompt.inbox_id} prompt={prompt} respond={(op, args) => void respond(op, args)} />}
-              <ActivityPanel title="Activity" events={events.filter((event) => event.category !== 'coding')} approve={approve} />
-              <ActivityPanel title="Coding activity" events={events.filter((event) => event.category === 'coding')} approve={approve} />
             </div>
             <form className="composer" onSubmit={(event) => void submit(event)}>
               {files.length > 0 && <div className="attachments">{files.map((file) => <Button key={file.id}
