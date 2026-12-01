@@ -4,6 +4,8 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-11-29
 
+- 2026-12-01 — Desktop settings. Open Settings from Welcome or a workspace, search sections, and navigate with Back and Forward. Keep unsaved shared and computer-policy drafts across sections, and use the existing credential and approval services. Restore the workspace and its shell when leaving Settings. Bump Desktop to `0.1.2`. Verify with `npm --prefix apps/desktop run check`, `npm --prefix apps/desktop run build`, and `MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- settings.spec.ts model-selector.spec.ts theme.spec.ts workspace.spec.ts updates.spec.ts`. See [Desktop settings](docs/electron-desktop.md#settings).
+
 - 2026-12-01 — Native releases and TUI CI. Supply Debian package metadata and propagate installer build failures, omit the known ARM64EC redistributable from Windows ARM64 Python bundles, and wait for the real NSIS uninstaller. Initialize Markdown URL caches before TUI workers use them and isolate the `/models` test transcript. Verify with `python -m pytest -q tests/test_publish_pypi_workflow.py tests/test_chat_first_configuration.py`. See the [release runbook](docs/14-release.md#native-packaging-failures) and [TUI regression notes](docs/12-testing.md#concurrent-tui-markdown-at-startup).
 
 - 2026-12-01 — Release authorization. Accept zero required approvals on `main` while requiring an active pull request rule and at least one required CI check. The agent did not run the regression tests. Verify with `python -m pytest -q tests/test_publish_pypi_workflow.py -k authorization`. See the [release authorization regression](docs/14-release.md#authorization-rejected-zero-required-approvals).

@@ -19,6 +19,41 @@ MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop start
 Desktop's Git views and clone operation require Git on the system. A configured
 Codex CLI is needed when using the existing external Codex engine.
 
+## Settings
+
+Open **Settings** from the Welcome toolbar or the workspace sidebar. Use
+**Ctrl or ⌘ + K** to focus Settings search. Each section has a renderer route,
+such as `#/settings/models-and-providers`. Back and Forward navigate those
+routes. In a narrow window, the current-section button opens Settings
+navigation.
+
+Appearance and the release channel apply immediately in Desktop. **Save
+changes** applies the shared runtime draft across the settings sections after
+native confirmation. **Cancel** resets that draft to the last saved values.
+Computer Control uses a separate save action under **Tools & Permissions**
+and becomes available when a session is open. The **About** page reports the
+installed Desktop and Core versions.
+
+### Settings draft and native shell regressions
+
+The previous settings screen used the workspace content column. Its computer
+request refresh replaced the whole policy form from the latest read, which
+could discard unsaved fields. An open native shell was drawn above the
+renderer and could cover settings controls. Settings now keeps a policy draft
+independent of request refresh and temporarily hides the shell view while
+leaving the interactive process alive. Leaving Settings restores the
+originating workspace view and any composer draft and attachments.
+
+**Do not reintroduce** policy draft replacement during a request refresh or
+show the native shell above Settings. The settings and theme tests check draft
+preservation, dirty history navigation, and native shell visibility.
+
+```sh
+npm --prefix apps/desktop run check
+npm --prefix apps/desktop run build
+MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- settings.spec.ts model-selector.spec.ts theme.spec.ts
+```
+
 ## Appearance
 
 Choose System, Light, or Dark in **Settings → Appearance**. Mana Midnight Navy
@@ -95,8 +130,8 @@ To exercise the packaged Desktop installers on the current machine, use the
 Desktop version in `package.json`.
 
 ```sh
-python scripts/release/desktop_release.py --version 0.1.1 --stage apps/desktop/artifacts --output dist/desktop
-python scripts/release/smoke_desktop.py --version 0.1.1 --artifacts dist/desktop
+python scripts/release/desktop_release.py --version 0.1.2 --stage apps/desktop/artifacts --output dist/desktop
+python scripts/release/smoke_desktop.py --version 0.1.2 --artifacts dist/desktop
 ```
 
 The TUI archive includes its native launcher and interpreter. Keep the runtime
@@ -135,7 +170,7 @@ still owns attempt leases and publication fencing. The supervisor still fences b
 
 ## Provider credentials and models
 
-In **Settings → Models**, select an inference provider and choose Main,
+In **Settings → Models & Providers**, select an inference provider and choose Main,
 Coding, and Fast/Tool models from its fetched catalog. **Refresh models**
 reloads that provider's models. Coding and Fast/Tool can inherit the Main model.
 Saving the selection updates the shared configuration used by

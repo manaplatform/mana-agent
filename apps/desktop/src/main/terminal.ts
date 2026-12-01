@@ -10,8 +10,14 @@ export class TerminalHost {
   private window?: BrowserWindow
   private buffered = ''
   private ready = false
+  private visible = true
 
   get open() { return this.pane !== undefined }
+
+  setVisible(visible: boolean) {
+    this.visible = visible
+    this.pane?.setVisible(visible)
+  }
 
   start(window: BrowserWindow, project: string, shell: Shell): void {
     if (this.pane) return
@@ -52,6 +58,7 @@ export class TerminalHost {
     pane.webContents.on('will-navigate', (event) => event.preventDefault())
     pane.webContents.on('will-attach-webview', (event) => event.preventDefault())
     pane.webContents.on('render-process-gone', () => this.stop())
+    pane.setVisible(this.visible)
     window.contentView.addChildView(pane)
     window.on('resize', this.layout)
     this.layout()

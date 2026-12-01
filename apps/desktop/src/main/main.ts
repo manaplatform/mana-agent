@@ -204,6 +204,12 @@ ipcMain.handle('mana:version', (event) => {
   return updates.version
 })
 
+ipcMain.handle('mana:settings:visibility', (event, visible: unknown) => {
+  verifySender(event)
+  if (typeof visible !== 'boolean') throw new Error('Invalid Desktop settings visibility.')
+  terminal.setVisible(!visible)
+})
+
 ipcMain.handle('mana:theme', (event, theme: unknown) => {
   verifySender(event)
   if (theme !== 'system' && theme !== 'light' && theme !== 'dark') throw new Error('Invalid Desktop theme.')
