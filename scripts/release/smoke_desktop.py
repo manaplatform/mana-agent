@@ -27,6 +27,17 @@ def run(args, **options):
     return subprocess.run(args, check=True, timeout=600, **options)
 
 
+def uninstall_windows(install: Path, scratch: Path) -> None:
+    uninstaller = scratch / "desktop-uninstaller.exe"
+    shutil.copy2(install / f"Uninstall {APP_NAME}.exe", uninstaller)
+    # NSIS otherwise relaunches from TEMP and exits before the uninstall is done.
+    # Its final _?= argument takes the absolute path without quotes, even with spaces.
+    command = subprocess.list2cmdline([str(uninstaller), "/S"]) + f" _?={install}"
+    run(command, executable=uninstaller, cwd=scratch)
+    if install.exists():
+        raise RuntimeError(f"The Desktop installation remains after uninstallation at {install}")
+
+
 @contextmanager
 def sandbox_profile(binary: Path, scratch: Path):
     apparmor = Path("/sys/module/apparmor/parameters/enabled")
@@ -170,9 +181,7 @@ def main() -> None:
             try:
                 verify("exe", install / f"{APP_NAME}.exe", install / "resources", install)
             finally:
-                run([install / f"Uninstall {APP_NAME}.exe", "/S"])
-            if (install / f"{APP_NAME}.exe").exists():
-                raise RuntimeError("The Desktop executable remains after uninstallation")
+                uninstall_windows(install, root)
         else:
             image = package("AppImage")
             image.chmod(0o755)

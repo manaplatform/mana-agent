@@ -4,6 +4,7 @@ import type { DesktopAPI } from '../contracts'
 const remote = (method: string, params: object = {}) => ipcRenderer.invoke('mana:runtime', method, params)
 const api: DesktopAPI = {
   setTheme: (theme) => ipcRenderer.invoke('mana:theme', theme),
+  setSettingsVisible: (visible) => ipcRenderer.invoke('mana:settings:visibility', visible),
   canvasSurfaces: (scope) => remote('canvas.surfaces', scope),
   canvasAction: (scope) => remote('canvas.action', scope),
   canvasClose: (scope) => remote('canvas.close', scope),

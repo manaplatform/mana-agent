@@ -73,6 +73,34 @@ is required. Do not reintroduce async test markers without installing their
 plugin in the test environment. User-owned verification (not run by the agent):
 `python -m pytest tests/execution/test_live_steering_integration.py -q`.
 
+## Concurrent TUI Markdown at startup
+
+The full Ubuntu Python 3.12 suite failed when the `/models` modal test rendered
+an earlier test's process-global transcript. Textual parsed the mounted
+Markdown widgets on workers. With a cold `mdurl` cache, one worker could read
+the shared lookup table before another finished populating it, raising
+`IndexError` while normalizing a link such as `other.py`. A single isolated
+widget or a warm cache can miss the race.
+
+`ManaMarkdown` initializes the encoder and decoder through MarkdownIt's public
+URL methods before widgets queue worker parses. The modal test uses a fresh
+`ChatHistory`, and a cold-cache test mounts several transcript messages with
+links and checks that both lookup tables were initialized before worker use.
+
+A later Windows Python 3.12 run observed zero Markdown paragraphs immediately
+after `pilot.pause()`. `ChatLog` replays the transcript after a refresh and
+Textual mounts the parsed Markdown blocks asynchronously. The test now uses
+the shared widget readiness fixture to wait for all three laid-out paragraphs
+before checking both cold-cache tables. The guarded lookups still reject first
+use from a worker thread. [Windows CI failure](https://github.com/manaplatform/mana-agent/actions/runs/46690564412/job/142796485469)
+
+**Do not reintroduce** worker-side initialization of the shared Markdown URL
+caches, process-global history in the isolated modal test, or a single idle
+pause as a substitute for mounted Markdown paragraphs. Verify with
+`python -m pytest -q tests/test_chat_first_configuration.py -k warms_markdown_url_caches`
+and run `python -m pytest -q` on Windows and Ubuntu with Python 3.12 to check
+the full CI cases.
+
 ## Browser Integration
 
 Browser integration coverage runs against a deterministic local HTTP server,

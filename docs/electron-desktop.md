@@ -19,6 +19,55 @@ MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop start
 Desktop's Git views and clone operation require Git on the system. A configured
 Codex CLI is needed when using the existing external Codex engine.
 
+## Settings
+
+Open **Settings** from the Welcome toolbar or the workspace sidebar. Use
+**Ctrl or ⌘ + K** to focus Settings search. Each section has a renderer route,
+such as `#/settings/models-and-providers`. Back and Forward navigate those
+routes. In a narrow window, the current-section button opens Settings
+navigation.
+
+Appearance and the release channel apply immediately in Desktop. **Save
+changes** applies the shared runtime draft across the settings sections after
+native confirmation. **Cancel** resets that draft to the last saved values.
+Computer Control uses a separate save action under **Tools & Permissions**
+and becomes available when a session is open. The **About** page reports the
+installed Desktop and Core versions.
+
+### Settings draft and native shell regressions
+
+The previous settings screen used the workspace content column. Its computer
+request refresh replaced the whole policy form from the latest read, which
+could discard unsaved fields. An open native shell was drawn above the
+renderer and could cover settings controls. Settings now keeps a policy draft
+independent of request refresh and temporarily hides the shell view while
+leaving the interactive process alive. Leaving Settings restores the
+originating workspace view and any composer draft and attachments.
+
+**Do not reintroduce** policy draft replacement during a request refresh or
+show the native shell above Settings. The settings and theme tests check draft
+preservation, dirty history navigation, and native shell visibility.
+
+```sh
+npm --prefix apps/desktop run check
+npm --prefix apps/desktop run build
+MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- settings.spec.ts model-selector.spec.ts theme.spec.ts
+```
+
+### Shared settings load after reload
+
+The macOS Desktop smoke test navigated to Tools & Permissions, reloaded the
+window, and reopened Settings from Welcome. The failure snapshot showed the
+General heading and **Loading shared settings…** after the five-second assertion
+expired. The heading renders from the current route while the Python sidecar
+loads preferences asynchronously. The test checks the route and then waits up
+to 20 seconds for a shared preference control after reload, reopen, or history
+navigation that remounts Settings. [macOS CI failure](https://github.com/manaplatform/mana-agent/actions/runs/46688019776/job/142787294896)
+
+**Do not reintroduce** a readiness assertion that treats the heading as evidence
+that preferences have loaded. Verify with `npm --prefix apps/desktop run build`
+and `MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- settings.spec.ts`.
+
 ## Appearance
 
 Choose System, Light, or Dark in **Settings → Appearance**. Mana Midnight Navy
@@ -95,8 +144,8 @@ To exercise the packaged Desktop installers on the current machine, use the
 Desktop version in `package.json`.
 
 ```sh
-python scripts/release/desktop_release.py --version 0.1.1 --stage apps/desktop/artifacts --output dist/desktop
-python scripts/release/smoke_desktop.py --version 0.1.1 --artifacts dist/desktop
+python scripts/release/desktop_release.py --version 0.1.2 --stage apps/desktop/artifacts --output dist/desktop
+python scripts/release/smoke_desktop.py --version 0.1.2 --artifacts dist/desktop
 ```
 
 The TUI archive includes its native launcher and interpreter. Keep the runtime
@@ -132,10 +181,38 @@ dedicated sandboxed renderer.
 Desktop reads the same durable activity journal as the terminal. The supervisor
 still owns attempt leases and publication fencing. The supervisor still fences background and recovered attempts independently of the frontend connection.
 
+### Activity under each message
+
+Desktop used to render the entire session's events at the bottom of the chat
+using one Activity panel and one Coding activity panel. After a second message,
+both turns' events appeared in the same panels even though the sidecar returned
+each event's turn identity.
+
+Desktop matches loaded events to the chat turn and places the panels directly
+after its user message, ahead of the reply. Live updates and events from earlier
+turns use the same placement as saved events. When the prompt is outside the
+loaded transcript, matching activity appears above the saved reply. Events with
+no matching message appear in session activity. The smoke test checks replay of
+interleaved events, a late update to an earlier turn, and preservation of an
+expanded activity row.
+
+A follow-up CI run failed on Linux, macOS, and Windows when the test counted
+every activity row in the timeline. The separate Live Canvas fixture writes
+`createSurface` and `updateComponents` events to the same session journal, so
+the two valid session rows changed the transcript assertion's count. The test
+now checks exact message and turn-activity order and asserts the session
+diagnostic independently. [Desktop CI run](https://github.com/manaplatform/mana-agent/actions/runs/46690564412)
+
+**Do not reintroduce** conversation-wide panels for events with a matching turn.
+Keep those panels anchored by turn identity as transcript and activity reads
+arrive independently. Scope the turn-order test to messages and their panels.
+Verify with `npm --prefix apps/desktop run build` and
+`MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- workspace.spec.ts`.
+
 
 ## Provider credentials and models
 
-In **Settings → Models**, select an inference provider and choose Main,
+In **Settings → Models & Providers**, select an inference provider and choose Main,
 Coding, and Fast/Tool models from its fetched catalog. **Refresh models**
 reloads that provider's models. Coding and Fast/Tool can inherit the Main model.
 Saving the selection updates the shared configuration used by
@@ -172,6 +249,21 @@ Verify with `python -m pytest -q tests/runtime tests/test_openrouter_provider.py
 `npm --prefix apps/desktop run check`. After building Desktop, run
 `npm --prefix apps/desktop run test:e2e -- model-selector.spec.ts`. The Electron
 test uses a local catalog and fixture credentials saved through Configure.
+
+### Model catalog readiness in Desktop CI
+
+One macOS smoke run did not show the live OpenAI fixture option within five
+seconds. Another run of the same commit reached the workspace smoke test with
+the model-selector test passing. The failure artifact has no renderer snapshot,
+so it does not identify which part of the initial load was slow. The smoke test
+now waits for the workspace, for the saved provider to load in Settings, and for
+the loopback fixture to receive the authenticated OpenAI request before checking
+the live option. The waits are bounded and the credentials and provider-change
+assertions still run. [Failed macOS job](https://github.com/manaplatform/mana-agent/actions/runs/46690564412/job/142796485284)
+
+**Do not reintroduce** a single short option assertion as the readiness check
+for workspace startup and catalog discovery. Run `npm --prefix apps/desktop run build`
+and `MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- model-selector.spec.ts`.
 
 ## Desktop updates
 

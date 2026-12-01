@@ -6,6 +6,7 @@ export type Message = {
 }
 export type Activity = {
   event_id: string; execution_id: string; sequence?: number; type: string
+  turn_id?: string
   operation_id?: string; attempt_id?: string; operation_attempt_id?: string
   title?: string; message?: string; summary?: string; status?: string; category?: string
   started_at?: string; duration_ms?: number; metadata?: Record<string, unknown>
@@ -75,6 +76,7 @@ export type UpdateChannel = 'stable' | 'prerelease'
 export type Update = { id: string; version: string; files: { name: string; sha256: string }[] }
 export type DesktopAPI = {
   setTheme: (theme: Theme) => Promise<void>
+  setSettingsVisible: (visible: boolean) => Promise<void>
   canvasSurfaces(scope: SessionScope): Promise<CanvasSurface[]>
   canvasAction(scope: SessionScope & { surface: string; component: string; name: string;
     action: string; context: Record<string, unknown> }): Promise<{ status: string }>

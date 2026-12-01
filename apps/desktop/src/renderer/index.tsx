@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import { Fragment, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { create } from 'zustand'
@@ -9,12 +9,15 @@ import {
   Terminal as TerminalIcon, X,
 } from 'lucide-react'
 import type {
-  Activity, Approval, Attachment, ComputerDecision, ComputerRead, ComputerSettings, DesktopAPI, Execution, InboxCard, InboxOperation, Message, Mode, ModePrompt, Permission, Project, ProjectOperation, ProjectView, ProjectViewRow, RuntimePreferences, Session, SessionScope, Settings, Task, Theme, Update, UpdateChannel,
+  Activity, Approval, Attachment, DesktopAPI, Execution, InboxCard, InboxOperation, Message, Mode, ModePrompt, Permission, Project, ProjectOperation, ProjectView, ProjectViewRow, Session, SessionScope, Settings, Task, Theme,
 } from '../contracts'
 import welcomeLogo from '../../../../logo.png'
 import './styles.css'
 import { Button as ShadcnButton } from './components/ui/button'
 import { ModelSelect, useModelCatalog } from './model-selector'
+import { DiscardSettingsDialog, SettingsPage } from './settings'
+import { defaultSection, useSettingsRoute } from './settings/navigation'
+import { errorMessage } from './settings/controls'
 import { appearanceQuery, applyTheme, normalizeTheme, preferencesKey, type ColorScheme } from './theme'
 
 declare global { interface Window { mana: DesktopAPI } }
@@ -24,7 +27,7 @@ const Diff = lazy(() => import('./Diff'))
 const Terminal = lazy(() => import('./Terminal'))
 const LiveCanvas = lazy(() => import('./Canvas'))
 
-type Page = 'chat' | 'tasks' | 'changes' | 'terminal' | 'canvas' | 'inbox' | 'project' | 'settings'
+type Page = 'chat' | 'tasks' | 'changes' | 'terminal' | 'canvas' | 'inbox' | 'project'
 type Preferences = {
   theme: Theme; left: boolean; right: boolean; width: number; inspectorWidth: number
   set: (values: Partial<Omit<Preferences, 'set'>>) => void
@@ -122,7 +125,7 @@ function ActivityPanel({ title, events, approve }: {
   title: string; events: Activity[]; approve: (event: Activity, approved: boolean) => void
 }) {
   if (!events.length) return null
-  return <section className="activity-group">
+  return <section className="activity-group" aria-label={title}>
     <h3><ActivityIcon size={16} />{title}</h3>
     {events.slice(-35).map((event) => {
       const pending = approvalKind(event)
@@ -136,6 +139,60 @@ function ActivityPanel({ title, events, approve }: {
       </details>
     })}
   </section>
+}
+
+function TranscriptActivity({ events, approve, sessionLevel = false }: {
+  events: Activity[]; approve: (event: Activity, approved: boolean) => void; sessionLevel?: boolean
+}) {
+  return <>
+    <ActivityPanel title={sessionLevel ? 'Session activity' : 'Activity'}
+      events={events.filter((event) => event.category !== 'coding')} approve={approve} />
+    <ActivityPanel title={sessionLevel ? 'Session coding activity' : 'Coding activity'}
+      events={events.filter((event) => event.category === 'coding')} approve={approve} />
+  </>
+}
+
+function ChatTranscript({ messages, events, approve }: {
+  messages: Message[]; events: Activity[]; approve: (event: Activity, approved: boolean) => void
+}) {
+  const anchors = new Map<string, Message>()
+  for (const message of messages) {
+    const anchor = anchors.get(message.turn_id)
+    if (message.turn_id && (!anchor || (anchor.role !== 'user' && message.role === 'user'))) {
+      anchors.set(message.turn_id, message)
+    }
+  }
+
+  const eventsByMessage = new Map<Message, Activity[]>()
+  const sessionEvents: Activity[] = []
+  for (const event of events) {
+    const anchor = anchors.get(event.execution_id || event.turn_id || '')
+    if (!anchor) {
+      sessionEvents.push(event)
+      continue
+    }
+    const group = eventsByMessage.get(anchor)
+    if (group) group.push(event)
+    else eventsByMessage.set(anchor, [event])
+  }
+
+  return <>
+    {messages.length === 0 && <div className="chat-start"><MessageSquare size={28} /><h2>What are we working on?</h2></div>}
+    {messages.map((message) => {
+      const group = eventsByMessage.get(message)
+      const activity = group && <TranscriptActivity events={group} approve={approve} />
+      return <Fragment key={message.message_id}>
+        {message.role !== 'user' && activity}
+        <article className={'message ' + message.role}>
+          <strong>{message.role === 'user' ? 'You' : 'Mana-Agent'}</strong>
+          <div>{message.content}</div>
+          {message.attachments?.map((file) => <small key={file.attachment_id}><Paperclip size={12} />{file.filename}</small>)}
+        </article>
+        {message.role === 'user' && activity}
+      </Fragment>
+    })}
+    {sessionEvents.length > 0 && <TranscriptActivity events={sessionEvents} approve={approve} sessionLevel />}
+  </>
 }
 
 function approvalKind(event: Activity): Approval['kind'] | undefined {
@@ -294,273 +351,6 @@ function ChangedFiles({ project, scheme }: { project: Project; scheme: ColorSche
       <h3>Commit history</h3>
       <ul className="history">{history.map((row) => <li key={row}>{row.split('\t').join('  ')}</li>)}</ul>
     </>}
-  </section>
-}
-
-function ComputerControls({ scope }: { scope: SessionScope }) {
-  const [state, setState] = useState<ComputerRead>()
-  const [settings, setSettings] = useState<ComputerSettings>()
-  const [message, setMessage] = useState('')
-  const refresh = useCallback(async () => {
-    try {
-      const value = await mana.computer({ project: scope.project, session: scope.session })
-      setState(value)
-      setSettings(value.settings)
-    } catch (error) { setMessage(String(error)) }
-  }, [scope.project, scope.session])
-  useEffect(() => { void refresh() }, [refresh])
-
-  const approve = async (request: string, decision: ComputerDecision) => {
-    try {
-      const result = await mana.approveComputer({ ...scope, request, decision })
-      if (result.message) setMessage(result.message)
-      await refresh()
-    } catch (error) { setMessage(String(error)) }
-  }
-  return <section className="settings-section">
-    <h3>Computer Control</h3>
-    {settings && <form className="plan-form" onSubmit={(event) => {
-      event.preventDefault()
-      void mana.configureComputer(settings).then((result) => {
-        if (result.saved) { setMessage('Computer-control policy saved.'); void refresh() }
-      }).catch((error) => setMessage(String(error)))
-    }}>
-      <label><input type="checkbox" checked={settings.enabled}
-        onChange={(event) => setSettings({ ...settings, enabled: event.target.checked })}/> Enable computer control</label>
-      <label><input type="checkbox" checked={settings.allow_remote_control}
-        onChange={(event) => setSettings({ ...settings, allow_remote_control: event.target.checked })}/> Allow configured remote clients</label>
-      <label><input type="checkbox" checked={settings.require_local_confirmation_for_high_risk}
-        onChange={(event) => setSettings({ ...settings, require_local_confirmation_for_high_risk: event.target.checked })}/> Require local confirmation for high-risk remote actions</label>
-      <label><input type="checkbox" checked={settings.audit_enabled}
-        onChange={(event) => setSettings({ ...settings, audit_enabled: event.target.checked })}/> Record sanitized audit log</label>
-      <label>Audit retention in days <input type="number" min={1} max={3650} value={settings.audit_retention_days}
-        onChange={(event) => setSettings({ ...settings, audit_retention_days: Number(event.target.value) })}/></label>
-      <label>Allowed filesystem paths<textarea value={settings.allowed_paths.join('\n')}
-        onChange={(event) => setSettings({ ...settings, allowed_paths: event.target.value.split('\n') })}/></label>
-      <details><summary>Permission scopes</summary>{Object.entries(settings.permissions).map(([name, value]) =>
-        <label key={name}>{name}<select value={value} onChange={(event) => setSettings({
-          ...settings, permissions: { ...settings.permissions, [name]: event.target.value as 'denied' | 'ask' | 'always' },
-        })}><option value="denied">Deny</option><option value="ask">Ask</option><option value="always">Always allow</option>
-        </select></label>)}</details>
-      <button type="submit" className="primary">Save computer-control policy</button>
-    </form>}
-    <Button onClick={() => void refresh()}>Refresh pending requests</Button>
-    {state?.capabilities && <details><summary>Capability matrix</summary><pre className="project-details">{JSON.stringify(state.capabilities, null, 2)}</pre></details>}
-    {state?.permissions.map((item) => <article className="activity-group" key={item.permission_request_id}>
-      <p>{item.preview}</p><small>{item.permission_scope}</small>
-      <div className="approval-actions">
-        <Button onClick={() => void approve(item.permission_request_id, 'deny')}>Deny</Button>
-        <Button className="primary" onClick={() => void approve(item.permission_request_id, 'allow_once')}>Allow once</Button>
-        <Button onClick={() => void approve(item.permission_request_id, 'allow_session')}>Allow for session</Button>
-        <Button onClick={() => void approve(item.permission_request_id, 'always_allow')}>Always allow</Button>
-      </div>
-    </article>)}
-    {state?.confirmations.map((item) => <article className="activity-group" key={item.confirmation_request_id}>
-      <p>{item.preview}</p>
-      <Button className="primary" onClick={() => void approve(item.confirmation_request_id, 'confirm')}>Approve exact action</Button>
-    </article>)}
-    {message && <p role="status">{message}</p>}
-  </section>
-}
-
-const modelRoles = [['model', 'Main model'], ['coding_model', 'Coding model'], ['fast_model', 'Fast/Tool model']] as const
-
-function RuntimeSettings({ providers, refresh }: { providers: Settings['providers']; refresh: () => Promise<void> }) {
-  const [draft, setDraft] = useState<RuntimePreferences>()
-  const [saved, setSaved] = useState<RuntimePreferences>()
-  const [status, setStatus] = useState('')
-  const [editingKey, setEditingKey] = useState(false)
-  const [saving, setSaving] = useState(false)
-  const keyInput = useRef<HTMLInputElement>(null)
-  const catalog = useModelCatalog(draft?.provider ?? '')
-  const loadPreferences = async () => {
-    const values = await mana.preferences()
-    setDraft(values)
-    setSaved(values)
-  }
-  useEffect(() => {
-    void loadPreferences().catch((error) => setStatus(String(error)))
-  }, [])
-  if (!draft) return status ? <p role="alert">{status}</p> : null
-  const set = <K extends keyof RuntimePreferences>(key: K, value: RuntimePreferences[K]) => setDraft({ ...draft, [key]: value })
-  const credential = providers.find((item) => item.id === draft.provider)
-  const savedModels = saved?.provider === draft.provider ? saved : undefined
-  const modelsChanged = !savedModels || modelRoles.some(([role]) => draft[role] !== savedModels[role])
-  const validModels = !!draft.model && modelRoles.every(([role]) =>
-    !draft[role] || draft[role] === savedModels?.[role] || catalog.models.some((item) => item.id === draft[role]))
-  const storeCredential = async () => {
-    const input = keyInput.current
-    const key = input?.value.trim()
-    if (!input || !key || saving) return
-    input.value = ''
-    setSaving(true)
-    setStatus('')
-    try {
-      const result = await mana.saveCredential(draft.provider, key)
-      if (result.saved) {
-        setEditingKey(false)
-        setStatus('Credential saved.')
-        await refresh()
-        catalog.refresh()
-      }
-    } catch (error) { setStatus(String(error)) }
-    finally { setSaving(false) }
-  }
-  const submit = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    if (saving || (modelsChanged && !validModels)) return
-    setSaving(true)
-    setStatus('')
-    try {
-      if ((await mana.configureRuntime(draft)).saved) {
-        await Promise.all([refresh(), loadPreferences()])
-        setStatus('Shared settings saved.')
-      }
-    } catch (error) { setStatus(String(error)) }
-    finally { setSaving(false) }
-  }
-  return <form className="plan-form" onSubmit={(event) => void submit(event)}>
-    <section className="settings-section"><h3>General</h3>
-      <label>Activity detail <select value={draft.activity} onChange={(e) => set('activity', e.target.value as RuntimePreferences['activity'])}>
-        <option value="minimal">Minimal</option><option value="normal">Normal</option><option value="verbose">Verbose</option>
-      </select></label>
-    </section>
-    <section className="settings-section"><h3>Models</h3>
-      <label>Inference provider <select aria-label="Inference provider" value={draft.provider} disabled={saving} onChange={(event) => {
-        const provider = event.target.value
-        const previous = saved?.provider === provider ? saved : undefined
-        setDraft({ ...draft, provider, model: previous?.model ?? '',
-          coding_model: previous?.coding_model ?? '', fast_model: previous?.fast_model ?? '' })
-        setEditingKey(false)
-        setStatus('')
-        catalog.refresh()
-      }}>
-        {providers.map((provider) => <option key={provider.id} value={provider.id}>{provider.label}</option>)}
-      </select></label>
-      <div className="change-actions">
-        {credential?.configured && <span>Provider key saved</span>}
-        {credential?.configured && !editingKey &&
-          <Button disabled={saving} onClick={() => setEditingKey(true)}>Replace key</Button>}
-        <Button disabled={saving || catalog.loading} onClick={catalog.refresh}>Refresh models</Button>
-      </div>
-      {credential && (!credential.configured || editingKey) && <div className="change-actions">
-        <input key={draft.provider} ref={keyInput} type="password" autoComplete="off" disabled={saving}
-          aria-label="Provider key" placeholder="Provider key" onKeyDown={(event) => {
-            if (event.key === 'Enter') { event.preventDefault(); void storeCredential() }
-          }} />
-        <Button disabled={saving} onClick={() => void storeCredential()}>Save credential</Button>
-      </div>}
-      <p className="catalog-status" role="status">{catalog.loading ? 'Fetching models…' : catalog.error ||
-        (catalog.models.length ? '' : 'No compatible models discovered.')}</p>
-      {modelRoles.map(([role, label]) => <label key={role}>{label}
-        <ModelSelect label={label} value={draft[role]} select={(value) => set(role, value)} models={catalog.models}
-          savedValue={savedModels?.[role]} placeholder={role === 'model' ? 'Select a model' : 'Use Main model'}
-          disabled={saving} />
-      </label>)}
-    </section>
-    <section className="settings-section"><h3>Model routing</h3>
-      <label><input type="checkbox" checked={draft.adaptive_routing} onChange={(e) => set('adaptive_routing', e.target.checked)}/> Adaptive routing</label>
-    </section>
-    <section className="settings-section"><h3>Agents</h3>
-      <label>Concurrent worker limit <input type="number" min={1} max={50} value={draft.lane_workers}
-        onChange={(e) => set('lane_workers', Number(e.target.value))}/></label>
-    </section>
-    <section className="settings-section"><h3>Coding engine</h3>
-      <label>Backend <select value={draft.engine} onChange={(e) => set('engine', e.target.value as RuntimePreferences['engine'])}>
-        <option value="internal">Mana-Agent native</option><option value="external">Codex</option>
-      </select></label>
-    </section>
-    <section className="settings-section"><h3>Tools</h3>
-      <label>Internal tool call limit <input type="number" min={1} max={200} value={draft.tool_limit}
-        onChange={(e) => set('tool_limit', Number(e.target.value))}/></label>
-    </section>
-    <section className="settings-section"><h3>Permissions</h3>
-      <label>Shared approval policy <select value={draft.approval} onChange={(e) => set('approval', e.target.value as Permission)}>
-        <option value="default">Ask for approval</option><option value="auto_approve_safe">Auto-approve safe actions</option>
-        <option value="full_access">Full access</option>
-      </select></label>
-    </section>
-    <section className="settings-section"><h3>Memory</h3>
-      <label>Memory request timeout in seconds <input type="number" min={1} max={300} value={draft.memory_timeout}
-        onChange={(e) => set('memory_timeout', Number(e.target.value))}/></label>
-    </section>
-    <section className="settings-section"><h3>Logging</h3>
-      <label>Context cost log retention in days <input type="number" min={1} max={3650} value={draft.log_retention}
-        onChange={(e) => set('log_retention', Number(e.target.value))}/></label>
-    </section>
-    <button type="submit" className="primary" disabled={saving || (modelsChanged && !validModels)}>Save shared settings</button>
-    {status && <p role="status">{status}</p>}
-  </form>
-}
-
-function SettingsPage({ settings, theme, setTheme, refresh, scope }: {
-  settings?: Settings; theme: Theme; setTheme: (theme: Theme) => void; refresh: () => Promise<void>; scope?: SessionScope
-}) {
-  const [version, setVersion] = useState('')
-  const [coreVersion, setCoreVersion] = useState('')
-  const [channel, setChannel] = useState<UpdateChannel>(
-    localStorage.getItem('mana-desktop-update-channel') === 'prerelease' ? 'prerelease' : 'stable')
-  const [update, setUpdate] = useState<Update | null>(null)
-  const [status, setStatus] = useState('')
-  const [working, setWorking] = useState(false)
-  useEffect(() => {
-    void mana.version().then(setVersion)
-    void mana.health().then((health) => setCoreVersion(health.coreVersion), () => setCoreVersion('Unavailable'))
-  }, [])
-  const check = async () => {
-    setWorking(true)
-    setStatus('')
-    setUpdate(null)
-    try {
-      const candidate = await mana.checkUpdate(channel)
-      setUpdate(candidate)
-      if (!candidate) setStatus('No newer version is available on this channel.')
-    } catch (error) { setStatus(String(error)) }
-    finally { setWorking(false) }
-  }
-  const download = async (name: string) => {
-    if (!update) return
-    setWorking(true)
-    try {
-      const saved = await mana.downloadUpdate(update.id, name)
-      if (saved) setStatus(`Verified installer saved to ${saved}`)
-    } catch (error) { setStatus(String(error)) }
-    finally { setWorking(false) }
-  }
-  return <section className="page">
-    <div className="page-title"><h2>Settings</h2></div>
-    <div className="settings-section"><h3>Appearance</h3>
-      <label htmlFor="appearance-theme">Theme</label>{' '}
-      <select id="appearance-theme" value={theme} onChange={(event) => setTheme(event.target.value as Theme)}>
-        <option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option>
-      </select>
-    </div>
-    <div className="settings-section"><h3>Runtime</h3>
-      <dl><dt>Model</dt><dd>{settings?.model || 'Configured by runtime'}</dd>
-        <dt>Coding engine</dt><dd>{settings?.coding_engine || 'Loading'}</dd>
-        <dt>Approval policy</dt><dd>{settings?.approval || 'Loading'}</dd></dl>
-    </div>
-    <RuntimeSettings providers={settings?.providers || []} refresh={refresh} />
-    <div className="settings-section"><h3>Keyboard shortcuts</h3>
-      <dl><dt>Ctrl or ⌘ + O</dt><dd>Open project</dd><dt>Ctrl or ⌘ + N</dt><dd>New session</dd>
-        <dt>Ctrl or ⌘ + Shift + I</dt><dd>Toggle execution inspector</dd>
-        <dt>Ctrl or ⌘ + Enter</dt><dd>Send message or steering</dd></dl>
-    </div>
-    <div className="settings-section"><h3>Updates</h3>
-      <label>Channel <select value={channel} disabled={working} onChange={(event) => {
-        const selected = event.target.value as UpdateChannel
-        localStorage.setItem('mana-desktop-update-channel', selected)
-        setChannel(selected)
-        setUpdate(null)
-        setStatus('')
-      }}><option value="stable">Stable</option><option value="prerelease">Prerelease</option></select></label>
-      <Button disabled={working} onClick={() => void check()}>Check for updates</Button>
-      {update && update.files.map((file) => <p key={file.name}><Button disabled={working}
-        onClick={() => void download(file.name)}>Download {file.name}</Button></p>)}
-      {status && <p role="status">{status}</p>}
-    </div>
-    {scope && <ComputerControls key={scope.session} scope={scope} />}
-    <div className="settings-section"><h3>About</h3><p>Mana-Agent Desktop {version}</p><p>Mana-Agent Core {coreVersion}</p></div>
   </section>
 }
 
@@ -733,6 +523,21 @@ function App() {
   const [executions, setExecutions] = useState<Execution[]>([])
   const [settings, setSettings] = useState<Settings>()
   const [page, setPage] = useState<Page>('chat')
+  const [providerError, setProviderError] = useState<string>()
+  const { section: settingsSection, navigate: navigateSettings, exit: exitSettings, setDirty, confirmation,
+    resolveConfirmation } = useSettingsRoute()
+  const returnFocus = useRef<HTMLElement | null>(null)
+  const settingsOpen = !!settingsSection
+  const openSettings = (section = defaultSection) => {
+    returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    navigateSettings(section)
+  }
+  useLayoutEffect(() => {
+    if (!settingsOpen && returnFocus.current) {
+      returnFocus.current.focus()
+      returnFocus.current = null
+    }
+  }, [settingsOpen])
   const [text, setText] = useState('')
   const [mode, setMode] = useState<Mode>('auto')
   const [model, setModel] = useState('')
@@ -740,18 +545,24 @@ function App() {
   const [permission, setPermission] = useState<Permission>('default')
   const [prompt, setPrompt] = useState<ModePrompt>()
   const [files, setFiles] = useState<Attachment[]>([])
-  const [running, setRunning] = useState<string>()
+  const [pendingMessage, setPendingMessage] = useState<Message>()
+  const running = pendingMessage?.turn_id
   const [preview, setPreview] = useState('')
   const [notice, setNotice] = useState('')
   const cursor = useRef(0)
   const timeline = useRef<HTMLDivElement>(null)
   const scope = project && session ? { project: project.id, session: session.session_id } : undefined
-  const catalog = useModelCatalog(page === 'chat' && project ? provider : '')
+  const catalog = useModelCatalog(page === 'chat' && project && !settingsOpen ? provider : '')
   const modelReady = !provider || catalog.models.some((item) => item.id === model)
   const configuredProvider = settings?.providers.find((item) => item.id === settings.provider)?.label
 
   const report = useCallback((err: unknown) => setNotice(err instanceof Error ? err.message : String(err)), [])
-  const refreshSettings = useCallback(async () => setSettings(await mana.settings()), [])
+  useEffect(() => { void mana.setSettingsVisible(settingsOpen).catch(report) }, [settingsOpen, report])
+  const refreshSettings = useCallback(async () => {
+    setProviderError(undefined)
+    try { setSettings(await mana.settings()) }
+    catch (error) { setProviderError(errorMessage(error)); throw error }
+  }, [])
   const selectSession = useCallback((candidate: Session) => {
     cursor.current = 0
     setEvents([])
@@ -787,12 +598,12 @@ function App() {
     void mana.projects().then(setProjects).catch(report)
   }, [report])
   useEffect(() => {
-    if (page !== 'chat' && page !== 'settings') return
-    const reload = () => void refreshSettings().catch(report)
+    if (page !== 'chat' && !settingsOpen) return
+    const reload = () => void refreshSettings().catch((error) => { if (!settingsOpen) report(error) })
     reload()
     window.addEventListener('focus', reload)
     return () => window.removeEventListener('focus', reload)
-  }, [page, refreshSettings, report])
+  }, [page, settingsOpen, refreshSettings, report])
   useEffect(() => {
     const apply = () => setScheme(applyTheme(theme))
     apply()
@@ -801,10 +612,10 @@ function App() {
     return () => appearanceQuery.removeEventListener('change', apply)
   }, [theme, report])
   useEffect(() => mana.menuEvent((action) => {
-    if (action === 'open' && !running) void chooseProject(mana.openProject())
-    if (action === 'session') void newSession()
+    if (action === 'open' && !running) exitSettings(() => void chooseProject(mana.openProject()))
+    if (action === 'session' && project && !running) exitSettings(() => void newSession())
     if (action === 'inspector') prefs.set({ right: !prefs.right })
-  }), [chooseProject, newSession, prefs, running])
+  }), [chooseProject, exitSettings, newSession, prefs, project, running])
 
   useEffect(() => {
     if (!project || !session) return
@@ -896,7 +707,8 @@ function App() {
     }
     if (!modelReady) return
     const turn = crypto.randomUUID()
-    setRunning(turn)
+    setPendingMessage({ message_id: `msg_${turn}`, role: 'user', content: text, turn_id: turn,
+      attachments: files.map((file) => ({ attachment_id: file.id, filename: file.name })) })
     setNotice('')
     setText('')
     setFiles([])
@@ -911,7 +723,7 @@ function App() {
       }
     } catch (error) {
       report(error)
-    } finally { setRunning(undefined) }
+    } finally { setPendingMessage(undefined) }
   }
   const respond = async (operation: 'approve' | 'deny' | 'answer', answers: Record<string, string> = {}) => {
     if (!prompt || !scope) return
@@ -945,7 +757,15 @@ function App() {
 
   const logs = events.filter((event) => event.type.startsWith('command.') || event.metadata?.display_argv)
   const executionByTask = new Map(executions.map((execution) => [execution.id, execution]))
+  let transcript = messages
+  if (pendingMessage && !messages.some((message) => message.role === 'user' && message.turn_id === running)) {
+    const replyIndex = messages.findIndex((message) => message.turn_id === running)
+    transcript = [...messages]
+    transcript.splice(replyIndex < 0 ? transcript.length : replyIndex, 0, pendingMessage)
+  }
+  const hasReply = running && messages.some((message) => message.role === 'assistant' && message.turn_id === running)
   return <div className="app">
+    <div className="app-workspace" hidden={settingsOpen}>
     <header className="top">
       <div className="top-left">
         <Button label="Toggle project sidebar" className="icon" onClick={() => prefs.set({ left: !prefs.left })}><PanelLeft size={18} /></Button>
@@ -953,6 +773,9 @@ function App() {
         {project && <span className="project-crumb">{project.name}</span>}
       </div>
       <div className="top-right">
+        {(!project || !prefs.left) && <Button label="Settings" className="icon" onClick={() => openSettings()}>
+          <SettingsIcon size={17} />
+        </Button>}
         <Button label="Open project" className="icon" disabled={!!running} onClick={() => void chooseProject(mana.openProject())}><FolderOpen size={18} /></Button>
         <Button label="Toggle execution inspector" className="icon" onClick={() => prefs.set({ right: !prefs.right })}><PanelRight size={18} /></Button>
       </div>
@@ -964,7 +787,8 @@ function App() {
       : <div className="workspace">
         {prefs.left && <aside className="sidebar" style={{ width: prefs.width }}>
           <nav>{navigation.map(([id, label, Icon]) => <Button key={id} className={page === id ? 'selected' : ''}
-            current={page === id ? 'page' : undefined} onClick={() => setPage(id)}><Icon size={17} />{label}</Button>)}</nav>
+            current={page === id ? 'page' : undefined} onClick={() => id === 'settings' ? openSettings() : setPage(id)}>
+            <Icon size={17} />{label}</Button>)}</nav>
           <div className="sidebar-section"><h2>Sessions</h2><Button label="New session" className="icon" disabled={!!running}
             onClick={() => void newSession()}><Plus size={16} /></Button></div>
           <div className="session-list">{sessions.map((item) => <Button key={item.session_id}
@@ -975,17 +799,10 @@ function App() {
         <main className="work-area">
           {page === 'chat' && <>
             <div className="timeline" ref={timeline}>
-              {messages.length === 0 && <div className="chat-start"><MessageSquare size={28} /><h2>What are we working on?</h2></div>}
-              {messages.map((message) => <article className={'message ' + message.role} key={message.message_id}>
-                <strong>{message.role === 'user' ? 'You' : 'Mana-Agent'}</strong>
-                <div>{message.content}</div>
-                {message.attachments?.map((file) => <small key={file.attachment_id}><Paperclip size={12} />{file.filename}</small>)}
-              </article>)}
-              {running && preview && <article className="message assistant"><strong>Mana-Agent</strong><div>{preview}</div></article>}
+              <ChatTranscript messages={transcript} events={events} approve={approve} />
+              {running && preview && !hasReply && <article className="message assistant"><strong>Mana-Agent</strong><div>{preview}</div></article>}
               {running && <p className="run-status" data-tone="progress"><ActivityIcon size={15} />Run in progress</p>}
               {prompt && <PlanPrompt key={prompt.inbox_id} prompt={prompt} respond={(op, args) => void respond(op, args)} />}
-              <ActivityPanel title="Activity" events={events.filter((event) => event.category !== 'coding')} approve={approve} />
-              <ActivityPanel title="Coding activity" events={events.filter((event) => event.category === 'coding')} approve={approve} />
             </div>
             <form className="composer" onSubmit={(event) => void submit(event)}>
               {files.length > 0 && <div className="attachments">{files.map((file) => <Button key={file.id}
@@ -1026,7 +843,7 @@ function App() {
               {provider && !catalog.loading && (catalog.error || !catalog.models.length) &&
                 <div className="change-actions catalog-status" role="status">
                   <span>{catalog.error || 'No compatible models discovered.'}</span>
-                  <Button onClick={() => setPage('settings')}>Open Settings</Button>
+                  <Button onClick={() => openSettings('models-and-providers')}>Open Settings</Button>
                 </div>}
             </form>
           </>}
@@ -1050,7 +867,6 @@ function App() {
           {page === 'canvas' && scope && <Suspense fallback={<p>Opening Live Canvas…</p>}><LiveCanvas key={scope.session} scope={scope} /></Suspense>}
           {page === 'inbox' && scope && <InboxPage key={scope.session} scope={scope} />}
           {page === 'project' && <ProjectData project={project} />}
-          {page === 'settings' && <SettingsPage settings={settings} theme={theme} setTheme={(theme) => prefs.set({ theme })} refresh={refreshSettings} scope={scope} />}
         </main>
         {prefs.right && <aside className="inspector" style={{ width: prefs.inspectorWidth }}>
           <div className="resize-grip left" onPointerDown={(event) => resize('inspectorWidth', prefs.inspectorWidth, event.clientX)} />
@@ -1062,6 +878,12 @@ function App() {
           <TaskList tasks={tasks.slice(0, 12)} executions={executionByTask} compact />
         </aside>}
       </div>}
+    </div>
+    {settingsSection && <SettingsPage section={settingsSection} navigate={navigateSettings} leave={() => exitSettings()}
+      onDirty={setDirty} theme={theme} setTheme={(value) => prefs.set({ theme: value })}
+      settings={settings} providerError={providerError} refreshProviders={refreshSettings}
+      scope={scope} hasProject={!!project} icon={appIcon} />}
+    {confirmation && <DiscardSettingsDialog resolve={resolveConfirmation} />}
   </div>
 }
 

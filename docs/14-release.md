@@ -124,6 +124,35 @@ If a release failed at `authorize` on the earlier script, publish from a new
 date tag on `main` that includes the fix. GitHub reruns use the original ref
 and commit. [GitHub workflow reruns](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
 
+### Native packaging failures
+
+In the December 1 release, both Linux Desktop builds logged a missing project
+homepage from Electron Builder and went on to staging with just an AppImage.
+The Desktop package now declares its homepage for Debian metadata and packaging
+errors exit nonzero. Staging still requires one installer of each format.
+
+The pinned CPython 3.12.16 Windows ARM64 archive contains a root
+`vcruntime140_1.dll` with an x64 PE header and ARM64EC metadata. Inspection
+found no imports of this file in the archive's native ARM64 images. The
+bundler removes this specific file by SHA-256 after verifying the archive and
+before installing dependencies. Desktop and TUI then validate the remaining
+native payloads. The ARM64 `vcruntime140.dll` stays in the bundle.
+
+The Windows Desktop smoke run also failed after Playwright passed. NSIS
+started a temporary child to perform the uninstall and the original process
+exited before cleanup completed. The smoke test now runs a copy from outside
+the installation with the final `_?=` argument, waits for it, and checks that
+the installation directory is gone. [Release run](https://github.com/manaplatform/mana-agent/actions/runs/46664590970) · [NSIS command-line options](https://nsis.sourceforge.io/Docs/Chapter3.html#3.2.2)
+
+**Do not reintroduce** optional Debian packages, blanket architecture
+exceptions for DLLs, or checks that run when only the first NSIS process has
+exited. Run `python -m pytest -q tests/test_publish_pypi_workflow.py -k
+'debian_metadata or windows_runtime or windows_desktop'` for the focused
+regressions. For native verification, follow the [local packaging commands](electron-desktop.md#build-local-standalone-artifacts)
+on Linux x64 and ARM64 and Windows x64 and ARM64. Check that both Linux
+installers stage and smoke-test, Windows Desktop uninstalls, and Windows ARM64
+starts the portable TUI without a system Python on `PATH`.
+
 ## Verification and regressions
 
 ```sh

@@ -1,7 +1,8 @@
 {
   "name": "mana-agent-desktop",
   "productName": "Mana-Agent Desktop",
-  "version": "0.1.1",
+  "homepage": "https://github.com/manaplatform/mana-agent",
+  "version": "0.1.2",
   "private": true,
   "main": "dist/main/main.js",
   "scripts": {
