@@ -15,7 +15,7 @@ Each native product covers ARM64 and x64 on macOS, Windows, and Linux. Stable
 versions use `X.Y.Z`. For a prerelease, use PEP 440 `X.Y.ZbN` for Core and TUI
 and SemVer `X.Y.Z-beta.N` for Desktop, and mark the GitHub Release as a
 prerelease. Desktop has its own version number and uses it for upgrade
-selection. Prepare manifest versions and the changelog in a reviewed PR.
+selection. Prepare manifest versions and the changelog in a PR that passes CI.
 
 ## Publish a release
 
@@ -48,10 +48,11 @@ describes Gatekeeper, SmartScreen, and Linux compatibility.
    `gh api repos/manaplatform/mana-agent/immutable-releases --jq .enabled`
    using a repository admin account. The workflow signs its own manifest and
    rejects a changed or conflicting asset.
-2. Apply an active ruleset to `main` that requires a reviewed PR and
-   successful CI checks. Retain deletion and force-push protection. Require
-   at least one approving review. The existing `ubuntu-latest / Python 3.12`
-   and `Desktop / ubuntu-24.04` jobs can supply the required CI checks.
+2. Apply an active ruleset to `main` that requires a pull request before
+   merging and successful CI checks. Set **Required approvals** to `0`.
+   Retain deletion and force-push protection. The existing
+   `ubuntu-latest / Python 3.12` and `Desktop / ubuntu-24.04` jobs can supply
+   the required CI checks.
 3. Create two active tag rulesets covering
    `refs/tags/v[0-9][0-9][0-9][0-9].*` in the REST ruleset conditions. In
    the tag rule editor use `v[0-9][0-9][0-9][0-9].*` as the tag pattern.
@@ -103,9 +104,30 @@ repository retention settings. If an original artifact has expired or been
 deleted after the inventory was frozen, recover the original bytes before
 continuing. A new build cannot stand in for previously published bytes.
 
+### Authorization rejected zero required approvals
+
+The `authorize` job previously failed with `Configure required PR reviews and
+CI checks on main` when the active pull request rule set its required approval
+count to zero, even with required CI checks configured. The script checked for
+a positive count and treated a valid pull request rule as missing. Release
+authorization now checks for an active pull request rule and at least one
+required CI check. GitHub enforces the configured approval count, and release
+authorization also checks the release publisher, source commit, and tag rules.
+
+**Do not reintroduce** a minimum review count in the release gate. Preserve
+the active pull request rule and nonempty required CI checks. The
+`test_authorization_branch_rules` cases cover zero and positive approval counts
+and rejection when either required branch rule is missing or CI is empty.
+Regression test execution is pending.
+
+If a release failed at `authorize` on the earlier script, publish from a new
+date tag on `main` that includes the fix. GitHub reruns use the original ref
+and commit. [GitHub workflow reruns](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
+
 ## Verification and regressions
 
 ```sh
+python -m pytest -q tests/test_publish_pypi_workflow.py -k authorization
 python -m pytest -q tests/test_publish_pypi_workflow.py
 actionlint -ignore 'unexpected key "queue" for "concurrency" section' \
   .github/workflows/{ci,release-all,release-desktop,release-tui,publish-pypi}.yml

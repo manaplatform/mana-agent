@@ -225,23 +225,66 @@ def transaction(tmp_path, modules):
     return manifest, folder
 
 
-def test_authorization_rejects_wrong_actor_and_moved_tag(modules, monkeypatch):
+@pytest.fixture
+def authorization_request(modules):
     _, _, publisher, _ = modules
     identity = release_identity()
     release = {"tag_name": identity["tag"], "id": identity["release_id"], "draft": False,
                "published_at": "2026-12-01T12:00:00Z", "prerelease": False}
     event = {"action": "published", "sender": {"id": 17}, "release": release,
              "repository": {"id": publisher.REPO_ID, "full_name": publisher.REPO}}
-    env = {"RELEASE_PUBLISHER_IDS": "18", "GITHUB_EVENT_NAME": "release", "GITHUB_REPOSITORY": publisher.REPO,
+    env = {"RELEASE_PUBLISHER_IDS": "17, 18", "GITHUB_EVENT_NAME": "release", "GITHUB_REPOSITORY": publisher.REPO,
            "GITHUB_ACTOR_ID": "17", "GITHUB_SHA": identity["source_commit"], "GITHUB_REF": "refs/tags/" + identity["tag"]}
+    return identity, event, env
+
+
+def test_authorization_rejects_wrong_actor_and_moved_tag(modules, monkeypatch, authorization_request):
+    _, _, publisher, _ = modules
+    _, event, env = authorization_request
     monkeypatch.setattr(publisher, "api", lambda *args: pytest.fail("Unapproved event reached GitHub"))
     with pytest.raises(ValueError, match="authorized"):
-        publisher.authorize(event, env)
-    env["RELEASE_PUBLISHER_IDS"] = "17, 18"
-    monkeypatch.setattr(publisher, "api", lambda *args: release)
+        publisher.authorize(event, {**env, "RELEASE_PUBLISHER_IDS": "18"})
+    monkeypatch.setattr(publisher, "api", lambda *args: event["release"])
     monkeypatch.setattr(publisher, "tag_commit", lambda _: "b" * 40)
     with pytest.raises(ValueError, match="changed"):
         publisher.authorize(event, env)
+
+
+@pytest.mark.parametrize(("approvals", "checks", "error"), [
+    pytest.param(0, ["CI"], None, id="zero-approvals"),
+    pytest.param(1, ["CI"], None, id="one-approval"),
+    pytest.param(None, ["CI"], "active pull request rule", id="missing-pr-rule"),
+    pytest.param(0, None, "required CI checks", id="missing-ci-rule"),
+    pytest.param(0, [], "required CI checks", id="empty-ci-rule"),
+])
+def test_authorization_branch_rules(modules, monkeypatch, authorization_request, approvals, checks, error):
+    _, _, publisher, _ = modules
+    identity, event, env = authorization_request
+    branch_rules = []
+    if approvals is not None:
+        branch_rules.append({"type": "pull_request", "parameters": {"required_approving_review_count": approvals}})
+    if checks is not None:
+        branch_rules.append({"type": "required_status_checks",
+                             "parameters": {"required_status_checks": [{"context": check} for check in checks]}})
+    responses = {
+        f"releases/{identity['release_id']}": event["release"],
+        "rules/branches/main": branch_rules,
+        "rulesets?includes_parents=true&per_page=100": [[{"id": 1, "target": "tag", "enforcement": "active"}]],
+        "rulesets/1": {
+            "conditions": {"ref_name": {"include": [f"refs/tags/{publisher.TAG_POLICY}"], "exclude": []}},
+            "rules": [{"type": kind} for kind in ("creation", "update", "deletion")],
+        },
+    }
+    monkeypatch.setattr(publisher, "api", lambda endpoint, *args: responses[endpoint])
+    monkeypatch.setattr(publisher, "tag_commit", lambda _: identity["source_commit"])
+    monkeypatch.setattr(publisher.subprocess, "check_output", lambda *args, **kwargs: identity["source_commit"])
+    monkeypatch.setattr(publisher.subprocess, "run", lambda args, **kwargs: subprocess.CompletedProcess(args, 0))
+
+    if error is None:
+        assert publisher.authorize(event, env) == (identity, event["release"])
+    else:
+        with pytest.raises(ValueError, match=error):
+            publisher.authorize(event, env)
 
 
 def test_notes_update_preserves_maintainer_text_and_frozen_digest(modules):

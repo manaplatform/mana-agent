@@ -4,6 +4,8 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-11-29
 
+- 2026-12-01 — Release authorization. Accept zero required approvals on `main` while requiring an active pull request rule and at least one required CI check. The agent did not run the regression tests. Verify with `python -m pytest -q tests/test_publish_pypi_workflow.py -k authorization`. See the [release authorization regression](docs/14-release.md#authorization-rejected-zero-required-approvals).
+
 - 2026-12-01 — Desktop branding. Show the repository's Mana-Agent logo on the welcome screen and use its emblem for the application icon and header. Run `npm --prefix apps/desktop run build` and `npm --prefix apps/desktop run test:e2e -- workspace.spec.ts` to check that both images load. With the private runtime staged, run `npm --prefix apps/desktop run package` to inspect the native icon on the current platform.
 
 - 2026-12-01 — Desktop model selection. Fetch the selected provider's catalog with credentials already saved in Configure or Desktop. Save Main, Coding, and Fast/Tool models to shared settings, preserve the chat draft when a model override is incomplete, and retain the upstream namespace on provider-owned model IDs. Bump Core and TUI to `0.17.1` and Desktop to `0.1.1`. Verify with `python -m pytest -q tests/runtime tests/test_openrouter_provider.py tests/test_package_version.py tests/test_publish_pypi_workflow.py`, `npm --prefix apps/desktop run check`, and, after `npm --prefix apps/desktop run build`, `npm --prefix apps/desktop run test:e2e -- model-selector.spec.ts`. See the [Desktop model selection regression](docs/electron-desktop.md#incomplete-provider-and-model-selection).

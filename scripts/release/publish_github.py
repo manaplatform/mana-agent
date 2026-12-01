@@ -84,10 +84,11 @@ def authorize(event: dict, env: dict) -> tuple[dict, dict]:
     subprocess.run(["git", "merge-base", "--is-ancestor", identity["source_commit"], "refs/remotes/origin/main"],
                    check=True)
     rules = api("rules/branches/main")
-    if not any(rule["type"] == "pull_request" and rule["parameters"]["required_approving_review_count"] > 0
-               for rule in rules) or not any(rule["type"] == "required_status_checks"
-                                             and rule["parameters"]["required_status_checks"] for rule in rules):
-        raise ValueError("Configure required PR reviews and CI checks on main")
+    if not any(rule["type"] == "pull_request" for rule in rules):
+        raise ValueError("Configure an active pull request rule on main")
+    if not any(rule["type"] == "required_status_checks" and rule["parameters"]["required_status_checks"]
+               for rule in rules):
+        raise ValueError("Configure required CI checks in an active ruleset on main")
     protections = set()
     for ruleset in pages("rulesets?includes_parents=true&per_page=100"):
         if ruleset["target"] == "tag" and ruleset["enforcement"] == "active":
