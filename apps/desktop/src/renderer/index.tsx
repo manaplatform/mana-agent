@@ -11,13 +11,15 @@ import {
 import type {
   Activity, Approval, Attachment, ComputerDecision, ComputerRead, ComputerSettings, DesktopAPI, Execution, InboxCard, InboxOperation, Message, Mode, ModePrompt, Permission, Project, ProjectOperation, ProjectView, ProjectViewRow, RuntimePreferences, Session, SessionScope, Settings, Task, Theme, Update, UpdateChannel,
 } from '../contracts'
+import welcomeLogo from '../../../../logo.png'
 import './styles.css'
 import { Button as ShadcnButton } from './components/ui/button'
+import { ModelSelect, useModelCatalog } from './model-selector'
 import { appearanceQuery, applyTheme, normalizeTheme, preferencesKey, type ColorScheme } from './theme'
 
 declare global { interface Window { mana: DesktopAPI } }
 const mana = window.mana
-const logo = './mana-midnight-navy.png'
+const appIcon = './mana-icon.png'
 const Diff = lazy(() => import('./Diff'))
 const Terminal = lazy(() => import('./Terminal'))
 const LiveCanvas = lazy(() => import('./Canvas'))
@@ -48,8 +50,7 @@ function Welcome({ projects, onOpen, onCreate, onClone, onRecent }: {
   const [url, setUrl] = useState('')
   return <main className="welcome">
     <div className="welcome-inner">
-      <img className="welcome-logo" src={logo} alt="" />
-      <h1>Mana-Agent</h1>
+      <h1><img className="welcome-logo" src={welcomeLogo} alt="Mana-Agent" /></h1>
       <p>Open a project to start working with your agent.</p>
       <div className="quick-actions">
         <Button className="primary" onClick={onOpen}><FolderOpen size={18} /> Open project</Button>
@@ -362,30 +363,100 @@ function ComputerControls({ scope }: { scope: SessionScope }) {
   </section>
 }
 
+const modelRoles = [['model', 'Main model'], ['coding_model', 'Coding model'], ['fast_model', 'Fast/Tool model']] as const
+
 function RuntimeSettings({ providers, refresh }: { providers: Settings['providers']; refresh: () => Promise<void> }) {
   const [draft, setDraft] = useState<RuntimePreferences>()
+  const [saved, setSaved] = useState<RuntimePreferences>()
   const [status, setStatus] = useState('')
-  useEffect(() => { void mana.preferences().then(setDraft).catch((error) => setStatus(String(error))) }, [])
+  const [editingKey, setEditingKey] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const keyInput = useRef<HTMLInputElement>(null)
+  const catalog = useModelCatalog(draft?.provider ?? '')
+  const loadPreferences = async () => {
+    const values = await mana.preferences()
+    setDraft(values)
+    setSaved(values)
+  }
+  useEffect(() => {
+    void loadPreferences().catch((error) => setStatus(String(error)))
+  }, [])
   if (!draft) return status ? <p role="alert">{status}</p> : null
   const set = <K extends keyof RuntimePreferences>(key: K, value: RuntimePreferences[K]) => setDraft({ ...draft, [key]: value })
-  return <form className="plan-form" onSubmit={(event) => {
+  const credential = providers.find((item) => item.id === draft.provider)
+  const savedModels = saved?.provider === draft.provider ? saved : undefined
+  const modelsChanged = !savedModels || modelRoles.some(([role]) => draft[role] !== savedModels[role])
+  const validModels = !!draft.model && modelRoles.every(([role]) =>
+    !draft[role] || draft[role] === savedModels?.[role] || catalog.models.some((item) => item.id === draft[role]))
+  const storeCredential = async () => {
+    const input = keyInput.current
+    const key = input?.value.trim()
+    if (!input || !key || saving) return
+    input.value = ''
+    setSaving(true)
+    setStatus('')
+    try {
+      const result = await mana.saveCredential(draft.provider, key)
+      if (result.saved) {
+        setEditingKey(false)
+        setStatus('Credential saved.')
+        await refresh()
+        catalog.refresh()
+      }
+    } catch (error) { setStatus(String(error)) }
+    finally { setSaving(false) }
+  }
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    void mana.configureRuntime(draft).then(async (result) => {
-      if (result.saved) { setStatus('Shared settings saved.'); await refresh() }
-    }).catch((error) => setStatus(String(error)))
-  }}>
+    if (saving || (modelsChanged && !validModels)) return
+    setSaving(true)
+    setStatus('')
+    try {
+      if ((await mana.configureRuntime(draft)).saved) {
+        await Promise.all([refresh(), loadPreferences()])
+        setStatus('Shared settings saved.')
+      }
+    } catch (error) { setStatus(String(error)) }
+    finally { setSaving(false) }
+  }
+  return <form className="plan-form" onSubmit={(event) => void submit(event)}>
     <section className="settings-section"><h3>General</h3>
       <label>Activity detail <select value={draft.activity} onChange={(e) => set('activity', e.target.value as RuntimePreferences['activity'])}>
         <option value="minimal">Minimal</option><option value="normal">Normal</option><option value="verbose">Verbose</option>
       </select></label>
     </section>
     <section className="settings-section"><h3>Models</h3>
-      <label>Default provider <select value={draft.provider} onChange={(e) => set('provider', e.target.value)}>
+      <label>Inference provider <select aria-label="Inference provider" value={draft.provider} disabled={saving} onChange={(event) => {
+        const provider = event.target.value
+        const previous = saved?.provider === provider ? saved : undefined
+        setDraft({ ...draft, provider, model: previous?.model ?? '',
+          coding_model: previous?.coding_model ?? '', fast_model: previous?.fast_model ?? '' })
+        setEditingKey(false)
+        setStatus('')
+        catalog.refresh()
+      }}>
         {providers.map((provider) => <option key={provider.id} value={provider.id}>{provider.label}</option>)}
       </select></label>
-      <label>Primary model <input value={draft.model} onChange={(e) => set('model', e.target.value)}/></label>
-      <label>Coding model <input value={draft.coding_model} onChange={(e) => set('coding_model', e.target.value)}/></label>
-      <label>Fast model <input value={draft.fast_model} onChange={(e) => set('fast_model', e.target.value)}/></label>
+      <div className="change-actions">
+        {credential?.configured && <span>Provider key saved</span>}
+        {credential?.configured && !editingKey &&
+          <Button disabled={saving} onClick={() => setEditingKey(true)}>Replace key</Button>}
+        <Button disabled={saving || catalog.loading} onClick={catalog.refresh}>Refresh models</Button>
+      </div>
+      {credential && (!credential.configured || editingKey) && <div className="change-actions">
+        <input key={draft.provider} ref={keyInput} type="password" autoComplete="off" disabled={saving}
+          aria-label="Provider key" placeholder="Provider key" onKeyDown={(event) => {
+            if (event.key === 'Enter') { event.preventDefault(); void storeCredential() }
+          }} />
+        <Button disabled={saving} onClick={() => void storeCredential()}>Save credential</Button>
+      </div>}
+      <p className="catalog-status" role="status">{catalog.loading ? 'Fetching models…' : catalog.error ||
+        (catalog.models.length ? '' : 'No compatible models discovered.')}</p>
+      {modelRoles.map(([role, label]) => <label key={role}>{label}
+        <ModelSelect label={label} value={draft[role]} select={(value) => set(role, value)} models={catalog.models}
+          savedValue={savedModels?.[role]} placeholder={role === 'model' ? 'Select a model' : 'Use Main model'}
+          disabled={saving} />
+      </label>)}
     </section>
     <section className="settings-section"><h3>Model routing</h3>
       <label><input type="checkbox" checked={draft.adaptive_routing} onChange={(e) => set('adaptive_routing', e.target.checked)}/> Adaptive routing</label>
@@ -417,7 +488,7 @@ function RuntimeSettings({ providers, refresh }: { providers: Settings['provider
       <label>Context cost log retention in days <input type="number" min={1} max={3650} value={draft.log_retention}
         onChange={(e) => set('log_retention', Number(e.target.value))}/></label>
     </section>
-    <button type="submit" className="primary">Save shared settings</button>
+    <button type="submit" className="primary" disabled={saving || (modelsChanged && !validModels)}>Save shared settings</button>
     {status && <p role="status">{status}</p>}
   </form>
 }
@@ -432,23 +503,6 @@ function SettingsPage({ settings, theme, setTheme, refresh, scope }: {
   const [update, setUpdate] = useState<Update | null>(null)
   const [status, setStatus] = useState('')
   const [working, setWorking] = useState(false)
-  const [credentialStatus, setCredentialStatus] = useState('')
-  const storeCredential = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    const form = event.currentTarget
-    const values = new FormData(form)
-    const key = String(values.get('key') || '')
-    const provider = String(values.get('provider') || '')
-    form.reset()
-    setCredentialStatus('')
-    try {
-      const result = await mana.saveCredential(provider, key)
-      if (result.saved) {
-        setCredentialStatus('Credential saved.')
-        await refresh()
-      }
-    } catch (error) { setCredentialStatus(String(error)) }
-  }
   useEffect(() => {
     void mana.version().then(setVersion)
     void mana.health().then((health) => setCoreVersion(health.coreVersion), () => setCoreVersion('Unavailable'))
@@ -484,20 +538,7 @@ function SettingsPage({ settings, theme, setTheme, refresh, scope }: {
     <div className="settings-section"><h3>Runtime</h3>
       <dl><dt>Model</dt><dd>{settings?.model || 'Configured by runtime'}</dd>
         <dt>Coding engine</dt><dd>{settings?.coding_engine || 'Loading'}</dd>
-        <dt>Approval policy</dt><dd>{settings?.approval || 'Loading'}</dd>
-        <dt>Supported providers</dt><dd>{settings?.providers.map((provider) => provider.label).join(', ')}</dd></dl>
-    </div>
-    <div className="settings-section"><h3>Providers</h3>
-      <form className="change-actions" onSubmit={(event) => void storeCredential(event)}>
-        <select name="provider" aria-label="Credential provider">
-          {settings?.providers.map((item) => <option key={item.id} value={item.id}>
-            {item.label}{item.configured ? ' · configured' : ''}
-          </option>)}
-        </select>
-        <input name="key" type="password" autoComplete="off" required aria-label="Provider key" placeholder="Provider key" />
-        <button type="submit" className="primary">Save credential</button>
-      </form>
-      {credentialStatus && <p role="status">{credentialStatus}</p>}
+        <dt>Approval policy</dt><dd>{settings?.approval || 'Loading'}</dd></dl>
     </div>
     <RuntimeSettings providers={settings?.providers || []} refresh={refresh} />
     <div className="settings-section"><h3>Keyboard shortcuts</h3>
@@ -705,8 +746,12 @@ function App() {
   const cursor = useRef(0)
   const timeline = useRef<HTMLDivElement>(null)
   const scope = project && session ? { project: project.id, session: session.session_id } : undefined
+  const catalog = useModelCatalog(page === 'chat' && project ? provider : '')
+  const modelReady = !provider || catalog.models.some((item) => item.id === model)
+  const configuredProvider = settings?.providers.find((item) => item.id === settings.provider)?.label
 
   const report = useCallback((err: unknown) => setNotice(err instanceof Error ? err.message : String(err)), [])
+  const refreshSettings = useCallback(async () => setSettings(await mana.settings()), [])
   const selectSession = useCallback((candidate: Session) => {
     cursor.current = 0
     setEvents([])
@@ -740,8 +785,14 @@ function App() {
   }, [project, report, running, selectSession])
   useEffect(() => {
     void mana.projects().then(setProjects).catch(report)
-    void mana.settings().then(setSettings).catch(report)
   }, [report])
+  useEffect(() => {
+    if (page !== 'chat' && page !== 'settings') return
+    const reload = () => void refreshSettings().catch(report)
+    reload()
+    window.addEventListener('focus', reload)
+    return () => window.removeEventListener('focus', reload)
+  }, [page, refreshSettings, report])
   useEffect(() => {
     const apply = () => setScheme(applyTheme(theme))
     apply()
@@ -843,6 +894,7 @@ function App() {
       } catch (error) { report(error) }
       return
     }
+    if (!modelReady) return
     const turn = crypto.randomUUID()
     setRunning(turn)
     setNotice('')
@@ -897,7 +949,7 @@ function App() {
     <header className="top">
       <div className="top-left">
         <Button label="Toggle project sidebar" className="icon" onClick={() => prefs.set({ left: !prefs.left })}><PanelLeft size={18} /></Button>
-        <span className="brand"><img src={logo} alt="" />Mana-Agent</span>
+        <span className="brand"><img src={appIcon} alt="" />Mana-Agent</span>
         {project && <span className="project-crumb">{project.name}</span>}
       </div>
       <div className="top-right">
@@ -948,23 +1000,34 @@ function App() {
                 <select aria-label="Execution mode" value={mode} disabled={!!running} onChange={(event) => setMode(event.target.value as Mode)}>
                   <option value="auto">Auto</option><option value="debug">Debug</option><option value="plan">Plan</option>
                 </select>
-                <select aria-label="Model provider" value={provider} disabled={!!running} onChange={(event) => setProvider(event.target.value)}>
-                  <option value="">Configured provider</option>
+                <select aria-label="Model provider" value={provider} disabled={!!running} onChange={(event) => {
+                  setProvider(event.target.value)
+                  setModel('')
+                  catalog.refresh()
+                }}>
+                  <option value="">Use shared configuration{!provider && settings?.model ? ` · ${configuredProvider} / ${settings.model}` : ''}</option>
                   {settings?.providers.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
                 </select>
+                {provider && <ModelSelect label="Model" value={model} select={setModel} models={catalog.models}
+                  placeholder={catalog.loading ? 'Fetching models…' : 'Select a model'}
+                  disabled={!!running || !catalog.models.length} />}
+                {provider && <Button disabled={!!running || catalog.loading} onClick={catalog.refresh}>Refresh models</Button>}
                 <select aria-label="Execution permission" value={permission} disabled={!!running}
                   onChange={(event) => setPermission(event.target.value as Permission)}>
                   <option value="default">Ask for approval</option><option value="auto_approve_safe">Auto-approve safe actions</option>
                   <option value="full_access">Full access</option>
                 </select>
-                <input className="model" aria-label="Model" value={model} placeholder={settings?.model || 'Runtime model'}
-                  disabled={!!running} onChange={(event) => setModel(event.target.value)} />
                 <span className="spacer" />
                 {running && scope && <Button className="icon" label="Cancel execution"
                   onClick={() => void mana.cancel({ ...scope, turn: running }).catch(report)}><CircleStop size={20} /></Button>}
                 <button className="primary icon" type="submit" aria-label={running ? 'Send steering' : 'Send message'}
-                  disabled={!session || !text.trim() && !files.length}><ArrowUp size={19} /></button>
+                  disabled={!session || (!text.trim() && !files.length) || (!running && !modelReady)}><ArrowUp size={19} /></button>
               </div>
+              {provider && !catalog.loading && (catalog.error || !catalog.models.length) &&
+                <div className="change-actions catalog-status" role="status">
+                  <span>{catalog.error || 'No compatible models discovered.'}</span>
+                  <Button onClick={() => setPage('settings')}>Open Settings</Button>
+                </div>}
             </form>
           </>}
           {page === 'tasks' && <section className="page"><div className="page-title"><h2>Task Board</h2></div>
@@ -987,7 +1050,7 @@ function App() {
           {page === 'canvas' && scope && <Suspense fallback={<p>Opening Live Canvas…</p>}><LiveCanvas key={scope.session} scope={scope} /></Suspense>}
           {page === 'inbox' && scope && <InboxPage key={scope.session} scope={scope} />}
           {page === 'project' && <ProjectData project={project} />}
-          {page === 'settings' && <SettingsPage settings={settings} theme={theme} setTheme={(theme) => prefs.set({ theme })} refresh={async () => setSettings(await mana.settings())} scope={scope} />}
+          {page === 'settings' && <SettingsPage settings={settings} theme={theme} setTheme={(theme) => prefs.set({ theme })} refresh={refreshSettings} scope={scope} />}
         </main>
         {prefs.right && <aside className="inspector" style={{ width: prefs.inspectorWidth }}>
           <div className="resize-grip left" onPointerDown={(event) => resize('inspectorWidth', prefs.inspectorWidth, event.clientX)} />

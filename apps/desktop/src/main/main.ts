@@ -17,12 +17,14 @@ if (app.isPackaged && process.platform === 'linux' &&
 
 const ORIGIN = 'mana://app'
 const ROOT = resolve(__dirname, '../renderer')
+const APP_ICON = join(ROOT, 'mana-icon.png')
 const launchGit = promisify(execFile)
 const allowed = new Set([
   'runtime.health', 'project.list', 'project.view', 'session.list', 'session.create', 'session.read', 'session.events',
   'execution.start', 'execution.inspect', 'execution.steer', 'execution.cancel', 'execution.preview', 'execution.pause', 'execution.resume',
   'canvas.surfaces', 'canvas.action', 'canvas.close',
-  'execution.approve', 'execution.respond', 'execution.content', 'taskboard.read', 'git.status', 'git.diff', 'settings.read', 'settings.preferences', 'inbox.list', 'computer.read',
+  'execution.approve', 'execution.respond', 'execution.content', 'taskboard.read', 'git.status', 'git.diff',
+  'settings.read', 'settings.models', 'settings.preferences', 'inbox.list', 'computer.read',
 ])
 const idPattern = /^[a-zA-Z0-9_-]{1,100}$/
 let window: BrowserWindow
@@ -235,7 +237,7 @@ ipcMain.handle('mana:runtime', async (event, method: unknown, values: unknown) =
     const health = object(await runtime.call(method, params))
     return { ...health, desktopVersion: app.getVersion(), coreVersion: await runtime.version() }
   }
-  if (!['runtime.health', 'project.list', 'settings.read', 'settings.preferences'].includes(method)) verifyProject(params)
+  if (!['project.list', 'settings.read', 'settings.models', 'settings.preferences'].includes(method)) verifyProject(params)
   if (method === 'execution.start' && params.permission === 'full_access') {
     const result = await dialog.showMessageBox(window, {
       type: 'question', message: 'Run with full access?',
@@ -350,7 +352,7 @@ async function makeWindow() {
     width: Number.isInteger(bounds.width) ? Math.max(800, Math.min(3000, bounds.width!)) : 1280,
     height: Number.isInteger(bounds.height) ? Math.max(600, Math.min(2000, bounds.height!)) : 820,
     minWidth: 800, minHeight: 600, show: false,
-    icon: join(ROOT, 'mana-midnight-navy.png'),
+    icon: APP_ICON,
     webPreferences: {
       preload: join(__dirname, '../preload/preload.js'),
       nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true,
@@ -369,6 +371,7 @@ async function makeWindow() {
 }
 
 app.whenReady().then(async () => {
+  if (!app.isPackaged) app.dock?.setIcon(APP_ICON)
   protocol.handle('mana', async (request) => {
     const url = new URL(request.url)
     if (url.host !== 'app' || request.method !== 'GET') return new Response(null, { status: 404 })

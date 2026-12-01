@@ -9,8 +9,8 @@ operations, passed verification, and Git additions. Status labels and diff
 signs convey the same meaning in text.
 
 The Electron workspace, xterm, Monaco diff, Textual theme, and first-run
-terminal prompts consume the shared palette. The flat packaged application
-icon uses the palette’s fixed brand and on-brand colors.
+terminal prompts consume the shared palette. Desktop uses the Mana-Agent
+artwork for its welcome screen and application icon.
 [Semantic design tokens](../src/mana_agent/ui/midnight-navy.json)
 
 ## Select a theme

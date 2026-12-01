@@ -48,14 +48,14 @@ svg { flex-shrink: 0; vertical-align: middle; }
   display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; }
 .top-left, .top-right, .brand { display: flex; align-items: center; gap: 11px; }
 .brand { font-weight: 650; color: var(--accent-text); }
-.brand img { width: 23px; height: 23px; border-radius: 5px; }
+.brand img { width: 26px; height: 26px; }
 .project-crumb { color: var(--muted); padding-left: 10px; border-left: 1px solid var(--border); }
 .notice { min-height: 34px; background: var(--surface); border-bottom: 1px solid var(--border);
   padding: 4px 14px; display: flex; justify-content: space-between; align-items: center; }
 .welcome { flex: 1; display: grid; place-items: center; overflow: auto; }
 .welcome-inner { width: min(630px, 90%); padding: 45px 0; }
-.welcome-logo { width: 66px; height: 66px; border-radius: 15px; margin-bottom: 17px; }
-.welcome h1 { font-size: 44px; line-height: 1.18; font-weight: 650; letter-spacing: -1.7px; }
+.welcome-logo { display: block; width: 174px; height: auto; }
+[data-theme="dark"] .welcome-logo { filter: drop-shadow(0 0 1px var(--muted)); }
 .welcome p { margin-top: 8px; color: var(--muted); }
 .quick-actions, .clone-form { display: flex; gap: 10px; margin: 23px 0 0; flex-wrap: wrap; }
 .clone-form input { min-width: 270px; border: 1px solid var(--control-border); padding: 6px 10px; border-radius: 7px; }
@@ -103,7 +103,8 @@ svg { flex-shrink: 0; vertical-align: middle; }
 .composer textarea { display: block; width: 100%; min-height: 70px; max-height: 220px; padding: 8px;
   resize: vertical; background: transparent; border: 0; color: var(--text); }
 .composer-actions, .attachments, .approval-actions { display: flex; align-items: center; gap: 7px; }
-.composer .model { padding: 6px; border: 1px solid var(--control-border); border-radius: 7px; width: 160px; }
+.composer select[aria-label="Model provider"], .composer select[aria-label="Model"] { max-width: min(100%, 260px); }
+.catalog-status:empty { display: none; }
 .spacer { flex: 1; }
 .activity-group { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 7px 11px; margin: 13px 0; }
 .activity-group h3 { display: flex; align-items: center; gap: 8px; font-size: 13px; margin: 4px 0; }

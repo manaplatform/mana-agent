@@ -51,6 +51,10 @@ class Credential(Parameters):
     key: str = Field(min_length=1, max_length=4096, repr=False)
 
 
+class ModelCatalogRequest(Parameters):
+    provider: Identifier
+
+
 class OpenProject(Parameters):
     directory: str = Field(min_length=1, max_length=4096)
 
@@ -223,6 +227,7 @@ METHODS = {
     "git.preview": GitPreview,
     "git.apply": GitApply,
     "settings.read": Parameters,
+    "settings.models": ModelCatalogRequest,
     "settings.credential": Credential,
     "settings.preferences": Parameters,
     "settings.configure": RuntimePreferences,

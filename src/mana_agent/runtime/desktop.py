@@ -11,7 +11,8 @@ from pathlib import Path
 
 from mana_agent.chat.activity import safe_text
 from mana_agent.chat.attachments import AttachmentStore, ChatAttachment, DEFAULT_MAX_FILE_SIZE_BYTES
-from mana_agent.config.provider_registry import ProviderRegistry, qualify_model_id
+from mana_agent.config.inference_provider import credentials_from_mapping, resolve_inference_connection
+from mana_agent.config.provider_registry import PROVIDERS, qualify_model_id
 from mana_agent.config.settings import Settings
 from mana_agent.config.user_config import load_effective_settings, resolve_local_user_id
 from mana_agent.gateway import AgentChatGateway, ChatGatewayConfig
@@ -217,18 +218,22 @@ class DesktopRuntime:
                                surface_id=params.surface, correlation_id=params.request)
         return {"closed": True}
 
-    def _gateway(self, params: p.Session, *, preferences: tuple[str, str] | None = None) -> AgentChatGateway:
+    def _gateway(
+        self, params: p.Session, *, preferences: tuple[str, str] | None = None, settings: Settings | None = None,
+    ) -> AgentChatGateway:
         self._session(params)
         with self._lock:
             gateway = self._gateways.get(params.session)
-            if gateway is not None and (preferences is None or preferences == self._preferences[params.session]):
+            if gateway is not None and (
+                preferences is None or (preferences == self._preferences[params.session] and settings == gateway.settings)
+            ):
                 return gateway
             if gateway is not None:
                 gateway.close_session(session_id=params.session)
             preferred, approval = preferences or ("", "default")
             config = ChatGatewayConfig(session_id=params.session, model=preferred or None, pin_models=bool(preferred),
                                        memory_user_id=resolve_local_user_id())
-            settings = Settings(MANA_AGENT_APPROVAL_MODE=approval)
+            settings = settings or Settings(MANA_AGENT_APPROVAL_MODE=approval)
             gateway = AgentChatGateway(self._root(params.project), config=config, settings=settings)
             gateway.create_session(frontend="desktop", session_id=params.session)
             self._gateways[params.session] = gateway
@@ -247,12 +252,21 @@ class DesktopRuntime:
                     raise ValueError("An attachment does not belong to this session")
                 attachments = [staged[key] for key in params.attachments]
                 model = params.model.strip()
+                overrides = {"MANA_AGENT_APPROVAL_MODE": params.permission}
+                provider = ""
                 if params.provider:
-                    ProviderRegistry().get(params.provider)
+                    provider = PROVIDERS.get(params.provider).id
                     if not model:
-                        raise ValueError("Enter a model ID for the selected provider")
-                    model = qualify_model_id(params.provider, model)
-                gateway = self._gateway(params, preferences=(model, params.permission))
+                        raise ValueError("Choose a model for the selected provider before sending.")
+                    overrides["MANA_AI_PROVIDER"] = provider
+                    # Bare IDs are already scoped by the gateway's provider. Qualify
+                    # namespaced IDs so a hosted model keeps its upstream namespace.
+                    if "/" in model:
+                        model = qualify_model_id(provider, model)
+                settings = Settings(**overrides)
+                if provider:
+                    resolve_inference_connection(settings, provider=provider)
+                gateway = self._gateway(params, preferences=(model, params.permission), settings=settings)
                 self._active[params.session] = params.turn
             try:
                 command = params.text
@@ -489,7 +503,7 @@ class DesktopRuntime:
         with self._lock:
             if self._active:
                 raise WorkspaceBusyError("Finish the current run before changing provider credentials.")
-            provider = ProviderRegistry().get(params.provider)
+            provider = PROVIDERS.get(params.provider)
             try:
                 set_key(provider.api_key_env, params.key.strip())
             except CredentialStoreUnavailable as exc:
@@ -500,10 +514,45 @@ class DesktopRuntime:
     def settings_read(self, params: p.Parameters) -> dict:
         settings = load_effective_settings()
         return {"providers": [{"id": item.id, "label": item.display_name,
-                                "configured": bool(settings.get(item.api_key_env))}
-                              for item in ProviderRegistry().all()],
-                "model": settings.get("LLM_MODEL"), "approval": settings.get("MANA_AGENT_APPROVAL_MODE"),
+                                "configured": bool(str(settings.get(item.api_key_env) or "").strip())}
+                              for item in PROVIDERS.all()],
+                "provider": PROVIDERS.get(settings.get("MANA_AI_PROVIDER") or "openai").id,
+                "model": settings.get("LLM_MODEL") or settings.get("OPENAI_CHAT_MODEL") or "",
+                "approval": settings.get("MANA_AGENT_APPROVAL_MODE"),
                 "coding_engine": settings.get("MANA_CODING_BACKEND")}
+
+    def settings_models(self, params: p.ModelCatalogRequest) -> dict:
+        from urllib.parse import urlsplit
+
+        from mana_agent.config.catalog_service import ModelCatalogService, ProviderValidationError
+        from mana_agent.config.model_catalog import ModelPurpose, filter_models
+
+        provider = PROVIDERS.get(params.provider)
+        api_key, base_url = credentials_from_mapping(load_effective_settings(), provider=provider.id)
+        if not api_key.strip():
+            raise ValueError(f"Save a provider key for {provider.display_name} in Settings to fetch its models.")
+        try:
+            endpoint = urlsplit(base_url)
+            valid_endpoint = (
+                endpoint.scheme in {"http", "https"} and endpoint.hostname and not endpoint.username
+                and not endpoint.password and not endpoint.query and not endpoint.fragment
+            )
+        except ValueError:
+            valid_endpoint = False
+        if not valid_endpoint:
+            raise ValueError(f"Set a valid {provider.display_name} base URL in mana-agent configure.")
+        try:
+            # The shared catalog may try four endpoints within the Desktop IPC deadline.
+            descriptors = ModelCatalogService().refresh(
+                provider=provider.id, base_url=base_url, api_key=api_key, timeout_seconds=12,
+            )
+        except ProviderValidationError as exc:
+            raise ValueError(safe_text(exc, protected=(api_key,))) from None
+        return {"provider": provider.id, "models": [
+            {"id": model.id, "capabilities": sorted(capability.value for capability in model.capabilities)}
+            for model in filter_models(descriptors, ModelPurpose.AGENT)
+            if len(model.id) <= 250 and api_key not in model.id
+        ]}
 
     def close(self) -> None:
         with self._lock:
