@@ -25,6 +25,7 @@ from typing import Any, Sequence
 from mana_agent.coding.evidence_tools import CodingEvidenceTools, INVESTIGATE
 from mana_agent.coding.live_events import publish_coding_event
 from mana_agent.coding.models import AgentEvent, ISOLATED_CHECK_TOOL, WorkspaceContext
+from mana_agent.multi_agent.tools.tool_result import PreExecutionRejection
 from mana_agent.tools.contracts import ToolContract, coding_tool_contracts
 
 logger = logging.getLogger(__name__)
@@ -32,6 +33,10 @@ logger = logging.getLogger(__name__)
 
 def operation_fingerprint(tool_name: str, arguments: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps({"tool": tool_name.replace(".", "_"), "arguments": arguments}, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _reject_command(message: str) -> PreExecutionRejection:
+    return PreExecutionRejection(ok=False, error_code="TOOL_EXECUTION_ERROR", error=message)
 
 
 def execute_coding_shell_action(action_runtime, safe_adapter, *, approval_id: str = "",
@@ -546,41 +551,41 @@ class ToolExecutionDispatcher:
                 args.get(key) not in (None, "", [], {})
                 for key in ("cmd", "command", "script", "commands", "action")
             ):
-                raise ValueError("Select argv or a shell command string")
+                return _reject_command("Select argv or a shell command string")
             shell_action = args.get("action") if name == "shell" else None
             if shell_action is not None and not isinstance(shell_action, dict):
-                raise ValueError("shell action must be an object")
+                return _reject_command("shell action must be an object")
             shell_action = shell_action or {}
             if name == "shell" and ("commands" in shell_action or "commands" in args):
                 if ("commands" in shell_action and "commands" in args
                         and shell_action["commands"] != args["commands"]):
-                    raise ValueError(
+                    return _reject_command(
                         "Conflicting shell commands. Supply one command in action.commands or top-level commands."
                     )
                 if any(key in args for key in ("command", "script", "cmd")):
-                    raise ValueError("cannot combine shell commands with a command string")
+                    return _reject_command("cannot combine shell commands with a command string")
                 commands = shell_action.get("commands", args.get("commands"))
                 if not isinstance(commands, list) or len(commands) != 1 or not isinstance(commands[0], str):
-                    raise ValueError("shell requires exactly one command per call")
+                    return _reject_command("shell requires exactly one command per call")
                 cmd = commands[0]
             else:
                 cmd = str(args.get("command") or args.get("script") or args.get("cmd") or "")
             if direct_argv is None and not cmd.strip():
-                raise ValueError("command must not be empty")
+                return _reject_command("command must not be empty")
             cwd = args.get("cwd")
             if ("timeout_ms" in shell_action and "timeout_ms" in args
                     and shell_action["timeout_ms"] != args["timeout_ms"]):
-                raise ValueError("Conflicting shell timeouts. Supply timeout_ms in one location.")
+                return _reject_command("Conflicting shell timeouts. Supply timeout_ms in one location.")
             timeout_ms = shell_action.get("timeout_ms", args.get("timeout_ms"))
             timeout_s = int(args.get("timeout") or (int(timeout_ms) // 1000 if timeout_ms is not None else 120))
             if timeout_s <= 0:
-                raise ValueError("command timeout must be at least one second")
+                return _reject_command("command timeout must be at least one second")
             from mana_agent.transactional_actions.adapters import ShellActionAdapter
             from mana_agent.transactional_actions.runtime import default_action_gateway
             from mana_agent.utils.shell_argv import local_shell_argv
             working = (self.repo_root / str(cwd or ".")).resolve()
             if not working.is_relative_to(self.repo_root) or not working.is_dir():
-                raise ValueError("Command cwd escapes the assigned workspace")
+                return _reject_command("Command cwd escapes the assigned workspace")
             action_runtime = default_action_gateway(self.repo_root)
             approval_id = str(args.get("action_approval_id") or "").strip()
             current_task_id = self.task_id or "internal-coding"

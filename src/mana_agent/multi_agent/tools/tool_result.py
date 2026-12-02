@@ -5,6 +5,10 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 
+class PreExecutionRejection(dict[str, Any]):
+    """Host-only proof of rejection before a side effect, with the usual error payload."""
+
+
 class FileMutationEvidence(BaseModel):
     model_config = ConfigDict(extra="forbid")
     path: str
@@ -50,4 +54,4 @@ class ToolOperationResult(BaseModel):
     trace_complete: bool = True
     output_references: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
 
-__all__ = ["ToolResult", "ToolOperationResult", "FileMutationEvidence"]
+__all__ = ["ToolResult", "ToolOperationResult", "FileMutationEvidence", "PreExecutionRejection"]

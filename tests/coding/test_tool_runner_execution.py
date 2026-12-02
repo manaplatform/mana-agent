@@ -12,12 +12,18 @@ import threading
 import pytest
 from mana_agent.coding.models import WorkspaceContext
 from mana_agent.coding.programmatic import ToolExecutionDispatcher
+from mana_agent.execution_supervisor.config import ExecutionSupervisorConfig
+from mana_agent.execution_supervisor.models import (
+    ActionRequestState, CompletionContract, CompletionContractType, ExecutionState,
+)
+from mana_agent.execution_supervisor.supervisor import ExecutionSupervisor
 from mana_agent.multi_agent.agents.tool_runner_agent import (
     ExecutionAuthorityError, ToolRunnerAgent, bind_tool_authority,
 )
 from mana_agent.multi_agent.core.types import AgentRole
 from mana_agent.multi_agent.registry.agent_registry import AgentRegistry
 from mana_agent.multi_agent.tools.operation_policy import OperationPolicy
+from mana_agent.services.activity_context import ActivityContext, activity_scope
 from mana_agent.utils.process_stream import run_streaming_process
 
 
@@ -130,6 +136,110 @@ def test_failed_noop_and_rollback_do_not_fabricate_changes(tmp_path):
         return {"ok": False, "rollback_performed": True}
     result = invoke(runner, {"path": "same.txt"}, rolled_back)
     assert result.status == "failed" and not result.mutations
+
+
+@pytest.fixture
+def supervised_tools(tmp_path, monkeypatch):
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "mana"))
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "app.py").write_text("original\n", encoding="utf-8")
+    registry = AgentRegistry()
+    owner = registry.find_by_role(AgentRole.CODING)
+    supervisor = ExecutionSupervisor(ExecutionSupervisorConfig(
+        root=tmp_path / "execution", startup_recovery=False,
+    ))
+
+    def start_task(parent_id=None):
+        task = supervisor.create_task(
+            parent_task_id=parent_id, workspace_path=root,
+            completion_contract=[CompletionContract(
+                contract_type=CompletionContractType.FILE_EXISTS, path="app.py",
+            )],
+        )
+        supervisor.queue(task.task_id)
+        leased, token = supervisor.acquire_lease(task.task_id, owner=owner.agent_id)
+        supervisor.start(task.task_id, attempt_id=leased.attempt_id, lease_token=token)
+        return ActivityContext(
+            conversation_id="chat", execution_id="turn", task_id=task.task_id,
+            root_task_id=task.root_task_id, parent_task_id=parent_id or "",
+            attempt_id=leased.attempt_id, attempt_generation=leased.attempt_generation,
+            lease_token=token, supervisor=supervisor, execution_registry=registry,
+        )
+
+    parent = start_task()
+    return root, supervisor, parent, start_task(parent.task_id)
+
+
+@pytest.mark.parametrize(("tool", "arguments", "error_code"), [
+    pytest.param("run_command", {"argv": ["python", "-V"], "cmd": "python -V"},
+                 "TOOL_EXECUTION_ERROR", id="mixed-command-forms"),
+    pytest.param("edit_file", {"path": "app.py", "old_string": "missing", "new_string": "updated"},
+                 "old_string_not_found", id="unmatched-edit"),
+    pytest.param("multi_edit_file", {"path": "app.py", "edits": [
+        {"old_string": "original", "new_string": "updated"},
+        {"old_string": "missing", "new_string": "next"},
+    ]}, "old_string_not_found", id="unmatched-later-edit"),
+])
+def test_pre_execution_rejection_allows_verified_child_completion(supervised_tools, monkeypatch, tool, arguments, error_code):
+    root, supervisor, parent, child = supervised_tools
+
+    def unexpected_action(*_args, **_kwargs):
+        pytest.fail("A preflight rejection must never reach the transactional action")
+
+    monkeypatch.setattr("mana_agent.transactional_actions.runtime.default_action_gateway", unexpected_action)
+    monkeypatch.setattr("mana_agent.transactional_actions.runtime.execute_file_action", unexpected_action)
+    with activity_scope(child):
+        dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=root, task_id=child.task_id)
+        observation = dispatcher.dispatch(tool, arguments, call_id="rejected-operation")
+
+    assert observation["ok"] is False
+    assert observation["error_code"] == error_code
+    assert (root / "app.py").read_text(encoding="utf-8") == "original\n"
+    action, = supervisor.store.actions_for_task(child.task_id)
+    assert action.request_state is ActionRequestState.RECONCILED
+    assert action.verification_state["status"] == "failed"
+    assert action.verification_state["execution_started"] is False
+
+    child_result = supervisor.submit_result(
+        child.task_id, attempt_id=child.attempt_id, lease_token=child.lease_token, payload={},
+    )
+    assert child_result.state is ExecutionState.COMPLETED
+    parent_result = supervisor.submit_result(
+        parent.task_id, attempt_id=parent.attempt_id, lease_token=parent.lease_token, payload={},
+    )
+    assert parent_result.state is ExecutionState.COMPLETED
+    ack = supervisor.store.get_acknowledgement(child_result.result_id)
+    assert ack is not None and ack.consumer_execution_id == parent.task_id
+
+
+@pytest.mark.parametrize("writes_file", [False, True])
+def test_execution_failure_without_preflight_proof_still_blocks_completion(supervised_tools, monkeypatch, writes_file):
+    root, supervisor, _parent, child = supervised_tools
+
+    def failed_action(**_kwargs):
+        if writes_file:
+            (root / "app.py").write_text("partial\n", encoding="utf-8")
+        return {"ok": False, "error": "Write could not be verified", "execution_started": False}
+
+    monkeypatch.setattr("mana_agent.transactional_actions.runtime.execute_file_action", failed_action)
+    with activity_scope(child):
+        dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=root, task_id=child.task_id)
+        outcome = dispatcher.dispatch("edit_file", {
+            "path": "app.py", "old_string": "original", "new_string": "updated",
+        }, call_id="failed-action")
+
+    assert outcome["ok"] is False
+    action, = supervisor.store.actions_for_task(child.task_id)
+    expected = ActionRequestState.OUTCOME_UNKNOWN if writes_file else ActionRequestState.FAILED
+    assert action.request_state is expected
+    result = supervisor.submit_result(
+        child.task_id, attempt_id=child.attempt_id, lease_token=child.lease_token, payload={},
+    )
+    assert result.state is ExecutionState.COMPLETED_PENDING_VERIFICATION
+    manifest = supervisor.store.artifact_manifest(child.task_id)
+    gate, = manifest["verification"]["checks"]
+    assert gate["observed_condition"]["unresolved_action_ids"] == [action.action_id]
 
 
 def test_command_output_streams_before_exit_with_separate_channels(tmp_path, monkeypatch):

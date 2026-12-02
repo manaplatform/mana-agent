@@ -476,6 +476,52 @@ completion when their outcome or source effects are uncertain.
 venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py
 ```
 
+## Rejected commands and edits blocked durable completion
+
+On December 2, 2026, Coding child `task_20261202_000009` returned a result,
+but its parent `task_20261202_000008` waited after the supervisor reported
+`supervisor_completion_gate`. The failed child manifest listed one unresolved
+action and zero blocking children. The ToolRunner receipt showed that
+`run_command` rejected a request containing both `argv` and a shell command
+string before opening a transactional shell action. A November 29 incident
+(`task_20261129_000007`) showed the same gate rejecting eight `edit_file` and
+`multi_edit_file` attempts that failed their exact-edit preconditions without
+writing. The December 2 child and its waiting parent were later cancelled
+when the TUI quit.
+
+ToolRunner used one failed action state for both adapter validation failures
+and execution failures. The supervisor correctly required each consequential
+action to be succeeded or reconciled before verifying the result. The previous
+regression covered checkout checks that recorded an exit code, so it missed
+requests that never reached a process launch or transactional write.
+
+The command and exact-edit adapters now identify their own pre-execution
+rejections. ToolRunner records these local actions as reconciled with
+`execution_started=false` when it observes no mutation evidence. The tool
+response retains its failure and diagnostics, and the child and parent still
+need passing completion contracts. Interrupted operations, partial changes,
+untyped failures and unresolved approvals retain their existing handling.
+Existing action records lack the typed adapter evidence. They retain their
+recorded state and require separate recovery. The change needs no migration.
+[ToolRunner](../../src/mana_agent/multi_agent/agents/tool_runner_agent.py)
+[Command dispatcher](../../src/mana_agent/coding/programmatic.py)
+[Exact-edit adapters](../../src/mana_agent/tools/edit_file.py)
+
+**Do not reintroduce** an unresolved action for a typed local rejection
+before execution. Require evidence from the adapter before settling a failed
+action. A failure message or absence of an observed mutation alone is
+insufficient.
+
+The agent did not run the tests or replay the affected task. The focused
+regressions check the durable action state, child verification, parent
+acknowledgement, and continued blocking when a failed write lacks pre-execution
+proof.
+
+```sh
+python -m pytest -q tests/coding/test_tool_runner_execution.py -k 'pre_execution_rejection or execution_failure_without_preflight_proof'
+python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k adaptive_coding_edits_and_repairs
+```
+
 ## Provider rejected shell arguments
 
 The provider returned a shell tool call that failed the closed argument schema
