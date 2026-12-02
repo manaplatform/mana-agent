@@ -112,7 +112,7 @@ function SettingsNavigation({ active, navigate, leave, backLabel, icon }: {
   return <>
     <aside className="settings-sidebar">
       <div className="settings-brand">
-        <img src={icon} alt="" />
+        <img className="app-icon" src={icon} alt="" />
         <div><strong>Mana-Agent</strong><span>Settings</span></div>
       </div>
       <div className="settings-sidebar-scroll">{navigation(desktopSearch, 'desktop')}</div>

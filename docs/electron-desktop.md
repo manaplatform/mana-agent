@@ -19,6 +19,28 @@ MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop start
 Desktop's Git views and clone operation require Git on the system. A configured
 Codex CLI is needed when using the existing external Codex engine.
 
+### macOS application name
+
+The old checkout launcher started the stock Electron bundle, whose display
+name appeared in the macOS Dock. On Mac, `npm start` prepares and reuses a
+locally signed `Mana-Agent.app` under the Desktop dependency cache. Both that
+bundle and the installer declare **Mana-Agent** as their display name. The
+package product name continues to identify the existing Desktop profile.
+
+**Do not reintroduce** a checkout launcher that opens the stock Mac bundle
+directly. Verify after a build with the start command above and check the Dock
+label. The workspace smoke test checks the Mac bundle names and the window title.
+
+The first branded launcher renamed the executable inside `Mana-Agent.app`.
+Electron classified that checkout as a packaged build, so it skipped the
+development Dock logo on macOS 26 and newer and selected the packaged Python
+runtime path. The checkout bundle now declares the Mana-Agent name and logo
+in its metadata and keeps the original `Electron` executable. The workspace
+smoke test checks the bundled icon and Electron's packaged status.
+
+**Do not reintroduce** a renamed Electron executable inside the checkout
+bundle. Electron uses that basename to identify development launches.
+
 ## Settings
 
 Open **Settings** from the Welcome toolbar or the workspace sidebar. Use
@@ -76,9 +98,41 @@ Electron applies the appearance preference to native window chrome and dialogs
 where the operating system supports it. [Mana Midnight Navy](midnight-navy.md)
 
 Desktop bundles the repository's [Mana-Agent logo](../logo.png) for the
-welcome screen. The [emblem](../apps/desktop/public/mana-icon.png) is used in the
-header, as the window icon, and by Electron Builder for the macOS, Windows,
-and Linux packages. Checkout launches also use the emblem in the macOS Dock.
+welcome screen. The top bar uses the Midnight Navy panel color for the active
+scheme. The [Light icon](../apps/desktop/public/mana-icon-light.png) and
+[Dark icon](../apps/desktop/public/mana-icon-dark.png) are square variants of
+the same transparent artwork. The top bar, Settings icon, and favicon switch
+together when Appearance changes. Bundles with the
+[Icon Composer catalog](../apps/desktop/resources/ManaAgent.icon/icon.json)
+follow **System Settings → Appearance → Icon & Widget Style** on macOS 26 and
+newer. macOS renders the Dock background and selected Clear or Tinted color.
+The catalog uses Apple's System Light and System Dark backgrounds. The former
+custom Dark fill drew a navy background even when macOS used black for other
+Dark icons.
+The installer includes this catalog, and `npm start` compiles it for the
+checkout bundle when Xcode 26 or newer is selected. With an older macOS or an
+unavailable compiler, the running app uses the Light or Dark artwork selected
+by Desktop Appearance. Windows and Linux use that artwork for the window icon.
+
+The previous workspace used one rectangular icon for all themes. Its square
+slot stretched the artwork, and the icon source stayed fixed when the
+appearance preference changed. The theme smoke test now covers the icon and
+top-bar background in Light, Dark, and System. The macOS package smoke check
+requires both the native icon catalog and the legacy icon in the DMG and ZIP.
+
+The checkout launcher previously embedded a flat icon and then replaced the
+Dock image at startup. That override bypassed the system background and tint.
+The workspace smoke test now checks that the checkout bundle includes the
+catalog when the selected Xcode supports it.
+
+**Do not reintroduce** custom fills for the macOS icon background, stretched
+artwork, or a Dock icon override when macOS can render the bundle's catalog.
+Keep the in-app icon palette tied to Desktop Appearance.
+
+To check native icon customization on macOS 26 or newer, run the checkout
+commands above with Xcode 26 or newer selected, or install the packaged app.
+Try Clear and a custom Tinted color in **Icon & Widget Style**, then switch
+between Light and Dark in Mana-Agent and check the in-app icon and top bar.
 
 ## Verify
 
@@ -131,7 +185,9 @@ source.
 ## Build local standalone artifacts
 
 Build a Core wheel, then stage the appropriate private CPython runtime on the
-target platform. The first command below expects the current Core version.
+target platform. macOS packaging requires Xcode 26 or newer for Icon Composer.
+Select that Xcode with `DEVELOPER_DIR` if the default toolchain is older. The
+first command below expects the current Core version.
 
 ```sh
 python -m pip wheel --no-deps --wheel-dir dist .
@@ -144,8 +200,8 @@ To exercise the packaged Desktop installers on the current machine, use the
 Desktop version in `package.json`.
 
 ```sh
-python scripts/release/desktop_release.py --version 0.1.3 --stage apps/desktop/artifacts --output dist/desktop
-python scripts/release/smoke_desktop.py --version 0.1.3 --artifacts dist/desktop
+python scripts/release/desktop_release.py --version 0.1.4 --stage apps/desktop/artifacts --output dist/desktop
+python scripts/release/smoke_desktop.py --version 0.1.4 --artifacts dist/desktop
 ```
 
 The TUI archive includes its native launcher and interpreter. Keep the runtime

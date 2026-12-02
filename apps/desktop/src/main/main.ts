@@ -1,6 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, net, protocol, session } from 'electron'
 import type { IpcMainInvokeEvent, MenuItemConstructorOptions } from 'electron'
 import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -8,6 +9,7 @@ import { promisify } from 'node:util'
 import { Runtime } from './runtime'
 import { Updates } from './updates'
 import { TerminalHost } from './terminal'
+import { appIconFiles } from '../branding'
 import type { Project } from '../contracts'
 
 if (app.isPackaged && process.platform === 'linux' &&
@@ -17,7 +19,9 @@ if (app.isPackaged && process.platform === 'linux' &&
 
 const ORIGIN = 'mana://app'
 const ROOT = resolve(__dirname, '../renderer')
-const APP_ICON = join(ROOT, 'mana-icon.png')
+const appIconPath = () => join(ROOT, appIconFiles[nativeTheme.shouldUseDarkColors ? 'dark' : 'light'])
+const usesMacIconCatalog = process.platform === 'darwin' && Number.parseInt(process.getSystemVersion(), 10) >= 26 &&
+  existsSync(join(process.resourcesPath, 'Assets.car'))
 const launchGit = promisify(execFile)
 const allowed = new Set([
   'runtime.health', 'project.list', 'project.view', 'session.list', 'session.create', 'session.read', 'session.events',
@@ -358,7 +362,7 @@ async function makeWindow() {
     width: Number.isInteger(bounds.width) ? Math.max(800, Math.min(3000, bounds.width!)) : 1280,
     height: Number.isInteger(bounds.height) ? Math.max(600, Math.min(2000, bounds.height!)) : 820,
     minWidth: 800, minHeight: 600, show: false,
-    icon: APP_ICON,
+    icon: process.platform === 'darwin' ? undefined : appIconPath(),
     webPreferences: {
       preload: join(__dirname, '../preload/preload.js'),
       nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true,
@@ -376,8 +380,19 @@ async function makeWindow() {
   await window.loadURL(ORIGIN + '/index.html')
 }
 
+function updateNativeIcon() {
+  if (process.platform === 'darwin') {
+    // A Dock override would replace the icon that macOS renders in the selected style.
+    if (usesMacIconCatalog) return
+    app.dock?.setIcon(appIconPath())
+  } else if (window && !window.isDestroyed()) {
+    window.setIcon(appIconPath())
+  }
+}
+
 app.whenReady().then(async () => {
-  if (!app.isPackaged) app.dock?.setIcon(APP_ICON)
+  updateNativeIcon()
+  nativeTheme.on('updated', updateNativeIcon)
   protocol.handle('mana', async (request) => {
     const url = new URL(request.url)
     if (url.host !== 'app' || request.method !== 'GET') return new Response(null, { status: 404 })
@@ -393,7 +408,7 @@ app.whenReady().then(async () => {
   session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
   session.defaultSession.setPermissionCheckHandler(() => false)
   const menu: MenuItemConstructorOptions[] = [
-    ...(process.platform === 'darwin' ? [{ role: 'appMenu' } as const] : []),
+    ...(process.platform === 'darwin' ? [{ role: 'appMenu', label: 'Mana-Agent' } as const] : []),
     { label: 'File', submenu: [
       { label: 'Open Project…', accelerator: 'CommandOrControl+O', click: () => window?.webContents.send('mana:menu', 'open') },
       { label: 'New Session', accelerator: 'CommandOrControl+N', click: () => window?.webContents.send('mana:menu', 'session') },

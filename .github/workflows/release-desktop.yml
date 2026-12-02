@@ -83,6 +83,8 @@ jobs:
       - name: Build the native packages
         if: steps.cached.outputs.artifact-id == ''
         working-directory: apps/desktop
+        env:
+          DEVELOPER_DIR: ${{ runner.os == 'macOS' && '/Applications/Xcode_26.3.app/Contents/Developer' || '' }}
         run: |
           npm ci
           npm run check

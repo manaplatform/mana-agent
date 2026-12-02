@@ -32,7 +32,7 @@ test('Desktop settings retain drafts, guard history, and keep project state', as
     await settings.click()
     await expect(heading('General')).toBeFocused()
     await expect(page).toHaveURL(/#\/settings\/general$/)
-    await expect(page.locator('.settings-brand img')).toHaveAttribute('src', './mana-icon.png')
+    await expect(page.locator('.settings-brand img')).toHaveAttribute('src', /^\.\/mana-icon-(light|dark)\.png$/)
     await expect(page.locator('.settings-brand img')).not.toHaveJSProperty('naturalWidth', 0)
 
     await page.keyboard.press('Control+k')

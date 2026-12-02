@@ -2,14 +2,14 @@
   "name": "mana-agent-desktop",
   "productName": "Mana-Agent Desktop",
   "homepage": "https://github.com/manaplatform/mana-agent",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "private": true,
   "main": "dist/main/main.js",
   "scripts": {
     "postinstall": "node scripts/prepare-node-pty.cjs",
     "build": "tsc -p tsconfig.main.json && vite build",
     "check": "tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
-    "start": "electron .",
+    "start": "node scripts/start.cjs",
     "package": "npm run build && npm run package:installer",
     "package:installer": "node scripts/package-desktop.cjs",
     "test:e2e": "playwright test --workers 1"
@@ -24,6 +24,11 @@
       "package.json"
     ],
     "mac": {
+      "icon": "resources/ManaAgent.icon",
+      "extendInfo": {
+        "CFBundleDisplayName": "Mana-Agent",
+        "CFBundleName": "Mana-Agent"
+      },
       "target": [
         "dmg",
         "zip"
@@ -44,7 +49,7 @@
       "maintainer": "Mana Platform",
       "executableName": "mana-agent-desktop"
     },
-    "icon": "public/mana-icon.png"
+    "icon": "public/mana-icon-light.png"
   },
   "dependencies": {
     "@radix-ui/react-slot": "^1.5.0",

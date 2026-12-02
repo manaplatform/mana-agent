@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import subprocess
@@ -108,6 +109,14 @@ def smoke(binary: Path, resources: Path, package_root: Path, scratch: Path,
     system, arch, _ = runtime_target()
     runtime = resources / "runtime"
     if system == "macos":
+        with (package_root / "Contents/Info.plist").open("rb") as handle:
+            bundle = plistlib.load(handle)
+        if any(bundle.get(key) != "Mana-Agent" for key in ("CFBundleDisplayName", "CFBundleName")):
+            raise ValueError("The macOS Desktop bundle must display the name Mana-Agent")
+        if bundle.get("CFBundleIconName") != "Icon" or not (resources / "Assets.car").is_file():
+            raise ValueError("The macOS Desktop bundle is missing its Icon Composer catalog")
+        if bundle.get("CFBundleIconFile") != "icon.icns" or not (resources / "icon.icns").is_file():
+            raise ValueError("The macOS Desktop bundle is missing its fallback icon")
         mac_signature(package_root, runtime)
     if read_json(runtime / "mana-runtime.json") != manifest["runtime"]:
         raise ValueError("The packaged Desktop runtime differs from its verified input")

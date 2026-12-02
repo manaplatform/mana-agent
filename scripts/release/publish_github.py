@@ -184,18 +184,22 @@ def verified_inventory(identity: dict, run_id: str, metadata: Path, bundle: Path
     return manifest, {**manifest["files"], MANIFEST: file_record(path), BUNDLE: file_record(bundle)}
 
 
-def asset_label(run_id: str) -> str:
+def reservation_label(run_id: str) -> str:
     return f"Mana-Agent release run {run_id}"
+
+
+def has_run_marker(row: dict, run_id: str) -> bool:
+    return (row.get("label") == reservation_label(run_id)
+            and (row.get("uploader") or {}).get("login") == "github-actions[bot]")
 
 
 def own_reservation(row: dict, run_id: str) -> bool:
     return (row["state"] == "starter" and row["size"] == 0 and not row.get("digest")
-            and row.get("label") == asset_label(run_id)
-            and (row.get("uploader") or {}).get("login") == "github-actions[bot]")
+            and has_run_marker(row, run_id))
 
 
-def assets(identity: dict, expected: dict, run_id: str) -> tuple[set[str], dict]:
-    present = set()
+def assets(identity: dict, expected: dict, run_id: str) -> tuple[dict[str, dict], dict[str, int]]:
+    present = {}
     reserved = {}
     for row in pages(f"releases/{identity['release_id']}/assets?per_page=100"):
         name = row["name"]
@@ -205,13 +209,13 @@ def assets(identity: dict, expected: dict, run_id: str) -> tuple[set[str], dict]
             reserved[name] = row["id"]
         elif (row["state"] == "uploaded" and row.get("digest") == f"sha256:{expected[name]['sha256']}"
               and row["size"] == expected[name]["size"]):
-            present.add(name)
+            present[name] = row
         else:
             raise ValueError(f"GitHub release asset {name} conflicts with the attested inventory")
     return present, reserved
 
 
-def upload_missing(identity: dict, expected: dict, paths: dict[str, Path], run_id: str) -> None:
+def publish_assets(identity: dict, expected: dict, paths: dict[str, Path], run_id: str) -> None:
     present, reserved = assets(identity, expected, run_id)
     endpoint = f"https://uploads.github.com/repos/{REPO}/releases/{identity['release_id']}/assets"
     for name, path in paths.items():
@@ -224,7 +228,7 @@ def upload_missing(identity: dict, expected: dict, paths: dict[str, Path], run_i
             if name in pending:
                 print(f"Retrying empty workflow upload reservation for {name}")
                 github("api", f"repos/{REPO}/releases/assets/{pending[name]}", "--method", "DELETE")
-        query = urlencode({"name": name, "label": asset_label(run_id)})
+        query = urlencode({"name": name, "label": reservation_label(run_id)})
         try:
             github("api", f"{endpoint}?{query}", "--method", "POST",
                    "-H", "Content-Type: application/octet-stream", "--input", str(path), timeout=1800)
@@ -232,6 +236,20 @@ def upload_missing(identity: dict, expected: dict, paths: dict[str, Path], run_i
             # GitHub may have saved the complete file before the response failed.
             if name not in assets(identity, expected, run_id)[0]:
                 raise
+
+    present, _ = assets(identity, expected, run_id)
+    missing = expected.keys() - present.keys()
+    if missing:
+        raise RuntimeError(f"GitHub release is missing verified assets: {', '.join(sorted(missing))}")
+
+    # GitHub displays labels in place of filenames. Keep the run marker on
+    # upload reservations and give each verified file its own display label.
+    for name, row in present.items():
+        if has_run_marker(row, run_id):
+            time.sleep(1)  # Space out GitHub mutations to avoid secondary rate limits.
+            updated = api(f"releases/assets/{row['id']}", "--method", "PATCH", "-f", f"label={name}")
+            if updated["label"] != name or updated["name"] != name:
+                raise RuntimeError(f"GitHub did not store the expected display label for {name}")
 
 
 def complete_notes(manifest: dict, provenance_url: str) -> str:
@@ -352,11 +370,8 @@ def main() -> None:
     confirm(manifest)
     paths = verify_payload(manifest, args.core, args.native, args.metadata)
     live_release(identity)
-    upload_missing(identity, expected, {**paths, MANIFEST: args.metadata / MANIFEST, BUNDLE: args.bundle}, run_id)
-    present, _ = assets(identity, expected, run_id)
-    if present != set(expected):
-        raise RuntimeError(f"GitHub release is missing verified assets: {', '.join(sorted(expected.keys() - present))}")
-    title = f"Mana-Agent {identity['tag']} · Desktop {manifest['desktop_version']} · Core and TUI {manifest['core_version']}"
+    publish_assets(identity, expected, {**paths, MANIFEST: args.metadata / MANIFEST, BUNDLE: args.bundle}, run_id)
+    title = f"{identity['tag']} · Desktop {manifest['desktop_version']} · Core and TUI {manifest['core_version']}"
     url = args.bundle.with_name("attestation-url.txt").read_text(encoding="ascii").strip()
     if not re.fullmatch(re.escape(f"{BASE}/attestations/") + r"[A-Za-z0-9_-]+", url):
         raise ValueError("Invalid URL for the GitHub build attestation")

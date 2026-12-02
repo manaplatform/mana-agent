@@ -1,0 +1,24 @@
+{
+  "fill-specializations": [
+    { "value": "system-light" },
+    { "appearance": "dark", "value": "system-dark" }
+  ],
+  "groups": [
+    {
+      "name": "Mana-Agent",
+      "layers": [
+        {
+          "name": "Emblem",
+          "glass": true,
+          "image-name-specializations": [
+            { "value": "mana-icon-light.png" },
+            { "appearance": "dark", "value": "mana-icon-dark.png" },
+            { "appearance": "tinted", "value": "mana-icon-dark.png" }
+          ]
+        }
+      ],
+      "translucency": { "enabled": true, "value": 0.2 }
+    }
+  ],
+  "supported-platforms": { "squares": ["macOS"] }
+}

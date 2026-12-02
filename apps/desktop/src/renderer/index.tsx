@@ -11,6 +11,7 @@ import {
 import type {
   Activity, Approval, Attachment, DesktopAPI, Execution, InboxCard, InboxOperation, Message, Mode, ModePrompt, Permission, Project, ProjectOperation, ProjectView, ProjectViewRow, Session, SessionScope, Settings, Task, Theme,
 } from '../contracts'
+import { appIconFiles } from '../branding'
 import welcomeLogo from '../../../../logo.png'
 import './styles.css'
 import { Button as ShadcnButton } from './components/ui/button'
@@ -22,7 +23,6 @@ import { appearanceQuery, applyTheme, normalizeTheme, preferencesKey, type Color
 
 declare global { interface Window { mana: DesktopAPI } }
 const mana = window.mana
-const appIcon = './mana-icon.png'
 const Diff = lazy(() => import('./Diff'))
 const Terminal = lazy(() => import('./Terminal'))
 const LiveCanvas = lazy(() => import('./Canvas'))
@@ -513,6 +513,7 @@ function App() {
   const prefs = usePreferences()
   const theme = normalizeTheme(prefs.theme)
   const [scheme, setScheme] = useState(initialScheme)
+  const appIcon = './' + appIconFiles[scheme]
   const [projects, setProjects] = useState<Project[]>([])
   const [project, setProject] = useState<Project>()
   const [sessions, setSessions] = useState<Session[]>([])
@@ -611,6 +612,9 @@ function App() {
     appearanceQuery.addEventListener('change', apply)
     return () => appearanceQuery.removeEventListener('change', apply)
   }, [theme, report])
+  useEffect(() => {
+    document.querySelector('link[rel="icon"]')?.setAttribute('href', appIcon)
+  }, [appIcon])
   useEffect(() => mana.menuEvent((action) => {
     if (action === 'open' && !running) exitSettings(() => void chooseProject(mana.openProject()))
     if (action === 'session' && project && !running) exitSettings(() => void newSession())
@@ -769,7 +773,7 @@ function App() {
     <header className="top">
       <div className="top-left">
         <Button label="Toggle project sidebar" className="icon" onClick={() => prefs.set({ left: !prefs.left })}><PanelLeft size={18} /></Button>
-        <span className="brand"><img src={appIcon} alt="" />Mana-Agent</span>
+        <span className="brand"><img className="app-icon" src={appIcon} alt="" />Mana-Agent</span>
         {project && <span className="project-crumb">{project.name}</span>}
       </div>
       <div className="top-right">
