@@ -144,10 +144,21 @@ exited before cleanup completed. The smoke test now runs a copy from outside
 the installation with the final `_?=` argument, waits for it, and checks that
 the installation directory is gone. [Release run](https://github.com/manaplatform/mana-agent/actions/runs/46664590970) · [NSIS command-line options](https://nsis.sourceforge.io/Docs/Chapter3.html#3.2.2)
 
+During the next Windows ARM64 smoke run, cleanup of the scratch directory
+failed with `WinError 5` on the copied uninstaller after a Playwright
+failure. A transient handle on the executable can prevent Windows from
+deleting it, although the log does not identify the process holding it. The
+smoke script briefly retries Windows access-denied and sharing-violation
+errors during scratch cleanup. A persistent cleanup error fails an otherwise
+successful run. When smoke already failed, the script prints the cleanup
+error and preserves the original failure.
+[Windows ARM64 job](https://github.com/manaplatform/mana-agent/actions/runs/46740647269/job/142989570631) · [Windows file deletion](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-deletefile)
+
 **Do not reintroduce** optional Debian packages, blanket architecture
 exceptions for DLLs, or checks that run when only the first NSIS process has
-exited. Run `python -m pytest -q tests/test_publish_pypi_workflow.py -k
-'debian_metadata or windows_runtime or windows_desktop'` for the focused
+exited. Preserve the original smoke failure if scratch cleanup also fails.
+Run `python -m pytest -q tests/test_publish_pypi_workflow.py -k
+'debian_metadata or windows_runtime or windows_desktop or desktop_smoke_workspace'` for the focused
 regressions. For native verification, follow the [local packaging commands](electron-desktop.md#build-local-standalone-artifacts)
 on Linux x64 and ARM64 and Windows x64 and ARM64. Check that both Linux
 installers stage and smoke-test, Windows Desktop uninstalls, and Windows ARM64

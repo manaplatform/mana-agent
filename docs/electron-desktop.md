@@ -274,6 +274,29 @@ download before saving it. Run the verified installer to apply the update.
 Settings and runtime diagnostics show the independent Desktop version and the
 Core version reported by the sidecar.
 
+## Packaged Settings and About smoke tests
+
+In the `v2026.12.02` release run, Desktop smoke failed on macOS and Windows
+for both x64 and ARM64. The tests timed out on the Model assignments heading
+and on the expected Core version. Both Linux jobs passed. The Models &
+Providers title can receive focus while the shared settings request is still
+pending. About renders the version rows after the Desktop version and Core
+health requests settle. The original release workflow did not upload the
+Playwright page context, so the logs cannot distinguish a pending request
+from a load error at the assertion deadline.
+[Release run](https://github.com/manaplatform/mana-agent/actions/runs/46740647269)
+
+The tests now give the inference provider control and About version rows a
+bounded readiness wait. They still check the route focus, responsive layout,
+contrast, both exact manifest versions, and live shell theme changes. A
+failed native job uploads its Playwright error context when available.
+
+**Do not reintroduce** a check that assumes a visible route title means the
+sidecar-backed fields are ready. After building Desktop, run
+`npm --prefix apps/desktop run test:e2e -- settings.spec.ts theme.spec.ts`.
+Use the [native installer smoke commands](#build-local-standalone-artifacts)
+to exercise About against the package manifest on each runner architecture.
+
 ## Signed bundle regression
 
 The macOS package must pass strict signature verification before and after

@@ -93,6 +93,13 @@ jobs:
         run: |
           python scripts/release/desktop_release.py --version "$DESKTOP_VERSION" --stage apps/desktop/artifacts --output release-output
           python scripts/release/smoke_desktop.py --version "$DESKTOP_VERSION" --artifacts release-output
+      - name: Upload packaged Desktop smoke failure context
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: desktop-smoke-failures-${{ matrix.id }}
+          path: apps/desktop/test-results/**/error-context.md
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: steps.cached.outputs.artifact-id == ''
         with:

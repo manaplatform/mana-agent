@@ -5,6 +5,8 @@ import { join } from 'node:path'
 import type { DesktopAPI } from '../src/contracts'
 import { desktopEnvironment } from './release-environment'
 
+const sharedSettings = { timeout: 20_000 }
+
 test('Desktop settings retain drafts, guard history, and keep project state', async () => {
   test.setTimeout(90_000)
   const scratch = await mkdtemp(join(tmpdir(), 'mana-settings-'))
@@ -26,7 +28,6 @@ test('Desktop settings retain drafts, guard history, and keep project state', as
     const link = (name: string) => page.getByRole('link', { name, exact: true })
     const heading = (name: string) => page.getByRole('heading', { name, exact: true, level: 1 })
     const activity = page.getByRole('combobox', { name: 'Activity detail', exact: true })
-    const sharedSettings = { timeout: 20_000 }
     const discard = page.getByRole('dialog', { name: 'Discard changes?' })
     await settings.click()
     await expect(heading('General')).toBeFocused()
@@ -180,6 +181,7 @@ test('Desktop settings fit wide, compact, and mobile viewports in light and dark
       return (values[0] + 0.05) / (values[1] + 0.05)
     }
     const theme = page.getByLabel('Theme', { exact: true })
+    const provider = page.getByRole('combobox', { name: 'Inference provider', exact: true })
     for (const scheme of ['light', 'dark'] as const) {
       await theme.selectOption(scheme)
       for (const width of [1280, 800, 390]) {
@@ -196,6 +198,8 @@ test('Desktop settings fit wide, compact, and mobile viewports in light and dark
           await page.getByRole('link', { name: 'Models & Providers', exact: true }).click()
         }
         await expect(page.getByRole('heading', { name: 'Models & Providers', level: 1 })).toBeFocused()
+        // The route title gets focus before the Python sidecar returns the settings fields.
+        await expect(provider).toBeVisible(sharedSettings)
         await expect(page.getByRole('heading', { name: 'Model assignments' })).toBeVisible()
         const colors = await page.locator('.settings-screen').evaluate((screen, mobile) => {
           const control = screen.querySelector('#settings-inference-provider')!
