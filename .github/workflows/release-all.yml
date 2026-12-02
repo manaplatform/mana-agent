@@ -268,16 +268,29 @@ jobs:
         run: |
           python3 scripts/release/prepare_core_upload.py prepare --manifest release-metadata/release-manifest.json \
             --digest "$MANIFEST_DIGEST" --dist core-artifact/dist --output upload --outputs-file "$GITHUB_OUTPUT"
-      - name: Publish missing verified Core distributions using OIDC
+      - id: upload
+        name: Publish missing verified Core distributions using OIDC
         if: steps.missing.outputs.upload == 'true'
         continue-on-error: true # The next step reconciles ambiguous upload errors against the public bytes.
         uses: pypa/gh-action-pypi-publish@cef221092ed1bacb1cc03d23a2d87d1d172e277b
         with:
           packages-dir: upload/
-      - name: Verify public PyPI distributions
+      - id: verify
+        name: Verify public PyPI distributions
         run: |
           python3 scripts/release/prepare_core_upload.py confirm --manifest release-metadata/release-manifest.json \
             --digest "$MANIFEST_DIGEST"
+      - name: Explain unresolved PyPI upload failure
+        if: failure() && steps.upload.outcome == 'failure' && steps.verify.outcome == 'failure'
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          ### PyPI upload failed and public verification could not confirm the release
+
+          Open **Publish missing verified Core distributions using OIDC** for the original error.
+          For `invalid-publisher`, check the Trusted Publisher for owner `manaplatform`, repository `mana-agent`,
+          workflow `release-all.yml`, and environment `pypi`. [PyPI publishing settings](https://pypi.org/manage/project/mana-agent/settings/publishing/)
+          After correcting the PyPI settings, rerun the failed jobs in this Actions run to reuse its frozen inventory.
+          EOF
 
   publish:
     needs: [authorize, core, inventory, attest, pypi]

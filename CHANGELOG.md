@@ -4,6 +4,8 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-11-29
 
+- 2026-12-02 — PyPI release recovery. Surface the original OIDC upload step in the Actions summary when public verification also fails, and document the Trusted Publisher migration to `release-all.yml` and same-run recovery. Verify with `python -m pytest -q tests/test_publish_pypi_workflow.py -k 'publisher or pypi_upload or exact_pypi'`. The agent did not run the tests. See the [PyPI release incident](docs/14-release.md#pypi-rejected-the-trusted-publisher).
+
 - 2026-12-02 — Durable coding completion. Reconcile command and exact-edit requests that the adapter rejects before starting a side effect. Keep failed tool observations and require normal child and parent completion verification. The agent did not run the tests. Verify with `python -m pytest -q tests/coding/test_tool_runner_execution.py -k 'pre_execution_rejection or execution_failure_without_preflight_proof'`. See the [durable completion regression](docs/regressions/unified-adaptive-coding.md#rejected-commands-and-edits-blocked-durable-completion).
 
 - 2026-12-02 — Compound planner. Require scoped, typed evidence requirements in the model schema for standalone investigation and understanding tasks. Keep diagnosis with the requested bug fix. Bump Core and TUI to `0.17.2` and Desktop to `0.1.3`. The agent did not run the tests. Verify with `python -m pytest -q tests/gateway/test_multi_task_orchestration.py -k multi_task_decomposition_schema` and `python -m pytest -q tests/test_package_version.py tests/test_publish_pypi_workflow.py`. See the [compound decomposition regression](docs/regressions/repository-evidence-orchestration.md#compound-decomposition-missing-evidence-requirements).

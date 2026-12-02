@@ -69,6 +69,23 @@ def test_published_release_is_the_only_publisher():
     assert workflow("ci")["on"]["push"] == {"branches": ["**"]}
 
 
+def test_pypi_upload_failure_reports_original_error_when_verification_also_fails():
+    steps = workflow("release-all")["jobs"]["pypi"]["steps"]
+    upload, verify, report = steps[-3:]
+    assert upload["id"] == "upload"
+    assert upload["uses"].startswith("pypa/gh-action-pypi-publish@")
+    assert upload["if"] == "steps.missing.outputs.upload == 'true'"
+    assert upload["continue-on-error"] == "true"
+    assert verify["id"] == "verify"
+    assert "if" not in verify
+    assert "prepare_core_upload.py confirm" in verify["run"]
+    assert report["if"] == "failure() && steps.upload.outcome == 'failure' && steps.verify.outcome == 'failure'"
+    assert "$GITHUB_STEP_SUMMARY" in report["run"]
+    assert upload["name"] in report["run"]
+    assert "`invalid-publisher`" in report["run"]
+    assert "workflow `release-all.yml`, and environment `pypi`" in report["run"]
+
+
 @pytest.mark.parametrize("product", ["release-desktop", "release-tui", "publish-pypi"])
 def test_build_workflows_are_native_and_read_only(product):
     config = workflow(product)
