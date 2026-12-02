@@ -31,7 +31,11 @@ from mana_agent.multi_agent.core.types import AgentRole, AgentState
 from mana_agent.multi_agent.queue.locks import LockTable
 from mana_agent.multi_agent.tools.operation_policy import OperationPolicy, validate_arguments
 from mana_agent.multi_agent.tools.tool_request import ToolOperationRequest
-from mana_agent.multi_agent.tools.tool_result import FileMutationEvidence, ToolOperationResult
+from mana_agent.multi_agent.tools.tool_result import (
+    FileMutationEvidence,
+    PreExecutionRejection,
+    ToolOperationResult,
+)
 from mana_agent.repository_evidence.tasks import is_shallow_investigation
 from mana_agent.services.activity_context import activity_scope, current_activity_context
 
@@ -668,6 +672,10 @@ class ToolRunnerAgent:
                 action_state = ActionRequestState.SUCCEEDED
             elif status in {"cancelled", "timed_out", "interrupted"} or mutations:
                 action_state = ActionRequestState.OUTCOME_UNKNOWN
+            elif (isinstance(raw, PreExecutionRejection) and policy.repository
+                    and policy.effect in {"mutation", "command"}):
+                action_state = ActionRequestState.RECONCILED
+                verification_state["execution_started"] = False
             elif (request.tool_name == ISOLATED_CHECK_TOOL and policy.effect == "command"
                     and before.complete and after.complete and raw.get("passed") is False
                     and raw.get("operation_id") == request.operation_id and raw.get("verification_progress_digest")):

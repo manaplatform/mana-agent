@@ -135,17 +135,17 @@ target platform. The first command below expects the current Core version.
 
 ```sh
 python -m pip wheel --no-deps --wheel-dir dist .
-python scripts/release/bundle.py desktop --wheel dist/mana_agent-0.17.1-py3-none-any.whl --output apps/desktop/runtime-bundle
+python scripts/release/bundle.py desktop --wheel dist/mana_agent-0.17.2-py3-none-any.whl --output apps/desktop/runtime-bundle
 npm --prefix apps/desktop run package
-python scripts/release/bundle.py tui --wheel dist/mana_agent-0.17.1-py3-none-any.whl --output dist/tui
+python scripts/release/bundle.py tui --wheel dist/mana_agent-0.17.2-py3-none-any.whl --output dist/tui
 ```
 
 To exercise the packaged Desktop installers on the current machine, use the
 Desktop version in `package.json`.
 
 ```sh
-python scripts/release/desktop_release.py --version 0.1.2 --stage apps/desktop/artifacts --output dist/desktop
-python scripts/release/smoke_desktop.py --version 0.1.2 --artifacts dist/desktop
+python scripts/release/desktop_release.py --version 0.1.3 --stage apps/desktop/artifacts --output dist/desktop
+python scripts/release/smoke_desktop.py --version 0.1.3 --artifacts dist/desktop
 ```
 
 The TUI archive includes its native launcher and interpreter. Keep the runtime

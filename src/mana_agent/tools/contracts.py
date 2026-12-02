@@ -911,7 +911,7 @@ def coding_tool_contracts() -> list[ToolContract]:
         ),
         ToolContract(
             name="run_command",
-            description="Run a command through the command approval policy. Use argv for direct execution, including advanced searches. Use cmd for shell syntax.",
+            description="Run a command through the command approval policy. Supply argv for direct execution, including advanced searches, or cmd for shell syntax. Supply only one.",
             input_schema=_schema({
                 "cmd": {"type": "string"},
                 "argv": {"type": "array", "items": {"type": "string"}, "minItems": 1},

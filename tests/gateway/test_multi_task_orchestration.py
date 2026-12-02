@@ -25,6 +25,8 @@ from mana_agent.gateway.entry_routing import (
     EntryRouteContext,
     EntryRoutingDecision,
 )
+from mana_agent.llm.errors import StructuredOutputError
+from mana_agent.llm.providers.openai import decode_structured
 from mana_agent.multi_agent.core.types import TaskStatus
 from mana_agent.multi_agent.runtime.multi_task_orchestrator import (
     MULTI_TASK_DECOMPOSITION_PROMPT,
@@ -36,6 +38,7 @@ from mana_agent.multi_agent.runtime.multi_task_orchestrator import (
 )
 from mana_agent.multi_agent.taskboard.store import task_from_dict
 from mana_agent.multi_agent.taskboard.taskboard import TaskBoard
+from mana_agent.multi_agent.tools.operation_policy import validate_arguments
 
 
 def _item(local_id: str, *, depends_on: list[str] | None = None) -> MultiTaskItem:
@@ -83,6 +86,82 @@ def _root(board: TaskBoard):
 def test_invalid_decomposition_graph_fails_before_execution(tasks, match) -> None:
     with pytest.raises(ValidationError, match=match):
         _plan(*tasks)
+
+
+def test_multi_task_decomposition_schema_accepts_branch_repair_and_version_bump() -> None:
+    repair = MultiTaskItem(
+        local_id="repair", title="Fix reported failure", request="Diagnose and fix the reported failure",
+        task_kind="implementation", depends_on=["branch"], reason="Repair includes diagnosis",
+        acceptance_criteria=["The reported failure has regression coverage"],
+    )
+    plan = _plan(_item("branch"), repair, _item("version", depends_on=["repair"]))
+    schema = MultiTaskPlan.model_json_schema()
+
+    validate_arguments(plan.model_dump(mode="json"), schema)
+    decoded = MultiTaskPlan.model_validate_json(decode_structured(plan.model_dump_json(), schema), strict=True)
+    assert decoded == plan
+
+
+@pytest.mark.parametrize("task_kind", ["investigation", "understanding"])
+def test_multi_task_decomposition_schema_accepts_and_persists_bounded_deliverable(tmp_path, task_kind) -> None:
+    requirement = {
+        "requirement_id": "failure-cause",
+        "objective": "Identify the cause of the failure",
+        "paths": ["src/handler.py"],
+        "acceptance_criteria": ["Cite the failing condition in the handler"],
+    }
+    read_only = MultiTaskItem(
+        local_id="report", title="Report the cause", request="Explain the failure in a separate report",
+        task_kind=task_kind, reason="User requested a separate report",
+        investigation_scope=["src/handler.py"], evidence_requirements=[requirement],
+        acceptance_criteria=["Return a source-backed diagnosis"],
+    )
+    plan = _plan(_item("branch"), read_only)
+    schema = MultiTaskPlan.model_json_schema()
+    validate_arguments(plan.model_dump(mode="json"), schema)
+    decoded = MultiTaskPlan.model_validate_json(decode_structured(plan.model_dump_json(), schema), strict=True)
+
+    board = TaskBoard(tmp_path)
+    root = _root(board)
+    mapping = MultiTaskOrchestrator(llm=None, taskboard=board).create_children(root_task_id=root.task_id, plan=decoded)
+    child = TaskBoard(tmp_path).get_task(mapping["report"])
+    assert child.task_kind == task_kind
+    assert child.investigation_scope == ["src/handler.py"]
+    assert child.evidence_requirements == decoded.model_dump(mode="json")["tasks"][1]["evidence_requirements"]
+
+
+@pytest.mark.parametrize("task_kind", ["investigation", "understanding"])
+@pytest.mark.parametrize("field", ["investigation_scope", "evidence_requirements"])
+def test_multi_task_decomposition_schema_rejects_empty_evidence_fields(tmp_path, task_kind, field) -> None:
+    payload = _plan(_item("branch"), _item("diagnosis")).model_dump(mode="json")
+    payload["tasks"][1].update(
+        task_kind=task_kind,
+        investigation_scope=["src/handler.py"],
+        evidence_requirements=[{
+            "requirement_id": "failure-cause", "objective": "Identify the failure",
+            "acceptance_criteria": ["Cite the failing condition"], "paths": [], "categories": [],
+            "acceptable_classifications": ["observed"], "required_tools": [], "evidence": [],
+        }],
+    )
+    payload["tasks"][1][field] = []
+    raw = json.dumps(payload)
+    schema = MultiTaskPlan.model_json_schema()
+
+    with pytest.raises(ValueError, match=r"tasks\[1\].*no unambiguous registered schema"):
+        validate_arguments(payload, schema)
+    with pytest.raises(StructuredOutputError, match="structured-output schema"):
+        decode_structured(raw, schema)
+
+    board = TaskBoard(tmp_path)
+    root = _root(board)
+    model = SimpleNamespace(
+        generate_sync=lambda *_args, **_kwargs: pytest.fail("Unexpected fallback model call"),
+        decide_sync=lambda _messages, contract: contract.model_validate_json(raw, strict=True),
+    )
+    with pytest.raises(MultiTaskError, match="need bounded scope and evidence requirements") as error:
+        MultiTaskOrchestrator(llm=model, taskboard=board).decompose(user_prompt=root.user_request, context={})
+    assert "input_value" not in str(error.value)
+    assert board.get_task(root.task_id).child_task_ids == []
 
 
 def test_invalid_model_decomposition_raises_typed_error_without_fallback(tmp_path: Path) -> None:

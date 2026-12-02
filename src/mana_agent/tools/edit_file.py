@@ -8,6 +8,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
+from mana_agent.multi_agent.tools.tool_result import PreExecutionRejection
+
 from .write_file import _atomic_write_bytes, _resolve_target_path
 
 DEFAULT_ALLOWED_PREFIXES: Optional[tuple[str, ...]] = None
@@ -28,7 +30,9 @@ class EditFileResult:
     current_snippet: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        result = asdict(self)
+        # Transactional execution failures return the action result directly.
+        return result if self.ok else PreExecutionRejection(result)
 
 
 def _sha(text: str) -> str:

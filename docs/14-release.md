@@ -70,10 +70,19 @@ describes Gatekeeper, SmartScreen, and Linux compatibility.
    custom deployment gates off. Keep GitHub Actions token permissions
    read-only by default. The workflow grants write access only to its
    publication and attestation jobs.
-5. In the `mana-agent` project on PyPI, set up Trusted Publishing for
-   owner `manaplatform`, repo `mana-agent`, workflow `release-all.yml`,
-   environment `pypi`. Remove the old `publish-pypi.yml` binding after any
-   legacy runs have drained. The job uses a short-lived OIDC credential.
+5. Add a GitHub Trusted Publisher with these values in the
+   [PyPI project publishing settings](https://pypi.org/manage/project/mana-agent/settings/publishing/).
+
+   | Field | Value |
+   | --- | --- |
+   | Owner | `manaplatform` |
+   | Repository name | `mana-agent` |
+   | Workflow name | `release-all.yml` |
+   | Environment name | `pypi` |
+
+   Check these values before releasing after a repository rename, workflow
+   move, or environment change. Remove the old `publish-pypi.yml` binding
+   after any legacy runs have drained. The job uses a short-lived OIDC credential.
 
 After merging the workflow to `main` and applying these settings, publish
 the first release from a commit containing the new workflow. Use an available
@@ -103,6 +112,31 @@ GitHub Actions keeps release artifacts for up to 30 days, subject to
 repository retention settings. If an original artifact has expired or been
 deleted after the inventory was frozen, recover the original bytes before
 continuing. A new build cannot stand in for previously published bytes.
+
+### PyPI rejected the Trusted Publisher
+
+For `v2026.12.02.1` (Core `0.17.1`), GitHub finished the builds, attestation,
+and inventory freeze. PyPI validated the GitHub OIDC token, then returned
+`invalid-publisher` because it had no publisher matching the token's claims
+for `release-all.yml` and `pypi`. Core `0.16.1`, the newest published version
+at the time, records `publish-pypi.yml` as its publisher. The reusable Core
+build keeps that filename, and the upload runs directly in `release-all.yml`.
+[Failed Actions run](https://github.com/manaplatform/mana-agent/actions/runs/46948362585) · [Core 0.16.1 provenance](https://pypi.org/integrity/mana-agent/0.16.1/mana_agent-0.16.1-py3-none-any.whl/provenance)
+
+Add the Trusted Publisher from [maintainer setup](#one-time-maintainer-setup)
+on PyPI, then rerun the failed jobs in the original Actions run. The existing
+tag and frozen artifacts are sufficient once PyPI accepts the same identity.
+Verify that the `pypi` and `publish` jobs succeed, PyPI shows both `0.17.1`
+distributions, and the original GitHub Release shows **Verified downloads**.
+[PyPI token troubleshooting](https://docs.pypi.org/trusted-publishers/troubleshooting/#token-minting)
+
+The public verification step can fail after an upload error because it
+checks whether the frozen bytes still reached PyPI. The workflow records
+the original upload step in the job summary when both steps fail.
+**Do not reintroduce** the build-only `publish-pypi.yml` identity as the
+coordinated publisher or bypass public byte verification during recovery.
+Run `python -m pytest -q tests/test_publish_pypi_workflow.py -k 'publisher or pypi_upload or exact_pypi'`
+to check the publisher, failure reporting, and reconciliation contracts.
 
 ### Authorization rejected zero required approvals
 
