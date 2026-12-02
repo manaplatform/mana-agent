@@ -4,6 +4,8 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-11-29
 
+- 2026-12-03 — Desktop naming. Show the Mana-Agent name and logo in the macOS checkout bundle and use Mana-Agent as the window title. Keep the checkout executable name so Electron selects the development icon and Python runtime. Verify with `npm --prefix apps/desktop run build` and `MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- workspace.spec.ts`. The build and smoke tests are pending. See [macOS application name](docs/electron-desktop.md#macos-application-name).
+
 - 2026-12-03 — Desktop branding. Use macOS Icon & Widget Style for the packaged Mac icon, with Light and Dark artwork for the fallback. Match the transparent in-app icon and the top bar to Desktop Appearance. Bump Desktop to `0.1.4`. Verify with `npm --prefix apps/desktop run build` and `MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- theme.spec.ts settings.spec.ts workspace.spec.ts`. Use the [native package smoke commands](docs/electron-desktop.md#build-local-standalone-artifacts) to check the catalog in both macOS packages and inspect the installed icon. These checks are pending. See [Desktop appearance](docs/electron-desktop.md#appearance).
 
 - 2026-12-02 — PyPI release recovery. Surface the original OIDC upload step in the Actions summary when public verification also fails, and document the Trusted Publisher migration to `release-all.yml` and same-run recovery. Verify with `python -m pytest -q tests/test_publish_pypi_workflow.py -k 'publisher or pypi_upload or exact_pypi'`. The agent did not run the tests. See the [PyPI release incident](docs/14-release.md#pypi-rejected-the-trusted-publisher).

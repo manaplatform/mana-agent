@@ -9,7 +9,7 @@
     "postinstall": "node scripts/prepare-node-pty.cjs",
     "build": "tsc -p tsconfig.main.json && vite build",
     "check": "tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
-    "start": "electron .",
+    "start": "node scripts/start.cjs",
     "package": "npm run build && npm run package:installer",
     "package:installer": "node scripts/package-desktop.cjs",
     "test:e2e": "playwright test --workers 1"
@@ -25,6 +25,10 @@
     ],
     "mac": {
       "icon": "resources/ManaAgent.icon",
+      "extendInfo": {
+        "CFBundleDisplayName": "Mana-Agent",
+        "CFBundleName": "Mana-Agent"
+      },
       "target": [
         "dmg",
         "zip"

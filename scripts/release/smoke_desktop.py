@@ -111,6 +111,8 @@ def smoke(binary: Path, resources: Path, package_root: Path, scratch: Path,
     if system == "macos":
         with (package_root / "Contents/Info.plist").open("rb") as handle:
             bundle = plistlib.load(handle)
+        if any(bundle.get(key) != "Mana-Agent" for key in ("CFBundleDisplayName", "CFBundleName")):
+            raise ValueError("The macOS Desktop bundle must display the name Mana-Agent")
         if bundle.get("CFBundleIconName") != "Icon" or not (resources / "Assets.car").is_file():
             raise ValueError("The macOS Desktop bundle is missing its Icon Composer catalog")
         if bundle.get("CFBundleIconFile") != "icon.icns" or not (resources / "icon.icns").is_file():

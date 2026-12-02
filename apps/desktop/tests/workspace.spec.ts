@@ -1,10 +1,12 @@
 import { test, expect, _electron as electron } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { DesktopAPI } from '../src/contracts'
 import { desktopEnvironment } from './release-environment'
+
+const { desktopExecutable } = require('../scripts/start.cjs') as { desktopExecutable: () => string }
 
 test('Electron opens a real project and reads Python sessions, Git and TaskBoard', async () => {
   test.setTimeout(180_000)
@@ -67,12 +69,29 @@ LocalExecutionStore(mana_home() / "execution").create_task(TaskRecord(
     session_id=session, repository_id=record.primary_repository_id, assigned_agent="lane:coding",
     state=ExecutionState.COMPLETED, verification_status=VerificationStatus.PASSED, token_usage=42))
 `)
+    const executablePath = packaged ?? (process.platform === 'darwin' ? desktopExecutable() : undefined)
+    if (process.platform === 'darwin' && executablePath) {
+      const contents = resolve(executablePath, '../..')
+      const plist = join(contents, 'Info.plist')
+      const bundleValue = (key: string) =>
+        execFileSync('/usr/bin/plutil', ['-extract', key, 'raw', '-o', '-', plist], { encoding: 'utf8' }).trim()
+      for (const key of ['CFBundleDisplayName', 'CFBundleName']) {
+        expect(bundleValue(key)).toBe('Mana-Agent')
+      }
+      if (!packaged) {
+        expect(bundleValue('CFBundleIconFile')).toBe('mana-agent.icns')
+        const icon = await readFile(join(contents, 'Resources', 'mana-agent.icns'))
+        expect(icon.toString('ascii', 0, 4)).toBe('icns')
+      }
+    }
     application = await electron.launch({
-      executablePath: packaged,
+      executablePath,
       chromiumSandbox: Boolean(process.env.MANA_DESKTOP_E2E_PATH),
       args: [...(packaged ? [] : ['.']), `--user-data-dir=${join(scratch, 'electron')}`], env: desktopEnvironment(env),
     })
     const page = await application.firstWindow()
+    expect(await application.evaluate(({ app }) => app.isPackaged)).toBe(Boolean(packaged))
+    await expect(page).toHaveTitle('Mana-Agent')
     await expect(page.getByRole('heading', { name: 'Mana-Agent' })).toBeVisible()
     const welcomeLogo = page.getByRole('img', { name: 'Mana-Agent', exact: true })
     await expect(welcomeLogo).not.toHaveJSProperty('naturalWidth', 0)

@@ -405,7 +405,7 @@ app.whenReady().then(async () => {
   session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
   session.defaultSession.setPermissionCheckHandler(() => false)
   const menu: MenuItemConstructorOptions[] = [
-    ...(process.platform === 'darwin' ? [{ role: 'appMenu' } as const] : []),
+    ...(process.platform === 'darwin' ? [{ role: 'appMenu', label: 'Mana-Agent' } as const] : []),
     { label: 'File', submenu: [
       { label: 'Open Project…', accelerator: 'CommandOrControl+O', click: () => window?.webContents.send('mana:menu', 'open') },
       { label: 'New Session', accelerator: 'CommandOrControl+N', click: () => window?.webContents.send('mana:menu', 'session') },

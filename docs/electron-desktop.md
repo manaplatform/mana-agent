@@ -19,6 +19,28 @@ MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop start
 Desktop's Git views and clone operation require Git on the system. A configured
 Codex CLI is needed when using the existing external Codex engine.
 
+### macOS application name
+
+The old checkout launcher started the stock Electron bundle, whose display
+name appeared in the macOS Dock. On Mac, `npm start` prepares and reuses a
+locally signed `Mana-Agent.app` under the Desktop dependency cache. Both that
+bundle and the installer declare **Mana-Agent** as their display name. The
+package product name continues to identify the existing Desktop profile.
+
+**Do not reintroduce** a checkout launcher that opens the stock Mac bundle
+directly. Verify after a build with the start command above and check the Dock
+label. The workspace smoke test checks the Mac bundle names and the window title.
+
+The first branded launcher renamed the executable inside `Mana-Agent.app`.
+Electron classified that checkout as a packaged build, so it skipped the
+development Dock logo on macOS 26 and newer and selected the packaged Python
+runtime path. The checkout bundle now declares the Mana-Agent name and logo
+in its metadata and keeps the original `Electron` executable. The workspace
+smoke test checks the bundled icon and Electron's packaged status.
+
+**Do not reintroduce** a renamed Electron executable inside the checkout
+bundle. Electron uses that basename to identify development launches.
+
 ## Settings
 
 Open **Settings** from the Welcome toolbar or the workspace sidebar. Use

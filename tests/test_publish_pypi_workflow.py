@@ -15,6 +15,7 @@ import tarfile
 import zipfile
 from types import SimpleNamespace
 from unittest.mock import Mock
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import yaml
@@ -490,32 +491,52 @@ def test_inventory_rejects_missing_target_and_wrong_release(transaction, modules
         inventory.validate_manifest(manifest)
 
 
-def test_upload_resumes_same_release_without_republishing_existing_files(transaction, modules, monkeypatch):
+def test_publish_resumes_uploads_and_display_labels(transaction, modules, monkeypatch):
     manifest, folder = transaction
     _, _, publisher, _ = modules
     paths = {name: folder / "dist" / name for name in ("core.whl", "core.tar.gz")}
     expected = manifest["core_distributions"]["files"]
-    rows = []
-    monkeypatch.setattr(publisher, "pages", lambda endpoint: rows.copy())
+    rows = {}
+    monkeypatch.setattr(publisher, "pages", lambda _: [row.copy() for row in rows.values()])
+    monkeypatch.setattr(publisher, "time", SimpleNamespace(sleep=lambda _: None))
     uploads = []
+    labels = []
 
     def github(*args, **kwargs):
         endpoint = args[1]
         assert f"/releases/{manifest['release_id']}/assets?" in endpoint
         name = Path(args[-1]).name
+        query = parse_qs(urlsplit(endpoint).query)
+        assert query == {"name": [name], "label": [publisher.reservation_label("123")]}
         uploads.append(name)
         if name == "core.tar.gz" and uploads.count(name) == 1:
             raise subprocess.CalledProcessError(1, args)
-        rows.append({"name": name, "state": "uploaded", "digest": "sha256:" + expected[name]["sha256"],
-                     "size": expected[name]["size"]})
+        rows[name] = {"id": len(rows) + 1, "name": name, "state": "uploaded",
+                      "digest": "sha256:" + expected[name]["sha256"], "size": expected[name]["size"],
+                      "label": query["label"][0], "uploader": {"login": "github-actions[bot]"}}
+
+    def api(endpoint, *args):
+        name = args[-1].removeprefix("label=")
+        assert args == ("--method", "PATCH", "-f", f"label={name}")
+        row = rows[name]
+        assert endpoint == f"releases/assets/{row['id']}"
+        labels.append(name)
+        if name == "core.tar.gz" and labels.count(name) == 1:
+            raise subprocess.CalledProcessError(1, args)
+        row["label"] = name
+        return row.copy()
 
     monkeypatch.setattr(publisher, "github", github)
+    monkeypatch.setattr(publisher, "api", api)
     with pytest.raises(subprocess.CalledProcessError):
-        publisher.upload_missing(manifest, expected, paths, "123")
-    publisher.upload_missing(manifest, expected, paths, "123")
-    assert uploads.count("core.whl") == 1
-    assert uploads.count("core.tar.gz") == 2
-    assert publisher.assets(manifest, expected, "123")[0] == set(expected)
+        publisher.publish_assets(manifest, expected, paths, "123")
+    assert not labels
+    with pytest.raises(subprocess.CalledProcessError):
+        publisher.publish_assets(manifest, expected, paths, "123")
+    publisher.publish_assets(manifest, expected, paths, "123")
+    assert uploads == ["core.whl", "core.tar.gz", "core.tar.gz"]
+    assert labels == ["core.whl", "core.tar.gz", "core.tar.gz"]
+    assert {name: row["label"] for name, row in rows.items()} == {name: name for name in expected}
 
 
 def test_conflicting_uploads_and_foreign_reservations_are_preserved(transaction, modules, monkeypatch):
@@ -524,16 +545,16 @@ def test_conflicting_uploads_and_foreign_reservations_are_preserved(transaction,
     expected = manifest["core_distributions"]["files"]
     paths = {path.name: path for path in (folder / "dist").iterdir()}
     row = {"id": 1, "name": "core.whl", "state": "starter", "size": 0, "digest": None,
-           "label": publisher.asset_label("124"), "uploader": {"login": "github-actions[bot]"}}
+           "label": publisher.reservation_label("124"), "uploader": {"login": "github-actions[bot]"}}
     monkeypatch.setattr(publisher, "pages", lambda _: [row])
     monkeypatch.setattr(publisher, "github", lambda *args, **kwargs: pytest.fail("Conflicting assets were changed"))
     with pytest.raises(ValueError, match="conflicts"):
-        publisher.upload_missing(manifest, expected, paths, "123")
-    row["label"] = publisher.asset_label("123")
-    assert publisher.assets(manifest, expected, "123") == (set(), {"core.whl": 1})
+        publisher.publish_assets(manifest, expected, paths, "123")
+    row["label"] = publisher.reservation_label("123")
+    assert publisher.assets(manifest, expected, "123") == ({}, {"core.whl": 1})
     row.update(state="uploaded", digest="sha256:" + "a" * 64, size=expected["core.whl"]["size"])
     with pytest.raises(ValueError, match="conflicts"):
-        publisher.upload_missing(manifest, expected, paths, "123")
+        publisher.publish_assets(manifest, expected, paths, "123")
 
 
 def test_partial_pypi_upload_only_stages_missing_verified_bytes(transaction, modules, monkeypatch, tmp_path):
