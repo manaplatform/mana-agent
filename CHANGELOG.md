@@ -4,6 +4,10 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-11-29
 
+- 2026-12-03 — macOS icon background. Use the System Light and System Dark presets so a Dark Dock icon uses macOS's neutral background. Verify with `python -m pytest -q tests/test_publish_pypi_workflow.py -k macos_desktop_icon` and relaunch the [Desktop checkout](docs/electron-desktop.md#run-from-a-checkout) to inspect the Dock. The pytest check is pending.
+
+- 2026-12-03 — Desktop checkout icon. Compile the native app icon catalog for `npm start` when Xcode 26 or newer is available. Let macOS render the selected Dock background and tint, with Light and Dark artwork as the fallback. Verify with `npm --prefix apps/desktop run build`, the [checkout start command](docs/electron-desktop.md#run-from-a-checkout), and `MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- workspace.spec.ts`.
+
 - 2026-12-03 — Desktop naming. Show the Mana-Agent name and logo in the macOS checkout bundle and use Mana-Agent as the window title. Keep the checkout executable name so Electron selects the development icon and Python runtime. Verify with `npm --prefix apps/desktop run build` and `MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- workspace.spec.ts`. The build and smoke tests are pending. See [macOS application name](docs/electron-desktop.md#macos-application-name).
 
 - 2026-12-03 — Desktop branding. Use macOS Icon & Widget Style for the packaged Mac icon, with Light and Dark artwork for the fallback. Match the transparent in-app icon and the top bar to Desktop Appearance. Bump Desktop to `0.1.4`. Verify with `npm --prefix apps/desktop run build` and `MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- theme.spec.ts settings.spec.ts workspace.spec.ts`. Use the [native package smoke commands](docs/electron-desktop.md#build-local-standalone-artifacts) to check the catalog in both macOS packages and inspect the installed icon. These checks are pending. See [Desktop appearance](docs/electron-desktop.md#appearance).

@@ -102,13 +102,17 @@ welcome screen. The top bar uses the Midnight Navy panel color for the active
 scheme. The [Light icon](../apps/desktop/public/mana-icon-light.png) and
 [Dark icon](../apps/desktop/public/mana-icon-dark.png) are square variants of
 the same transparent artwork. The top bar, Settings icon, and favicon switch
-together when Appearance changes. On macOS 26 and newer, macOS renders the
-packaged app icon using **System Settings → Appearance → Icon & Widget Style**.
-The [Icon Composer asset](../apps/desktop/resources/ManaAgent.icon/icon.json)
-provides Light and Dark artwork. macOS applies the selected Clear or Tinted
-style and its color. Checkout launches and the running app on older Macs use
-the Light or Dark artwork selected by Desktop Appearance. Windows and Linux
-also switch the running window icon with the theme.
+together when Appearance changes. Bundles with the
+[Icon Composer catalog](../apps/desktop/resources/ManaAgent.icon/icon.json)
+follow **System Settings → Appearance → Icon & Widget Style** on macOS 26 and
+newer. macOS renders the Dock background and selected Clear or Tinted color.
+The catalog uses Apple's System Light and System Dark backgrounds. The former
+custom Dark fill drew a navy background even when macOS used black for other
+Dark icons.
+The installer includes this catalog, and `npm start` compiles it for the
+checkout bundle when Xcode 26 or newer is selected. With an older macOS or an
+unavailable compiler, the running app uses the Light or Dark artwork selected
+by Desktop Appearance. Windows and Linux use that artwork for the window icon.
 
 The previous workspace used one rectangular icon for all themes. Its square
 slot stretched the artwork, and the icon source stayed fixed when the
@@ -116,14 +120,19 @@ appearance preference changed. The theme smoke test now covers the icon and
 top-bar background in Light, Dark, and System. The macOS package smoke check
 requires both the native icon catalog and the legacy icon in the DMG and ZIP.
 
-**Do not reintroduce** stretched artwork or a Dock icon override on packaged
-macOS versions that render Icon & Widget Style. Keep the icon palette inside
-the app tied to Desktop Appearance.
+The checkout launcher previously embedded a flat icon and then replaced the
+Dock image at startup. That override bypassed the system background and tint.
+The workspace smoke test now checks that the checkout bundle includes the
+catalog when the selected Xcode supports it.
 
-To check native icon customization, install the packaged app on macOS 26 or
-newer and change **Icon & Widget Style** in macOS System Settings. Try Clear
-and a custom Tinted color, then switch between Light and Dark in Mana-Agent
-and check the in-app icon and top bar.
+**Do not reintroduce** custom fills for the macOS icon background, stretched
+artwork, or a Dock icon override when macOS can render the bundle's catalog.
+Keep the in-app icon palette tied to Desktop Appearance.
+
+To check native icon customization on macOS 26 or newer, run the checkout
+commands above with Xcode 26 or newer selected, or install the packaged app.
+Try Clear and a custom Tinted color in **Icon & Widget Style**, then switch
+between Light and Dark in Mana-Agent and check the in-app icon and top bar.
 
 ## Verify
 

@@ -1,6 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, net, protocol, session } from 'electron'
 import type { IpcMainInvokeEvent, MenuItemConstructorOptions } from 'electron'
 import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -19,6 +20,8 @@ if (app.isPackaged && process.platform === 'linux' &&
 const ORIGIN = 'mana://app'
 const ROOT = resolve(__dirname, '../renderer')
 const appIconPath = () => join(ROOT, appIconFiles[nativeTheme.shouldUseDarkColors ? 'dark' : 'light'])
+const usesMacIconCatalog = process.platform === 'darwin' && Number.parseInt(process.getSystemVersion(), 10) >= 26 &&
+  existsSync(join(process.resourcesPath, 'Assets.car'))
 const launchGit = promisify(execFile)
 const allowed = new Set([
   'runtime.health', 'project.list', 'project.view', 'session.list', 'session.create', 'session.read', 'session.events',
@@ -379,8 +382,8 @@ async function makeWindow() {
 
 function updateNativeIcon() {
   if (process.platform === 'darwin') {
-    // Packaged macOS 26+ apps let the system render the Icon Composer catalog.
-    if (app.isPackaged && Number.parseInt(process.getSystemVersion(), 10) >= 26) return
+    // A Dock override would replace the icon that macOS renders in the selected style.
+    if (usesMacIconCatalog) return
     app.dock?.setIcon(appIconPath())
   } else if (window && !window.isDestroyed()) {
     window.setIcon(appIconPath())

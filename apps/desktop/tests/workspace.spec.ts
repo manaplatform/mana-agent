@@ -1,6 +1,6 @@
 import { test, expect, _electron as electron } from '@playwright/test'
-import { execFileSync } from 'node:child_process'
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { DesktopAPI } from '../src/contracts'
@@ -82,6 +82,12 @@ LocalExecutionStore(mana_home() / "execution").create_task(TaskRecord(
         expect(bundleValue('CFBundleIconFile')).toBe('mana-agent.icns')
         const icon = await readFile(join(contents, 'Resources', 'mana-agent.icns'))
         expect(icon.toString('ascii', 0, 4)).toBe('icns')
+        const xcode = spawnSync('/usr/bin/xcodebuild', ['-version'], { encoding: 'utf8' })
+        const xcodeMajor = Number(xcode.stdout?.match(/^Xcode (\d+)/)?.[1])
+        if (xcode.status === 0 && xcodeMajor >= 26) {
+          expect(bundleValue('CFBundleIconName')).toBe('ManaAgent')
+          expect((await stat(join(contents, 'Resources', 'Assets.car'))).size).toBeGreaterThan(0)
+        }
       }
     }
     application = await electron.launch({

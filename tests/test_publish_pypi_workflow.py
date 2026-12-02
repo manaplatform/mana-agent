@@ -126,6 +126,18 @@ def test_linux_desktop_package_declares_debian_metadata():
     assert set(package["build"]["linux"]["target"]) == {"AppImage", "deb"}
 
 
+def test_macos_desktop_icon_uses_system_backgrounds():
+    desktop = ROOT / "apps/desktop"
+    package = json.loads((desktop / "package.json").read_text(encoding="utf-8"))
+    icon_path = desktop / package["build"]["mac"]["icon"] / "icon.json"
+    icon = json.loads(icon_path.read_text(encoding="utf-8"))
+
+    assert icon["fill-specializations"] == [
+        {"value": "system-light"},
+        {"appearance": "dark", "value": "system-dark"},
+    ]
+
+
 def pe_image(machine: int) -> bytes:
     return b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0" + machine.to_bytes(2, "little")
 

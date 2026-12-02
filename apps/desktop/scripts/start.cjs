@@ -1,8 +1,21 @@
-const { execFileSync, spawn } = require('node:child_process')
+const { execFileSync, spawn, spawnSync } = require('node:child_process')
 const { createHash } = require('node:crypto')
-const { constants, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } = require('node:fs')
+const { constants, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync } = require('node:fs')
 const { basename, dirname, join, resolve } = require('node:path')
 const { build } = require('../package.json')
+
+function writeFallbackIcon(source, destination, temporary) {
+  const iconset = join(temporary, 'ManaAgent.iconset')
+  mkdirSync(iconset)
+  for (const size of [16, 32, 128, 256, 512]) {
+    for (const scale of [1, 2]) {
+      const pixels = String(size * scale)
+      const filename = `icon_${size}x${size}${scale === 2 ? '@2x' : ''}.png`
+      execFileSync('/usr/bin/sips', ['-z', pixels, pixels, source, '--out', join(iconset, filename)])
+    }
+  }
+  execFileSync('/usr/bin/iconutil', ['-c', 'icns', '-o', destination, iconset])
+}
 
 function desktopExecutable() {
   const electron = require('electron')
@@ -19,10 +32,22 @@ function desktopExecutable() {
     CFBundleIconFile: 'mana-agent.icns',
   }
   const icon = resolve(__dirname, '../public/mana-icon-light.png')
+  const iconDocument = resolve(__dirname, '..', build.mac.icon)
+  const iconName = basename(iconDocument, '.icon')
+  const actool = spawnSync('/usr/bin/xcrun', ['actool', '--version'], { encoding: 'utf8' })
+  const compilerMajor = Number(actool.stdout?.match(/<key>short-bundle-version<\/key>\s*<string>(\d+)/)?.[1])
+  const useNativeIcon = actool.status === 0 && compilerMajor >= 26
   const { ino, mtimeMs } = statSync(electron)
-  const fingerprint = createHash('sha256')
-    .update(JSON.stringify([electron, ino, mtimeMs, metadata]))
-    .update(readFileSync(icon)).digest('hex').slice(0, 16)
+  const hash = createHash('sha256').update(JSON.stringify([electron, ino, mtimeMs, metadata]))
+  if (useNativeIcon) {
+    hash.update(actool.stdout)
+    const layers = readdirSync(iconDocument, { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile()).map((entry) => join(entry.parentPath, entry.name)).sort()
+    for (const file of layers) hash.update(file).update(readFileSync(file))
+  } else {
+    hash.update(readFileSync(icon))
+  }
+  const fingerprint = hash.digest('hex').slice(0, 16)
   const cache = resolve(__dirname, '../node_modules/.cache/mana-agent', fingerprint)
   const bundle = join(cache, `${displayName}.app`)
   // Electron uses the binary name to distinguish a checkout from an installed app.
@@ -38,17 +63,17 @@ function desktopExecutable() {
     for (const [key, value] of Object.entries(metadata)) {
       execFileSync('/usr/bin/plutil', ['-replace', key, '-string', value, plist])
     }
-    const iconset = join(temporary, 'ManaAgent.iconset')
-    mkdirSync(iconset)
-    for (const size of [16, 32, 128, 256, 512]) {
-      for (const scale of [1, 2]) {
-        const pixels = String(size * scale)
-        const filename = `icon_${size}x${size}${scale === 2 ? '@2x' : ''}.png`
-        execFileSync('/usr/bin/sips', ['-z', pixels, pixels, icon, '--out', join(iconset, filename)])
-      }
+    const resources = join(stagedBundle, 'Contents', 'Resources')
+    const bundledIcon = join(resources, metadata.CFBundleIconFile)
+    if (useNativeIcon) {
+      execFileSync('/usr/bin/xcrun', ['actool', iconDocument, '--compile', resources,
+        '--output-partial-info-plist', join(temporary, 'icon-info.plist'), '--app-icon', iconName,
+        '--platform', 'macosx', '--target-device', 'mac', '--minimum-deployment-target', '26.0'])
+      renameSync(join(resources, `${iconName}.icns`), bundledIcon)
+      execFileSync('/usr/bin/plutil', ['-insert', 'CFBundleIconName', '-string', iconName, plist])
+    } else {
+      writeFallbackIcon(icon, bundledIcon, temporary)
     }
-    const bundledIcon = join(stagedBundle, 'Contents', 'Resources', metadata.CFBundleIconFile)
-    execFileSync('/usr/bin/iconutil', ['-c', 'icns', '-o', bundledIcon, iconset])
     execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', stagedBundle])
     try {
       renameSync(stagedBundle, bundle)
