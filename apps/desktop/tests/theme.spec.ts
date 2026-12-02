@@ -32,14 +32,26 @@ test('Midnight Navy applies contrast tokens to the Electron workspace and live s
       dialog.showMessageBox = async () => ({ response: 1, checkboxChecked: false })
     }, folder)
     await openProject.click()
+    const sidecarWait = { timeout: 20_000 }
+    await expect(page.getByRole('heading', { name: 'Sessions', exact: true })).toBeVisible(sidecarWait)
     const settings = page.getByRole('button', { name: 'Settings', exact: true })
     await settings.click()
     const appearance = page.getByRole('link', { name: 'Appearance', exact: true })
     const back = page.getByRole('button', { name: 'Back to workspace', exact: true })
-    if (packaged && process.env.MANA_DESKTOP_E2E_CORE_VERSION) {
+    const coreVersion = process.env.MANA_DESKTOP_E2E_CORE_VERSION
+    const desktopVersion = process.env.MANA_DESKTOP_E2E_DESKTOP_VERSION
+    if (packaged && (coreVersion !== undefined || desktopVersion !== undefined)) {
+      if (!coreVersion || !desktopVersion) throw new Error('Packaged smoke requires both expected versions.')
       await page.getByRole('link', { name: 'About', exact: true }).click()
-      await expect(page.getByText(process.env.MANA_DESKTOP_E2E_CORE_VERSION, { exact: true })).toBeVisible()
-      await expect(page.getByText(process.env.MANA_DESKTOP_E2E_DESKTOP_VERSION!, { exact: true })).toBeVisible()
+      const versionRow = (label: string) => page.locator('.settings-facts > div')
+        .filter({ has: page.getByText(label, { exact: true }) })
+      const core = versionRow('Mana-Agent Core').locator('dd')
+      const desktop = versionRow('Mana-Agent Desktop').locator('dd')
+      // About displays both version rows after the sidecar health request settles.
+      await expect(core).toBeVisible(sidecarWait)
+      await expect(core).toHaveText(coreVersion)
+      await expect(desktop).toBeVisible()
+      await expect(desktop).toHaveText(desktopVersion)
     }
     await appearance.click()
     const theme = page.getByLabel('Theme', { exact: true })

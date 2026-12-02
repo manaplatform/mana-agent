@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
 from contextlib import contextmanager
 import json
 import os
@@ -12,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 from bundle import runtime_target, verify_bundled_wheel, verify_installed_python
 from desktop_release import expected_name
@@ -25,6 +27,32 @@ APP_ROOT = ROOT / "apps/desktop"
 
 def run(args, **options):
     return subprocess.run(args, check=True, timeout=600, **options)
+
+
+@contextmanager
+def smoke_workspace() -> Iterator[Path]:
+    scratch = tempfile.TemporaryDirectory(prefix="mana-desktop-release-")
+    smoke_failed = False
+    try:
+        yield Path(scratch.name).resolve()
+    except BaseException:
+        smoke_failed = True
+        raise
+    finally:
+        # Windows can briefly deny deletion of the copied NSIS executable after it exits.
+        attempts = 20
+        for attempt in range(attempts):
+            try:
+                scratch.cleanup()
+                break
+            except OSError as error:
+                if getattr(error, "winerror", None) in (5, 32) and attempt + 1 < attempts:
+                    time.sleep(0.25)
+                    continue
+                if not smoke_failed:
+                    raise
+                print(f"Desktop smoke workspace cleanup failed: {error}", file=sys.stderr)
+                break
 
 
 def uninstall_windows(install: Path, scratch: Path) -> None:
@@ -149,9 +177,7 @@ def main() -> None:
     def package(extension):
         return artifacts / expected_name(version, system, arch, extension)
 
-    with tempfile.TemporaryDirectory(prefix="mana-desktop-release-") as scratch:
-        root = Path(scratch).resolve()
-
+    with smoke_workspace() as root:
         def verify(extension, binary, resources, package_root, launcher=None):
             glibc, runtime = smoke(binary, resources, package_root, root, manifest, launcher)
             if not formats:

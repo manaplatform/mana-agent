@@ -13,6 +13,8 @@ import subprocess
 import sys
 import tarfile
 import zipfile
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -195,6 +197,55 @@ def test_windows_desktop_waits_for_the_uninstaller(tmp_path, monkeypatch, releas
     else:
         smoke.uninstall_windows(install, scratch)
         assert not install.exists()
+
+
+@pytest.mark.parametrize("winerror", [5, 32])
+def test_desktop_smoke_workspace_retries_windows_file_locks(tmp_path, monkeypatch, release_scripts, winerror):
+    smoke = importlib.import_module("smoke_desktop")
+    locked = PermissionError("The copied uninstaller is locked")
+    locked.winerror = winerror
+    cleanup = Mock(side_effect=[locked, None])
+    sleep = Mock()
+    monkeypatch.setattr(smoke.tempfile, "TemporaryDirectory", lambda **_: SimpleNamespace(name=tmp_path, cleanup=cleanup))
+    monkeypatch.setattr(smoke.time, "sleep", sleep)
+
+    with smoke.smoke_workspace() as root:
+        assert root == tmp_path.resolve()
+        cleanup.assert_not_called()
+
+    assert cleanup.call_count == 2
+    sleep.assert_called_once_with(0.25)
+
+
+@pytest.mark.parametrize("smoke_failed", [False, True])
+@pytest.mark.parametrize(("winerror", "attempts"), [(5, 20), (None, 1)])
+def test_desktop_smoke_workspace_preserves_failures(
+    tmp_path, monkeypatch, release_scripts, capsys, smoke_failed, winerror, attempts,
+):
+    smoke = importlib.import_module("smoke_desktop")
+
+    def fail_cleanup():
+        locked = PermissionError("The copied uninstaller is locked")
+        if winerror is not None:
+            locked.winerror = winerror
+        raise locked
+
+    cleanup = Mock(side_effect=fail_cleanup)
+    sleep = Mock()
+    monkeypatch.setattr(smoke.tempfile, "TemporaryDirectory", lambda **_: SimpleNamespace(name=tmp_path, cleanup=cleanup))
+    monkeypatch.setattr(smoke.time, "sleep", sleep)
+
+    if smoke_failed:
+        original = subprocess.CalledProcessError(1, ["npm", "run", "test:e2e"])
+        with pytest.raises(subprocess.CalledProcessError) as caught, smoke.smoke_workspace():
+            raise original
+        assert caught.value is original
+        assert "Desktop smoke workspace cleanup failed: The copied uninstaller is locked" in capsys.readouterr().err
+    else:
+        with pytest.raises(PermissionError, match="copied uninstaller is locked"), smoke.smoke_workspace():
+            pass
+    assert cleanup.call_count == attempts
+    assert sleep.call_count == attempts - 1
 
 
 def test_version_authority_uses_manifests_and_enforces_the_release_channel(tmp_path, modules):
