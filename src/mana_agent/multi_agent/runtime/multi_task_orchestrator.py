@@ -12,16 +12,20 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
 
 from mana_agent.llm.messages import UserMessage, SystemMessage
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, GetJsonSchemaHandler, model_validator
+from pydantic.json_schema import JsonSchemaValue
+from pydantic_core import CoreSchema
 
 from mana_agent.evals.ids import stable_hash
 from mana_agent.evals.recorder import record_current
 from mana_agent.multi_agent.core.types import TaskStatus
 from mana_agent.multi_agent.taskboard.taskboard import TaskBoard
+from mana_agent.repository_evidence.models import EvidenceRequirement, relative_source
 from mana_agent.utils.text import extract_model_text
 
 
 MAX_MULTI_TASK_CHILDREN = 12
+_EVIDENCE_TASK_KINDS = ("investigation", "understanding")
 
 
 def _verified_completion(task) -> bool:
@@ -53,7 +57,7 @@ class MultiTaskError(RuntimeError):
 
 
 class _StrictModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
 
 class MultiTaskItem(_StrictModel):
@@ -66,7 +70,37 @@ class MultiTaskItem(_StrictModel):
     reason: str = Field(min_length=1)
     task_kind: Literal["general", "investigation", "understanding", "implementation", "integration", "verification"] = "general"
     investigation_scope: list[str] = Field(default_factory=list)
-    evidence_requirements: list[dict[str, Any]] = Field(default_factory=list)
+    evidence_requirements: list[EvidenceRequirement] = Field(default_factory=list)
+
+    @classmethod
+    def __get_pydantic_json_schema__(
+        cls, schema: CoreSchema, handler: GetJsonSchemaHandler,
+    ) -> JsonSchemaValue:
+        child = handler.resolve_ref_schema(handler(schema))
+        if handler.mode != "validation":
+            return child
+
+        # Express the same condition as local validation in provider-compatible branches.
+        fields = child["properties"]
+        kind = fields["task_kind"]
+        ordinary = {
+            **child,
+            "properties": {
+                **fields,
+                "task_kind": {**kind, "enum": [value for value in kind["enum"] if value not in _EVIDENCE_TASK_KINDS]},
+            },
+        }
+        read_only = {
+            **child,
+            "properties": {
+                **fields,
+                "task_kind": {"type": "string", "enum": list(_EVIDENCE_TASK_KINDS)},
+                "investigation_scope": {**fields["investigation_scope"], "minItems": 1},
+                "evidence_requirements": {**fields["evidence_requirements"], "minItems": 1},
+            },
+            "required": [*child["required"], "task_kind", "investigation_scope", "evidence_requirements"],
+        }
+        return {"anyOf": [ordinary, read_only]}
 
     @model_validator(mode="after")
     def validate_item(self) -> "MultiTaskItem":
@@ -78,12 +112,9 @@ class MultiTaskItem(_StrictModel):
         self.acceptance_criteria = [item.strip() for item in self.acceptance_criteria if item.strip()]
         if not all((self.local_id, self.title, self.request, self.reason)) or not self.acceptance_criteria:
             raise ValueError("child fields and acceptance criteria must be meaningful")
-        from mana_agent.repository_evidence.models import EvidenceRequirement, relative_source
         for path in self.investigation_scope:
             relative_source(path)
-        for requirement in self.evidence_requirements:
-            EvidenceRequirement.model_validate(requirement)
-        if self.task_kind in {"investigation", "understanding"} and (not self.investigation_scope or not self.evidence_requirements):
+        if self.task_kind in _EVIDENCE_TASK_KINDS and (not self.investigation_scope or not self.evidence_requirements):
             raise ValueError("Investigation and understanding tasks need bounded scope and evidence requirements")
         if len(set(self.depends_on)) != len(self.depends_on):
             raise ValueError(f"task {self.local_id!r} contains duplicate dependencies")
@@ -147,8 +178,12 @@ be independently entry-routed and capability-checked after this decision; do not
 tools here. Documentation inspection, integration persistence, and execution against that same API
 form one atomic child rather than independently completable children. A child is complete only when
 its acceptance criteria are met; a prose explanation that an intended action was not executed is a
-blocker, not completion. Use investigation and understanding task kinds only for distinct read-only
-deliverables the user requested. Coding owns its own scoped reads and searches, including reads needed for wiring.
+blocker, not completion. Use investigation and understanding only for standalone read-only deliverables
+requested by the user. For either kind, provide a nonempty investigation_scope of canonical repository-relative
+paths and at least one evidence_requirements record with a requirement_id, objective, and acceptance_criteria.
+Set the evidence field inside a requirement to [] when there are no existing evidence references.
+Keep the diagnosis, reads, and searches needed to fix a reported bug in the implementation child for that fix.
+Coding owns its own scoped inspection, including reads needed for wiring.
 This is decomposition only, never execution or a prose answer.
 """
 
@@ -233,8 +268,12 @@ class MultiTaskOrchestrator:
                 decomposition_local_id=item.local_id,
                 preferred_parallelism=item.preferred_parallelism,
             )
-            self.taskboard.update_task(child.task_id, task_kind=item.task_kind,
-                investigation_scope=item.investigation_scope, evidence_requirements=item.evidence_requirements)
+            self.taskboard.update_task(
+                child.task_id,
+                task_kind=item.task_kind,
+                investigation_scope=item.investigation_scope,
+                evidence_requirements=[requirement.model_dump(mode="json") for requirement in item.evidence_requirements],
+            )
             mapping[item.local_id] = child.task_id
         for item in plan.tasks:
             child = self.taskboard.get_task(mapping[item.local_id])

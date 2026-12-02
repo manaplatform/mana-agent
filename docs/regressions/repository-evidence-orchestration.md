@@ -387,6 +387,37 @@ through exact registered reads selected by the submitted citation, and retain
 their source revision. The finding remains an inference. Provider operation
 details are not relabeled as native ToolRunner receipts.
 
+### Compound decomposition missing evidence requirements
+
+A reported `multi_task_decomposition` failure showed `MultiTaskPlan.tasks.1`
+rejecting a diagnosis child with an empty `evidence_requirements` list. The
+compound planner's JSON schema permitted empty scope and evidence lists for any
+task kind. Only local validation knew that `investigation` and `understanding`
+required both lists.
+The generic evidence object schema also omitted the fields needed to describe
+an evidence requirement. Existing graph tests covered dependency errors and
+constructed valid investigation children directly.
+
+The [compound planner](../../src/mana_agent/multi_agent/runtime/multi_task_orchestrator.py)
+now exposes that conditional requirement to the provider with separate task
+variants and typed `EvidenceRequirement` records. Its prompt keeps diagnosis
+inside the requested repair and uses read-only children for separately
+requested deliverables. Each read-only child supplies canonical repository paths
+and concrete evidence criteria. Runtime validation still rejects invalid plans
+before child creation, and TaskBoard continues to store requirements as JSON
+objects. Existing tasks require no migration.
+
+**Do not reintroduce** a provider schema that admits investigation or
+understanding children with empty scope or evidence requirements.
+
+The agent did not run the regression tests or retry a live model request.
+The regression includes a compound request to create a branch, repair a failure,
+and bump the version.
+
+```sh
+python -m pytest -q tests/gateway/test_multi_task_orchestration.py -k multi_task_decomposition_schema
+```
+
 ### Finding classification regression
 
 On 2026-11-18 at 22:15, internal investigation `task_20261118_000023`
