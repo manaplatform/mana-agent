@@ -46,11 +46,15 @@ svg { flex-shrink: 0; vertical-align: middle; }
 .app { height: 100vh; display: flex; flex-direction: column; }
 .app-workspace { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .app-workspace[hidden] { display: none; }
-.top { height: 51px; padding: 0 14px; border-bottom: 1px solid var(--border); background: var(--surface);
+.top { height: 51px; padding: 0 14px; border-bottom: 1px solid var(--border); background: var(--panel);
   display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; }
 .top-left, .top-right, .brand { display: flex; align-items: center; gap: 11px; }
-.brand { font-weight: 650; color: var(--accent-text); }
-.brand img { width: 26px; height: 26px; }
+.brand { gap: 8px; font-weight: 650; color: var(--accent-text); }
+.brand img { width: 36px; height: 36px; flex-shrink: 0; object-fit: contain; }
+.app-icon {
+  border-radius: 22%;
+  background-color: color-mix(in srgb, var(--accent-text) 22%, transparent);
+}
 .project-crumb { color: var(--muted); padding-left: 10px; border-left: 1px solid var(--border); }
 .notice { min-height: 34px; background: var(--surface); border-bottom: 1px solid var(--border);
   padding: 4px 14px; display: flex; justify-content: space-between; align-items: center; }

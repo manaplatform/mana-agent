@@ -77,8 +77,9 @@ LocalExecutionStore(mana_home() / "execution").create_task(TaskRecord(
     const welcomeLogo = page.getByRole('img', { name: 'Mana-Agent', exact: true })
     await expect(welcomeLogo).not.toHaveJSProperty('naturalWidth', 0)
     const appIcon = page.locator('.brand img')
-    await expect(appIcon).toHaveAttribute('src', './mana-icon.png')
-    await expect(appIcon).not.toHaveJSProperty('naturalWidth', 0)
+    await expect(appIcon).toHaveAttribute('src', /^\.\/mana-icon-(light|dark)\.png$/)
+    await expect(appIcon).toHaveJSProperty('naturalWidth', 1024)
+    await expect(appIcon).toHaveJSProperty('naturalHeight', 1024)
     await page.getByRole('button', { name: /Smoke project/ }).click()
     await expect(page.getByRole('heading', { name: 'Sessions' })).toBeVisible()
     const core = process.env.MANA_DESKTOP_E2E_CORE_VERSION

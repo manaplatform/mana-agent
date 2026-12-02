@@ -1,0 +1,24 @@
+{
+  "fill-specializations": [
+    { "value": { "solid": "extended-srgb:0.97647,0.98431,1.00000,1.00000" } },
+    { "appearance": "dark", "value": { "solid": "extended-srgb:0.11765,0.22745,0.37255,1.00000" } }
+  ],
+  "groups": [
+    {
+      "name": "Mana-Agent",
+      "layers": [
+        {
+          "name": "Emblem",
+          "glass": true,
+          "image-name-specializations": [
+            { "value": "mana-icon-light.png" },
+            { "appearance": "dark", "value": "mana-icon-dark.png" },
+            { "appearance": "tinted", "value": "mana-icon-dark.png" }
+          ]
+        }
+      ],
+      "translucency": { "enabled": true, "value": 0.2 }
+    }
+  ],
+  "supported-platforms": { "squares": ["macOS"] }
+}

@@ -24,6 +24,17 @@ test('Midnight Navy applies contrast tokens to the Electron workspace and live s
     const page = await application.firstWindow()
     await page.emulateMedia({ colorScheme: 'dark' })
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
+    const topBar = page.locator('header.top')
+    const expectBranding = async (scheme: 'dark' | 'light') => {
+      const icon = `./mana-icon-${scheme}.png`
+      const brand = topBar.locator('.brand img')
+      await expect(topBar).toHaveCSS('background-color', rgb(tokens[scheme].panel))
+      await expect(brand).toHaveAttribute('src', icon)
+      await expect(brand).toHaveJSProperty('complete', true)
+      await expect(brand).toHaveJSProperty('naturalWidth', 1024)
+      await expect(page.locator('link[rel="icon"]')).toHaveAttribute('href', icon)
+    }
+    await expectBranding('dark')
     const openProject = page.locator('.welcome').getByRole('button', { name: 'Open project' })
     await expect(openProject).toHaveCSS('background-color', rgb(tokens.shared.brand))
     await expect(openProject).toHaveCSS('color', rgb(tokens.shared['on-brand']))
@@ -58,6 +69,8 @@ test('Midnight Navy applies contrast tokens to the Electron workspace and live s
     await page.mouse.move(0, 0)
     for (const scheme of ['dark', 'light'] as const) {
       await theme.selectOption(scheme)
+      await expectBranding(scheme)
+      await expect(page.locator('.settings-brand img')).toHaveAttribute('src', `./mana-icon-${scheme}.png`)
       await expect(appearance).toHaveAttribute('aria-current', 'page')
       await expect(appearance).toHaveCSS('background-color', rgb(tokens.shared.brand))
       await expect(appearance).toHaveCSS('color', rgb(tokens.shared['on-brand']))
@@ -69,6 +82,7 @@ test('Midnight Navy applies contrast tokens to the Electron workspace and live s
       await expect(focused).toHaveCSS('outline-color', rgb(tokens[scheme].focus))
     }
     await back.click()
+    await expectBranding('light')
     await page.getByRole('button', { name: 'Terminal', exact: true }).click()
     await expect(page.getByLabel('Command output')).toHaveCSS('background-color', rgb(tokens.light.input))
     await page.getByRole('button', { name: 'Open shell' }).click()
@@ -88,9 +102,9 @@ test('Midnight Navy applies contrast tokens to the Electron workspace and live s
     await expect.poll(shellAppearance).toBe('dark')
     await theme.selectOption('system')
     await page.emulateMedia({ colorScheme: 'light' })
-    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')
+    await expectBranding('light')
     await page.emulateMedia({ colorScheme: 'dark' })
-    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
+    await expectBranding('dark')
     await back.click()
     await expect(page.getByRole('heading', { name: 'Command history' })).toBeVisible()
     await expect.poll(shellVisibility).toBe(true)
