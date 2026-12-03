@@ -1,8 +1,8 @@
 # Release
 
 A maintainer publishes one GitHub Release. The **Mana-Agent release** workflow
-builds and tests the tagged source, publishes Core to PyPI, verifies the
-downloads, and updates that GitHub Release. Every native package includes
+builds and tests the tagged source, publishes or reuses Core on PyPI, verifies
+the downloads, and updates that GitHub Release. Every native package includes
 private Python and uses the same Core wheel.
 
 | Distribution | Version source | Packages |
@@ -30,8 +30,13 @@ selection. Prepare manifest versions and the changelog in a PR that passes CI.
    release to Latest.
 
 The tag identifies a release and its source. Product versions come from the
-manifests at that commit. The workflow builds Core once, runs the two native
-matrices in parallel, and verifies the complete inventory before publishing.
+manifests at that commit. The workflow builds Core once and compares a complete
+existing PyPI release with that build. When their archived files and permissions
+match, the workflow uses the published wheel and source distribution for the
+release and skips the PyPI upload. Desktop-only version bumps can keep the
+existing Core and TUI version this way. If Core package contents change, bump
+both the Core and TUI versions. The workflow runs the two native matrices in
+parallel and verifies the complete inventory before publishing.
 The original release notes stay outside the managed section. Checksums, SBOMs,
 license notices, build reports, the manifest, and provenance accompany the
 packages. [Installation and download verification](02-installation.md)
@@ -85,8 +90,8 @@ describes Gatekeeper, SmartScreen, and Linux compatibility.
    after any legacy runs have drained. The job uses a short-lived OIDC credential.
 
 After merging the workflow to `main` and applying these settings, publish
-the first release from a commit containing the new workflow. Use an available
-Core version or a verified byte-for-byte match to an existing PyPI version.
+the first release from a commit containing the new workflow. Use a new Core
+version or the same Core package contents as the complete PyPI release.
 
 ## Recover a partial publication
 
@@ -112,6 +117,29 @@ GitHub Actions keeps release artifacts for up to 30 days, subject to
 repository retention settings. If an original artifact has expired or been
 deleted after the inventory was frozen, recover the original bytes before
 continuing. A new build cannot stand in for previously published bytes.
+
+### A Desktop update conflicted with an existing PyPI release
+
+In the [failed Desktop 0.1.4 run](https://github.com/manaplatform/mana-agent/actions/runs/47045866325),
+`prepare_core_upload.py prepare` rejected the existing Core `0.17.2` wheel.
+The rebuilt wheel and source distribution contained the same member files and
+permissions as PyPI, but archive timestamps and SHA-256 hashes differed. The
+old workflow froze the new archive hashes before checking PyPI. Its tests
+covered byte-identical and partial uploads, leaving identical contents in
+different archives uncovered.
+
+The Core build now verifies the downloaded files by size and SHA-256, compares
+archive members and their contents, and uses the original PyPI bytes for both
+native builds and the frozen inventory. A complete pair with differing package
+contents requires a new Core version. Partial uploads still require exact
+matches for every published file. **Do not reintroduce** publishing a fresh
+archive under an existing filename or relaxing hash checks after the inventory
+has been frozen.
+
+Publish from a new date tag on `main` that includes the fix. A rerun of the
+failed tag uses the original commit and frozen inventory. The regression tests
+are pending. Run `python -m pytest -q tests/test_publish_pypi_workflow.py -k 'reuse_published_core or partial_pypi_upload or exact_pypi'`
+to check same-version reuse, corrupted downloads, and conflicts.
 
 ### PyPI rejected the Trusted Publisher
 

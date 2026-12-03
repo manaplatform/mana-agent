@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import hashlib
 import json
 from pathlib import Path
@@ -37,18 +38,23 @@ def snapshot(version: str) -> dict:
 
 def missing_files(expected: dict, published: dict) -> list[str]:
     for name, entry in published.items():
-        if expected.get(name) != {"sha256": entry["digests"]["sha256"], "size": entry["size"]}:
+        if expected.get(name) != distribution_record(entry):
             raise ValueError(f"Published distribution conflicts with the verified artifact set: {name}")
     return sorted(expected.keys() - published.keys())
 
 
-def check_public_files(published: dict, expected: dict) -> None:
+def distribution_record(entry: dict) -> dict:
+    return {"sha256": entry["digests"]["sha256"], "size": entry["size"]}
+
+
+def check_public_files(published: dict, expected: dict, *, destination: Path | None = None) -> None:
     for name, entry in published.items():
         url = urlsplit(entry["url"])
         if url.scheme != "https" or url.netloc != "files.pythonhosted.org" or not url.path.endswith("/" + name):
             raise ValueError(f"Invalid PyPI download URL for {name}")
         digest, size = hashlib.sha256(), 0
-        with urlopen(entry["url"], timeout=60) as response:
+        target_file = (destination / name).open("xb") if destination is not None else nullcontext()
+        with target_file as target, urlopen(entry["url"], timeout=60) as response:
             if response.geturl() != entry["url"]:
                 raise ValueError(f"Unexpected PyPI download redirect for {name}")
             for block in iter(lambda: response.read(1024 * 1024), b""):
@@ -56,6 +62,8 @@ def check_public_files(published: dict, expected: dict) -> None:
                 if size > expected[name]["size"]:
                     raise ValueError(f"PyPI download is larger than the verified distribution: {name}")
                 digest.update(block)
+                if target is not None:
+                    target.write(block)
         if expected[name] != {"sha256": digest.hexdigest(), "size": size}:
             raise ValueError(f"Downloaded PyPI distribution differs from the verified bytes: {name}")
 

@@ -42,7 +42,7 @@ jobs:
         if: steps.cached.outputs.artifact-id == ''
         with:
           python-version: '3.12'
-      - name: Build and verify the wheel and source distribution
+      - name: Build and verify Core distributions, reusing matching PyPI files
         if: steps.cached.outputs.artifact-id == ''
         run: |
           python -m pip install build==1.6.1 twine==7.0.0 packaging==26.4

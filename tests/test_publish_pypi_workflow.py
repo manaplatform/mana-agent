@@ -657,6 +657,84 @@ def test_existing_exact_pypi_version_skips_both_uploads(transaction, modules, mo
     assert checked == [set(expected)] * 2
 
 
+@pytest.mark.parametrize("scenario", ["unchanged", "changed_sdist", "corrupt_download"])
+def test_reuse_published_core_before_packaging(transaction, modules, monkeypatch, tmp_path, scenario):
+    manifest, folder = transaction
+    _, inventory, _, pypi = modules
+    core_dist = importlib.import_module("core_dist")
+    core = manifest["core_distributions"]
+    dist = folder / "dist"
+    public = tmp_path / "public"
+    public.mkdir()
+    for destination, year in ((dist, 2026), (public, 2025)):
+        wheel_member = zipfile.ZipInfo("mana_agent/__init__.py", (year, 1, 1, 0, 0, 0))
+        with zipfile.ZipFile(destination / core["wheel"], "w") as wheel:
+            wheel.writestr(wheel_member, "published Core source")
+        source = b"Core source"
+        if scenario == "changed_sdist" and destination == dist:
+            source = b"modified Core source"
+        tar_member = tarfile.TarInfo("mana_agent/src/mana_agent/__init__.py")
+        tar_member.size = len(source)
+        tar_member.mtime = year
+        with tarfile.open(destination / core["sdist"], "w:gz") as sdist:
+            sdist.addfile(tar_member, io.BytesIO(source))
+
+    original_files = {path.name: inventory.file_record(path) for path in dist.iterdir()}
+    public_files = {path.name: inventory.file_record(path) for path in public.iterdir()}
+    assert all(original_files[name] != entry for name, entry in public_files.items())
+    core["files"] = original_files
+    snapshot = {
+        name: {"digests": {"sha256": entry["sha256"]}, "size": entry["size"],
+               "url": f"https://files.pythonhosted.org/packages/{name}"}
+        for name, entry in public_files.items()
+    }
+    monkeypatch.setattr(core_dist, "snapshot", lambda version: snapshot)
+    monkeypatch.setattr(pypi, "snapshot", lambda version: snapshot)
+
+    def download(url, *, timeout):
+        name = urlsplit(url).path.rsplit("/", 1)[-1]
+        assert timeout == 60
+        data = (public / name).read_bytes()
+        if scenario == "corrupt_download" and name == core["sdist"]:
+            data = bytes([data[0] ^ 1]) + data[1:]
+        response = io.BytesIO(data)
+        response.geturl = lambda: url
+        return response
+
+    monkeypatch.setattr(pypi, "urlopen", download)
+    if scenario == "unchanged":
+        manifest["core_distributions"] = core_dist.reuse_published(dist, core)
+        assert manifest["core_distributions"]["files"] == public_files
+        assert {path.name: inventory.file_record(path) for path in dist.iterdir()} == public_files
+        assert pypi.prepare(manifest, dist, tmp_path / "upload") == []
+        pypi.confirm(manifest)
+    else:
+        errors = {"changed_sdist": "Bump the Core and TUI versions", "corrupt_download": "differs from the verified bytes"}
+        with pytest.raises(ValueError, match=errors[scenario]):
+            core_dist.reuse_published(dist, core)
+        assert {path.name: inventory.file_record(path) for path in dist.iterdir()} == original_files
+
+
+def test_reuse_published_core_keeps_new_and_partial_publication_strict(transaction, modules, monkeypatch):
+    manifest, folder = transaction
+    core_dist = importlib.import_module("core_dist")
+    core = manifest["core_distributions"]
+    dist = folder / "dist"
+    published = {}
+    monkeypatch.setattr(core_dist, "snapshot", lambda version: published)
+    monkeypatch.setattr(core_dist, "check_public_files", Mock(side_effect=AssertionError("Unexpected download")))
+    assert core_dist.reuse_published(dist, core) == core
+
+    wheel = core["wheel"]
+    entry = core["files"][wheel]
+    published[wheel] = {"digests": {"sha256": entry["sha256"]}, "size": entry["size"]}
+    assert core_dist.reuse_published(dist, core) == core
+
+    published[wheel]["digests"]["sha256"] = "a" * 64
+    with pytest.raises(ValueError, match="Published distribution conflicts"):
+        core_dist.reuse_published(dist, core)
+
+
 @pytest.fixture
 def historical_validator(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / ".github/scripts"))
