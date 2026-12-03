@@ -89,6 +89,28 @@ def sandbox_profile(binary: Path, scratch: Path):
         run(["sudo", "apparmor_parser", "-R", profile])
 
 
+def verify_macos_bundle_layout(app: Path) -> None:
+    contents = app / "Contents"
+    resources = contents / "Resources"
+    with (contents / "Info.plist").open("rb") as handle:
+        bundle = plistlib.load(handle)
+    if bundle.get("CFBundleDisplayName") != "Mana-Agent":
+        raise ValueError("The macOS Desktop bundle must display the name Mana-Agent")
+    for key in ("CFBundleName", "CFBundleExecutable"):
+        if bundle.get(key) != APP_NAME:
+            raise ValueError(f"The macOS Desktop {key} must match the packaged name {APP_NAME!r}")
+    # Electron builds child process paths from CFBundleName and the helper suffix.
+    for suffix in ("", " (GPU)", " (Plugin)", " (Renderer)"):
+        helper_name = f"{APP_NAME} Helper{suffix}"
+        helper = contents / "Frameworks" / f"{helper_name}.app" / "Contents/MacOS" / helper_name
+        if not helper.is_file():
+            raise ValueError(f"The macOS Desktop bundle is missing the helper executable {helper_name!r}")
+    if bundle.get("CFBundleIconName") != "Icon" or not (resources / "Assets.car").is_file():
+        raise ValueError("The macOS Desktop bundle is missing its Icon Composer catalog")
+    if bundle.get("CFBundleIconFile") != "icon.icns" or not (resources / "icon.icns").is_file():
+        raise ValueError("The macOS Desktop bundle is missing its fallback icon")
+
+
 def mac_signature(app: Path, runtime: Path) -> None:
     run(["codesign", "--verify", "--deep", "--strict", "--verbose=2", app])
     identity = run(["codesign", "--display", "--verbose=2", app], capture_output=True, text=True)
@@ -109,14 +131,7 @@ def smoke(binary: Path, resources: Path, package_root: Path, scratch: Path,
     system, arch, _ = runtime_target()
     runtime = resources / "runtime"
     if system == "macos":
-        with (package_root / "Contents/Info.plist").open("rb") as handle:
-            bundle = plistlib.load(handle)
-        if any(bundle.get(key) != "Mana-Agent" for key in ("CFBundleDisplayName", "CFBundleName")):
-            raise ValueError("The macOS Desktop bundle must display the name Mana-Agent")
-        if bundle.get("CFBundleIconName") != "Icon" or not (resources / "Assets.car").is_file():
-            raise ValueError("The macOS Desktop bundle is missing its Icon Composer catalog")
-        if bundle.get("CFBundleIconFile") != "icon.icns" or not (resources / "icon.icns").is_file():
-            raise ValueError("The macOS Desktop bundle is missing its fallback icon")
+        verify_macos_bundle_layout(package_root)
         mac_signature(package_root, runtime)
     if read_json(runtime / "mana-runtime.json") != manifest["runtime"]:
         raise ValueError("The packaged Desktop runtime differs from its verified input")

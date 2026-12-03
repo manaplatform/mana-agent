@@ -7,6 +7,7 @@ import io
 import json
 from hashlib import sha256
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import subprocess
@@ -22,7 +23,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github/workflows"
-RUNNERS = {"macos-15", "macos-15-intel", "windows-2025", "windows-11-arm", "ubuntu-24.04", "ubuntu-24.04-arm"}
+NON_MAC_RUNNERS = {"windows-2025", "windows-11-arm", "ubuntu-24.04", "ubuntu-24.04-arm"}
 
 
 def workflow(name):
@@ -98,7 +99,8 @@ def test_build_workflows_are_native_and_read_only(product):
     assert "id-token" not in source
     assert "secrets." not in source
     job = config["jobs"]["install" if product == "publish-pypi" else "build"]
-    assert {row["runner"] for row in job["strategy"]["matrix"]["include"]} == RUNNERS
+    mac_runners = {"macos-26", "macos-26-intel"} if product == "release-desktop" else {"macos-15", "macos-15-intel"}
+    assert {row["runner"] for row in job["strategy"]["matrix"]["include"]} == NON_MAC_RUNNERS | mac_runners
     if product == "publish-pypi":
         assert source.count("python -m build") == 1
     else:
@@ -136,6 +138,61 @@ def test_macos_desktop_icon_uses_system_backgrounds():
         {"value": "system-light"},
         {"appearance": "dark", "value": "system-dark"},
     ]
+
+
+def test_macos_desktop_release_uses_native_macos_26_runners():
+    job = workflow("release-desktop")["jobs"]["build"]
+    mac_rows = [row for row in job["strategy"]["matrix"]["include"] if row["id"].startswith("macos-")]
+    assert {(row["id"], row["arch"], row["runner"]) for row in mac_rows} == {
+        ("macos-arm64", "arm64", "macos-26"),
+        ("macos-x64", "x64", "macos-26-intel"),
+    }
+
+
+@pytest.mark.parametrize(("change", "error"), [
+    ("valid", None),
+    ("short bundle name", "CFBundleName"),
+    ("wrong main executable name", "CFBundleExecutable"),
+    ("missing renderer", "helper executable .*Renderer"),
+    ("missing catalog", "Icon Composer catalog"),
+    ("missing fallback icon", "fallback icon"),
+])
+def test_macos_desktop_bundle_layout(tmp_path, release_scripts, change, error):
+    smoke = importlib.import_module("smoke_desktop")
+    app = tmp_path / f"{smoke.APP_NAME}.app"
+    contents = app / "Contents"
+    resources = contents / "Resources"
+    resources.mkdir(parents=True)
+    for filename in ("Assets.car", "icon.icns"):
+        (resources / filename).touch()
+    for suffix in ("", " (GPU)", " (Plugin)", " (Renderer)"):
+        helper_name = f"{smoke.APP_NAME} Helper{suffix}"
+        executable = contents / "Frameworks" / f"{helper_name}.app" / "Contents/MacOS" / helper_name
+        executable.parent.mkdir(parents=True)
+        if change != "missing renderer" or suffix != " (Renderer)":
+            executable.touch()
+    bundle = {
+        "CFBundleDisplayName": "Mana-Agent",
+        "CFBundleName": smoke.APP_NAME,
+        "CFBundleExecutable": smoke.APP_NAME,
+        "CFBundleIconName": "Icon",
+        "CFBundleIconFile": "icon.icns",
+    }
+    if change == "short bundle name":
+        bundle["CFBundleName"] = "Mana-Agent"
+    elif change == "wrong main executable name":
+        bundle["CFBundleExecutable"] = "Electron"
+    elif change == "missing catalog":
+        (resources / "Assets.car").unlink()
+    elif change == "missing fallback icon":
+        (resources / "icon.icns").unlink()
+    (contents / "Info.plist").write_bytes(plistlib.dumps(bundle))
+
+    if error is None:
+        smoke.verify_macos_bundle_layout(app)
+    else:
+        with pytest.raises(ValueError, match=error):
+            smoke.verify_macos_bundle_layout(app)
 
 
 def pe_image(machine: int) -> bytes:

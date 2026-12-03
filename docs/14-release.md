@@ -198,6 +198,39 @@ on Linux x64 and ARM64 and Windows x64 and ARM64. Check that both Linux
 installers stage and smoke-test, Windows Desktop uninstalls, and Windows ARM64
 starts the portable TUI without a system Python on `PATH`.
 
+### macOS Desktop icon compilation and helper lookup
+
+Release `v2026.12.03.1` failed at two different stages. The ARM64 job ran
+Xcode 26.3 on macOS 15.8.2. `actool` started, but its asset runtime reported
+missing CoreMedia and MediaToolbox symbols and terminated during Icon Composer
+compilation. Both Desktop architectures now build and smoke-test on native
+macOS 26 GitHub runners using the image's default Xcode. The checkout launcher
+uses its existing legacy icon path on macOS versions that cannot render the
+catalog. [ARM64 release job](https://github.com/manaplatform/mana-agent/actions/runs/46994955572/job/143880804532) · [GitHub-hosted macOS runner labels](https://docs.github.com/en/actions/how-tos/write-workflows/choose-where-workflows-run/choose-the-runner-for-a-job)
+
+The Intel job created and signed the package, but Electron aborted during the
+DMG launch with `Unable to find helper app`. Electron Builder named the helper
+bundles `Mana-Agent Desktop Helper…`, while the branding override set
+`CFBundleName` to `Mana-Agent`. Electron uses `CFBundleName` to resolve branded
+helper paths. Signature verification passed because the files it sealed were
+present. Visible branding now uses `CFBundleDisplayName`, and Electron Builder
+sets the internal bundle name to match the executable and helpers. The smoke
+script validates the layout in both the DMG and update ZIP before launching
+them. [Intel release job](https://github.com/manaplatform/mana-agent/actions/runs/46994955572/job/143880804422) · [Electron helper lookup](https://github.com/electron/electron/blob/v45.5.0/shell/app/electron_main_delegate_mac.mm) · [Electron bundle name lookup](https://github.com/electron/electron/blob/v45.5.0/shell/common/application_info_mac.mm)
+
+**Do not reintroduce** an Xcode override that compiles the Icon Composer
+catalog on a macOS 15 release host, or a `CFBundleName` branding override that
+diverges from the packaged helper prefix. Run
+`python -m pytest -q tests/test_publish_pypi_workflow.py -k 'macos_desktop or build_workflows'`
+for the layout and runner regressions. Use the
+[local packaging commands](electron-desktop.md#build-local-standalone-artifacts)
+on macOS ARM64 and Intel to verify both installer formats, including the legacy
+icon and the signature before and after launch. To check macOS 15 compatibility,
+run the same smoke command there against the staged artifacts from the matching
+macOS 26 architecture. Verify a fresh build from the corrected source. A rerun
+of `v2026.12.03.1` uses its frozen source commit. Native package verification
+is pending.
+
 ## Verification and regressions
 
 ```sh

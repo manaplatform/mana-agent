@@ -75,18 +75,21 @@ LocalExecutionStore(mana_home() / "execution").create_task(TaskRecord(
       const plist = join(contents, 'Info.plist')
       const bundleValue = (key: string) =>
         execFileSync('/usr/bin/plutil', ['-extract', key, 'raw', '-o', '-', plist], { encoding: 'utf8' }).trim()
-      for (const key of ['CFBundleDisplayName', 'CFBundleName']) {
-        expect(bundleValue(key)).toBe('Mana-Agent')
-      }
+      expect(bundleValue('CFBundleDisplayName')).toBe('Mana-Agent')
+      expect(bundleValue('CFBundleName')).toBe(packaged ? 'Mana-Agent Desktop' : 'Electron')
       if (!packaged) {
         expect(bundleValue('CFBundleIconFile')).toBe('mana-agent.icns')
         const icon = await readFile(join(contents, 'Resources', 'mana-agent.icns'))
         expect(icon.toString('ascii', 0, 4)).toBe('icns')
         const xcode = spawnSync('/usr/bin/xcodebuild', ['-version'], { encoding: 'utf8' })
         const xcodeMajor = Number(xcode.stdout?.match(/^Xcode (\d+)/)?.[1])
-        if (xcode.status === 0 && xcodeMajor >= 26) {
+        const macOS = Number.parseInt(execFileSync('/usr/bin/sw_vers', ['-productVersion'], { encoding: 'utf8' }), 10)
+        const catalog = join(contents, 'Resources', 'Assets.car')
+        if (macOS >= 26 && xcode.status === 0 && xcodeMajor >= 26) {
           expect(bundleValue('CFBundleIconName')).toBe('ManaAgent')
-          expect((await stat(join(contents, 'Resources', 'Assets.car'))).size).toBeGreaterThan(0)
+          expect((await stat(catalog)).size).toBeGreaterThan(0)
+        } else {
+          await expect(stat(catalog)).rejects.toMatchObject({ code: 'ENOENT' })
         }
       }
     }

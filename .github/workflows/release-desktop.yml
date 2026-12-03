@@ -29,8 +29,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runner: macos-15, id: macos-arm64, arch: arm64 }
-          - { runner: macos-15-intel, id: macos-x64, arch: x64 }
+          # Use the runner's Xcode on the macOS generation that supports Icon Composer.
+          - { runner: macos-26, id: macos-arm64, arch: arm64 }
+          - { runner: macos-26-intel, id: macos-x64, arch: x64 }
           - { runner: windows-2025, id: windows-x64, arch: x64 }
           - { runner: windows-11-arm, id: windows-arm64, arch: arm64 }
           - { runner: ubuntu-24.04, id: linux-x64, arch: x64 }
@@ -83,8 +84,6 @@ jobs:
       - name: Build the native packages
         if: steps.cached.outputs.artifact-id == ''
         working-directory: apps/desktop
-        env:
-          DEVELOPER_DIR: ${{ runner.os == 'macOS' && '/Applications/Xcode_26.3.app/Contents/Developer' || '' }}
         run: |
           npm ci
           npm run check

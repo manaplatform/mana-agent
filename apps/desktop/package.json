@@ -26,8 +26,7 @@
     "mac": {
       "icon": "resources/ManaAgent.icon",
       "extendInfo": {
-        "CFBundleDisplayName": "Mana-Agent",
-        "CFBundleName": "Mana-Agent"
+        "CFBundleDisplayName": "Mana-Agent"
       },
       "target": [
         "dmg",

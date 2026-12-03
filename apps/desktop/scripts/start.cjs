@@ -1,6 +1,7 @@
 const { execFileSync, spawn, spawnSync } = require('node:child_process')
 const { createHash } = require('node:crypto')
 const { constants, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync } = require('node:fs')
+const { release } = require('node:os')
 const { basename, dirname, join, resolve } = require('node:path')
 const { build } = require('../package.json')
 
@@ -24,19 +25,21 @@ function desktopExecutable() {
   const source = resolve(dirname(electron), '../..')
   if (!source.endsWith('.app')) return electron
 
-  const names = build.mac.extendInfo
-  const displayName = names.CFBundleDisplayName
+  const { CFBundleDisplayName } = build.mac.extendInfo
   const metadata = {
-    ...names,
+    CFBundleDisplayName,
     CFBundleIdentifier: `${build.appId}.development`,
     CFBundleIconFile: 'mana-agent.icns',
   }
   const icon = resolve(__dirname, '../public/mana-icon-light.png')
   const iconDocument = resolve(__dirname, '..', build.mac.icon)
   const iconName = basename(iconDocument, '.icon')
-  const actool = spawnSync('/usr/bin/xcrun', ['actool', '--version'], { encoding: 'utf8' })
-  const compilerMajor = Number(actool.stdout?.match(/<key>short-bundle-version<\/key>\s*<string>(\d+)/)?.[1])
-  const useNativeIcon = actool.status === 0 && compilerMajor >= 26
+  // Darwin 25 is macOS 26, the first release that renders the Icon Composer catalog.
+  const actool = Number.parseInt(release(), 10) >= 25
+    ? spawnSync('/usr/bin/xcrun', ['actool', '--version'], { encoding: 'utf8' })
+    : undefined
+  const compilerMajor = Number(actool?.stdout?.match(/<key>short-bundle-version<\/key>\s*<string>(\d+)/)?.[1])
+  const useNativeIcon = actool?.status === 0 && compilerMajor >= 26
   const { ino, mtimeMs } = statSync(electron)
   const hash = createHash('sha256').update(JSON.stringify([electron, ino, mtimeMs, metadata]))
   if (useNativeIcon) {
@@ -49,7 +52,7 @@ function desktopExecutable() {
   }
   const fingerprint = hash.digest('hex').slice(0, 16)
   const cache = resolve(__dirname, '../node_modules/.cache/mana-agent', fingerprint)
-  const bundle = join(cache, `${displayName}.app`)
+  const bundle = join(cache, `${CFBundleDisplayName}.app`)
   // Electron uses the binary name to distinguish a checkout from an installed app.
   const executable = join(bundle, 'Contents', 'MacOS', basename(electron))
   if (existsSync(executable)) return executable

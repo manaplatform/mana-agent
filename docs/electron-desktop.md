@@ -25,7 +25,9 @@ The old checkout launcher started the stock Electron bundle, whose display
 name appeared in the macOS Dock. On Mac, `npm start` prepares and reuses a
 locally signed `Mana-Agent.app` under the Desktop dependency cache. Both that
 bundle and the installer declare **Mana-Agent** as their display name. The
-package product name continues to identify the existing Desktop profile.
+checkout retains `Electron` as its internal bundle name. The installer uses
+`Mana-Agent Desktop` for its internal bundle name, executable, helper prefix,
+and existing Desktop profile.
 
 **Do not reintroduce** a checkout launcher that opens the stock Mac bundle
 directly. Verify after a build with the start command above and check the Dock
@@ -110,9 +112,10 @@ The catalog uses Apple's System Light and System Dark backgrounds. The former
 custom Dark fill drew a navy background even when macOS used black for other
 Dark icons.
 The installer includes this catalog, and `npm start` compiles it for the
-checkout bundle when Xcode 26 or newer is selected. With an older macOS or an
-unavailable compiler, the running app uses the Light or Dark artwork selected
-by Desktop Appearance. Windows and Linux use that artwork for the window icon.
+checkout bundle on macOS 26 or newer with Xcode 26 or newer. With an older
+macOS or an unavailable compiler, the checkout embeds a legacy icon and the
+running app uses the Light or Dark artwork selected by Desktop Appearance.
+Windows and Linux use that artwork for the window icon.
 
 The previous workspace used one rectangular icon for all themes. Its square
 slot stretched the artwork, and the icon source stayed fixed when the
@@ -122,8 +125,8 @@ requires both the native icon catalog and the legacy icon in the DMG and ZIP.
 
 The checkout launcher previously embedded a flat icon and then replaced the
 Dock image at startup. That override bypassed the system background and tint.
-The workspace smoke test now checks that the checkout bundle includes the
-catalog when the selected Xcode supports it.
+The workspace smoke test checks for the catalog on macOS 26 or newer with a
+compatible Xcode, and for a legacy icon on older hosts.
 
 **Do not reintroduce** custom fills for the macOS icon background, stretched
 artwork, or a Dock icon override when macOS can render the bundle's catalog.
@@ -185,9 +188,9 @@ source.
 ## Build local standalone artifacts
 
 Build a Core wheel, then stage the appropriate private CPython runtime on the
-target platform. macOS packaging requires Xcode 26 or newer for Icon Composer.
-Select that Xcode with `DEVELOPER_DIR` if the default toolchain is older. The
-first command below expects the current Core version.
+target platform. To match the macOS release jobs, build on macOS 26 or newer
+with Xcode 26 or newer. The first command below expects the current Core
+version.
 
 ```sh
 python -m pip wheel --no-deps --wheel-dir dist .

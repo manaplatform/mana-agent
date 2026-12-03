@@ -4,6 +4,8 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-11-29
 
+- 2026-12-03 — macOS Desktop release CI. Build the Icon Composer catalog on native macOS 26 runners and preserve the internal bundle name Electron uses to locate its helpers. Check helper paths in the DMG and ZIP before launch and use the checkout's legacy icon on older macOS hosts. Verify with `python -m pytest -q tests/test_publish_pypi_workflow.py -k 'macos_desktop or build_workflows'` and the [native package smoke commands](docs/electron-desktop.md#build-local-standalone-artifacts) on macOS ARM64 and Intel. These checks are pending. See the [release regression](docs/14-release.md#macos-desktop-icon-compilation-and-helper-lookup).
+
 - 2026-12-03 — macOS icon background. Use the System Light and System Dark presets so a Dark Dock icon uses macOS's neutral background. Verify with `python -m pytest -q tests/test_publish_pypi_workflow.py -k macos_desktop_icon` and relaunch the [Desktop checkout](docs/electron-desktop.md#run-from-a-checkout) to inspect the Dock. The pytest check is pending.
 
 - 2026-12-03 — Desktop checkout icon. Compile the native app icon catalog for `npm start` when Xcode 26 or newer is available. Let macOS render the selected Dock background and tint, with Light and Dark artwork as the fallback. Verify with `npm --prefix apps/desktop run build`, the [checkout start command](docs/electron-desktop.md#run-from-a-checkout), and `MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- workspace.spec.ts`.
