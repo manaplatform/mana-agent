@@ -37,7 +37,35 @@ comparison showed a five-second subprocess wait on that path.
 integration check that the Textual startup screen must await. Keep a submitted
 draft and its attachments until the initialized gateway can accept them.
 
+## Gateway and setup regression fixtures
+
+The full suite exposed three fixture failures during startup checks. The
+lane-budget test set a cost ceiling while relying on a default model profile
+with unknown prices. The routing guard rejected the model before the lane
+budget could be checked. The fixture now supplies explicit test prices and
+token limits so the assertion reaches the lane contract.
+
+The session test counted calls to the workspace service's compatibility
+factory. Normal chat opening saves through a different entry point, so the
+test now compares persisted session IDs after opening a chat and after each
+turn. The GitHub timeout test now simulates the async process used by setup
+and checks that setup reports the unavailable status, kills the process, and
+awaits its exit.
+
+**Do not reintroduce** reliance on catalog prices in the budget fixture,
+session factory call counts as a proxy for persisted sessions, or synchronous
+GitHub CLI probes in setup.
+
 ## Verification
+
+The focused fixture checks are:
+
+```sh
+venv/bin/python -m pytest -q \
+  tests/gateway/test_chat_gateway.py::test_gateway_keeps_task_policy_when_lane_has_no_explicit_cap \
+  tests/gateway/test_chat_gateway.py::test_gateway_does_not_create_sessions_per_message \
+  tests/test_memory_architecture.py::test_configuration_tui_survives_github_status_timeout
+```
 
 Run the targeted checks:
 

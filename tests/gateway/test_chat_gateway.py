@@ -1247,6 +1247,18 @@ def test_gateway_keeps_task_policy_when_lane_has_no_explicit_cap(
         coding_agent=False,
         settings=Settings(
             OPENAI_API_KEY="test-key",
+            OPENAI_CHAT_MODEL="gpt-4.1-mini",
+            # Startup requires priced candidates when this test sets a cost ceiling.
+            MANA_MODEL_PROFILES=[
+                {
+                    "provider": "openai",
+                    "model_id": "gpt-4.1-mini",
+                    "context_window": 128_000,
+                    "max_output_tokens": 4_096,
+                    "input_cost_per_million": 1.0,
+                    "output_cost_per_million": 2.0,
+                }
+            ],
             MANA_ROUTING_TASK_TOKEN_BUDGET=40_000,
             MANA_ROUTING_TASK_COST_BUDGET=40.0,
         ),
@@ -1621,22 +1633,19 @@ def test_gateway_does_not_create_sessions_per_message(tmp_path: Path, monkeypatc
     monkeypatch.setattr("mana_agent.gateway.turn_engine.decide_chat_route", lambda **kwargs: _answer_decision())
     monkeypatch.setattr("mana_agent.gateway.turn_engine.handle_small_direct_edit", lambda *args, **kwargs: SimpleNamespace(handled=False))
     gateway = AgentChatGateway(tmp_path, coding_agent=False, agent_tools=False, chat_service=ChatService())
-    create_calls = 0
-    original_create = gateway._workspaces.create_session
 
-    def counted_create(*args: Any, **kwargs: Any):
-        nonlocal create_calls
-        create_calls += 1
-        return original_create(*args, **kwargs)
+    def persisted_session_ids() -> set[str]:
+        return {record.session_id for record in gateway._workspaces.store.list_sessions()}
 
-    monkeypatch.setattr(gateway._workspaces, "create_session", counted_create)
+    previous_sessions = persisted_session_ids()
     session_id = gateway.create_session(frontend="test")
+    assert session_id not in previous_sessions
+    assert persisted_session_ids() == previous_sessions | {session_id}
+
     for message in ("one", "two", "three"):
         gateway.process_turn(session_id, message)
+        assert persisted_session_ids() == previous_sessions | {session_id}
 
-    # Opening the chat creates exactly one session. Turns and model/tool calls
-    # must not create additional sessions.
-    assert create_calls == 1
     assert {row["session_id"] for row in gateway.session_messages(session_id)} == {session_id}
 
 
