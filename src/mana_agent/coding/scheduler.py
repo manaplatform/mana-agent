@@ -48,6 +48,9 @@ READ_TOOL_NAMES = frozenset({
     "batch_list_files",
     "find_symbols",
     "call_graph",
+    "navigate_symbol",
+    "repository_map",
+    "context_read_artifact",
     "git_status",
     "git_diff",
     "git_log",
@@ -107,6 +110,9 @@ def extract_target_paths(tool_name: str, arguments: dict[str, Any]) -> set[str]:
         val = arguments.get(key)
         if isinstance(val, str) and val.strip():
             paths.add(_normalize_path_key(val))
+
+    if normalized in {"list_files", "repo_search", "find_symbols", "call_graph", "navigate_symbol", "repository_map"}:
+        paths.update(_normalize_path_key(path) for path in (arguments.get("paths") or ()) if isinstance(path, str))
 
     # Batch read files
     if normalized in {"batch_read_files", "repo_batch_read"}:

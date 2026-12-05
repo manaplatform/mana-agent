@@ -136,6 +136,14 @@ For an external Codex turn, Codex owns its own inspection, planning, file/tool s
 ### Rule 33 — Internal coding must use registered tools
 The internal engine may use repository search, file read/edit/patch, shell, Git, browser, documentation, API, and other authorized programming tools, including programmatic orchestration when supported. Validate each call. No invented shell privileges, hidden tool fallback, or bypass of the shared security gate.
 
+Repository intelligence is a model-selected capability in the active native
+assignment. Keep parsing, maps, and language servers lazy and scoped. Report
+syntax and text candidates separately from language-server resolutions. Bind
+retained source to its workspace, version, and covered range. Language-server
+startup requires the existing command authorization and isolated source
+snapshot. Context projections must preserve provider-accepted history and
+exact approval and verification receipts.
+
 ### Rule 34 — Never switch coding engines on failure
 If the selected Codex backend is missing, unauthenticated, unavailable, or returns an invalid result, stop with a clear backend error. Likewise, do not fall back from an internal failure to Codex without a fresh authorized selection. Explicit user-initiated reconfiguration is a separate operation.
 

@@ -84,6 +84,11 @@ jobs:
       - name: Test
         run: python -m pytest -q
 
+      - name: Test optional repository intelligence
+        run: |
+          python -m pip install ".[repository-intelligence]"
+          python -m pytest -q tests/coding/test_repository_intelligence.py tests/coding/test_language_server.py
+
       - name: Deterministic Fleet smoke suite
         run: python -m pytest -q tests/fleet
 

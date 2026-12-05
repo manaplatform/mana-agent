@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import re
+import subprocess
 import os
 import tempfile
 import uuid
@@ -37,6 +39,33 @@ class LocalDockerProvider(ProviderBase):
         self.default_image = default_image
         self.docker_binary = docker_binary
         self.secret_resolver = secret_resolver or EnvironmentSecretResolver()
+
+    def language_server_launch(self, image: str, argv: tuple[str, ...]) -> "DockerLanguageServerLaunch":
+        """Resolve an already-installed image against a host-local Docker daemon."""
+        binary = shutil.which(self.docker_binary)
+        if not binary:
+            raise FileNotFoundError("Docker CLI is unavailable")
+        if os.name == "nt":
+            endpoint = "npipe:////./pipe/docker_engine"
+        else:
+            sockets = (Path.home() / ".docker/run/docker.sock", Path("/var/run/docker.sock"))
+            local = next((path for path in sockets if path.exists()), None)
+            if local is None:
+                raise FileNotFoundError("No local Docker socket is available")
+            endpoint = f"unix://{local}"
+        # Never resolve a repository-hosted Docker config, remote daemon, or inherited credentials.
+        environment = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "WINDIR") if key in os.environ}
+        prefix = [binary, "--host", endpoint]
+        with tempfile.TemporaryDirectory(prefix="mana-docker-config-") as config:
+            environment["DOCKER_CONFIG"] = config
+            result = subprocess.run([*prefix, "image", "inspect", "--format", "{{.Id}}", "--", image],
+                                    cwd=config, env=environment, stdin=subprocess.DEVNULL, capture_output=True,
+                                    timeout=4, check=False, text=True)
+        digest = result.stdout.strip()
+        if result.returncode or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
+            raise RuntimeError("The configured Docker image is not installed locally")
+        environment.pop("DOCKER_CONFIG")
+        return DockerLanguageServerLaunch(prefix, environment, digest, argv)
 
     async def _run(self, *args: str, timeout: int = 120, input_data: bytes | None = None) -> tuple[int, bytes, bytes]:
         try:
@@ -213,3 +242,90 @@ class LocalDockerProvider(ProviderBase):
         code, out, err = await self._run("version", "--format", "{{json .Server}}", timeout=10)
         message = out.decode(errors="replace")[:500] if code == 0 else err.decode(errors="replace")[-500:]
         return ProviderHealth(provider=self.name, available=code == 0, message=message)
+
+
+
+class DockerLanguageServerLaunch:
+    """Fixed read-only stdio profile. Only the approved snapshot is visible in the container."""
+    def __init__(self, prefix, environment, image_id, argv):
+        self.prefix, self.environment, self.image_id, self.argv = prefix, environment, image_id, argv
+
+    def _argv(self, snapshot: str, name: str) -> list[str]:
+        return [*self.prefix, "run", "--rm", "--interactive", "--pull=never", "--name", name,
+                "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                "--user=65534:65534", "--cpus=1", "--memory=512m", "--pids-limit=64",
+                "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=64m", "--workdir", "/workspace",
+                "--env", "HOME=/tmp", "--env", "TMPDIR=/tmp",
+                "--mount", f"type=bind,src={snapshot},dst=/workspace,readonly",
+                "--entrypoint", self.argv[0], self.image_id, *self.argv[1:]]
+
+    def approval_argv(self) -> list[str]:
+        return self._argv("<approved source snapshot>", "<managed language server>")
+
+    def open(self, documents):
+        return DockerLanguageServerTransport(self, documents)
+
+
+class DockerLanguageServerTransport:
+    def __init__(self, launch, documents):
+        self.launch = launch
+        self.name = f"mana-lsp-{uuid.uuid4().hex}"
+        self.temporary = tempfile.TemporaryDirectory(prefix="mana-lsp-")
+        self.process = None
+        self.closed = False
+        base = Path(self.temporary.name).resolve()
+        self.snapshot = base / "source"
+        config = base / "docker"
+        self.environment = {**launch.environment, "DOCKER_CONFIG": str(config)}
+        try:
+            self.snapshot.mkdir(mode=0o755)
+            config.mkdir(mode=0o700)
+            for path, content in documents.items():
+                self.update(path, content)
+            if "," in str(self.snapshot):
+                raise ValueError("Docker source snapshot path contains an unsupported separator")
+            self.process = subprocess.Popen(launch._argv(str(self.snapshot), self.name), cwd=config,
+                env=self.environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            self.stdin, self.stdout = self.process.stdin, self.process.stdout
+        except BaseException:
+            self.close()
+            raise
+
+    def update(self, path, content):
+        from mana_agent.repository_evidence.models import relative_source
+
+        destination = self.snapshot / relative_source(path)
+        destination.parent.mkdir(parents=True, mode=0o755, exist_ok=True)
+        temporary = destination.with_name(".mana-lsp-" + uuid.uuid4().hex)
+        try:
+            temporary.write_bytes(content)
+            temporary.chmod(0o644)
+            os.replace(temporary, destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def finish(self):
+        if self.process:
+            try:
+                self.process.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            if self.process:
+                if self.process.poll() is None:
+                    self.process.kill()
+                    self.process.wait(timeout=2)
+                subprocess.run([*self.launch.prefix, "rm", "--force", self.name],
+                               cwd=self.environment["DOCKER_CONFIG"], env=self.environment, timeout=3,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            # The daemon still owns any container if the control connection went away.
+            import logging
+            logging.getLogger(__name__).warning("Local Docker did not confirm language-server cleanup")
+        finally:
+            self.temporary.cleanup()

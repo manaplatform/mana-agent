@@ -752,7 +752,7 @@ class ModeWorkflow:
             )
         caps = set(self.lane.inspect_task(child_id).capabilities)
         allowed = frozenset(name for name, required in TOOL_CAPABILITIES.items()
-                            if required <= caps and name != "verify_project")
+                            if (required <= caps and name != "verify_project") or name == "context_read_artifact")
         worker = configured.for_assignment(root=root, task_id=child_id)
         try:
             return worker.generate(state["goal"], gateway_task_id=child_id, adaptive_mode=state["mode"],
@@ -923,6 +923,8 @@ class ModeWorkflow:
                                          or row.get("result", {}).get("source_versions") == versions]}
 
     def _refresh_adaptive_history(self, root: Path, resume: dict, versions: dict[str, str]) -> tuple[list[dict], set[str]]:
+        from mana_agent.repository_evidence.observations import source_rows
+
         messages = []
         stale = set()
         for message in resume.get("native_messages", []):
@@ -938,8 +940,8 @@ class ModeWorkflow:
                 messages.append(message)
                 continue
             updated = False
-            for row in result.get("files", [result]) or [result]:
-                if not isinstance(row, dict) or row.get("stale"):
+            for row in source_rows(result):
+                if row.get("stale"):
                     continue
                 source = row.get("source_evidence")
                 if not isinstance(source, dict) or source.get("source_kind") != "file":
@@ -952,7 +954,8 @@ class ModeWorkflow:
                         except ValueError:
                             versions[path] = "unavailable"
                     if versions[path] != revision:
-                        row.pop("content", None)
+                        for key in ("content", "signature", "hover", "preview", "source_preview", "symbol"):
+                            row.pop(key, None)
                         source.pop("excerpt", None)
                         row.update(ok=False, stale=True, error="The file changed since this observation. Refresh only if needed.")
                         stale.add(path)

@@ -74,6 +74,8 @@ class Settings(BaseSettings):
     mana_model_capability_overrides: list[dict[str, Any]] = Field(default_factory=list, alias="MANA_MODEL_CAPABILITY_OVERRIDES")
     mana_capability_probe_permissions: dict[str, str] = Field(default_factory=dict, alias="MANA_CAPABILITY_PROBE_PERMISSIONS")
 
+    mana_language_servers: dict[str, dict] = Field(default_factory=dict, alias="MANA_LANGUAGE_SERVERS")
+    mana_structural_cache_files: int = Field(default=32, ge=0, le=128, alias="MANA_STRUCTURAL_CACHE_FILES")
     mana_execution_trace_max_bytes: int = Field(default=104_857_600, ge=1024, alias="MANA_EXECUTION_TRACE_MAX_BYTES")
     mana_activity_visibility: Literal["minimal", "normal", "verbose"] = Field(default="normal", alias="MANA_ACTIVITY_VISIBILITY")
     mana_config_schema_version: int = Field(default=3, alias="MANA_CONFIG_SCHEMA_VERSION")

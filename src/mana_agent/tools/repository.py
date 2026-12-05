@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import fnmatch
 import json
 import os
@@ -260,8 +259,9 @@ def validate_repository_discovery(args: dict[str, Any], *, tool: str = "") -> tu
 
 def validate_delegated_discovery(tool: str, args: dict[str, Any]) -> None:
     """Fence scoped parent jobs before handing their arguments to a tool worker."""
-    if tool in {"repo_search", "list_files", "find_symbols", "call_graph"}:
-        _selected_discovery_scope(args, repository_search_allowed=False, allow_root_listing=tool == "list_files")
+    if tool in {"repo_search", "list_files", "find_symbols", "call_graph", "read_symbol", "navigate_symbol", "repository_map"}:
+        selection = {**args, "paths": [args["path"]]} if args.get("path") and not args.get("paths") else args
+        _selected_discovery_scope(selection, repository_search_allowed=False, allow_root_listing=tool == "list_files")
     elif tool in {"repo_batch_search", "batch_search_files"}:
         for entry in args.get("patterns") or []:
             _selected_discovery_scope(entry, repository_search_allowed=False)
@@ -281,6 +281,7 @@ def list_repository_directories(root: Path) -> dict[str, Any]:
 
 def execute_repository_discovery(
     root: Path, tool: str, args: dict[str, Any], *, repository_search_allowed: bool = True,
+    structural_cache=None, max_output_bytes: int = 48_000,
 ) -> dict[str, Any]:
     """Execute a model-selected discovery operation; missing scope never triggers a scan."""
     from mana_agent.tools.repository_search import InvalidSearchPattern
@@ -297,6 +298,15 @@ def execute_repository_discovery(
         return batch_list_files(root, queries=args.get("queries") or [], limit=args.get("limit") or 200,
                                 model_selected=True, repository_search_allowed=repository_search_allowed)
     try:
+        if tool in {"find_symbols", "call_graph", "read_symbol", "navigate_symbol", "repository_map"}:
+            from mana_agent.tools.structural_analysis import inspect_structure
+
+            if tool == "repository_map" and len(args.get("paths") or []) != 1:
+                raise ValueError("Select one repository-relative package or directory for the map")
+            selection = {**args, "paths": [args["path"]]} if args.get("path") and not args.get("paths") else args
+            scope = _selected_discovery_scope(selection, repository_search_allowed=repository_search_allowed)
+            return inspect_structure(root.resolve(), tool, args, cache=structural_cache, scope=scope,
+                                     max_output_bytes=max_output_bytes)
         options = {
             "glob": str(args.get("glob") or "**/*"),
             "scope": _selected_discovery_scope(
@@ -310,10 +320,6 @@ def execute_repository_discovery(
         limit = int(args.get("limit") or 100)
         if tool == "repo_search":
             return repo_search(root, query=query, limit=limit, **options, **_text_search_options(args))
-        if tool == "find_symbols":
-            return find_symbols(root, query=query, limit=limit, **options)
-        if tool == "call_graph":
-            return call_graph(root, query=query, limit=limit, **options)
         raise ValueError("Unknown repository discovery tool")
     except (TypeError, ValueError, re.error) as exc:
         status = "invalid_pattern" if isinstance(exc, InvalidSearchPattern) else "invalid_selection"
@@ -588,119 +594,20 @@ def apply_patch_batch(repo_root: Path, *, patches: list[dict[str, Any]]) -> dict
 
 def find_symbols(repo_root: Path, *, query: str = "", limit: int = 100, glob: str = "**/*",
                  scope: tuple[str, ...] | None = None) -> dict[str, Any]:
-    """Find Python classes/functions/methods using ast."""
+    """Find source declarations using the language's available structural adapter."""
+    from mana_agent.tools.structural_analysis import inspect_structure
 
-    root = repo_root.resolve()
-    needle = str(query or "").lower()
-    max_items = max(1, min(int(limit or 100), 1000))
-    symbols: list[dict[str, Any]] = []
-    for path in _discovery_files(root, glob, scope):
-        if (path.suffix != ".py" or not _matches_file_glob(path.relative_to(root).as_posix(), glob)
-                or not _searchable(root, path) or _is_binary(path)):
-            continue
-        rel = path.relative_to(root).as_posix()
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-        except (SyntaxError, OSError, UnicodeDecodeError):
-            continue
-        parents: list[str] = []
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef):
-                name = node.name
-                kind = "class"
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                name = node.name
-                kind = "function"
-            else:
-                continue
-            if needle and needle not in name.lower():
-                continue
-            symbols.append({"file": rel, "line": int(getattr(node, "lineno", 1)), "name": name, "kind": kind, "parents": parents})
-            if len(symbols) >= max_items:
-                return {"ok": True, "symbols": symbols, "limit": max_items, "truncated": True}
-    return {"ok": True, "symbols": symbols, "limit": max_items, "truncated": False}
-
-
-def _call_name(node: ast.AST) -> str:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        parent = _call_name(node.value)
-        return f"{parent}.{node.attr}" if parent else node.attr
-    if isinstance(node, ast.Call):
-        return _call_name(node.func)
-    return ""
-
-
-class _CallGraphVisitor(ast.NodeVisitor):
-    def __init__(self, file_path: str) -> None:
-        self.file_path = file_path
-        self.scope: list[str] = []
-        self.edges: list[dict[str, Any]] = []
-
-    def visit_ClassDef(self, node: ast.ClassDef) -> Any:
-        self.scope.append(node.name)
-        self.generic_visit(node)
-        self.scope.pop()
-
-    def visit_FunctionDef(self, node: ast.FunctionDef) -> Any:
-        self._visit_function(node)
-
-    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> Any:
-        self._visit_function(node)
-
-    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        self.scope.append(node.name)
-        self.generic_visit(node)
-        self.scope.pop()
-
-    def visit_Call(self, node: ast.Call) -> Any:
-        caller = ".".join(self.scope) if self.scope else "<module>"
-        callee = _call_name(node.func)
-        if callee:
-            self.edges.append(
-                {
-                    "file": self.file_path,
-                    "line": int(getattr(node, "lineno", 1)),
-                    "caller": caller,
-                    "callee": callee,
-                }
-            )
-        self.generic_visit(node)
+    return inspect_structure(repo_root.resolve(), "find_symbols", {"query": query, "limit": limit, "glob": glob},
+                             scope=scope)
 
 
 def call_graph(repo_root: Path, *, query: str = "", limit: int = 100, glob: str = "**/*",
                scope: tuple[str, ...] | None = None) -> dict[str, Any]:
-    """Build a lightweight Python AST call graph.
+    """Return scoped syntactic call sites."""
+    from mana_agent.tools.structural_analysis import inspect_structure
 
-    This is a local static-inspection tool, not a semantic vector search. It is
-    intentionally conservative: it records syntactic call edges as written and
-    does not attempt dynamic dispatch resolution.
-    """
-
-    root = repo_root.resolve()
-    needle = str(query or "").lower()
-    max_items = max(1, min(int(limit or 100), 1000))
-    edges: list[dict[str, Any]] = []
-    for path in _discovery_files(root, glob, scope):
-        if (path.suffix != ".py" or not _matches_file_glob(path.relative_to(root).as_posix(), glob)
-                or not _searchable(root, path) or _is_binary(path)):
-            continue
-        rel = path.relative_to(root).as_posix()
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-        except (SyntaxError, OSError, UnicodeDecodeError):
-            continue
-        visitor = _CallGraphVisitor(rel)
-        visitor.visit(tree)
-        for edge in visitor.edges:
-            searchable = f"{edge['file']} {edge['caller']} {edge['callee']}".lower()
-            if needle and needle not in searchable:
-                continue
-            edges.append(edge)
-            if len(edges) >= max_items:
-                return {"ok": True, "edges": edges, "limit": max_items, "truncated": True}
-    return {"ok": True, "edges": edges, "limit": max_items, "truncated": False}
+    return inspect_structure(repo_root.resolve(), "call_graph", {"query": query, "limit": limit, "glob": glob},
+                             scope=scope)
 
 
 def git_status(repo_root: Path) -> dict[str, Any]:

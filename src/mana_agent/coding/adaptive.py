@@ -21,11 +21,13 @@ EVIDENCE_REFERENCE_TOOL = "repository_evidence_get"
 REPOSITORY_EVIDENCE_TOOLS = frozenset({
     "ls", "list_files", "batch_list_files", "read_file", "repo_batch_read", "batch_read_files",
     "repo_search", "repo_batch_search", "batch_search_files", "find_symbols", "call_graph",
+    "read_symbol", "navigate_symbol", "repository_map", "context_read_artifact",
     "repository_evidence_query", EVIDENCE_REFERENCE_TOOL, INVESTIGATE, INTEGRATE,
 })
-SCOPED_SOURCE_TOOLS = frozenset({"ls", "read_file", "repo_search"})
+SCOPED_SOURCE_TOOLS = frozenset({"ls", "read_file", "repo_search", "find_symbols", "call_graph",
+                                  "read_symbol", "navigate_symbol", "repository_map"})
 SCOPED_DISCOVERY_TOOLS = frozenset({
-    "repo_search", "list_files", "find_symbols", "call_graph",
+    "repo_search", "list_files", "find_symbols", "call_graph", "read_symbol", "navigate_symbol", "repository_map",
     "repo_batch_search", "batch_search_files", "batch_list_files",
 })
 EVIDENCE_NEED = "evidence_need"
@@ -35,7 +37,8 @@ BUDGET_RENEWAL_TOOL = "renew_coding_budget"
 SHELL_TOOL_NAMES = frozenset({"run_command", "run_script_once", "shell"})
 USE_REPOSITORY_TOOL = "USE_REPOSITORY_TOOL"
 REPOSITORY_INSPECTION_DESCRIPTION = (
-    "Use read_file with a path or repo_search with literal paths or a targeted glob for source inspection. "
+    "Use read_file for a known range or repo_search for text. For declarations, types, or callers, "
+    "consider find_symbols, read_symbol, or navigate_symbol within the relevant package. "
     "For advanced rg or grep, select run_command with literal argv, using -e for the pattern and -- before explicit source files. "
     "For the top-level layout, call ls. Use git_status or git_diff for checkout state. "
     f"Select {ISOLATED_CHECK_TOOL} separately with direct argv for a build or check."
@@ -126,6 +129,9 @@ def validate_adaptive_group(
         return [], ("TOOL_NOT_OFFERED", "Select an offered tool within the assignment and remaining budget."), None
     if len(names) > 1 and INVESTIGATE in names:
         return [], ("SELECT_INVESTIGATION_ALONE", "Select investigate_repository on its own."), None
+    if len(names) > 1 and any(call["name"] == "navigate_symbol" and (call.get("args") or {}).get("backend") == "lsp"
+                              for call in calls):
+        return [], ("SELECT_LSP_ALONE", "Select language-server navigation on its own because startup can require approval."), None
 
     validated = []
     for call in calls:
@@ -155,6 +161,7 @@ def validate_adaptive_group(
 def compact_adaptive_history(messages, continuation):
     """Trim oversized source results outside the provider's accepted history."""
     from mana_agent.agent.repository_investigation import compact_observation
+    from mana_agent.context_cost.compression import engineering_projection
     from mana_agent.llm.messages import ToolResultMessage
 
     prefix_count = (continuation.get("message_count", 0) if isinstance(continuation, dict)
@@ -171,10 +178,13 @@ def compact_adaptive_history(messages, continuation):
         if not isinstance(result, dict):
             continue
         source = result.get("source_evidence")
-        if not isinstance(source, dict) or not isinstance(result.get("content"), str):
+        if result.get("artifact_ref"):
+            preview = engineering_projection(result)
+        elif isinstance(source, dict) and isinstance(result.get("content"), str):
+            preview = compact_observation({"result": result, "id": message.tool_call_id, "level": 1})["result"]
+            preview["source_evidence"] = {key: value for key, value in source.items() if key != "excerpt"}
+        else:
             continue
-        preview = compact_observation({"result": result, "id": message.tool_call_id, "level": 1})["result"]
-        preview["source_evidence"] = {key: value for key, value in source.items() if key != "excerpt"}
         serialized = json.dumps(preview, ensure_ascii=False)
         if len(serialized) < len(message.content):
             compacted[index] = message.model_copy(update={"content": serialized})

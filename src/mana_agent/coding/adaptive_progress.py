@@ -8,6 +8,7 @@ from mana_agent.coding.adaptive import EVIDENCE_NEED, REPOSITORY_EVIDENCE_TOOLS,
 from mana_agent.coding.models import ISOLATED_CHECK_TOOL
 from mana_agent.coding.scheduler import extract_target_paths
 from mana_agent.human_inbox.models import canonical_digest
+from mana_agent.repository_evidence.observations import source_rows
 from mana_agent.tools.repository_search import search_selection_key
 
 
@@ -19,6 +20,19 @@ _DIAGNOSTIC_LINE = re.compile(r"(\.[a-zA-Z0-9]+:)[0-9]+(?::[0-9]+)?")
 _DEPENDENCY_ERROR = re.compile(r"\b(?:ModuleNotFoundError|command not found|No module named)\b", re.IGNORECASE)
 _COMPILER_ERROR = re.compile(r"\b(?:SyntaxError|fatal error|compilation (?:failed|terminated)|error\[E\d+\])", re.IGNORECASE)
 _TEST_ERROR = re.compile(r"\b(?:AssertionError|FAILED\b|failing tests?)", re.IGNORECASE)
+
+
+_COMMON_TERMS = frozenset({
+    "about", "after", "before", "change", "check", "code", "create", "error", "file", "find",
+    "implement", "method", "module", "problem", "project", "report", "return", "source", "test",
+    "that", "their", "them", "there", "these", "this", "update", "when", "where", "with", "work",
+})
+
+
+def _engineering_terms(text: str) -> set[str]:
+    words = re.findall(r"[A-Za-z][a-z]+|[A-Z]+(?=[A-Z][a-z]|[^A-Za-z]|$)|[a-z]+", text)
+    terms = {word.casefold().rstrip("s") for word in words if len(word) >= 4}
+    return terms - _COMMON_TERMS
 
 
 def action_identity(name: str, arguments: dict[str, Any]) -> str:
@@ -69,7 +83,7 @@ def recovery_feedback(name: str, result: dict[str, Any]) -> tuple[str, str] | No
         return "file_not_found", "Locate the current path with a targeted search or listing."
     if code in {"patch_context_not_found", "patch_context_ambiguous", "patch_context_mismatch"}:
         return "patch_context_mismatch", "Read the affected range at its current source version before rebuilding the patch."
-    if code in {"search_executable_missing", "missing_dependency", "dependency_missing"}:
+    if code in {"search_executable_missing", "missing_dependency", "dependency_missing", "lsp_unavailable"}:
         return "missing_dependency", "Check the prerequisite or choose a compatible authorized operation."
     if code in {"unknown_tool", "unsupported_operation", "notimplementederror"}:
         return "unsupported_operation", "Select a compatible registered tool."
@@ -104,6 +118,7 @@ class AdaptiveProgress:
     witnesses: list[str] = field(default_factory=list)
     versions: dict[str, list[str]] = field(default_factory=dict)
     diagnostic_paths: list[str] = field(default_factory=list)
+    diagnostic_topics: list[str] = field(default_factory=list)
     relevant_paths: list[str] = field(default_factory=list)
     last_action: str = ""
     renewal_waiting: bool = False
@@ -165,28 +180,52 @@ class AdaptiveProgress:
             self.diagnostic_paths[:] = list(dict.fromkeys([
                 *self.diagnostic_paths, *_SOURCE_LOCATION.findall(output),
             ]))[-_HISTORY_LIMIT:]
+            if diagnostic:
+                self.diagnostic_topics[:] = list(dict.fromkeys(
+                    [*self.diagnostic_topics, diagnostic[:500]]))[-8:]
             return self._remember(digest) or advanced
 
         if name in REPOSITORY_EVIDENCE_TOOLS and (result.get("ok") or result.get("files")) and not result.get("reused"):
-            query = args.get("query")
-            anchored_query = isinstance(query, str) and bool(query.strip()) and query.strip().casefold() in goal.casefold()
+            query = args.get("query") or args.get("symbol")
+            goal_text = goal + "\n" + "\n".join(self.diagnostic_topics)
+            anchored_query = isinstance(query, str) and bool(query.strip()) and query.strip().casefold() in goal_text.casefold()
+            terms = _engineering_terms(goal_text)
             for match in (result.get("matches") or ())[:40]:
                 path = match.get("file") if isinstance(match, dict) else None
-                if path and (in_scope(path) or anchored_query):
+                matching_text = match.get("text", "") if isinstance(match, dict) else ""
+                behavior = isinstance(matching_text, str) and len(terms.intersection(_engineering_terms(matching_text))) >= 2
+                if path and (in_scope(path) or anchored_query or behavior):
                     # The subsequent source read can establish a relevant file revision.
                     self.relevant_paths[:] = list(dict.fromkeys([*self.relevant_paths, path]))[-_HISTORY_LIMIT:]
-            for row in [result, *(result.get("files") or ())[:40]]:
-                if not isinstance(row, dict):
-                    continue
+            if name in {"repository_map", "context_read_artifact"}:
+                return advanced
+            for index, row in enumerate(source_rows(result)):
+                if index >= 40:
+                    break
                 source = row.get("source_evidence") or {}
                 path = source.get("path")
                 revision = source.get("sha256")
-                if path and revision and in_scope(path):
-                    advanced |= self._remember(canonical_digest(["source", path, revision]))
-                    self.relevant_paths[:] = list(dict.fromkeys([*self.relevant_paths, path]))[-_HISTORY_LIMIT:]
+                if not path or not revision or row.get("stale") or row.get("ok") is False:
+                    continue
+                symbol = source.get("symbol", "")
+                observed = " ".join(str(row.get(key, ""))[:400] for key in
+                                    ("name", "qualified_name", "caller", "callee", "signature"))
+                observed = f"{observed} {symbol}"
+                short_name = (row.get("name") or symbol.rsplit(".", 1)[-1]).strip()
+                named = bool(short_name and re.search(rf"(?<![\w]){re.escape(short_name)}(?![\w])", goal_text, re.I))
+                behavior = len(terms.intersection(_engineering_terms(observed))) >= 2
+                structural = name in {"find_symbols", "call_graph", "navigate_symbol"}
+                relevant = (path in current_targets or not structural and in_scope(path)
+                            or bool(observed.strip()) and (named or behavior or
+                                anchored_query and query.strip().casefold() in observed.casefold()))
+                if relevant:
                     versions = self.versions.setdefault(path, [])
+                    advanced |= revision not in versions and self._remember(canonical_digest(["source", path, revision]))
+                    self.relevant_paths[:] = list(dict.fromkeys([*self.relevant_paths, path]))[-_HISTORY_LIMIT:]
                     if not versions or versions[-1] != revision:
                         versions[:] = [*versions[-15:], revision]
+            if len(self.versions) > _HISTORY_LIMIT:
+                self.versions = dict(list(self.versions.items())[-_HISTORY_LIMIT:])
         return advanced
 
     def advance(self, meaningful: bool, max_cycles: int) -> str | None:

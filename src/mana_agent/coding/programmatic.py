@@ -181,6 +181,10 @@ class ToolExecutionDispatcher:
 
         self.read_cache = OperationReadCache(ttl_seconds=cache_ttl_seconds) if cache_enabled else None
         self._read_locks: dict[str | tuple, threading.Lock] = {}
+        self._structural_cache = None
+        self._language_server = None
+        self.language_servers = {}
+        self._structural_lock = threading.Lock()
         self._search_generation = 0
         self._completed_searches: dict[tuple, str] = {}
         self._search_lock = threading.Lock()
@@ -236,6 +240,9 @@ class ToolExecutionDispatcher:
                     "environment": {"type": "object"},
                 }
                 schemas[name].pop("required", None)
+            elif name == "navigate_symbol":
+                schemas[name]["properties"] = {**schemas[name].get("properties", {}),
+                                                "action_approval_id": {"type": "string"}}
             elif name == "approval_request":
                 schemas[name]["properties"] = {
                     **schemas[name].get("properties", {}),
@@ -250,9 +257,12 @@ class ToolExecutionDispatcher:
             workspace=self.workspace, policies=policies, schemas=schemas, cancel=cancel, authorize=authorize, taskboard=taskboard)
         from mana_agent.config.settings import Settings
         settings = Settings()
+        self._structural_cache_files = settings.mana_structural_cache_files
+        self.language_servers = settings.mana_language_servers
         self.runner = ToolRunnerAgent(authority,
             trace_limit=settings.mana_execution_trace_max_bytes,
-            retention_days=settings.mana_context_artifact_retention_days)
+            retention_days=settings.mana_context_artifact_retention_days,
+            workspace_id="coding:" + hashlib.sha256(os.fsencode(self.repo_root)).hexdigest())
         return self.runner
 
     def is_tool_allowed(self, tool_name: str) -> bool:
@@ -262,12 +272,30 @@ class ToolExecutionDispatcher:
         if self.runner is None or name not in self.runner.authority.policies:
             return False
         policy = self.runner.authority.policies[name]
+        if name == "context_read_artifact":
+            context = self.runner.authority.activity
+            if context is None or not context.conversation_id or not context.repository_id:
+                return False
         return self.workspace.sandbox != "readOnly" or policy.effect == "read_only"
 
     def invalidate_searches(self) -> None:
         with self._search_lock:
             self._search_generation += 1
             self._completed_searches.clear()
+
+    def can_use_language_server(self) -> bool:
+        return bool(self.language_servers and self.workspace.sandbox == "workspaceWrite"
+                    and self.is_tool_allowed("run_command") and self.runner.authority.authorize is not None)
+
+    def close(self) -> None:
+        if self._language_server is not None:
+            self._language_server.close()
+
+    def reset_repository_context(self) -> None:
+        self.invalidate_searches()
+        self.close()
+        if self._structural_cache is not None:
+            self._structural_cache.clear()
 
     def dispatch(self, tool_name: str, arguments: dict[str, Any], *, call_id: str = "",
                  _cached_result: dict[str, Any] | None = None, approval_id: str = "") -> dict[str, Any]:
@@ -346,8 +374,6 @@ class ToolExecutionDispatcher:
             elif name in {"repo_batch_read", "batch_read_files"}:
                 paths = [item.get("path") if isinstance(item, dict) else item
                          for item in selected_arguments.get("files", [])]
-            elif name in {"find_symbols", "call_graph"}:
-                paths = selected_arguments.get("paths") or []
             else:
                 return execute_once(selected_arguments)
             from mana_agent.tools.repository import selected_file_versions
@@ -412,6 +438,12 @@ class ToolExecutionDispatcher:
             return read_source(self.repo_root, rel_path, start_line=args.get("start_line"),
                                end_line=args.get("end_line"), max_chars=self.source_output_bytes)
 
+        elif name == "context_read_artifact":
+            from mana_agent.coding.working_context import CodingContextSelection, retrieve_coding_context
+            from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
+
+            return retrieve_coding_context(current_operation(), CodingContextSelection.model_validate(args))
+
         elif name == "read_skill":
             from mana_agent.skills.manager import read_skill
             skill_name = str(args.get("skill_name") or args.get("name") or "")
@@ -434,8 +466,47 @@ class ToolExecutionDispatcher:
             return {**manifest, "files": selected[:limit], "limit": limit,
                     "truncated": bool(manifest.get("truncated") or len(selected) >= limit)}
 
-        elif name in {"list_files", "repo_search", "repo_batch_search", "find_symbols", "call_graph",
-                      "batch_search_files", "batch_list_files"}:
+        elif name == "navigate_symbol" and args.get("backend") == "lsp":
+            if not self.can_use_language_server():
+                return {"ok": False, "error_code": "UNSUPPORTED_OPERATION",
+                        "error": "Language-server navigation is unavailable in this assignment."}
+            from mana_agent.coding.language_server import LanguageServerError, LanguageServerNavigation
+            from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
+
+            with self._structural_lock:
+                if self._language_server is None:
+                    self._language_server = LanguageServerNavigation(self.language_servers)
+            try:
+                return self._language_server.run(current_operation(), args)
+            except (LanguageServerError, UnicodeError) as exc:
+                return {"ok": False, "error_code": "LSP_UNAVAILABLE", "error": str(exc),
+                        "guidance": "Select structural navigation or scoped text search."}
+
+        elif name in {"find_symbols", "call_graph", "read_symbol", "navigate_symbol", "repository_map"}:
+            from mana_agent.tools.structural_analysis import StructuralAnalysis
+
+            with self._structural_lock:
+                if self._structural_cache is None:
+                    self._structural_cache = StructuralAnalysis(
+                        self.repo_root, cache_files=getattr(self, "_structural_cache_files", 32),
+                        repository_root=self.workspace.repository_path)
+            from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
+
+            operation = current_operation()
+            taskboard = operation.authority.taskboard
+            if taskboard is not None:
+                task = taskboard.get_task(operation.request.task_id)
+                allowed = (task.coding_assignment or {}).get("allowed_scope") or ()
+                if allowed and "." not in allowed:
+                    selected = args.get("paths") or ([args["path"]] if args.get("path") else [])
+                    if not selected or any(not any(path == prefix or path.startswith(prefix + "/") for prefix in allowed)
+                                           for path in selected):
+                        return {"ok": False, "error_code": "TOOL_NOT_AUTHORIZED",
+                                "error": "Select explicit source paths within the current assignment scope."}
+            return execute_repository_discovery(self.repo_root, name, args, structural_cache=self._structural_cache,
+                                                max_output_bytes=self.source_output_bytes)
+
+        elif name in {"list_files", "repo_search", "repo_batch_search", "batch_search_files", "batch_list_files"}:
             return execute_repository_discovery(self.repo_root, name, args)
 
         elif name in {"repo_batch_read", "batch_read_files"}:

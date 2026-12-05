@@ -188,10 +188,10 @@ These runs measure progress up to the approval boundary. The gateway
 regression fixtures exercise approval and completion through the live
 verification runner.
 
-Part 2 can add structural evidence through the existing registered contracts
-and source-versioned observations. Keep its results compatible with the
-optional native checkpoint fields, and preserve acceptance criteria and
-verification receipts through any context changes.
+Native Coding can select [repository intelligence](repository-intelligence.md)
+through its existing tools. Source-aware projections keep exact observation
+references, and source changes continue to reconcile through the same native
+checkpoint. Structural tools remain optional on each model turn.
 
 ## Unresolved bugs and external evidence in staged workflows
 

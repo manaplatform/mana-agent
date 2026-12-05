@@ -52,7 +52,7 @@ class ExecutionAuthorityError(PermissionError):
 
 _INVESTIGATION_READ_TOOLS = frozenset({
     "read_file", "repo_read", "repo_batch_read", "batch_read_files", "ls",
-    "list_files", "repo_search", "find_symbols", "call_graph",
+    "list_files", "repo_search", "find_symbols", "call_graph", "read_symbol", "navigate_symbol", "repository_map",
 })
 _EVIDENCE_CONTEXT_TOOLS = frozenset({"repository_evidence_query", "repository_evidence_get"})
 
@@ -170,7 +170,7 @@ def model_result(result: ToolOperationResult, authority: ToolExecutionAuthority)
 
     remaining = 64_000
     truncated = False
-    source_read = result.tool_name in {"read_file", "batch_read_files", "repo_batch_read", "investigate_repository"}
+    source_read = result.tool_name in {"read_file", "batch_read_files", "repo_batch_read", "investigate_repository", "read_symbol"}
     def bounded(value, depth=0, key=""):
         nonlocal remaining, truncated
         if depth > 12 or remaining <= 0:
@@ -200,6 +200,10 @@ def model_result(result: ToolOperationResult, authority: ToolExecutionAuthority)
             if isinstance(row.get("source_evidence"), dict):
                 row["source_evidence"].pop("excerpt", None)
     public = bounded(payload)
+    if result.trace_complete and (artifacts := result.output_references.get("result")):
+        reference = artifacts[0].get("reference")
+        if reference:
+            public["artifact_ref"] = reference
     if truncated:
         public["model_context_truncated"] = True
         public["retained_detail_identity"] = {"execution_id": result.execution_id,
@@ -257,7 +261,7 @@ class RunningOperation:
             CodingActivity.VERIFYING if tool in {ISOLATED_CHECK_TOOL, "verify_project"}
             else CodingActivity.INVESTIGATING if tool in {"investigate_repository", "integrate_repository_evidence"}
             else CodingActivity.REVIEWING if tool == "git_diff"
-            else CodingActivity.SEARCHING if "search" in tool or tool in {"list_files", "batch_list_files", "find_symbols", "call_graph"}
+            else CodingActivity.SEARCHING if "search" in tool or tool in {"list_files", "batch_list_files", "find_symbols", "call_graph", "navigate_symbol", "repository_map"}
             else {
                 OperationKind.READ: CodingActivity.READING, OperationKind.WRITE: CodingActivity.EDITING,
                 OperationKind.EXECUTE: CodingActivity.EXECUTING,
@@ -651,7 +655,8 @@ class ToolRunnerAgent:
             if raw.get(channel) and not operation.offsets.get(channel) and not operation.public.get("child_operation_ids"):
                 operation.retain(channel, str(raw[channel]))
         public_result = _public_value(raw, operation.protected)
-        operation.retain("result", json.dumps(public_result, ensure_ascii=False, default=str))
+        if request.tool_name != "context_read_artifact":
+            operation.retain("result", json.dumps(public_result, ensure_ascii=False, default=str))
         result = ToolOperationResult(tool_call_id=request.tool_call_id, operation_id=request.operation_id,
             operation_attempt_id=request.operation_attempt_id, task_id=request.task_id, attempt_id=request.attempt_id,
             root_task_id=request.root_task_id, parent_task_id=request.parent_task_id,

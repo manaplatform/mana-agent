@@ -38,6 +38,36 @@ preview in place of the one reviewed by the user.
 Run the adaptive progress, coding workflow, gateway mode, and continuation
 tests listed in the [adaptive runtime guide](../adaptive-coding-runtime.md#part-1-verification-and-follow-on-compatibility).
 
+## Structural discovery and protected evaluation admission
+
+At `0a42a2d1`, `find_symbols` returned Python methods as unqualified functions
+with an empty parent list. A relevant discovery could leave the native
+no-progress counter unchanged because the tool did not attach versioned source
+evidence. The issue was reproducible with a scoped search for `correction_key`.
+The Python visitor now carries lexical parents, and structural observations
+include source hashes and ranges. Progress credits a fresh source-backed
+discovery related to the current task. The same file revision seen through a
+second backend or retrieved from retention supplies no additional credit.
+
+Separate GitHub evaluation runs for `0a42a2d1` and `90507e47` failed before jobs
+were created. Four step conditions referenced the unavailable `secrets`
+context. A credential-presence step now passes only a Boolean to those
+conditions. Scheduled or explicitly required live runs still fail when the
+credential is missing. Optional live runs report the skip, and deterministic
+contracts run before either path. The original regular CI run had three
+separate fixture failures corrected in `90507e47`.
+
+**Do not reintroduce** structural progress credit for unrelated scans or
+unversioned references, or put secret expressions directly in a workflow
+`if` condition. Preserve exact approvals and provider continuation when
+projecting repository observations.
+
+```sh
+actionlint .github/workflows/eval-regression.yml
+python -m pytest -q tests/coding/test_repository_intelligence.py tests/coding/test_adaptive_progress.py tests/evals
+python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k scoped_structural
+```
+
 ## Brace globs returned false empty search results
 
 On 2026-11-26, an Internal AUTO task repairing an Aria typecheck searched for

@@ -60,24 +60,9 @@ class ContextArtifactStore:
             content_type=str(content_type), byte_length=len(body.encode("utf-8")),
         )
 
-    def read(
-        self,
-        reference: ArtifactReference | str,
-        *,
-        session_id: str,
-        repository_id: str,
-        workspace_id: str,
-        offset: int = 0,
-        limit: int = 16_000,
-        line_start: int | None = None,
-        line_end: int | None = None,
-        json_path: str | None = None,
-        section: str | None = None,
-        record_start: int | None = None,
-        record_count: int | None = None,
-        search: str | None = None,
-        query: str | None = None,
-    ) -> Any:
+    def verified_content(self, reference: ArtifactReference | str, *, session_id: str,
+                         repository_id: str, workspace_id: str) -> tuple[str, str]:
+        """Return a verified, scoped body for engineering-aware retrieval."""
         digest = reference.artifact_id.removeprefix("sha256:") if isinstance(reference, ArtifactReference) else str(reference).removeprefix("sha256:")
         if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest.lower()):
             raise ArtifactAccessError("invalid context artifact reference")
@@ -96,6 +81,28 @@ class ContextArtifactStore:
         content = str(record.get("content", ""))
         if hashlib.sha256(content.encode("utf-8")).hexdigest() != str(record.get("content_hash") or ""):
             raise ArtifactAccessError("context artifact content does not match its recorded hash")
+        return content, str(record.get("content_type") or "")
+
+    def read(
+        self,
+        reference: ArtifactReference | str,
+        *,
+        session_id: str,
+        repository_id: str,
+        workspace_id: str,
+        offset: int = 0,
+        limit: int = 16_000,
+        line_start: int | None = None,
+        line_end: int | None = None,
+        json_path: str | None = None,
+        section: str | None = None,
+        record_start: int | None = None,
+        record_count: int | None = None,
+        search: str | None = None,
+        query: str | None = None,
+    ) -> Any:
+        content, _ = self.verified_content(reference, session_id=session_id, repository_id=repository_id,
+                                           workspace_id=workspace_id)
         if json_path:
             value: Any = json.loads(content)
             parts = [name or index for name, index in re.findall(r"([^.\[\]]+)|\[(\d+)\]", json_path.removeprefix("$"))]

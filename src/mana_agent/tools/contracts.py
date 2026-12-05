@@ -419,6 +419,14 @@ def coding_tool_contracts() -> list[ToolContract]:
         "error": {"code": "string", "message": "string", "details": "object"},
     }
     email_contracts = [c.model_copy(update={"required_capability": "email", "effect": "external", "repository_operation": False}) for c in email_tool_contracts()]
+    from mana_agent.coding.working_context import CodingContextSelection
+
+    structural_location = {
+        "path": {"type": "string"}, "symbol": {"type": "string"},
+        "line": {"type": "integer", "minimum": 1}, "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    }
+    structural_scope = {**_DISCOVERY_PROPERTIES, "path": structural_location["path"],
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 1000}}
     contracts = [
         *email_contracts,
         ToolContract(
@@ -890,8 +898,8 @@ def coding_tool_contracts() -> list[ToolContract]:
         ),
         ToolContract(
             name="find_symbols",
-            description="Find Python functions, classes, and methods by name. " + DISCOVERY_DESCRIPTION,
-            input_schema=_schema({**_DISCOVERY_PROPERTIES, "query": {"type": "string"}, "limit": {"type": "integer"}}),
+            description="Find source declarations with qualified names and ranges. " + DISCOVERY_DESCRIPTION,
+            input_schema=_schema({**structural_scope, "query": {"type": "string"}, "kind": {"type": "string"}}),
             output_schema=_schema({"symbols": {"type": "array"}, "truncated": {"type": "boolean"}}),
             error_format=common_error,
             safety_rules=["Read-only.", "Parse Python with ast instead of regular expressions where possible."],
@@ -899,8 +907,8 @@ def coding_tool_contracts() -> list[ToolContract]:
         ),
         ToolContract(
             name="call_graph",
-            description="Inspect Python AST call edges by caller, callee, or file path. " + DISCOVERY_DESCRIPTION,
-            input_schema=_schema({**_DISCOVERY_PROPERTIES, "query": {"type": "string"}, "limit": {"type": "integer"}}),
+            description="Inspect syntactic calls by caller, callee, or file. " + DISCOVERY_DESCRIPTION,
+            input_schema=_schema({**structural_scope, "query": {"type": "string"}}),
             output_schema=_schema({"edges": {"type": "array"}, "truncated": {"type": "boolean"}}),
             error_format=common_error,
             safety_rules=[
@@ -908,6 +916,48 @@ def coding_tool_contracts() -> list[ToolContract]:
                 "Use for control-flow/call-site questions; it reports syntactic calls, not runtime dispatch.",
             ],
             examples=[{"input": {"query": "run_tools", "limit": 50}}],
+        ),
+        ToolContract(
+            name="read_symbol",
+            description="Read one symbol by qualified name and file, or by an observed path, range, and source hash.",
+            input_schema=_schema({**structural_location, "start_line": {"type": "integer", "minimum": 1},
+                                  "end_line": {"type": "integer", "minimum": 1}}, ["path"]),
+            output_schema=_schema({"content": {"type": "string"}, "coverage": {"type": "string"}}),
+            error_format=common_error,
+            safety_rules=["Read-only within the assigned checkout and selected paths."],
+            examples=[{"input": {"path": "src/main.py", "symbol": "Application.start"}}],
+        ),
+        ToolContract(
+            name="navigate_symbol",
+            description=("Find scoped declarations, references, imports, related types, implementations, callers, or callees. "
+                         "Structural relationships are syntactic candidates. Select backend text for textual matches."),
+            input_schema=_schema({**structural_scope, **structural_location, "query": {"type": "string"},
+                "operation": {"type": "string", "enum": ["definition", "references", "implementations", "imports",
+                                                          "related_types", "callers", "callees", "hover", "document_symbols",
+                                                          "workspace_symbols", "diagnostics"]},
+                "column": {"type": "integer", "minimum": 1},
+                "backend": {"type": "string", "enum": ["structure", "text", "lsp"]}}, ["operation"]),
+            output_schema=_schema({}), error_format=common_error,
+            safety_rules=["Read-only within the assigned checkout and selected paths."],
+            examples=[{"input": {"path": "src/main.py", "symbol": "start", "operation": "references"}}],
+        ),
+        ToolContract(
+            name="repository_map",
+            description="Inspect a bounded layout of one package or directory. Optionally include observed import and export relationships.",
+            input_schema=_schema({"paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 1},
+                                  "limit": structural_scope["limit"], "include_relationships": {"type": "boolean"}}, ["paths"]),
+            output_schema=_schema({}), error_format=common_error,
+            safety_rules=["Read-only within the assigned checkout and selected paths."],
+            examples=[{"input": {"paths": ["src"]}}],
+        ),
+        ToolContract(
+            name="context_read_artifact",
+            description=("Recover retained coding observations by artifact or evidence ID, scoped source path and range, "
+                         "symbol, previous task, operation, or diagnostic text. Current source is checked before reuse."),
+            input_schema=CodingContextSelection.model_json_schema(),
+            output_schema=_schema({}), error_format=common_error,
+            safety_rules=["Read-only and scoped to the active coding conversation and workspace."],
+            examples=[{"input": {"path": "src/main.py", "line_start": 10, "line_end": 18}}],
         ),
         ToolContract(
             name="run_command",

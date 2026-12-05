@@ -114,7 +114,7 @@ def _evidence_result_fingerprint(content: str) -> str | None:
                 "cache_hit", "retained_detail_identity", "tool_execution", "operation_id", "execution_id",
                 "execution", "repository_evidence_refs", "repository_evidence_warning", "reused", "evidence",
                 "backend", "duration_ms", "returncode", "summary", "unavailable_executables",
-                "index", "query", "glob", "regex", "pattern",
+                "index", "query", "glob", "regex", "pattern", "artifact_ref", "files_parsed", "cache_hits", "backends",
             }}
         if isinstance(value, list):
             return [stable(item) for item in value]
@@ -322,6 +322,12 @@ class InternalCodingEngine(CodingEngine):
             seen_names.add(sanitized_name)
             bound_schema = getattr(dispatcher.extra_tools.get(c.name), "input_model", None)
             parameters = bound_schema.model_json_schema() if bound_schema is not None else dict(c.input_schema)
+            if c.name == "navigate_symbol" and not dispatcher.can_use_language_server():
+                properties = dict(parameters["properties"])
+                properties["backend"] = {"type": "string", "enum": ["structure", "text"]}
+                properties["operation"] = {"type": "string", "enum": [
+                    "definition", "references", "implementations", "imports", "related_types", "callers", "callees"]}
+                parameters["properties"] = properties
             if c.name in {"run_command", "run_script_once", "shell"}:
                 parameters["properties"] = {**parameters.get("properties", {}), "action_approval_id": {"type": "string"}}
             tool_schemas.append({
@@ -648,6 +654,7 @@ class InternalCodingEngine(CodingEngine):
                     visibility="terminal",
                 ))
 
+            dispatcher.close()
             self._tool_runners.pop(task_id, None)
             self._active_sessions.pop(task_id, None)
             self._cancellation_events.pop(task_id, None)
@@ -801,6 +808,10 @@ class InternalCodingEngine(CodingEngine):
         def bind_tools(definitions):
             if use_programmatic:
                 direct_tools = {INVESTIGATION_REPORT_TOOL, INVESTIGATE, CODING_RESULT_TOOL, BUDGET_RENEWAL_TOOL}
+                if any(entry["function"]["name"] == "navigate_symbol" and "lsp" in
+                       entry["function"]["parameters"].get("properties", {}).get("backend", {}).get("enum", ())
+                       for entry in definitions):
+                    direct_tools.add("navigate_symbol")
                 definitions = [
                     {"type": "function", **entry["function"], "allowed_callers":
                      ["direct"] if entry["function"]["name"] in direct_tools else ["direct", "programmatic"]}
@@ -941,11 +952,19 @@ class InternalCodingEngine(CodingEngine):
         evidence_misses = 0
         max_evidence_misses = getattr(self, "max_no_progress_cycles", 3)
         no_progress_result_required = progress.recovering and progress.recovery_cycles >= max_evidence_misses
-        progress_goal = "\n".join((task.goal, *task.requirements, *task.acceptance_criteria))
+        goal_context = "\n".join((task.goal, *task.requirements, *task.acceptance_criteria))
+        steering_prefix = "Live guidance for this coding assignment:\n"
+
+        def steering_context(records):
+            return tuple(str(record.get("content", "")).removeprefix(steering_prefix) for record in records
+                         if record.get("role") == "user" and str(record.get("content", "")).startswith(steering_prefix))
+
+        steering = steering_context(saved_native.get("native_messages", []))
+        progress_goal = "\n".join((goal_context, *steering))
         progress_targets = set(task.allowed_files)
 
         def checkpoint(*, poll=False):
-            nonlocal continuation, messages, source_changes
+            nonlocal continuation, messages, source_changes, progress_goal, steering
             save = getattr(self, "save_native_continuation", None)
             session.state.native_messages = [message.model_dump(mode="json") for message in messages]
             if adaptive_mode:
@@ -967,7 +986,17 @@ class InternalCodingEngine(CodingEngine):
             for key in ("changed_files", "verification_results", "native_messages", "native_continuation"):
                 setattr(session.state, key, refreshed[key])
             messages = messages_from_records(session.state.native_messages)
+            updated_steering = steering_context(session.state.native_messages)
+            if updated_steering != steering:
+                steering = updated_steering
+                progress_goal = "\n".join((goal_context, *steering))
+                progress.relevant_paths.clear()
+                progress.diagnostic_paths.clear()
+                progress.diagnostic_topics.clear()
+                session.dispatcher.reset_repository_context()
             session.dispatcher.invalidate_searches()
+            if refreshed.get("native_continuation") is None and continuation is not None:
+                session.dispatcher.reset_repository_context()
             source_changes = refreshed["adaptive_source_changes"]
             seen_evidence.clear()
             seen_evidence.update(refreshed["native_seen_evidence"])
@@ -1082,7 +1111,10 @@ class InternalCodingEngine(CodingEngine):
                 definitions = [entry for entry in tool_defs if write_budget.allows(entry["function"]["name"])]
                 if no_progress_result_required:
                     definitions = [entry for entry in definitions if entry["function"]["name"] == CODING_RESULT_TOOL]
-                instruction = write_budget.instruction()
+                from mana_agent.coding.working_context import working_context_summary
+
+                instruction = " ".join(part for part in
+                                       (write_budget.instruction(), working_context_summary(progress, session.state)) if part)
                 if (renewal_available and not no_progress_result_required and (
                     remaining <= max(tool_reserve, getattr(self, "renewal_tool_headroom", 0))
                     or write_budget.remaining_turns <= max(2, getattr(self, "renewal_turn_headroom", 0))
@@ -1727,7 +1759,21 @@ class InternalCodingEngine(CodingEngine):
                     if feedback := recovery_feedback(name, result):
                         category, guidance = feedback
                         result = {**result, "recovery": {"category": category, "guidance": guidance}}
-                    messages[index] = message.model_copy(update={"content": json.dumps(result, ensure_ascii=False)})
+                    serialized = json.dumps(result, ensure_ascii=False)
+                    if result.get("artifact_ref") and len(serialized) > 8_000:
+                        from mana_agent.context_cost.compression import engineering_projection
+
+                        selector = call.get("args") or {}
+                        focus = f"{selector.get('symbol', '')} {selector.get('query', '')} {progress_goal}"
+                        projected = engineering_projection(result, focus=focus)
+                        candidate = json.dumps(projected, ensure_ascii=False)
+                        if len(candidate) < len(serialized):
+                            emit_activity("context.compacted", title="Retained coding tool detail",
+                                          metadata={"tool_name": name, "original_bytes": len(serialized.encode()),
+                                                    "retained_bytes": len(candidate.encode()),
+                                                    "omitted_ranges": projected.get("omitted_ranges", [])})
+                            serialized = candidate
+                    messages[index] = message.model_copy(update={"content": serialized})
                 novel = observed - seen_evidence
                 seen_evidence.update(observed)
                 if adaptive_mode:

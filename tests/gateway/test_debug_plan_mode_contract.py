@@ -4039,3 +4039,71 @@ def test_invalid_mode_decision_can_resume_to_a_draft_without_execution(mode_gate
     assert resumed.data["task_id"] == task_id
     assert resumed.data["phase"] == "awaiting_approval", resumed.message
     assert (gateway.root / "app.py").read_text() == "before\n"
+
+
+def test_adaptive_coding_uses_scoped_structural_discovery_and_retained_range(mode_gateway, monkeypatch):
+    from mana_agent.coding.facade import UnifiedCodingAgentFacade
+    from mana_agent.coding.internal_engine import InternalCodingEngine
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+
+    gateway, workflow = mode_gateway
+    root = gateway.root
+    target = root / "app.py"
+    target.write_text("class Checkout:\n    def accepts_empty_basket(self):\n        return True\n")
+    (root / "other.py").write_text("def install_network_tunnel():\n    return True\n")
+    observed = {}
+
+    async def verify(worktree, command, *, task_id):
+        passed = "return False" in (worktree / "app.py").read_text()
+        return {"passed": passed, "exit_code": 0 if passed else 1, "output": "passed" if passed else "failed"}
+
+    monkeypatch.setattr("mana_agent.gateway.mode_workflow.run_checkout_verification", verify)
+
+    class Model:
+        index = 0
+
+        def with_tools(self, tools):
+            self.offered = {tool["function"]["name"] for tool in tools}
+            return self
+
+        async def generate(self, messages, *, continuation):
+            if self.index == 0:
+                name, args = "find_symbols", {"paths": ["app.py"], "query": "basket"}
+            elif self.index == 1:
+                result = json.loads(messages[-1].content)
+                hit, = result["symbols"]
+                assert hit["parent"] == "Checkout"
+                assert hit["qualified_name"] == "Checkout.accepts_empty_basket"
+                assert "progress_notice" not in result
+                observed["ref"] = result["repository_evidence_refs"][0]
+                name, args = "read_symbol", {"path": hit["file"], "symbol": hit["qualified_name"],
+                                            "sha256": hit["sha256"]}
+            elif self.index == 2:
+                result = json.loads(messages[-1].content)
+                assert result["coverage"] == "complete_symbol"
+                assert "progress_notice" not in result
+                name, args = "context_read_artifact", {"artifact_ref": result["artifact_ref"], "path": "app.py",
+                                                      "line_start": 3, "line_end": 3}
+            elif self.index == 3:
+                result = json.loads(messages[-1].content)
+                assert result["reused"] and result["freshness"] == "current"
+                assert result["content"].strip() == "return True"
+                name, args = "edit_file", {"path": "app.py", "old_string": "return True", "new_string": "return False"}
+            elif self.index == 4:
+                name, args = ISOLATED_CHECK_TOOL, {"argv": ["python", "check.py"]}
+            else:
+                assert json.loads(messages[-1].content)["passed"]
+                name, args = CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Repaired the empty basket check."}
+            self.index += 1
+            assert name in self.offered
+            return SimpleNamespace(tool_calls=[{"id": f"structure-{self.index}", "name": name, "args": args}])
+
+    controller = gateway._autonomous_controller
+    monkeypatch.setattr(controller.config, "max_no_progress_cycles", 2)
+    gateway._coding_agent = UnifiedCodingAgentFacade(repo_root=root, default_mode="internal",
+        internal_engine=InternalCodingEngine(llm_client=Model(), programmatic_tool_calling_enabled=False))
+    result = workflow.start("session", "An empty basket should be rejected during checkout.",
+                            mode="auto", repair=True, workflow=workflow_choice(mode="auto"))
+    assert result.status == "success", result.message
+    assert "return False" in target.read_text()
+    assert observed["ref"]["evidence_id"]
