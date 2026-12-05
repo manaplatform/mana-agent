@@ -100,6 +100,13 @@ class AttachmentBar(Horizontal):
         self._refresh_view()
         return removed
 
+    def consume_attachments(self, attachment_ids: set[str]) -> None:
+        self._attachments = [
+            attachment for attachment in self._attachments
+            if attachment.attachment_id not in attachment_ids
+        ]
+        self._refresh_view()
+
     def _refresh_view(self) -> None:
         self.count = len(self._attachments)
         if not self.is_mounted:

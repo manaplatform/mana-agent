@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import nullcontext
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import getpass
 import json
 import logging
 from pathlib import Path
+import signal
 import threading
-from typing import Any
+from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +24,7 @@ from textual.containers import Horizontal, Vertical
 from textual.reactive import reactive
 from textual.widgets import Static
 
+from mana_agent.chat.attachments import ChatAttachment
 from mana_agent.chat.events import (
     AssistantMessageEvent,
     CodingActivityEvent,
@@ -39,12 +42,21 @@ from mana_agent.tui.theme import ManaThemeApp
 from mana_agent.tui.widgets.attachment_bar import AttachmentBar
 from mana_agent.tui.widgets.chat_log import ChatLog
 from mana_agent.tui.widgets.message_input import MessageInput
+from mana_agent.startup_timing import mark_startup, run_startup
+from mana_agent.tui.startup import TuiRuntime
+
+
+@dataclass(frozen=True)
+class PendingStartupInput:
+    value: str
+    attachments: tuple[ChatAttachment, ...]
 
 
 class ManaChatApp(ManaThemeApp):
     """Main Textual application for the enhanced mana-agent chat TUI."""
 
     CSS_PATH = ["theme.tcss", "app.tcss"]
+    _first_frame_stage = "first_frame"
 
     BINDINGS = [
         Binding("ctrl+c", "quit", "Quit", show=False),
@@ -88,6 +100,9 @@ class ManaChatApp(ManaThemeApp):
         # The individual objects + parity context are still accepted for full backward
         # compatibility with the exact console parity implementation.
         gateway: Any = None,
+        composer_session_id: str | None = None,
+        runtime_factory: Callable[[threading.Event, str | None], TuiRuntime | None] | None = None,
+        transcript_loader: Callable[[], list[dict[str, Any]]] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -138,6 +153,18 @@ class ManaChatApp(ManaThemeApp):
 
         # Gateway connection (optional, preferred path going forward)
         self.gateway = gateway
+        self._composer_session_id = composer_session_id
+        self._runtime_factory = runtime_factory
+        self._transcript_loader = transcript_loader
+        self._startup_model_override = model
+        self._startup_input: PendingStartupInput | None = None
+        self._startup_cancel: threading.Event | None = None
+        self._startup_handoff_lock = threading.Lock()
+        self._startup_handoff: TuiRuntime | None = None
+        self._startup_text = ""
+        self._startup_runtime: TuiRuntime | None = None
+        self._startup_closed = False
+        self._startup_first_input = False
         self._gateway_session_id: str | None = None
         if self.gateway is not None and hasattr(self.gateway, "create_session"):
             configured_session = getattr(getattr(self.gateway, "config", None), "session_id", None)
@@ -239,14 +266,22 @@ class ManaChatApp(ManaThemeApp):
         self.chat_log.startup.display = True
 
     async def _load_startup_branch(self) -> None:
+        process = None
         try:
             process = await asyncio.create_subprocess_exec(
                 "git", "symbolic-ref", "--quiet", "--short", "HEAD",
                 cwd=self.repo_root, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
             )
-            stdout, _ = await process.communicate()
-        except OSError:
+            stdout, _ = await asyncio.wait_for(process.communicate(), timeout=2)
+        except (OSError, asyncio.TimeoutError):
             return
+        finally:
+            if process is not None and process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                await process.wait()
         if process.returncode == 0:
             self._branch = safe_text(stdout.decode(errors="replace").strip(), 120)
             self._update_startup()
@@ -279,10 +314,19 @@ class ManaChatApp(ManaThemeApp):
 
     def on_mount(self) -> None:
         self._ui_thread_id = threading.get_ident()
+        if self._transcript_loader is not None:
+            self._transcript_ready.clear()
         if self.input:
             self.input.menu = self.query_one("#command-menu", Static)
             self._refresh_command_menu()
             self.input.focus()
+            mark_startup("composer_ready")
+        if self.initial_prompt and self._runtime_factory is not None:
+            if self.input is not None:
+                self.input.load_text(self.initial_prompt)
+            self._startup_input = PendingStartupInput(self.initial_prompt, ())
+            self.initial_prompt = None
+        self.call_after_refresh(self._after_first_frame)
         self._unsubscribe_computer_permissions = self.history.subscribe(self._handle_computer_permission_event)
         if self._gateway_session_id:
             self._attach_session_events(self._gateway_session_id, restore_transcript=not bool(self.history))
@@ -295,8 +339,137 @@ class ManaChatApp(ManaThemeApp):
             self.run_worker(self._load_startup_branch(), group="startup")
         self._refresh_runtime_labels()
         self.call_after_refresh(self._queue_outstanding_transactional_approvals)
-        if self.initial_prompt:
+        if self.initial_prompt and self._runtime_factory is None:
             self.run_worker(self._send_initial_prompt(), group="chat-turn", exclusive=True)
+
+    def _after_first_frame(self) -> None:
+        if self._transcript_loader is not None:
+            self.run_worker(self._restore_startup_transcript(), group="startup-transcript")
+        if self._startup_input is not None or self._transcript_loader is not None:
+            self._start_runtime()
+
+    async def _restore_startup_transcript(self) -> None:
+        try:
+            rows = await asyncio.to_thread(self._transcript_loader)
+            if rows and not self._startup_closed:
+                self._replace_timeline(rows)
+            mark_startup("transcript_ready")
+        except (OSError, ValueError, KeyError):
+            self.notify("Saved conversation unavailable. Check the session and workspace.", severity="warning")
+            mark_startup("transcript_ready", "failed")
+        finally:
+            self._transcript_ready.set()
+
+    def _set_startup_status(self, value: str) -> None:
+        self._startup_text = value
+        self.refresh_footer()
+
+    def _clear_startup_command(self, value: str) -> None:
+        if self.input and self.input.value == value:
+            self.input.reset()
+
+    def _cancel_startup(self) -> None:
+        self._stop_runtime_initialization()
+        self._startup_input = None
+        self._set_startup_status("")
+        mark_startup("runtime_ready", "cancelled")
+
+    def _stop_runtime_initialization(self) -> None:
+        if self._startup_cancel is not None:
+            self._startup_cancel.set()
+        with self._startup_handoff_lock:
+            runtime, self._startup_handoff = self._startup_handoff, None
+        if runtime is not None:
+            runtime.close()
+
+    def _start_runtime(self) -> None:
+        if self._runtime_factory is None or self._startup_cancel is not None or self._startup_closed:
+            return
+        self._startup_cancel = threading.Event()
+        self._set_startup_status("Preparing chat runtime…")
+        self.run_worker(self._initialize_runtime(self._startup_cancel), group="startup-runtime")
+
+    async def _initialize_runtime(self, cancelled: threading.Event) -> None:
+        from contextvars import copy_context
+
+        try:
+            await self._transcript_ready.wait()
+        except asyncio.CancelledError:
+            self._startup_cancel = None
+            raise
+        if cancelled.is_set():
+            self._startup_cancel = None
+            if self._startup_input is not None:
+                self._start_runtime()
+            return
+        loop = asyncio.get_running_loop()
+        factory = self._runtime_factory
+
+        def show_stage(stage: str) -> None:
+            if self._startup_cancel is not cancelled or cancelled.is_set():
+                return
+            labels = {
+                "settings_ready": "Opening workspace and session…",
+                "workspace_ready": "Starting chat services…",
+                "catalog_refresh_started": "Refreshing required model metadata…",
+                "catalog_refresh_finished": "Starting chat services…",
+                "gateway_ready": "Connecting the conversation…",
+            }
+            if stage in labels:
+                self._set_startup_status(labels[stage])
+
+        model = self._startup_model_override
+
+        def build_and_publish() -> None:
+            runtime = run_startup(factory, cancelled, model, lambda stage: loop.call_soon_threadsafe(show_stage, stage))
+            with self._startup_handoff_lock:
+                if not cancelled.is_set():
+                    self._startup_handoff = runtime
+                    return
+            if runtime is not None:
+                runtime.close()
+
+        try:
+            await loop.run_in_executor(None, copy_context().run, build_and_publish)
+        except asyncio.CancelledError:
+            self._stop_runtime_initialization()
+            raise
+        except Exception:
+            if not cancelled.is_set():
+                self._set_startup_status("Chat setup failed · /retry to retry · Esc to cancel")
+                self.notify("Chat setup failed. Check the workspace and provider configuration.", severity="error")
+                mark_startup("runtime_ready", "failed")
+            return
+        finally:
+            self._startup_cancel = None
+            if cancelled.is_set() and self._startup_input is not None:
+                self._start_runtime()
+        with self._startup_handoff_lock:
+            runtime, self._startup_handoff = self._startup_handoff, None
+        if runtime is None or cancelled.is_set() or self._startup_closed:
+            return
+        self._startup_runtime = runtime
+        self.gateway = runtime.gateway
+        self._gateway_session_id = runtime.session_id
+        rich = runtime.gateway.get_rich_context(runtime.session_id)
+        self.chat_service = rich.chat_service
+        self.coding_agent = rich.coding_agent
+        self.tools_orchestrator = rich.tools_orchestrator
+        self.dir_mode, self.index_dir, self.index_dirs = rich.dir_mode, rich.index_dir, rich.index_dirs or []
+        self.auto_execute_plan = rich.auto_execute_plan
+        self.auto_execute_max_passes = rich.auto_execute_max_passes
+        self.coding_agent_max_steps = rich.coding_agent_max_steps
+        self.resolved_k = rich.resolved_k
+        self.agent_timeout_seconds = rich.agent_timeout_seconds
+        self._attach_session_events(runtime.session_id)
+        self._refresh_command_menu()
+        self._refresh_runtime_labels()
+        self.call_after_refresh(self._queue_outstanding_transactional_approvals)
+        self._set_startup_status("")
+        mark_startup("runtime_ready")
+        pending, self._startup_input = self._startup_input, None
+        if pending is not None:
+            await self._submit_chat_input(pending.value, attachments=pending.attachments)
 
     def _handle_computer_permission_event(self, event: Any) -> None:
         if not isinstance(event, CodingActivityEvent):
@@ -1647,7 +1820,7 @@ class ManaChatApp(ManaThemeApp):
         sep = glyph(" · ", " | ")
         panel = self.chat_log.get_execution_panel(self._current_frontend_turn_id) if self.chat_log and self._current_frontend_turn_id else None
         mode = (panel.workflow_mode if panel else "") or self._mode_text
-        parts = [part for part in (self.model, mode, self._permission_text) if part]
+        parts = [part for part in (self._startup_text, self.model, mode, self._permission_text) if part]
         meters = [panel.context_meter for panel in self.chat_log._execution_panels.values() if panel.context_meter] if self.chat_log else []
         metric = meters[-1] if meters else {}
         used, window = metric.get("used_tokens"), metric.get("context_window")
@@ -1664,7 +1837,16 @@ class ManaChatApp(ManaThemeApp):
     def on_resize(self, _: events.Resize) -> None:
         self.call_after_refresh(self.refresh_footer)
 
+    def on_text_area_changed(self, event: MessageInput.Changed) -> None:
+        if event.text_area is self.input and self.input.value and not self._startup_first_input:
+            self._startup_first_input = True
+            mark_startup("first_input")
+
     async def action_interrupt_execution(self) -> None:
+        if ((self._startup_input is not None or self._startup_cancel is not None)
+                and self.gateway is None and len(self.screen_stack) == 1):
+            self._cancel_startup()
+            return
         if not self.can_interrupt or self.interrupt_requested or len(self.screen_stack) > 1:
             return
         session_id = self._gateway_session_id
@@ -1845,7 +2027,7 @@ class ManaChatApp(ManaThemeApp):
             return
         if not self._gateway_session_id and self.gateway is not None:
             self._gateway_session_id = self.gateway.create_session(frontend="tui")
-        sid = self._gateway_session_id or "tui_session"
+        sid = self._gateway_session_id or self._composer_session_id or "tui_session"
         from mana_agent.chat.attachments import AttachmentStore, AttachmentValidator
 
         validator = AttachmentValidator()
@@ -1866,12 +2048,15 @@ class ManaChatApp(ManaThemeApp):
             self.notify(f"Failed to attach file: {exc}", severity="error")
 
     async def on_message_input_submitted(self, event: MessageInput.Submitted) -> None:
-        """Handle user pressing Enter in the input box. Always uses the real turn handler."""
+        """Handle a composer submission through the gateway when it is ready."""
+        await self._submit_chat_input(event.value)
+
+    async def _submit_chat_input(
+        self, value: str, *, attachments: tuple[ChatAttachment, ...] | None = None,
+    ) -> None:
         # Preserve message whitespace and explicit line breaks. A final newline is
         # an editing artifact from the composer, not part of the submitted turn.
-        text = event.value.rstrip("\r\n")
-        await self._transcript_ready.wait()
-
+        text = value.rstrip("\r\n")
         # Check attachment commands before regular turn execution
         if text == "/attach" or text.startswith("/attach "):
             parts = text.split(" ", 1)
@@ -1879,7 +2064,7 @@ class ManaChatApp(ManaThemeApp):
                 self._apply_file_attachment_path(parts[1].strip())
             else:
                 self.action_attach_file()
-            if self.input and self.input.value == event.value:
+            if self.input and self.input.value == value:
                 self.input.reset()
             return
 
@@ -1887,7 +2072,7 @@ class ManaChatApp(ManaThemeApp):
             if self.attachment_bar:
                 removed = self.attachment_bar.clear_attachments()
                 self.notify(f"Removed {len(removed)} attachments.", severity="information")
-            if self.input and self.input.value == event.value:
+            if self.input and self.input.value == value:
                 self.input.reset()
             return
 
@@ -1908,11 +2093,13 @@ class ManaChatApp(ManaThemeApp):
                     self.notify(f"Removed attachment: {removed.filename}", severity="information")
                 else:
                     self.notify("No matching attachment to remove.", severity="warning")
-            if self.input and self.input.value == event.value:
+            if self.input and self.input.value == value:
                 self.input.reset()
             return
 
-        pending_atts = self.attachment_bar.attachments if self.attachment_bar else []
+        pending_atts = attachments
+        if pending_atts is None:
+            pending_atts = tuple(self.attachment_bar.attachments) if self.attachment_bar else ()
         if not text.strip() and not pending_atts:
             return
 
@@ -1941,7 +2128,7 @@ class ManaChatApp(ManaThemeApp):
             elif not instruction:
                 self.notify("Pending attachments will be sent with the next turn.")
                 return
-            if self.input and self.input.value == event.value:
+            if self.input and self.input.value == value:
                 self.input.reset()
             if instruction:
                 asyncio.create_task(self._submit_live_steering(instruction))
@@ -1955,11 +2142,14 @@ class ManaChatApp(ManaThemeApp):
                 self.action_steer_execution()
             else:
                 asyncio.create_task(self._submit_live_steering(instruction))
-            if self.input and self.input.value == event.value:
+            if self.input and self.input.value == value:
                 self.input.reset()
             return
 
         if text == "/models" or text.startswith("/models "):
+            if self._startup_cancel is not None:
+                self.notify("Press Esc to cancel runtime preparation before changing models.")
+                return
             if text == "/models":
                 from mana_agent.tui.model_management import ModelManagementScreen
 
@@ -1977,16 +2167,47 @@ class ManaChatApp(ManaThemeApp):
                     message, selection = f"Model command failed: {exc}", None
                 self.history.add(AssistantMessageEvent(content=message))
                 self._apply_model_selection(selection)
-            if self.input and self.input.value == event.value:
+            if self.input and self.input.value == value:
                 self.input.reset()
             return
 
+        if self._runtime_factory is not None and self.gateway is None:
+            command = text.strip().lower()
+            if command == "/status":
+                self.notify(self._startup_text or "Ready to start a chat turn.")
+                self._clear_startup_command(value)
+                return
+            if command == "/help":
+                self.notify("Type a message to start chat. Use /models, /attach, /retry, /cancel or Esc.")
+                self._clear_startup_command(value)
+                return
+            if command == "/cancel":
+                self._cancel_startup()
+                self._clear_startup_command(value)
+                return
+            if command == "/retry":
+                if self._startup_input is not None or self._transcript_loader is not None:
+                    self._start_runtime()
+                else:
+                    self.notify("There is no pending message to retry.")
+                self._clear_startup_command(value)
+                return
+            if self._startup_input is None:
+                self._startup_input = PendingStartupInput(value, pending_atts)
+                self._start_runtime()
+            elif self._startup_cancel is None and self._startup_input.value == value:
+                self._start_runtime()
+            else:
+                self.notify("Your first message is still pending. Use /retry or Esc before sending another.")
+            return
+
+        await self._transcript_ready.wait()
         if text.startswith("/") and self.gateway is not None and hasattr(self.gateway, "dispatch_command"):
             if not self._gateway_session_id:
                 self._gateway_session_id = self.gateway.create_session(frontend="tui")
             command_name = text.split(maxsplit=1)[0].lower()
             if command_name in {"/plan", "/approve", "/accept", "/act", "/revise", "/reject"}:
-                if self.input and self.input.value == event.value:
+                if self.input and self.input.value == value:
                     self.input.reset()
                 turn = UserMessageEvent(content=text)
                 self.history.add(turn)
@@ -2024,7 +2245,7 @@ class ManaChatApp(ManaThemeApp):
                     from mana_agent.tui.session_management import TelegramSetupScreen
 
                     self.push_screen(TelegramSetupScreen(self.repo_root), self._apply_telegram_setup)
-                if self.input and self.input.value == event.value:
+                if self.input and self.input.value == value:
                     self.input.reset()
                 self.update_status("Ready")
                 self._present_gateway_reply(result.message, result.data, result.next_prompt)
@@ -2035,13 +2256,13 @@ class ManaChatApp(ManaThemeApp):
             if not self._gateway_session_id:
                 self._gateway_session_id = self.gateway.create_session(frontend="tui")
             self._start_new_conversation()
-            if self.input and self.input.value == event.value:
+            if self.input and self.input.value == value:
                 self.input.reset()
             self.update_status("Ready")
             return
 
         # Clear input immediately (premium feel)
-        if self.input and self.input.value == event.value:
+        if self.input and self.input.value == value:
             self.input.reset()
 
         self.update_status("Thinking...")
@@ -2049,7 +2270,7 @@ class ManaChatApp(ManaThemeApp):
 
         att_dicts = tuple(a.to_dict() for a in pending_atts)
         if self.attachment_bar:
-            self.attachment_bar.clear_attachments()
+            self.attachment_bar.consume_attachments({attachment.attachment_id for attachment in pending_atts})
 
         # Record user message first so ChatLog can paint the bubble immediately
         user_event = UserMessageEvent(content=text, attachments=att_dicts)
@@ -2215,6 +2436,7 @@ class ManaChatApp(ManaThemeApp):
         if selection is None:
             return
         self.model = selection.model_id
+        self._startup_model_override = selection.model_id
         if self.gateway is not None:
             try:
                 from dataclasses import replace
@@ -2793,14 +3015,16 @@ class ManaChatApp(ManaThemeApp):
             )
 
     def action_quit(self) -> None:
-        if self.gateway is not None and hasattr(self.gateway, "request_shutdown"):
-            self.gateway.request_shutdown(source="tui_quit", session_id=self._gateway_session_id)
-        elif self.gateway is not None and hasattr(self.gateway, "close_session"):
-            self.gateway.close_session(self._gateway_session_id)
+        if self._startup_cancel is not None:
+            self._cancel_startup()
         self.exit()
 
     def on_unmount(self) -> None:
         """Use the same idempotent finalization path for all TUI shutdowns."""
+        if self._startup_closed:
+            return
+        self._startup_closed = True
+        self._stop_runtime_initialization()
         if self._unsubscribe_computer_permissions is not None:
             self._unsubscribe_computer_permissions()
             self._unsubscribe_computer_permissions = None
@@ -2808,10 +3032,14 @@ class ManaChatApp(ManaThemeApp):
             self._unsubscribe_session_events()
             self._unsubscribe_session_events = None
         self._unsubscribe_api_approval_events = None
-        if self.gateway is not None and hasattr(self.gateway, "request_shutdown"):
-            self.gateway.request_shutdown(source="tui_quit", session_id=self._gateway_session_id)
-        elif self.gateway is not None and hasattr(self.gateway, "close_session"):
-            self.gateway.close_session(self._gateway_session_id)
+        try:
+            if self.gateway is not None and hasattr(self.gateway, "request_shutdown"):
+                self.gateway.request_shutdown(source="tui_quit", session_id=self._gateway_session_id)
+            elif self.gateway is not None and hasattr(self.gateway, "close_session"):
+                self.gateway.close_session(self._gateway_session_id)
+        finally:
+            if self._startup_runtime is not None:
+                self._startup_runtime.close()
 
 
     def watch_status_text(self, value: str) -> None:
@@ -2844,6 +3072,9 @@ def run_chat_tui(
     agent_timeout_seconds: int = 600,
     # Gateway connection (passed through from chat_cli)
     gateway: Any = None,
+    composer_session_id: str | None = None,
+    runtime_factory: Callable[[threading.Event, str | None], TuiRuntime | None] | None = None,
+    transcript_loader: Callable[[], list[dict[str, Any]]] | None = None,
 ) -> None:
     """Launch the TUI as the default chat experience.
 
@@ -2874,8 +3105,25 @@ def run_chat_tui(
         resolved_k=resolved_k,
         agent_timeout_seconds=agent_timeout_seconds,
         gateway=gateway,
+        composer_session_id=composer_session_id,
+        runtime_factory=runtime_factory,
+        transcript_loader=transcript_loader,
     )
-    app.run()
+    if runtime_factory is None or threading.current_thread() is not threading.main_thread():
+        app.run()
+        return
+
+    def request_exit(_signum: int, _frame: Any) -> None:
+        app.call_next(app.action_quit)
+
+    previous = {}
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous[sig] = signal.signal(sig, request_exit)
+        app.run()
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 if __name__ == "__main__":

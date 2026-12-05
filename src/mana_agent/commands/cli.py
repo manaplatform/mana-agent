@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from mana_agent import startup_timing
+
 import typer
 
 from . import cli_internal as _cli_internal
@@ -23,6 +25,8 @@ from mana_agent.execution_supervisor.cli import tasks_app
 from mana_agent.memory.cli import memory_app
 from mana_agent.human_inbox.cli import inbox_app
 from mana_agent.commands.config_cli import app as config_app
+
+startup_timing.start_timing()
 
 # Use exactly one canonical Typer app.
 # Do not create a second typer.Typer() here.

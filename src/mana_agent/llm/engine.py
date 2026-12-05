@@ -45,6 +45,7 @@ class NativeLLMEngine:
         if not math.isfinite(timeout) or timeout <= 0 or not 1 <= max_attempts <= 3:
             raise ValueError("Inference requires a finite positive timeout and one to three transport attempts")
         self.provider, self.model, self.api_key, self.base_url = provider, model, api_key, base_url
+        self.metadata_discovery = None
         self.selected_provider, self.model_name = provider, model
         self.endpoint, self.headers, self.query = endpoint or base_url, headers or {}, query or {}
         self.parameters, self.timeout, self.max_attempts = parameters or {}, timeout, max_attempts
@@ -399,11 +400,13 @@ class NativeLLMEngine:
                     hashlib.sha256(json.dumps(self.headers, sort_keys=True).encode()).hexdigest(),
                     hashlib.sha256(json.dumps(self.query, sort_keys=True).encode()).hexdigest())
                 if (created.tzinfo and datetime.now(timezone.utc) - created < timedelta(hours=24)
-                    and any(isinstance(record, dict) and record.get("_mana_catalog_binding") == binding for record in cached.models)):
+                    and any(isinstance(record, dict) and record.get("id") == self.model
+                            and record.get("_mana_catalog_binding") == binding for record in cached.models)):
                     return selected
             except ValueError:
                 pass
-        await ModelDiscoveryService().discover(provider=self.provider, base_url=self.base_url, api_key=self.api_key,
+        discovery = self.metadata_discovery or ModelDiscoveryService()
+        await discovery.refresh_metadata(provider=self.provider, base_url=self.base_url, api_key=self.api_key, model_id=self.model,
             default_headers=self.headers, query_params=self.query)
         return self.profile(parameters)
 

@@ -10373,7 +10373,8 @@ class AgentChatGateway:
             if decision.route != "coding":
                 return self._execute_batch_tools(decision=decision, context=context, text=execution_text,
                     state=state, ask_service=ask_service, options=options, sink=sink)
-            engine = getattr(self._coding_agent, "_internal_engine", None)
+            get_internal_engine = getattr(self._coding_agent, "get_internal_engine", None)
+            engine = get_internal_engine() if callable(get_internal_engine) else getattr(self._coding_agent, "_internal_engine", None)
             if engine is None:
                 raise RuntimeError("Explicit OpenAI Batch requires the native internal coding engine")
             lane_execution = self._lane_coordinator.inspect_task(lane_task_id)

@@ -6,6 +6,7 @@ import warnings
 from .cli_internal import *
 from .output import build_output_sink
 from mana_agent.approval.policy import set_approval_mode
+from mana_agent.startup_timing import mark_startup
 from mana_agent.tui.menu import NonInteractivePromptError
 from mana_agent.tui.wizard import ensure_setup, run_setup_wizard
 from mana_agent.ui.banner import render_banner
@@ -70,6 +71,7 @@ def main(
     LLM_DEBUG_MODE = debug_llm
     _set_cli_runtime_flags(verbose=verbose, debug_llm=debug_llm)
     log_file = setup_logging(verbose=verbose, log_dir=log_dir)
+    mark_startup("cli_ready")
     if not debug_llm:
         for noisy_logger in ("openai", "httpx", "httpcore"):
             logging.getLogger(noisy_logger).setLevel(logging.WARNING)
@@ -98,12 +100,15 @@ def main(
         selected_flags = [chat_mode, analyze_mode, plan_mode, act_mode]
         if sum(1 for item in selected_flags if item) > 1:
             raise typer.BadParameter("Choose only one of --chat, --analyze, --plan, or --act.")
-        if not no_banner:
+        interactive_chat = not (no_interactive or analyze_mode or plan_mode) and _is_interactive_terminal()
+        if not no_banner and not interactive_chat:
             render_banner(console)
-        try:
-            ensure_setup(no_interactive=no_interactive, command_needs_llm=True, console=console)
-        except NonInteractivePromptError as exc:
-            raise typer.BadParameter(str(exc)) from exc
+            mark_startup("banner")
+        if not interactive_chat:
+            try:
+                ensure_setup(no_interactive=no_interactive, command_needs_llm=True, console=console)
+            except NonInteractivePromptError as exc:
+                raise typer.BadParameter(str(exc)) from exc
         extra_appr_args = []
         if full_access:
             extra_appr_args.append("--full-access")

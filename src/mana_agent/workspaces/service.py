@@ -32,6 +32,7 @@ from mana_agent.workspaces.retention import (
     RetentionPolicy,
 )
 from mana_agent.workspaces.store import WorkspaceStore
+from mana_agent.startup_timing import check_runtime_startup
 
 
 
@@ -40,6 +41,7 @@ def _now() -> str:
 
 
 def _git(path: Path, *args: str) -> str:
+    check_runtime_startup()
     try:
         result = subprocess.run(
             ["git", *args],
@@ -414,6 +416,12 @@ class WorkspaceService:
         requested_cwd = Path(cwd).expanduser().resolve()
         repo = self.register_repository(requested_cwd)
         workspace = self.store.get_workspace(workspace_id) if workspace_id else self.workspace_for_repository(repo.repository_id)
+        return self._save_new_session(requested_cwd, repo, workspace, session_id=session_id)
+
+    def _save_new_session(
+        self, cwd: str | Path, repo: RepositoryRecord, workspace: WorkspaceRecord,
+        *, session_id: str | None,
+    ) -> SessionRecord:
         if repo.repository_id not in workspace.repository_ids:
             raise ValueError("session repository is not a member of selected workspace")
         record = SessionRecord(
@@ -421,7 +429,7 @@ class WorkspaceService:
             workspace_id=workspace.workspace_id,
             primary_repository_id=repo.repository_id,
             attached_repository_ids=list(workspace.repository_ids),
-            cwd=str(requested_cwd),
+            cwd=str(cwd),
             owner_pid=os.getpid(),
         )
         return self.store.save_session(record)
@@ -431,6 +439,7 @@ class WorkspaceService:
         cwd: str | Path,
         *,
         workspace_id: str | None = None,
+        session_id: str | None = None,
     ) -> SessionRecord:
         """Finalize prior active chats for this repository and open one new chat."""
         repo = self.register_repository(cwd)
@@ -450,7 +459,7 @@ class WorkspaceService:
                 session.closed_at = now
                 session.updated_at = now
                 self.store.save_session(session)
-        return self.create_session(repo.canonical_path, workspace_id=workspace.workspace_id)
+        return self._save_new_session(repo.canonical_path, repo, workspace, session_id=session_id)
 
     def close_session(self, session_id: str, *, status: str = "closed") -> SessionRecord:
         """Idempotently finalize one chat session without deleting its history."""

@@ -26,7 +26,6 @@ from mana_agent.integrations.codex.config import CodexSettings
 from mana_agent.coding.selection import resolve_coding_backend
 from mana_agent.multi_agent.core.types import AgentRole
 from mana_agent.multi_agent.runtime.model_levels import ResolvedModelAssignment, pin_model_for_role, resolve_model_for_role
-from mana_agent.model_routing.repository import RepositoryMetadataInspector
 from mana_agent.gateway.routing import GatewayRoutingAuthority
 from mana_agent.multi_agent.runtime.tool_worker_process import ToolWorkerClient
 from mana_agent.multi_agent.runtime.tools_executor import (
@@ -37,6 +36,7 @@ from mana_agent.multi_agent.runtime.tools_executor import (
 )
 from mana_agent.multi_agent.runtime.agent_work_queue import QueueManager
 from mana_agent.services.chat_service import ChatService
+from mana_agent.startup_timing import mark_startup
 from mana_agent.memory import CodingMemoryService, MemoryService
 from mana_agent.execution import ExecutionManager, build_execution_manager
 from mana_agent.workspaces.preparation import PreparedRepository
@@ -180,7 +180,8 @@ def build_chat_stack(
     cfg = config.normalized()
     settings = settings or Settings()
 
-    if cfg.coding_agent and prepared_repository is None and not cfg.extra.get("read_only_workspace_startup"):
+    if (cfg.coding_agent and prepared_repository is None and not cfg.interactive_tui
+            and not cfg.extra.get("read_only_workspace_startup")):
         workspace_service = WorkspaceService()
         expected_workspace_id: str | None = None
         if cfg.session_id:
@@ -283,7 +284,10 @@ def build_chat_stack(
         settings=settings,
         profiles=pinned_profiles,
         event_sink=cfg.event_sink,
+        refresh_metadata_on_init=not cfg.interactive_tui,
     )
+    if cfg.interactive_tui:
+        mark_startup("repository_metadata_ready")
     context_cost_governor = ContextCostGovernor(
         session_id=session_id,
         repository_id=str(repository_id or ""),
@@ -294,54 +298,11 @@ def build_chat_stack(
     context_cost_governor.register_model_profiles(routing_authority.router.profiles)
     routing_authority.context_cost_governor = context_cost_governor
 
-    # --- ask + chat service ---
-    if cfg.chat_service is not None:
-        chat_service = cfg.chat_service
-        ask_service = getattr(chat_service, "_ask_service", None) or getattr(
-            chat_service, "ask_service", None
-        )
-    else:
-        build_ask = _resolve_build_ask_service()
-        ask_service = build_ask(
-            settings,
-            model_override=cfg.model,
-            context_cost_governor=context_cost_governor,
-            project_root=root,
-            routing_authority=routing_authority,
-        )
-
-        chat_service_cls = _public_symbol("ChatService", ChatService)
-        chat_service = chat_service_cls(
-            ask_service=ask_service,
-            settings=settings,
-            model_override=cfg.model,
-            index_dir=cfg.index_dir,
-            dir_mode=cfg.dir_mode,
-            root_dir=str(root),
-            k=resolved_k,
-            agent_tools=bool(cfg.agent_tools),
-            agent_max_steps=chat_agent_max_steps,
-            agent_timeout_seconds=cfg.agent_timeout_seconds,
-            max_indexes=cfg.max_indexes,
-            auto_index_missing=cfg.auto_index_missing,
-        )
-
-    gateway_ask_agent = getattr(ask_service, "ask_agent", None)
-    if gateway_ask_agent is not None:
-        gateway_ask_agent.context_cost_governor = context_cost_governor
-        gateway_ask_agent._repository_read_only = not (cfg.coding_agent or cfg.coding_agent_instance is not None)
-    for model_owner in (
-        gateway_ask_agent,
-        getattr(ask_service, "qna_chain", None),
-        getattr(ask_service, "entry_router", None),
-    ):
-        model_client = getattr(model_owner, "llm", None)
-        if model_client is not None and hasattr(model_client, "context_cost_governor"):
-            model_client.context_cost_governor = context_cost_governor
-    if gateway_ask_agent is not None and hasattr(gateway_ask_agent, "execution_manager"):
-        gateway_ask_agent.execution_manager = execution_manager
-
-    routing_repository = RepositoryMetadataInspector().inspect(root)
+    routing_repository = routing_authority.repository
+    cli_coding_agent_cls = _public_symbol("CodingAgent", None)
+    coding_agent_cls = cli_coding_agent_cls if cli_coding_agent_cls is not None else CodingAgent
+    coding_agent_is_custom = cli_coding_agent_cls is not None and cli_coding_agent_cls is not CodexCodingAgentShim
+    needs_tool_worker = cfg.tool_worker_process and coding_agent_is_custom
     route_context = {
         "routing_authority": routing_authority,
         "session_id": session_id,
@@ -408,35 +369,92 @@ def build_chat_stack(
                 repository=routing_repository,
                 **route_context,
             )
-            planner_model_assignment = resolve_model_for_role(
-                AgentRole.PLANNER,
-                global_model=settings.openai_coding_planner_model or effective_model,
+            if not cfg.interactive_tui or coding_agent_is_custom:
+                planner_model_assignment = resolve_model_for_role(
+                    AgentRole.PLANNER,
+                    global_model=settings.openai_coding_planner_model or effective_model,
+                    repository=routing_repository,
+                    **route_context,
+                )
+        tool_worker_model_assignment = None
+        if not cfg.interactive_tui or needs_tool_worker:
+            tool_worker_model_assignment = resolve_model_for_role(
+                AgentRole.TOOL_WORKER,
+                global_model=settings.openai_tool_worker_model or effective_model,
                 repository=routing_repository,
                 **route_context,
             )
-        tool_worker_model_assignment = resolve_model_for_role(
-            AgentRole.TOOL_WORKER,
-            global_model=settings.openai_tool_worker_model or effective_model,
-            repository=routing_repository,
-            **route_context,
+    if cfg.interactive_tui:
+        mark_startup("model_assignments_ready")
+
+    # --- ask + chat service ---
+    if cfg.chat_service is not None:
+        chat_service = cfg.chat_service
+        ask_service = getattr(chat_service, "_ask_service", None) or getattr(
+            chat_service, "ask_service", None
         )
-    effective_tool_worker_model = tool_worker_model_assignment.resolved_model
+    else:
+        build_ask = _resolve_build_ask_service()
+        assignment_options = (
+            {"assignments": (main_assignment, router_model_assignment)}
+            if cfg.interactive_tui and build_ask is _ORIGINAL_BUILD_ASK_SERVICE else {}
+        )
+        ask_service = build_ask(
+            settings,
+            model_override=cfg.model,
+            context_cost_governor=context_cost_governor,
+            project_root=root,
+            routing_authority=routing_authority,
+            **assignment_options,
+        )
+
+        chat_service_cls = _public_symbol("ChatService", ChatService)
+        chat_service = chat_service_cls(
+            ask_service=ask_service,
+            settings=settings,
+            model_override=cfg.model,
+            index_dir=cfg.index_dir,
+            dir_mode=cfg.dir_mode,
+            root_dir=str(root),
+            k=resolved_k,
+            agent_tools=bool(cfg.agent_tools),
+            agent_max_steps=chat_agent_max_steps,
+            agent_timeout_seconds=cfg.agent_timeout_seconds,
+            max_indexes=cfg.max_indexes,
+            auto_index_missing=cfg.auto_index_missing,
+        )
+
+    gateway_ask_agent = getattr(ask_service, "ask_agent", None)
+    if gateway_ask_agent is not None:
+        gateway_ask_agent.context_cost_governor = context_cost_governor
+        gateway_ask_agent._repository_read_only = not (cfg.coding_agent or cfg.coding_agent_instance is not None)
+    for model_owner in (
+        gateway_ask_agent,
+        getattr(ask_service, "qna_chain", None),
+        getattr(ask_service, "entry_router", None),
+    ):
+        model_client = getattr(model_owner, "llm", None)
+        if model_client is not None and hasattr(model_client, "context_cost_governor"):
+            model_client.context_cost_governor = context_cost_governor
+        if hasattr(model_client, "metadata_discovery"):
+            model_client.metadata_discovery = routing_authority.metadata_discovery
+    if gateway_ask_agent is not None and hasattr(gateway_ask_agent, "execution_manager"):
+        gateway_ask_agent.execution_manager = execution_manager
+
     # Stack construction is deliberately credential-free for diagnostics and
     # injected test services. The actual model construction validates keys.
     main_decision = main_assignment.routing_decision
     inference_connection = resolve_inference_connection(settings, provider=main_decision.provider if main_decision else None, require_api_key=False)
     effective_base_url = inference_connection.base_url
+    if cfg.interactive_tui:
+        mark_startup("provider_connection_ready")
 
     coding_agent_instance = cfg.coding_agent_instance
     coding_memory_service = None
     tool_worker_client = None
     tools_manager_orchestrator = cfg.tools_orchestrator
     tools_executor_instance = None
-    cli_coding_agent_cls = _public_symbol("CodingAgent", None)
-    public_coding_agent_cls = cli_coding_agent_cls if cli_coding_agent_cls is not None else CodingAgent
     coding_selection = resolve_coding_backend(settings) if cfg.coding_agent else None
-    coding_agent_cls = public_coding_agent_cls
-    coding_agent_is_custom = cli_coding_agent_cls is not None and cli_coding_agent_cls is not CodexCodingAgentShim
 
     def _build_tools_executor(worker_client: Any) -> Any:
         helper = _public_symbol("build_tools_executor_with_fallback", build_tools_executor_with_fallback)
@@ -455,13 +473,13 @@ def build_chat_stack(
             redis_executor_cls=_public_symbol("RedisRQToolsExecutor", RedisRQToolsExecutor),
         )
 
-    if tool_worker_client is None and cfg.tool_worker_process and coding_agent_is_custom:
+    if needs_tool_worker and tool_worker_model_assignment is not None:
         tool_worker_client_cls = _public_symbol("ToolWorkerClient", ToolWorkerClient)
         tool_decision = tool_worker_model_assignment.routing_decision
         tool_connection = resolve_inference_connection(settings, provider=tool_decision.provider if tool_decision else None, require_api_key=False)
         tool_worker_client = tool_worker_client_cls(
             api_key=tool_connection.api_key,
-            model=effective_tool_worker_model,
+            model=tool_worker_model_assignment.resolved_model,
             session_id=session_id,
             base_url=tool_connection.base_url,
             provider=tool_connection.provider,
@@ -499,27 +517,38 @@ def build_chat_stack(
             default_mode = "internal" if (coding_selection and coding_selection.backend == "internal") else "external"
             facade_cls = UnifiedCodingAgentFacade if coding_agent_cls is CodexCodingAgentShim else coding_agent_cls
             coding_decision = coding_model_assignment.routing_decision
-            coding_connection = resolve_inference_connection(settings, provider=codex_settings.provider, require_api_key=False)
-            internal_engine = InternalCodingEngine(
-                model=coding_model_assignment.resolved_model,
-                provider=coding_connection.provider,
-                api_key=coding_connection.api_key,
-                base_url=coding_connection.base_url,
-                model_configuration=coding_decision.model_configuration if coding_decision else None,
+
+            def create_internal_engine() -> InternalCodingEngine:
+                coding_connection = resolve_inference_connection(
+                    settings, provider=codex_settings.provider, require_api_key=False,
+                )
+                engine = InternalCodingEngine(
+                    model=coding_model_assignment.resolved_model,
+                    provider=coding_connection.provider,
+                    api_key=coding_connection.api_key,
+                    base_url=coding_connection.base_url,
+                    model_configuration=coding_decision.model_configuration if coding_decision else None,
+                )
+                engine.enabled = bool(getattr(settings, "mana_internal_coding_enabled", True))
+                return engine
+
+            engine_options = (
+                {"internal_engine_factory": create_internal_engine}
+                if cfg.interactive_tui and facade_cls is UnifiedCodingAgentFacade
+                else {"internal_engine": create_internal_engine()}
             )
-            internal_engine.enabled = bool(getattr(settings, "mana_internal_coding_enabled", True))
             coding_agent_instance = facade_cls(
                 repo_root=coding_repository_root,
                 working_directory=coding_working_directory,
                 default_mode=default_mode,
                 codex_settings=codex_settings,
-                internal_engine=internal_engine,
                 repository_id=repository_id,
                 session_id=session_id,
                 event_sink=cfg.event_sink,
                 routing_authority=routing_authority,
                 workspace_id=workspace_id,
                 context_cost_governor=context_cost_governor,
+                **engine_options,
             )
         else:
             coding_agent_instance = coding_agent_cls(
@@ -620,7 +649,7 @@ def build_chat_stack(
         planner_model = "disabled"
     tool_worker_model = (
         tool_worker_model_assignment.resolved_model
-        if tool_worker_client is not None
+        if tool_worker_client is not None and tool_worker_model_assignment is not None
         else "disabled"
     )
     logger.info(
@@ -643,6 +672,8 @@ def build_chat_stack(
         user_id=cfg.memory_user_id,
         enable_compatibility=False,
     )
+    if cfg.interactive_tui:
+        mark_startup("memory_ready")
 
     # Attach the one session governor to model-owning components constructed by
     # legacy-compatible factories. This is state injection only; routing and

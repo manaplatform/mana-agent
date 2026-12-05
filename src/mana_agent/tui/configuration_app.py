@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import shutil
-import subprocess
 import os
 import asyncio
 from typing import Any
@@ -101,6 +100,7 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
     """Full-screen configuration editor; credentials never enter widget output."""
 
     TITLE = "Mana-Agent Configuration"
+    _first_frame_stage = "setup_first_frame"
     CSS = """
     Header, Footer { background: $panel; color: $accent; }
     TabbedContent { height: 1fr; }
@@ -123,6 +123,7 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
         self.catalog_service = catalog_service or ModelCatalogService()
         self.saved = False
         self._models: list[Any] = []
+        self._github_status_loaded = False
         self._current_provider = str(self.draft.values.get("MANA_AI_PROVIDER") or "openai")
         self._provider_validated = bool(
             self._provider_api_key(self.draft.original, str(self.draft.original.get("MANA_AI_PROVIDER") or "openai"))
@@ -364,7 +365,7 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
                 with Horizontal(classes="actions-inline"):
                     yield Button("Test", id="test-github", variant="primary")
                     yield Button("Remove credential", id="remove-github-secret", variant="warning")
-                yield Static(self._github_cli_status(), id="github-status", classes="status")
+                yield Static("GitHub CLI status pending", id="github-status", classes="status")
             with TabPane("Protocols", id="protocols"):
                 yield Label("Agent Client Protocol", classes="section-title")
                 yield Switch(value=bool(values.get("MANA_ACP_ENABLED", True)), id="acp-enabled")
@@ -418,6 +419,17 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
     def on_mount(self) -> None:
         self.query_one("#provider-select", Select).focus()
         self._update_memory_fields()
+
+    def on_tabbed_content_tab_activated(self, event: TabbedContent.TabActivated) -> None:
+        if event.pane.id == "github" and not self._github_status_loaded:
+            self._github_status_loaded = True
+            self.run_worker(self._load_github_cli_status(), group="github-status")
+
+    async def _load_github_cli_status(self) -> None:
+        status = await self._github_cli_status()
+        widget = self.query_one("#github-status", Static)
+        if str(widget.renderable) == "GitHub CLI status pending":
+            widget.update(status)
 
     def _secret_placeholder(self, key: str) -> str:
         return "Configured •••••••• (leave blank to preserve)" if self.draft.values.get(key) else "Not configured"
@@ -594,20 +606,27 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
         return "Main / Head decision / Planner / Reviewer → High reasoning\nCoding / Verifier → Coding\nTool / Summarizer → Fast/tool"
 
     @staticmethod
-    def _github_cli_status() -> str:
-        if shutil.which("gh") is None:
+    async def _github_cli_status() -> str:
+        executable = shutil.which("gh")
+        if executable is None:
             return "GitHub CLI not installed"
+        process = None
         try:
-            completed = subprocess.run(
-                ["gh", "auth", "status"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
+            process = await asyncio.create_subprocess_exec(
+                executable, "auth", "status",
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
             )
-        except (OSError, subprocess.TimeoutExpired):
+            await asyncio.wait_for(process.wait(), timeout=5)
+        except (OSError, asyncio.TimeoutError):
             return "GitHub CLI status unavailable"
-        return "GitHub CLI authenticated" if completed.returncode == 0 else "GitHub CLI installed but not authenticated"
+        finally:
+            if process is not None and process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                await process.wait()
+        return "GitHub CLI authenticated" if process.returncode == 0 else "GitHub CLI installed but not authenticated"
 
     def _collect(self) -> None:
         provider = str(self.query_one("#provider-select", Select).value)

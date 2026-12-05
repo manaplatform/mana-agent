@@ -1,0 +1,82 @@
+# The Mana banner delayed interactive startup
+
+## Symptoms and cause
+
+With a configured profile and a cold or expired model catalog, launching
+`mana-agent` could leave the banner on screen for almost a minute. On December 2
+and 5, 2026, the local logs showed 64.83 and 50.87 seconds respectively between
+workspace preparation and the resolved runtime-model log. A cold-cache terminal
+probe reached its 88-second cutoff inside provider catalog discovery. Three
+cached launches on the same Mac accepted input in 1.68–1.77 seconds.
+
+The CLI constructed the full chat gateway before mounting Textual. The routing
+authority waited for every configured provider's catalog refresh. The timeout
+applied to individual HTTP requests, which could include catalog pages and
+model detail requests. Fresh setup had a separate block. The configuration
+screen ran `gh auth status` while composing a hidden tab. A controlled
+comparison showed a five-second subprocess wait on that path.
+
+## Startup contract
+
+- Interactive chat mounts and focuses the composer using local settings.
+  A new chat starts its gateway on the first runtime-dependent action. An
+  explicitly resumed chat restores the recent transcript and reattaches its
+  session after the first frame. A pending message and its attachments
+  survive a preparation error and can be retried or cancelled. Escape and
+  quit stop a pending handoff.
+- Initializing the TUI never depends on provider connectivity. On-demand
+  metadata refresh shares work for the same authenticated connection and
+  requested model set. It requests details for those models, uses a ten-second
+  total deadline, and preserves existing capability checks and cache expiry.
+  The coding engine starts on demand, and repository preparation for coding
+  remains in the existing gateway execution path.
+- Setup queries GitHub CLI status when the GitHub tab opens. It can leave the
+  tab while the check runs, and closing setup cancels the subprocess.
+
+**Do not reintroduce** a network request, repository scan, or optional
+integration check that the Textual startup screen must await. Keep a submitted
+draft and its attachments until the initialized gateway can accept them.
+
+## Verification
+
+Run the targeted checks:
+
+```sh
+venv/bin/python -m pytest -q tests/test_tui_startup.py tests/test_chat_first_configuration.py tests/test_tui_auto_chat_tool_events.py tests/test_codex_tui_lifecycle.py tests/llm/test_discovery_and_probes.py tests/llm/test_engine.py tests/test_package_version.py
+```
+
+Run `MANA_STARTUP_TIMING=1 venv/bin/mana-agent` in a terminal, and repeat
+using the unpacked portable launcher. Open a configured scratch profile with
+its normal model cache, then repeat with a copied configuration and empty
+cache. Leave the original profile and credentials in place. Measure process
+launch to first displayed frame and to the first visible character separately.
+Before sending input, the local timing log should contain `composer_ready`
+and `first_frame` followed by `first_input` when a character is typed.
+Gateway and metadata timing should appear only after a runtime-dependent
+submission. Startup timing contains stage names, status, launch ID, and
+elapsed milliseconds.
+
+Repeat using a fresh `MANA_HOME` to check setup. Then test a configured
+offline profile, submit while preparation is pending, and cancel. Confirm the
+terminal stays responsive, the draft survives cancellation, and no turn runs
+after cancelling. Target median usable input under one second warm and two
+seconds cold on the reference Mac, plus a setup screen under two seconds.
+
+## Local measurements
+
+Five launches per condition on macOS ARM64 with provider connections blocked
+gave these medians in seconds:
+
+| Launcher | Warm frame / input | Cold model cache frame / input | First-time setup frame |
+| --- | ---: | ---: | ---: |
+| Installed wheel | 0.75 / 0.77 | 0.71 / 0.73 | 0.80 |
+| Portable archive | 0.66 / 0.68 | 0.66 / 0.68 | 0.76 |
+
+The first launch from each of three freshly extracted portable copies took
+2.60–3.31 seconds to accept input. A separate import profile put the first
+CLI import at 1.92 seconds and its repeat at 0.59 seconds. The first
+extraction also incurred process startup time before the CLI's monotonic
+timer started. The two-second target remains open for a freshly unpacked
+portable archive. A stalled catalog was cancelled in about 0.17 seconds in
+the portable terminal probe, with the draft preserved. Linux and Windows
+timings remain unverified.

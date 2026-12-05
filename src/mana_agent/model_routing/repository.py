@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 
 from mana_agent.model_routing.models import RepositoryMetadata
+from mana_agent.startup_timing import check_runtime_startup
 
 
 _LANGUAGE_SUFFIXES = {
@@ -83,6 +84,7 @@ class RepositoryMetadataInspector:
 
     @staticmethod
     def _git_lines(root: Path, args: list[str]) -> list[str]:
+        check_runtime_startup()
         try:
             if not root.is_dir():
                 return []
@@ -96,10 +98,11 @@ class RepositoryMetadataInspector:
                 encoding="utf-8",
                 errors="surrogateescape",
                 capture_output=True,
+                timeout=5,
                 check=False,
             )
             return result.stdout.splitlines() if result.returncode == 0 else []
-        except (OSError, ValueError):
+        except (OSError, ValueError, subprocess.TimeoutExpired):
             return []
 
     def _tracked_files(self, root: Path) -> list[Path]:

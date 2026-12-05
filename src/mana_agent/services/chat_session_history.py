@@ -99,9 +99,23 @@ class ChatSessionHistory:
         if not path.exists():
             return []
         rows: list[ChatSessionMessage] = []
-        with self._lock:
-            lines = path.read_text(encoding="utf-8").splitlines()
-        for line in lines[-max(1, min(int(limit or 500), 5000)) :]:
+        limit = max(1, min(int(limit or 500), 5000))
+        # The log is append-only. Read the requested tail without loading an
+        # entire long-running conversation, including any partial first row.
+        with self._lock, path.open("rb") as handle:
+            end = handle.seek(0, 2)
+            offset = end
+            chunks = []
+            newlines = 0
+            while offset and newlines <= limit:
+                start = max(0, offset - 64 * 1024)
+                handle.seek(start)
+                block = handle.read(offset - start)
+                chunks.append(block)
+                newlines += block.count(b"\n")
+                offset = start
+        lines = b"".join(reversed(chunks)).splitlines()
+        for line in lines[-limit:]:
             try:
                 payload = json.loads(line)
                 meta = dict(payload.get("metadata") or {})

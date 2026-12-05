@@ -194,9 +194,9 @@ version.
 
 ```sh
 python -m pip wheel --no-deps --wheel-dir dist .
-python scripts/release/bundle.py desktop --wheel dist/mana_agent-0.17.2-py3-none-any.whl --output apps/desktop/runtime-bundle
+python scripts/release/bundle.py desktop --wheel dist/mana_agent-0.17.3-py3-none-any.whl --output apps/desktop/runtime-bundle
 npm --prefix apps/desktop run package
-python scripts/release/bundle.py tui --wheel dist/mana_agent-0.17.2-py3-none-any.whl --output dist/tui
+python scripts/release/bundle.py tui --wheel dist/mana_agent-0.17.3-py3-none-any.whl --output dist/tui
 ```
 
 To exercise the packaged Desktop installers on the current machine, use the

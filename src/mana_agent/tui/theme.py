@@ -15,6 +15,7 @@ from textual.app import App
 from textual.theme import Theme
 from textual.widgets import Markdown
 
+from mana_agent.startup_timing import mark_startup
 from mana_agent.ui.palette import ColorScheme, PALETTES, THEME_MODES, terminal_color_scheme, terminal_theme_preference
 
 _Return = TypeVar("_Return")
@@ -114,6 +115,13 @@ class ManaThemeApp(App[_Return]):
     """Share appearance between chat and the full-screen settings editor."""
 
     CSS_PATH = "theme.tcss"
+    _first_frame_stage: str | None = None
+
+    def _display(self, screen, renderable) -> None:
+        super()._display(screen, renderable)
+        if renderable is not None and self._first_frame_stage is not None:
+            mark_startup(self._first_frame_stage)
+            self._first_frame_stage = None
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)

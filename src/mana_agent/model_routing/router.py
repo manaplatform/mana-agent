@@ -87,6 +87,7 @@ class ModelRouter:
         self.resource_availability = resource_availability
         self.resource_scoring = resource_scoring
         self.decision_model = decision_model
+        self.metadata_discovery = None
         self.context_cost_governor = None
         self.accounting = ModelTokenAccountingService(
             ModelTokenProfileResolver(self.profiles, unknown_policy="require_metadata")
@@ -144,13 +145,15 @@ class ModelRouter:
         from mana_agent.config.model_capabilities import resolve_model_capability
         from mana_agent.llm.probes import run_capability_probe, is_probe_authorized
         from mana_agent.config.settings import Settings
+        from mana_agent.startup_timing import check_runtime_startup, runtime_startup_cancellation
         import asyncio
 
         settings = getattr(self, "settings", None) or Settings()
-        discovery_service = ModelDiscoveryService()
+        discovery_service = self.metadata_discovery or ModelDiscoveryService()
         updated_profiles = list(self.profiles)
 
         for idx, profile in enumerate(updated_profiles):
+            check_runtime_startup()
             desc = getattr(profile, "capability_descriptor", None)
             needs_refresh = (
                 desc is None
@@ -168,6 +171,7 @@ class ModelRouter:
                 settings=settings,
                 timeout_seconds=2.0,
             )
+            check_runtime_startup()
             if refreshed is not None:
                 desc = refreshed
             elif desc is None:
@@ -184,7 +188,8 @@ class ModelRouter:
                 needed_capabilities.add("output_text")
 
             for cap in needed_capabilities:
-                if not desc.supports(cap, allow_stale=True) and is_probe_authorized(settings, profile.provider, profile.model_id, cap):
+                if (runtime_startup_cancellation() is None and not desc.supports(cap, allow_stale=True)
+                        and is_probe_authorized(settings, profile.provider, profile.model_id, cap)):
                     try:
                         from mana_agent.llm.engine import NativeLLMEngine
                         from mana_agent.config.inference_provider import resolve_inference_connection

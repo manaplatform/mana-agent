@@ -47,7 +47,7 @@ from mana_agent.multi_agent.runtime.qna_chain import QnAChain
 from mana_agent.integrations.codex.coding_agent_shim import CodexCodingAgentShim as CodingAgent
 from mana_agent.commands.ui_helpers import log_worker_event
 from mana_agent.multi_agent.core.types import AgentRole
-from mana_agent.multi_agent.runtime.model_levels import resolve_model_for_role
+from mana_agent.multi_agent.runtime.model_levels import ResolvedModelAssignment, resolve_model_for_role
 from mana_agent.multi_agent.runtime.tool_worker_process import ToolWorkerClient, ToolWorkerProcessError  # noqa: F401 - error class consumed by chat_cli through wildcard command wiring
 from mana_agent.multi_agent.runtime.tools_executor import LocalToolsExecutor, RedisRQToolsExecutor, ToolsExecutionConfig  # noqa: F401 - executor types consumed by chat_cli through wildcard command wiring
 from mana_agent.multi_agent.runtime.agent_work_queue import QueueManager
@@ -1676,6 +1676,7 @@ def build_ask_service(
     context_cost_governor: ContextCostGovernor,
     project_root: Path | None = None,
     routing_authority: Any | None = None,
+    assignments: tuple[ResolvedModelAssignment, ResolvedModelAssignment] | None = None,
 ) -> AskService:
     root = project_root.resolve() if project_root else Path.cwd().resolve()
     if routing_authority is None:
@@ -1687,7 +1688,7 @@ def build_ask_service(
         "workspace_id": "",
         "repository_id": "",
     }
-    main_assignment = resolve_model_for_role(
+    main_assignment = assignments[0] if assignments else resolve_model_for_role(
         AgentRole.MAIN,
         global_model=model_override or settings.openai_chat_model,
         task_description="Initialize the main conversational model through the gateway.",
@@ -1699,7 +1700,7 @@ def build_ask_service(
     ask_agent_cls = _public_symbol("AskAgent", AskAgent)
     ask_service_cls = _public_symbol("AskService", AskService)
     entry_router_cls = _public_symbol("EntryRouter", EntryRouter)
-    route_assignment = resolve_model_for_role(
+    route_assignment = assignments[1] if assignments else resolve_model_for_role(
         AgentRole.HEAD_DECISION,
         global_model=model,
         task_description="Initialize the entry-routing model through the gateway.",

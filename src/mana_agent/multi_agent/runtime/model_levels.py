@@ -178,7 +178,7 @@ def resolve_model_for_role(
     migration_target = configured_target or str(global_model or "").strip()
     task_type, complexity, risk = _ROLE_TASK[role]
     from mana_agent.config.settings import Settings
-    settings = Settings()
+    settings = getattr(routing_authority, "settings", None) or Settings()
     request = RoutingRequest(
             role=role.value,
             task_description=task_description or f"Initialize the {role.value} execution lane.",
