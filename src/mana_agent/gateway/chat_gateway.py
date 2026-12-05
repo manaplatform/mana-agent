@@ -1464,6 +1464,9 @@ class AgentChatGateway:
         if protected.get("mode_task_id") == task_id:
             self.mode_workflow.resume(task_id, item, protected, resume_claim_id)
             return
+        if parent_id := protected.get("adaptive_coding_parent_task_id"):
+            self.mode_workflow.resume_adaptive_action(parent_id, item, resume_claim_id)
+            return
         branch = self._lane_coordinator.execution_supervisor.get_task(task_id)
         if protected.get("coding_research_task_id") == task_id:
             if item.task_id != task_id or item.resume_claim_id != resume_claim_id or item.status is not InboxStatus.ANSWERED:

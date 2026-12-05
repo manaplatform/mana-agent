@@ -284,7 +284,7 @@ class NativeLLMEngine:
                     raise StructuredOutputError(detail, public_detail=detail)
             if not response.content and not response.tool_calls and not response.protocol_pending:
                 raise InvalidResponseError("Empty inference output is not completion evidence",
-                                           public_detail="The provider returned an empty response.")
+                                           public_detail="The provider returned an empty response.", reason_code="empty_response")
             seen = {call.id for message in request.messages for call in message.tool_calls}
             for call in response.tool_calls:
                 if call.id in seen:
@@ -292,7 +292,9 @@ class NativeLLMEngine:
                     raise InvalidResponseError(detail, public_detail=detail, reason_code="tool_call_id_reused")
                 if call.name not in offered:
                     detail = "The provider called a tool outside the offered set."
-                    raise InvalidResponseError(detail, public_detail=detail, reason_code="tool_not_offered")
+                    error = InvalidResponseError(detail, public_detail=detail, reason_code="tool_not_offered")
+                    error.selection_identity = hashlib.sha256(call.name.encode()).hexdigest()
+                    raise error
                 validator = self._tool_argument_validators.get(call.name)
                 try:
                     if validator is not None:
@@ -305,8 +307,12 @@ class NativeLLMEngine:
                     detail = f"Provider tool arguments violate the registered schema for {call.name}"
                     if validator is None:
                         detail += f" ({exc})"
-                    raise StructuredOutputError(detail, public_detail=detail,
-                                                reason_code="tool_arguments_invalid") from None
+                    error = StructuredOutputError(detail, public_detail=detail, reason_code="tool_arguments_invalid")
+                    error.tool_name = call.name
+                    error.selection_identity = hashlib.sha256(
+                        json.dumps(call.args, sort_keys=True, default=str).encode()
+                    ).hexdigest()
+                    raise error from None
                 seen.add(call.id)
         except InvalidResponseError as exc:
             exc.provider_usage, exc.response_accepted = response.usage.model_dump(), True

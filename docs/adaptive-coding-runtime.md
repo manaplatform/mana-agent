@@ -24,15 +24,14 @@ The native terminal decision can report completion, identify a blocker, or
 ask for material clarification. Production capability changes additionally
 require source-backed runtime reachability and existing integration verification.
 
-For a realtime Internal write task, `read_file`, `repo_search`, and the
-top-level `ls` are ordinary tool choices alongside edits and checks. Each source request supplies
-`evidence_need` with the missing fact and the edit or check it could affect.
-Searches name specific paths or a targeted glob. Use `ls` when the top-level
-location is unknown. An edit or useful diagnostic can be the first action, and
-a failing check can lead directly to a scoped search and patch. DEBUG uses
-the error and affected paths to guide searches for declarations and imports.
-AUTO inspects additional source as implementation and verification uncover
-questions.
+Realtime Internal coding can choose scoped reads, batch reads, text or
+symbol searches, top-level listings, Git observations, edits, and diagnostics
+from the assignment's registered tools. `evidence_need` is optional context.
+Use literal repository-relative paths or targeted globs for discovery. An edit
+can be the first action when the available evidence supports it. DEBUG uses
+failed builds and tests to guide the next action and can return directly to
+repair. AUTO investigates when the result could affect implementation or
+verification.
 
 `repo_search` and `list_files` use `rg` and `rg --files` through the
 existing command runtime. Without ripgrep, a case-sensitive literal query
@@ -62,32 +61,47 @@ When coding memory is enabled, the adaptive attempt mirrors supported search
 observations using their evidence references. Read or cite current source
 when verifying a finding.
 
-The loop shows the remaining tool calls and model turns before each decision.
-It leaves capacity for an edit and a focused check before the first change and
-after a failed check. An unverified edit needs only the check reserve, and a
-passing check releases it. One model turn stays available for the typed
-result. A rejected group dispatches nothing and identifies the invalid call
-when a specific call caused the rejection. Each distinct error can get one
-correction within the remaining model budget and the configured no-progress
-limit. See the [search correction regression](regressions/unified-adaptive-coding.md#distinct-tool-errors-shared-one-correction).
+### Progress, recovery, and resources
 
-After a source-inspection shell rejection, Coding pauses the generic shell
-tools while the model corrects its selection. The model can use offered
-repository tools, edits, or `verify_coding_change` with direct arguments.
-For an advanced search outside the structured options, `run_command`
-accepts a direct `argv` array and applies its existing approval policy.
-For a top-level `ls`, supply only `evidence_need`. Provider argument errors
-refer to the offered schema for the affected tool. The pending correction
-survives a saved continuation. See the [shell inspection incident](regressions/unified-adaptive-coding.md#shell-inspection-repeated-during-correction).
+The loop distinguishes exact observation identity from engineering progress.
+A source revision can advance work when it relates to an explicit target,
+the task goal, a diagnostic, or a followed-up scoped finding. A new failed
+verification diagnostic can advance a repair. Timing, changing receipt IDs,
+unrelated reads, equivalent searches, and reversions to previously observed
+source do not provide progress credit. At the configured no-progress threshold
+the model gets retained context and a bounded window to change its approach.
+Exhausting that window leaves the typed result available for a verified
+outcome or a blocker.
 
-When the assignment approaches its tool or model-turn limit, the model can
-request `renew_coding_budget` with the progress made and the edit or check it
-still needs. Renewal uses the active accounting reservation, the configured
-increments, and any explicitly configured renewal count. Further renewals
-remain available while work advances and the reservation has capacity.
-Granted allowances and consumed calls survive resume. Failed build results
-on new source versions can show progress toward the next renewal. Coding
-Activity alerts the user when actions repeat without advancing the task.
+Failures include stable tool error codes and recovery guidance. A correction
+is keyed to the normalized operation and relevant observed source version.
+The pending recovery state travels with the existing native checkpoint.
+Structured inspection tools remain available after a shell selection fails.
+For advanced `rg` or `grep` use direct `argv` with `-e` and name the source
+files after `--`. The command policy and exact approval flow still apply.
+Invalid tool groups dispatch nothing. A
+connection failure before provider acceptance can retry once within the
+remaining model budget. When the native context governor rejects the request
+for window capacity, the loop can compact large, unaccepted source results
+with their evidence references and retry once. The provider-accepted prefix
+and tool-call correlation stay intact.
+
+Current budget guidance lives in the offered result tool description. The
+loop reserves a final result turn and enough capacity for required
+verification. It can spend remaining capacity on a focused diagnostic and
+group the repair with its check. Accounting-backed renewal is offered at
+configured headroom. Authorized grants and consumed calls survive resume.
+When policy requires progress, eligibility needs a new observed mutation or
+verification outcome. Further grants also require new receipt-backed progress.
+
+A transactional approval suspends the exact child branch after the pending
+result has been saved. The approved response can resume that call under the
+new worker lease and the original checkpoint binding. An expired or denied
+approval becomes a tool result the model can act on. The original call stays
+settled in the accounting record, and undispatched calls in its group receive
+explicit correlated results. Verification can request separate approvals for
+setup and the final check. A resumed sequence reuses settled command receipts.
+Read-only groups can still use the parallel scheduler.
 
 Source inspection uses the repository tools. The adaptive loop validates
 Codex patch syntax and isolated check inputs before charging a tool call.
@@ -135,10 +149,49 @@ the model to select its next action from the current workspace. It discards a
 pending model response based on superseded source and requires fresh verification
 for the current versions. A version that diverged from its tool receipt stays
 out of the task's reported edits until a new tool receipt accounts for it.
+Compatible live steering is saved before acknowledgement and invalidates an
+in-flight selection. Scope changes and approval-sensitive steering require
+review before further dispatch.
 Command outputs covered by the checkout's current Git ignore rules are omitted
 from this comparison. Tracked files and explicit file edits remain in scope.
 Coding Activity labels reads, searches, edits, diagnostics, checks, and review
 in one stream. See the [workspace drift regression](regressions/unified-adaptive-coding.md#workspace-changes-after-a-tool-receipt).
+
+### Part 1 verification and follow-on compatibility
+
+The realtime regression fixtures cover direct editing, repair after failed
+verification, scoped recovery, operation identity, accounting, cancellation,
+approval replay, provider continuation, and stale source.
+
+```bash
+venv/bin/python -m pytest -q tests/coding/test_adaptive_progress.py tests/test_internal_coding_engine_workflow.py tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_checkpoint_resume_invariants.py tests/llm/test_engine.py tests/llm/test_providers.py
+```
+
+Use Eval Lab with a pinned native coding backend, model, resource limits, and
+the same fixture commits before and after a change. Use objective checks on
+the worktree and retain model and tool receipts for the comparison. The four
+Part 1 scenarios are a known setting edit, a compilation repair, a failing
+assertion repair, and discovery after the reported path moved.
+
+The scripted comparison at `f1dad3fb` and the Part 1 candidate completed and
+independently passed all four objective checks on both runs. Both runs used
+20 model calls and 16 tool calls. Serialized input messages dropped from
+858,344 to 277,472 bytes. These runs used scripted model responses, so the
+message-byte totals do not represent provider token usage.
+
+On the live `gpt-6-luna` comparison, all four candidate checkouts passed the
+independent objective tests. Each runtime stopped at the exact verification
+approval, which the noninteractive Eval Lab run left unresolved. In the
+baseline, three objective tests passed before the workflow reported an inactive
+attempt, and the assertion-repair case was blocked by a workspace lock.
+These runs measure progress up to the approval boundary. The gateway
+regression fixtures exercise approval and completion through the live
+verification runner.
+
+Part 2 can add structural evidence through the existing registered contracts
+and source-versioned observations. Keep its results compatible with the
+optional native checkpoint fields, and preserve acceptance criteria and
+verification receipts through any context changes.
 
 ## Unresolved bugs and external evidence in staged workflows
 

@@ -42,6 +42,7 @@ def _reject_command(message: str) -> PreExecutionRejection:
 def execute_coding_shell_action(action_runtime, safe_adapter, *, approval_id: str = "",
                                 wait_for_approval: bool = True) -> dict[str, Any]:
     """Execute the exact shell action and surface the shared durable approval flow."""
+    from mana_agent.services.activity_context import current_activity_context
     from mana_agent.transactional_actions.gateway import ApprovalRequired
 
     try:
@@ -49,7 +50,8 @@ def execute_coding_shell_action(action_runtime, safe_adapter, *, approval_id: st
     except ApprovalRequired as pending:
         is_test_env = "PYTEST_CURRENT_TEST" in os.environ or "MANA_TESTING" in os.environ
         timeout = float(os.environ.get("MANA_APPROVAL_TIMEOUT", "120.0" if not is_test_env else "0.01"))
-        if wait_for_approval and timeout > 0:
+        activity = current_activity_context()
+        if wait_for_approval and timeout > 0 and not (activity and activity.defer_action_approval):
             from mana_agent.human_inbox import default_human_inbox_service
             from mana_agent.human_inbox.models import InboxStatus
             inbox_service = action_runtime.inbox_service or default_human_inbox_service()
@@ -113,6 +115,7 @@ class ProgrammaticExecutionState:
     native_continuation: dict[str, Any] | None = None
     native_messages: list[dict[str, Any]] = field(default_factory=list)
     native_pending_calls: list[str] = field(default_factory=list)
+    native_recovery: dict[str, Any] = field(default_factory=dict)
     native_model_requests: int = 0
     native_model_wait_ms: int = 0
     native_evidence_elapsed_ms: int = 0
@@ -266,7 +269,8 @@ class ToolExecutionDispatcher:
             self._search_generation += 1
             self._completed_searches.clear()
 
-    def dispatch(self, tool_name: str, arguments: dict[str, Any], *, call_id: str = "", _cached_result: dict[str, Any] | None = None) -> dict[str, Any]:
+    def dispatch(self, tool_name: str, arguments: dict[str, Any], *, call_id: str = "",
+                 _cached_result: dict[str, Any] | None = None, approval_id: str = "") -> dict[str, Any]:
         """Submit exactly one selected operation to the deterministic worker."""
         from mana_agent.multi_agent.agents.tool_runner_agent import ExecutionAuthorityError
         name = str(tool_name or "").replace(".", "_")
@@ -277,12 +281,17 @@ class ToolExecutionDispatcher:
             return {"ok": False, "error_code": "TOOL_NOT_AUTHORIZED", "error": "Tool is unavailable in this assignment"}
         if policy is None:
             return {"ok": False, "error_code": "UNKNOWN_TOOL", "error": f"Tool has no registered execution capability: {tool_name}"}
+        if (approval_id and name != ISOLATED_CHECK_TOOL
+                and "action_approval_id" not in self.runner.authority.schemas[name].get("properties", {})):
+            return {"ok": False, "error_code": "UNSUPPORTED_OPERATION", "error": "This tool cannot resume an exact action grant."}
         if (policy.effect != "read_only" and name != ISOLATED_CHECK_TOOL
                 and operation_fingerprint(tool_name, arguments) in self._previous_operation_fingerprints):
             return {"ok": False, "error_code": "RECOVERY_RECONCILIATION_REQUIRED",
                     "error": "Reconcile the completed operation instead of replaying its side effect."}
         cid = call_id or uuid.uuid4().hex
         def execute_once(selected_arguments):
+            if approval_id:
+                selected_arguments["action_approval_id"] = approval_id
             if _cached_result is not None and policy.effect == "read_only":
                 return {**_cached_result, "cache_hit": True}
             if self.evidence_tools is not None and name in self.evidence_tools.definitions:
@@ -361,7 +370,7 @@ class ToolExecutionDispatcher:
             request = self.runner.request(name, arguments, call_id=cid, decision_id=cid,
                 timeout_seconds=float(arguments.get("timeout") or 120))
             from mana_agent.multi_agent.agents.tool_runner_agent import model_result
-            if name != INVESTIGATE and callable(getattr(self, "charge_tool", None)):
+            if not approval_id and name != INVESTIGATE and callable(getattr(self, "charge_tool", None)):
                 self.charge_tool()
             result = self.runner.execute(request, execute)
             if policy.effect == "mutation" or result.mutations:
@@ -395,8 +404,10 @@ class ToolExecutionDispatcher:
         if name == "read_file":
             rel_path = str(args.get("path") or args.get("file_path") or "").strip()
             target = (self.repo_root / rel_path).resolve()
-            if not target.is_relative_to(self.repo_root) or not target.is_file():
-                return {"ok": False, "error": f"File not found or outside workspace: {rel_path}"}
+            if not target.is_relative_to(self.repo_root):
+                return {"ok": False, "error_code": "SANDBOX_VIOLATION", "error": "File is outside the assigned workspace."}
+            if not target.is_file():
+                return {"ok": False, "error_code": "file_not_found", "error": f"File not found: {rel_path}"}
             from mana_agent.repository_evidence.observations import read_source
             return read_source(self.repo_root, rel_path, start_line=args.get("start_line"),
                                end_line=args.get("end_line"), max_chars=self.source_output_bytes)
@@ -474,7 +485,8 @@ class ToolExecutionDispatcher:
 
         elif name == "delete_file":
             path = str(args.get("path") or "")
-            res = safe_delete_file(repo_root=self.repo_root, path=path)
+            res = safe_delete_file(repo_root=self.repo_root, path=path,
+                                   action_approval_id=args.get("action_approval_id") or "")
             return res.to_dict() if hasattr(res, "to_dict") else res
 
         elif name == "edit_file":
@@ -493,7 +505,8 @@ class ToolExecutionDispatcher:
 
         elif name == "apply_patch":
             patch = str(args.get("patch") or "")
-            res = safe_apply_patch(repo_root=self.repo_root, patch=patch)
+            res = safe_apply_patch(repo_root=self.repo_root, patch=patch,
+                                   action_approval_id=args.get("action_approval_id") or "")
             return res.to_dict() if hasattr(res, "to_dict") else res
 
         elif name == "apply_patch_batch":
@@ -586,6 +599,14 @@ class ToolExecutionDispatcher:
             working = (self.repo_root / str(cwd or ".")).resolve()
             if not working.is_relative_to(self.repo_root) or not working.is_dir():
                 return _reject_command("Command cwd escapes the assigned workspace")
+            from mana_agent.services.activity_context import current_activity_context
+            activity = current_activity_context()
+            if activity and activity.defer_action_approval and isinstance(direct_argv, list) and direct_argv:
+                from mana_agent.coding.adaptive import validate_advanced_inspection
+                try:
+                    direct_argv = validate_advanced_inspection(direct_argv, self.repo_root, working)
+                except ValueError as exc:
+                    return PreExecutionRejection(ok=False, error_code="SEARCH_SCOPE_REJECTED", error=str(exc))
             action_runtime = default_action_gateway(self.repo_root)
             approval_id = str(args.get("action_approval_id") or "").strip()
             current_task_id = self.task_id or "internal-coding"
@@ -909,7 +930,7 @@ class ProgrammaticExecutionSession:
             payload={"call_id": program_id, "line_count": len(code.splitlines())},
         ))
 
-    def handle_function_call(self, item: dict[str, Any]) -> dict[str, Any]:
+    def handle_function_call(self, item: dict[str, Any], *, approval_id: str = "") -> dict[str, Any]:
         """Execute client-side function call requested by the running program and format function_call_output."""
         call_id = str(item.get("call_id") or "")
         tool_name = str(item.get("name") or "")
@@ -922,7 +943,7 @@ class ProgrammaticExecutionSession:
         caller_prog_id = str(caller.get("caller_id") or caller.get("call_id") or "") if isinstance(caller, dict) else None
 
         compound = tool_name == INVESTIGATE and getattr(self.dispatcher, "evidence_tools", None) is not None
-        if not compound and self.state.tool_calls_executed >= self.state.max_tool_calls:
+        if not approval_id and not compound and self.state.tool_calls_executed >= self.state.max_tool_calls:
             err_msg = f"Maximum tool calls budget ({self.state.max_tool_calls}) exceeded for program"
             self.state.errors.append(err_msg)
             return {
@@ -931,7 +952,7 @@ class ProgrammaticExecutionSession:
                 "output": json.dumps({"ok": False, "error": err_msg, "error_code": "BUDGET_EXCEEDED"}),
             }
 
-        if not compound:
+        if not approval_id and not compound:
             self.state.tool_calls_executed += 1
 
         logger.info("Tool call [%s]: %s", call_id, tool_name)
@@ -949,7 +970,10 @@ class ProgrammaticExecutionSession:
         ))
 
         t0 = time.perf_counter()
-        result = self.dispatcher.dispatch(tool_name, arguments, call_id=call_id)
+        if approval_id:
+            result = self.dispatcher.dispatch(tool_name, arguments, call_id=call_id, approval_id=approval_id)
+        else:
+            result = self.dispatcher.dispatch(tool_name, arguments, call_id=call_id)
         duration_ms = int((time.perf_counter() - t0) * 1000)
         if result.get("ok") and tool_name in {"write_file", "create_file", "edit_file", "multi_edit_file", "delete_file",
                 "apply_patch", "apply_patch_batch", "batch_apply_patches", "batch_write_files", "batch_move_files", "batch_delete_files"}:
@@ -994,7 +1018,7 @@ class ProgrammaticExecutionSession:
             "call_id": call_id,
             "arguments": arguments,
             "ok": bool(result.get("ok", True)) if isinstance(result, dict) else True,
-            "status": status,
+            "status": "waiting_approval" if result.get("permission_required") else status,
             "output_preview": output_preview,
             "duration_ms": duration_ms,
         })

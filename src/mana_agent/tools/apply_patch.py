@@ -1401,7 +1401,8 @@ def safe_apply_patch(
         enable_recovery=enable_recovery,
     )
     if not preview_result.get("ok"):
-        return preview_result
+        from mana_agent.multi_agent.tools.tool_result import PreExecutionRejection
+        return PreExecutionRejection(preview_result)
     parsed, parse_error = _parse_codex_patch(_strip_markdown_fences(str(patch or "")))
     if parse_error:
         return preview_result
@@ -1417,8 +1418,11 @@ def safe_apply_patch(
         VerificationEvidence,
     )
     from mana_agent.transactional_actions.runtime import default_action_gateway
+    from mana_agent.services.activity_context import current_activity_context
 
     root = repo_root.resolve()
+    activity = current_activity_context()
+    action_task_id = activity.task_id if activity and activity.defer_action_approval else "patch-tool"
     before_hashes = {
         item.path: hashlib.sha256((root / item.path).read_bytes()).hexdigest()
         if (root / item.path).is_file() else "missing"
@@ -1442,12 +1446,15 @@ def safe_apply_patch(
                 return preview_result
             expected_content[item.path] = after
     patch_hash = hashlib.sha256(str(patch).encode("utf-8")).hexdigest()
+    binding = {"patch": patch_hash, "root": str(root)}
+    if action_task_id != "patch-tool":
+        binding["task_id"] = action_task_id
 
     class PatchAdapter(ActionAdapter):
         def build_intent(self) -> ActionIntent:
             includes_delete = any(item.op == "delete" for item in parsed)
             return ActionIntent(
-                parent_task_id="patch-tool",
+                parent_task_id=action_task_id,
                 actor="model_tool",
                 originating_agent="coding_agent",
                 tool_name="file",
@@ -1459,7 +1466,7 @@ def safe_apply_patch(
                 data_disclosure=DataDisclosure.NONE,
                 blast_radius=BlastRadius.MULTIPLE_RESOURCES if len(parsed) > 1 else BlastRadius.SINGLE_RESOURCE,
                 reversibility=Reversibility.PARTIALLY_REVERSIBLE,
-                idempotency_key=f"patch:{hashlib.sha256(json.dumps({'patch': patch_hash, 'root': str(root)}, sort_keys=True).encode()).hexdigest()}",
+                idempotency_key=f"patch:{hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()}",
                 verification_plan=["re-run deterministic patch validation against resulting files", "require already-applied evidence"],
                 compensation_strategy="Restore each pre-action file snapshot through a separately approved file transaction.",
             )
@@ -1481,11 +1488,13 @@ def safe_apply_patch(
 
             with mutation_fence() if mutation_fence else nullcontext():
                 current = {
-                    item.path: hashlib.sha256((root / item.path).read_bytes()).hexdigest()
+                    str((root / item.path).resolve()): hashlib.sha256((root / item.path).read_bytes()).hexdigest()
                     if (root / item.path).is_file() else "missing"
                     for item in parsed
                 }
-                if current != before_hashes:
+                approved_sources = {resource["path"]: resource.get("before_sha256")
+                                    for resource in action.preview.resources} if action.preview else {}
+                if current != approved_sources:
                     raise ActionInvalidatedError("patch targets changed after preview; policy and approval must be reevaluated")
                 return _safe_apply_patch_direct(
                     repo_root=root,
@@ -1529,6 +1538,7 @@ def safe_apply_patch(
             "error": str(exc),
             "permission_required": True,
             "permission_request_id": action.action_id,
+            "inbox_item_id": exc.inbox_item_id,
             "action_id": action.action_id,
             "preview": action.preview.redacted() if action.preview else {},
             "preview_digest": action.preview_digest,

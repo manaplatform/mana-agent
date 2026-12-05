@@ -610,7 +610,11 @@ def safe_delete_file(
             return DeleteFileResult(ok=False, path=rel_posix, error="Blocked: target is not a file").to_dict()
 
         from mana_agent.transactional_actions.runtime import execute_file_action
-        gated = execute_file_action(workspace_root=repo_root, operation="delete", path=rel_posix, approval_id=action_approval_id)
+        from mana_agent.services.activity_context import current_activity_context
+        activity = current_activity_context()
+        binding = {"parent_task_id": activity.task_id} if activity and activity.defer_action_approval else {}
+        gated = execute_file_action(workspace_root=repo_root, operation="delete", path=rel_posix,
+                                    approval_id=action_approval_id, **binding)
         if not gated.get("ok"):
             return gated
 

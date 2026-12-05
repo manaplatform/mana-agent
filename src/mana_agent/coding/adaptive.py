@@ -2,7 +2,8 @@
 
 from dataclasses import dataclass
 from itertools import takewhile
-from pathlib import PurePosixPath
+import json
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -23,6 +24,10 @@ REPOSITORY_EVIDENCE_TOOLS = frozenset({
     "repository_evidence_query", EVIDENCE_REFERENCE_TOOL, INVESTIGATE, INTEGRATE,
 })
 SCOPED_SOURCE_TOOLS = frozenset({"ls", "read_file", "repo_search"})
+SCOPED_DISCOVERY_TOOLS = frozenset({
+    "repo_search", "list_files", "find_symbols", "call_graph",
+    "repo_batch_search", "batch_search_files", "batch_list_files",
+})
 EVIDENCE_NEED = "evidence_need"
 EVIDENCE_NEED_MAX_LENGTH = 500
 EVIDENCE_NEED_DESCRIPTION = "Name the missing fact and the specific edit or check the answer could change."
@@ -31,8 +36,8 @@ SHELL_TOOL_NAMES = frozenset({"run_command", "run_script_once", "shell"})
 USE_REPOSITORY_TOOL = "USE_REPOSITORY_TOOL"
 REPOSITORY_INSPECTION_DESCRIPTION = (
     "Use read_file with a path or repo_search with literal paths or a targeted glob for source inspection. "
-    "If the search requires an unsupported option, select run_command with a literal argv array. "
-    "For the top-level layout, call ls with only evidence_need. Use git_status or git_diff for checkout state. "
+    "For advanced rg or grep, select run_command with literal argv, using -e for the pattern and -- before explicit source files. "
+    "For the top-level layout, call ls. Use git_status or git_diff for checkout state. "
     f"Select {ISOLATED_CHECK_TOOL} separately with direct argv for a build or check."
 )
 VERIFICATION_DESCRIPTION = (
@@ -44,7 +49,12 @@ _SOURCE_INSPECTION_PROGRAMS = frozenset({"cat", "find", "grep", "egrep", "fgrep"
 _POSIX_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish"})
 _WINDOWS_SHELLS = frozenset({"cmd", "powershell", "pwsh"})
 _EDIT_AND_CHECK_TOOLS = WRITE_TOOL_NAMES | {ISOLATED_CHECK_TOOL}
-_BROAD_EVIDENCE_TOOLS = REPOSITORY_EVIDENCE_TOOLS - SCOPED_SOURCE_TOOLS - {EVIDENCE_REFERENCE_TOOL}
+_SEARCH_FORMAT_OPTIONS = frozenset({
+    "-n", "--line-number", "-i", "--ignore-case", "-S", "--smart-case", "-F", "--fixed-strings",
+    "-x", "--line-regexp", "-w", "--word-regexp", "-o", "--only-matching", "-v", "--invert-match",
+    "-H", "--with-filename", "--column", "--json", "-U", "--multiline", "--multiline-dotall",
+    "-P", "--pcre2", "-E", "--extended-regexp",
+})
 
 
 @dataclass(frozen=True)
@@ -55,7 +65,7 @@ class AdaptiveWriteBudget:
 
     @property
     def optional_calls(self) -> int:
-        if self.remaining_turns <= self.tool_reserve + 1:
+        if self.tool_reserve and self.remaining_turns <= 2:
             return 0
         return max(0, self.remaining_tools - self.tool_reserve)
 
@@ -72,7 +82,7 @@ class AdaptiveWriteBudget:
             return self.remaining_tools >= 2
         if name == ISOLATED_CHECK_TOOL:
             return True
-        return self.optional_calls > 0 and name not in _BROAD_EVIDENCE_TOOLS
+        return self.optional_calls > 0 and name not in {INVESTIGATE, INTEGRATE}
 
     def instruction(self) -> str:
         allowance = (f"This assignment has {self.remaining_tools} tool calls and {self.remaining_turns} model turns left, "
@@ -84,9 +94,7 @@ class AdaptiveWriteBudget:
                 return (f"{allowance} This is the last tool turn. If editing, put the focused check after the edit "
                         "in the same tool group.")
             return f"{allowance} Use the remaining capacity for an edit and focused verification, or report a blocker."
-        return (f"{allowance} Include source reads or searches only when their answer could change an edit or check. "
-                f"Supply {EVIDENCE_NEED} with each listing, read, or search. Use existing observations and prefer an edit "
-                "or check whenever the work supports it. If a search location is unknown, call ls with only evidence_need.")
+        return allowance
 
     def reject_group(self, names: list[str]) -> tuple[str, str] | None:
         if self.result_only:
@@ -103,6 +111,101 @@ class AdaptiveWriteBudget:
             return ("VERIFICATION_RESERVE_REQUIRED",
                     "Leave room for a focused check after the edit or schedule it after the edit in this group.")
         return None
+
+
+def validate_adaptive_group(
+    calls: list[dict[str, Any]], budget: AdaptiveWriteBudget, offered_names: set[str],
+) -> tuple[list[dict[str, Any]], tuple[str, str] | None, str | None]:
+    from mana_agent.tools.repository import DiscoveryScopeRequired, validate_delegated_discovery
+    from mana_agent.tools.repository_search import InvalidSearchPattern
+
+    names = [call["name"] for call in calls]
+    if rejection := budget.reject_group(names):
+        return [], rejection, None
+    if not offered_names.issuperset(names):
+        return [], ("TOOL_NOT_OFFERED", "Select an offered tool within the assignment and remaining budget."), None
+    if len(names) > 1 and INVESTIGATE in names:
+        return [], ("SELECT_INVESTIGATION_ALONE", "Select investigate_repository on its own."), None
+
+    validated = []
+    for call in calls:
+        name = call["name"]
+        args = dict(call.get("args") or {})
+        need = args.pop(EVIDENCE_NEED, None)
+        if need is not None and (not isinstance(need, str) or len(need) > EVIDENCE_NEED_MAX_LENGTH):
+            return [], ("INVALID_EVIDENCE_NEED", EVIDENCE_NEED_DESCRIPTION), call["id"]
+        rejection = validate_adaptive_tool(name, args)
+        if not rejection and name in SCOPED_DISCOVERY_TOOLS:
+            try:
+                validate_delegated_discovery(name, args)
+            except InvalidSearchPattern:
+                # The repository tool reports malformed patterns before launching a command.
+                pass
+            except DiscoveryScopeRequired:
+                rejection = ("SCOPED_EVIDENCE_REQUIRED", "Supply repository-relative paths or a targeted filename glob. "
+                             "Use ls if the top-level location is unknown.")
+            except (TypeError, ValueError) as exc:
+                rejection = "INVALID_SEARCH_SCOPE", f"{exc} Use ls if the top-level location is unknown."
+        if rejection:
+            return [], rejection, call["id"]
+        validated.append({"id": call["id"], "name": name, "args": args, "caller": call.get("caller")})
+    return validated, None, None
+
+
+def compact_adaptive_history(messages, continuation):
+    """Trim oversized source results outside the provider's accepted history."""
+    from mana_agent.agent.repository_investigation import compact_observation
+    from mana_agent.llm.messages import ToolResultMessage
+
+    prefix_count = (continuation.get("message_count", 0) if isinstance(continuation, dict)
+                    else getattr(continuation, "message_count", 0))
+    compacted = list(messages)
+    for index in range(prefix_count, len(messages)):
+        message = messages[index]
+        if not isinstance(message, ToolResultMessage) or len(message.content) < 6000:
+            continue
+        try:
+            result = json.loads(message.content)
+        except ValueError:
+            continue
+        if not isinstance(result, dict):
+            continue
+        source = result.get("source_evidence")
+        if not isinstance(source, dict) or not isinstance(result.get("content"), str):
+            continue
+        preview = compact_observation({"result": result, "id": message.tool_call_id, "level": 1})["result"]
+        preview["source_evidence"] = {key: value for key, value in source.items() if key != "excerpt"}
+        serialized = json.dumps(preview, ensure_ascii=False)
+        if len(serialized) < len(message.content):
+            compacted[index] = message.model_copy(update={"content": serialized})
+    return compacted if compacted != messages else None
+
+
+def validate_advanced_inspection(argv: list[str], root: Path, cwd: Path) -> list[str]:
+    """Reject ambiguous search arguments before the transactional shell gate."""
+    executable = PurePosixPath(argv[0].replace("\\", "/")).name.lower().removesuffix(".exe")
+    if executable not in _SOURCE_INSPECTION_PROGRAMS:
+        return argv
+    if executable not in {"rg", "grep", "egrep", "fgrep"}:
+        raise ValueError(REPOSITORY_INSPECTION_DESCRIPTION)
+    options = iter(argv[1:])
+    patterns = 0
+    for option in options:
+        if option == "--":
+            break
+        if option in {"-e", "--regexp"}:
+            if next(options, None) is None:
+                raise ValueError("Supply a pattern after -e.")
+            patterns += 1
+        elif option not in _SEARCH_FORMAT_OPTIONS:
+            raise ValueError("Choose search output or matching options with explicit files after --.")
+    paths = list(options)
+    if not patterns or not paths:
+        raise ValueError("Use -e for the search pattern and name the repository files after --.")
+    from mana_agent.tools.repository_search import validate_advanced_search_paths
+    validate_advanced_search_paths(root, cwd, paths)
+    # An rg config file can add flags that were absent from the validated argv.
+    return [argv[0], "--no-config", *argv[1:]] if executable == "rg" else argv
 
 
 class AdaptiveCodingResult(BaseModel):

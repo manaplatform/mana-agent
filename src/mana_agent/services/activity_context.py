@@ -35,6 +35,8 @@ class ActivityContext:
     taskboard: Any = field(default=None, repr=False, compare=False)
     parent_task_id: str = ""
     coordinator: Any = field(default=None, repr=False, compare=False)
+    defer_action_approval: bool = False
+    action_approval_resume_claim: str = ""
 
     def identity(self) -> dict[str, Any]:
         return {key: getattr(self, key) for key in (

@@ -259,7 +259,7 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
         for name in ("execution_registry", "tool_authorize", "execution_supervisor", "taskboard", "batch_manager", "batch_authorize",
                      "batch_authority", "batch_autonomous_config", "model", "provider", "charge_model", "charge_tool",
                      "save_native_continuation", "validate_adaptive_completion", "allowed_tools", "renew_coding_budget",
-                     "renewal_tool_headroom", "renewal_turn_headroom"):
+                     "renewal_tool_headroom", "renewal_turn_headroom", "resume_coding_action"):
             if name in runtime:
                 setattr(engine, name, runtime[name])
         available_calls = engine.max_tool_calls + runtime.get("adaptive_tool_calls_added", 0) - runtime.get("adaptive_tool_calls_used", 0)

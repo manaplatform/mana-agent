@@ -665,13 +665,19 @@ class ToolRunnerAgent:
             termination_reason=str(raw.get("error") or "") if status != "success" else "",
             mutations=mutations, retained_bytes=operation.retained_bytes, omitted_bytes=operation.omitted_bytes,
             trace_complete=operation.trace_complete)
-        if action is not None and status != "waiting_approval":
+        deferred_approval = (status == "waiting_approval" and context and context.defer_action_approval
+                             and not mutations and before.complete and after.complete
+                             and raw.get("action_id") and raw.get("inbox_item_id"))
+        if action is not None and (status != "waiting_approval" or deferred_approval):
             action_state = ActionRequestState.FAILED
             verification_state: dict[str, Any] = {"operation_attempt_id": request.operation_attempt_id, "status": status}
             if status == "success":
                 action_state = ActionRequestState.SUCCEEDED
             elif status in {"cancelled", "timed_out", "interrupted"} or mutations:
                 action_state = ActionRequestState.OUTCOME_UNKNOWN
+            elif deferred_approval:
+                action_state = ActionRequestState.RECONCILED
+                verification_state.update(execution_started=False, approval_inbox_id=raw["inbox_item_id"])
             elif (isinstance(raw, PreExecutionRejection) and policy.repository
                     and policy.effect in {"mutation", "command"}):
                 action_state = ActionRequestState.RECONCILED

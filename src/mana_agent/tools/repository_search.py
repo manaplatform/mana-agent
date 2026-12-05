@@ -121,6 +121,17 @@ def _relative(root: Path, name: str, exclusions: tuple[str, ...]) -> str | None:
     return relative
 
 
+def validate_advanced_search_paths(root: Path, cwd: Path, paths: list[str]) -> None:
+    """Confine a direct search fallback to explicit, eligible source files."""
+    from mana_agent.tools.repository import normalize_discovery_path
+
+    for raw in paths:
+        path = cwd / normalize_discovery_path(raw)
+        relative = path.relative_to(root).as_posix()
+        if _relative(root, relative, ()) is None or not path.is_file():
+            raise ValueError("Choose existing repository files without symlinks or protected paths.")
+
+
 def _targets(root: Path, scope: tuple[str, ...] | None, exclusions: tuple[str, ...]) -> list[str]:
     from mana_agent.tools.repository import normalize_discovery_path
 
