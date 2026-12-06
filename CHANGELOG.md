@@ -2,6 +2,17 @@
 
 All notable repository changes should be recorded here.
 
+## 0.18.0 — Coding Intelligence
+
+Prepared on 2026-12-06. Core and standalone TUI use 0.18.0. Desktop uses 0.2.0 and bundles Core 0.18.0.
+
+- Native Coding adapts its investigation, edits, checks, and recovery within one supervised assignment. PLAN keeps exact revision approval.
+- Scoped symbol navigation uses Python AST, optional Tree-sitter grammars, and optional isolated language servers. Source-aware context projection and artifact retrieval preserve the relevant evidence across turns.
+- Verification retains compiler and test diagnostics, binds approvals to current inputs, and holds dependent checks until their prerequisites succeed. Effect-aware scheduling bounds concurrent operations and preserves cancellation and recovery behavior.
+- Native schema construction and repeated source-history checks do less work. Desktop closes the local shell before releasing the workspace writer. The release notes record the measured results and remaining gates.
+
+Verify with `PYTHONPATH=src python -m pytest -q tests/test_package_version.py tests/test_publish_pypi_workflow.py`, `python .github/scripts/validate_release_version.py --tag v0.18.0`, and the [native package smoke commands](docs/electron-desktop.md#build-local-standalone-artifacts). [Release notes](docs/coding-intelligence-release-notes.md)
+
 ## Unreleased — 2026-11-29
 
 - 2026-12-06 — Coding Intelligence integration. Expose the admitted verifier contract and scoped navigation guidance. Reuse history projections, bound scheduler dispatch, bind checkout checks to task and input identity across approval, and close Desktop shells before releasing the workspace writer. Pin SWE-bench to Internal Coding and retain default approvals. Verify with `python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/test_parallel_tool_scheduler.py tests/runtime/test_desktop_protocol.py tests/test_swe_bench_runner_config.py`. See the [integration report](docs/coding-intelligence-part4.md).

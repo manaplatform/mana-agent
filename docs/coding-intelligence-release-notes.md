@@ -1,6 +1,7 @@
 # Mana-Agent v0.18.0 — Coding Intelligence
 
-Draft for Core and standalone TUI 0.18.0 and Desktop 0.2.0.
+Release candidate for Core and standalone TUI 0.18.0 and Desktop 0.2.0.
+Both standalone products bundle Core 0.18.0.
 
 ## Adaptive coding
 
@@ -35,6 +36,11 @@ activity and settled setup navigation.
 
 ## Measurements and limitations
 
+In the local gateway profile, tool-schema construction took 1.7 ms,
+down from 104.3 ms in Part 3. Reusing the parsed source stamps reduced
+warm refresh work for a 96-message history from 1.47 ms to 0.06 ms.
+The scripted text-navigation runs were slightly slower overall.
+
 A scripted comparison of nine fixtures across five repetitions per revision
 produced 45 correct and verified completions on each revision. On the
 candidate, structural navigation delivered 75 source lines across the
@@ -43,6 +49,10 @@ scenarios used a fixed fixture verifier. Live coding speed, provider token
 consumption per resolved task, and SWE-bench resolution still require a
 comparable evaluation. Optional language servers work within the admitted
 source snapshot and may lack build metadata or libraries. [Integration report](coding-intelligence-part4.md)
+
+The local macOS ARM64 package smoke reproduced a native PTY startup stall
+in the Desktop shell. Packaged shell verification on a clean runner and
+the complete native release matrix remain open.
 
 ## Installation and upgrade
 

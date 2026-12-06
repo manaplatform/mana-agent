@@ -133,4 +133,7 @@ The portable macOS ARM64 TUI and Desktop's embedded Python launch with Core `0.1
 | Regression coverage | `tests/coding/test_language_server.py`, `tests/coding/test_repository_intelligence.py`, `tests/gateway/test_debug_plan_mode_contract.py`, `tests/test_coding_tool_system.py` |
 | Repository documentation | `AGENTS.md`, `CHANGELOG.md`, `docs/adaptive-coding-runtime.md`, `docs/regressions/unified-adaptive-coding.md`, `docs/repository-intelligence.md` |
 
-Application paths in the first five rows are under `src/mana_agent/`. Core and portable TUI version `0.17.3` and Desktop version `0.1.4` are retained. The earlier Core/TUI move from `0.17.2` to `0.17.3` was part of the Part 1 branch history.
+Application paths in the first five rows are under `src/mana_agent/`. The
+Part 2 checks used Core and portable TUI `0.17.3` and Desktop `0.1.4`.
+The [release notes](coding-intelligence-release-notes.md) describe the
+versions that collect all four parts.

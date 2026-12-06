@@ -20,6 +20,10 @@ Electron runtimes.
 Extract the whole archive and keep `runtime` next to the `mana-agent` launcher.
 Start the launcher from a terminal. The archive includes its own Python.
 
+For the Coding Intelligence release, the Core and standalone TUI version
+is 0.18.0. Desktop 0.2.0 bundles Core 0.18.0. Use the verified downloads
+after publication. [Coding Intelligence release notes](coding-intelligence-release-notes.md)
+
 ### Verify a GitHub download
 
 Choose an asset from [Mana-Agent GitHub Releases](https://github.com/manaplatform/mana-agent/releases).

@@ -205,7 +205,8 @@ scheduler work. A separate Python 3.15 suite with optional parsers and
 execution, transaction, context, Eval Lab, and Fleet coverage passed
 366 tests. Workflow lint and source compilation passed.
 
-Core and standalone TUI remain at 0.17.3 and Desktop remains at 0.1.4.
+These Part 4 package checks used Core and standalone TUI 0.17.3 and
+Desktop 0.1.4 before the final manifest bump.
 The local wheel and sdist passed Twine's metadata checks. An isolated
 environment upgraded from published PyPI package 0.17.2 to the locally
 built 0.17.3 wheel and passed `pip check`. The existing version metadata
@@ -220,9 +221,26 @@ ZIP's embedded runtime imported successfully. Its full application smoke
 was blocked by the DMG failure in the sequential release check. A clean
 macOS runner must confirm the packaged Desktop shell and full native
 installer suite. Test signing and provenance rules remain in force.
-Part 4 needs candidate CI, the complete native package matrix, and
-authorized paired live evaluation before the target version change.
-No release, merge, or tag is part of this changeset.
+The Coding Intelligence manifests now specify Core and standalone TUI
+0.18.0 and Desktop 0.2.0. Release readiness still depends on candidate CI,
+the complete native package matrix, and authorized paired live evaluation.
+
+### Final version preflight
+
+The committed Part 4 source passed the hosted Ubuntu Python 3.15 base and
+optional parser steps. Part 3's full hosted matrix also passed. The version
+bump was checked locally on top of that source. The same 0.18.0 wheel passed
+the Core install checks and supplied both ARM64 TUI archives and the macOS
+ARM64 Desktop packages. The Desktop 0.2.0 DMG and ZIP checksums matched.
+The ZIP's embedded Core reported 0.18.0 with sidecar protocol 1. Its seven
+focused model selector, Settings, and update tests passed.
+
+The 0.2.0 DMG repeated the packaged terminal stall on macOS 27.2 ARM64.
+The native helper was blocked in `ttyname`, `devname_r`, and `lstat`
+before Python started. Signature, metadata, and build checks do not
+establish shell functionality. The local test run was interrupted after the
+stall was sampled. Keep the packaged shell check required on a clean
+native runner. [Part 4 hosted CI](https://github.com/manaplatform/mana-agent/actions/runs/47658434771)
 
 [Part 2 Python 3.15 failure](https://github.com/manaplatform/mana-agent/actions/runs/47563531743/job/145810021796)
 · [Part 3 hosted CI](https://github.com/manaplatform/mana-agent/actions/runs/47651768964)
