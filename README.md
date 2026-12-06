@@ -1,249 +1,351 @@
+<div align="center">
+
+<img src="logo.png" alt="Mana-Agent logo" width="240" />
+
 # Mana-Agent
 
-Repository execution uses MainAgent → CodingAgent → deterministic ToolRunner. Repository knowledge is shared through the persistent [Repository Evidence Board](docs/regressions/repository-evidence-orchestration.md); investigation and understanding are TaskBoard tasks that use the selected coding engine.
-Execution activity exposes commands, working directories, live output, observed
-diffs, and retained operation details. External Codex keeps its own tool loop
-with explicit backend provenance. See the [execution and verification contract](docs/regressions/hierarchical-tool-execution.md).
+### Your code. Your models. Your AI execution workspace.
 
-Inference uses Mana's native OpenAI Responses, Chat Completions and Anthropic
-Messages adapters. Model capabilities come from scoped evidence and explicit
-user overrides. Repository search needs no vector index or embedding credential.
-See [configuration and user-owned acceptance](docs/native-llm-engine.md).
+**An open-source, multi-model AI coding agent that builds, debugs, and verifies software — in your terminal or on your desktop.**
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/manaplatform/mana-agent/refs/heads/main/logo.png" alt="Mana-Agent" width="100%" />
-</p>
+One goal. Multiple agents. Real tools. Verified results.
 
-<p align="center">
-  <strong>Think beyond prompts. Build beyond boundaries.</strong>
-</p>
+[![Latest release](https://img.shields.io/github/v/release/manaplatform/mana-agent?style=flat-square&color=334155&label=release)](https://github.com/manaplatform/mana-agent/releases/latest)
+[![PyPI](https://img.shields.io/pypi/v/mana-agent?style=flat-square&logo=pypi&logoColor=white&color=334155)](https://pypi.org/project/mana-agent/)
+[![Python](https://img.shields.io/badge/Python-3.10%E2%80%933.14-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![License](https://img.shields.io/github/license/manaplatform/mana-agent?style=flat-square&color=334155)](LICENSE)
 
-<p align="center">
-  Your AI-powered execution workspace.<br>
-  One goal. Multiple agents. Real tools. Verified results.
-</p>
+[![Stars](https://img.shields.io/github/stars/manaplatform/mana-agent?style=social)](https://github.com/manaplatform/mana-agent/stargazers)
+[![Forks](https://img.shields.io/github/forks/manaplatform/mana-agent?style=social)](https://github.com/manaplatform/mana-agent/forks)
+
+[**Download Desktop / TUI**](https://github.com/manaplatform/mana-agent/releases) · [**Quick Start**](#quick-start) · [**Documentation**](docs/) · [**Report a Bug**](https://github.com/manaplatform/mana-agent/issues)
+
+</div>
+
+<details>
+<summary>🌐 Read this README in another language</summary>
 
 <p align="center">
-  <a href="https://www.python.org/"><img alt="Python" src="https://img.shields.io/badge/Python-3.10--3.15.2-3776AB?logo=python&logoColor=white" /></a>
-  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-MIT-22A06B" /></a>
-  <a href="https://github.com/manaplatform/mana-agent"><img alt="GitHub" src="https://img.shields.io/badge/GitHub-Mana--Agent-181717?logo=github" /></a>
+<a href="README.md" lang="en">English</a> · <a href="README.ar.md" lang="ar" dir="rtl">العربية</a> · <a href="README.bn.md" lang="bn">বাংলা</a> · <a href="README.br.md" lang="br">Brezhoneg</a> · <a href="README.bs.md" lang="bs">Bosanski</a> · <a href="README.da.md" lang="da">Dansk</a> · <a href="README.de.md" lang="de">Deutsch</a> · <a href="README.es.md" lang="es">Español</a> · <a href="README.fa.md" lang="fa" dir="rtl">فارسی</a> · <a href="README.fr.md" lang="fr">Français</a> · <a href="README.gr.md" lang="el">Ελληνικά</a> · <a href="README.it.md" lang="it">Italiano</a> · <a href="README.ja.md" lang="ja">日本語</a> · <a href="README.ko.md" lang="ko">한국어</a> · <a href="README.no.md" lang="no">Norsk</a> · <a href="README.pl.md" lang="pl">Polski</a> · <a href="README.ru.md" lang="ru">Русский</a> · <a href="README.th.md" lang="th">ไทย</a> · <a href="README.tr.md" lang="tr">Türkçe</a> · <a href="README.uk.md" lang="uk">Українська</a> · <a href="README.vi.md" lang="vi">Tiếng Việt</a> · <a href="README.zh.md" lang="zh-Hans">简体中文</a> · <a href="README.zht.md" lang="zh-Hant">繁體中文</a>
 </p>
 
-<p align="center">
-  <a href="README.md" lang="en">English</a> · <a href="README.ar.md" lang="ar" dir="rtl">العربية</a> · <a href="README.bn.md" lang="bn">বাংলা</a> · <a href="README.br.md" lang="br">Brezhoneg</a> · <a href="README.bs.md" lang="bs">Bosanski</a> · <a href="README.da.md" lang="da">Dansk</a> · <a href="README.de.md" lang="de">Deutsch</a> · <a href="README.es.md" lang="es">Español</a> · <a href="README.fa.md" lang="fa" dir="rtl">فارسی</a> · <a href="README.fr.md" lang="fr">Français</a> · <a href="README.gr.md" lang="el">Ελληνικά</a> · <a href="README.it.md" lang="it">Italiano</a> · <a href="README.ja.md" lang="ja">日本語</a> · <a href="README.ko.md" lang="ko">한국어</a> · <a href="README.no.md" lang="no">Norsk</a> · <a href="README.pl.md" lang="pl">Polski</a> · <a href="README.ru.md" lang="ru">Русский</a> · <a href="README.th.md" lang="th">ไทย</a> · <a href="README.tr.md" lang="tr">Türkçe</a> · <a href="README.uk.md" lang="uk">Українська</a> · <a href="README.vi.md" lang="vi">Tiếng Việt</a> · <a href="README.zh.md" lang="zh-Hans">简体中文</a> · <a href="README.zht.md" lang="zh-Hant">繁體中文</a>
-</p>
-
-<p align="center">
-  <a href="#quick-start">Get Started</a> ·
-  <a href="#what-can-mana-agent-do">Capabilities</a> 
-</p>
+</details>
 
 ---
 
-## What if your AI could do more than answer?
+## Why Mana-Agent?
 
-Most AI tools stop at the answer.
+AI should do more than suggest the next line of code. It should help you understand a codebase, implement a change, run the right tools, and check whether the result actually works.
 
-You ask a question. They generate a response. Then you're left to figure out what to do next.
+Mana-Agent is a Python-based, open-source agent orchestration platform designed to carry work from intention to execution, with observable activity and explicit verification.
 
-**Mana-Agent is built for what happens after the answer.**
+| | What makes Mana-Agent different |
+| :--- | :--- |
+| 🧠 **Adaptive coding** | Investigate when needed, implement changes, verify results, and recover from failures without treating investigation as a mandatory first stage. |
+| 🔀 **Multi-model inference** | Configure your own model providers and preferences using native OpenAI Responses, Chat Completions, and Anthropic Messages adapters. |
+| 🤝 **Agent coordination** | MainAgent and CodingAgent coordinate repository tasks through a deterministic ToolRunner. |
+| 🗂️ **Persistent repository knowledge** | Reuse validated findings through the Repository Evidence Board and track work through the TaskBoard. |
+| 🛠️ **Real tool execution** | Work with repository tools, shell commands, Git, browser automation, APIs, and supported integrations. |
+| 🔍 **Observable verification** | Inspect execution activity, redacted commands, output, diffs, provenance, and recorded verification results. |
+| 🎛️ **Human control** | Steer active execution, review plans, and choose how tool approvals are handled. |
+| 💻 **Multiple interfaces** | Use the Desktop application, portable TUI, or Python Core package. |
 
-It can understand your goals, explore your environment, plan actions, coordinate specialized agents, use real tools, and verify outcomes.
+> Mana-Agent records verification separately from backend completion. A finished tool call alone does not establish that a task succeeded.
 
-Not just for writing code.
-
-For researching, building, debugging, managing, automating, and solving complex tasks across connected systems.
-
-For unresolved coding bugs, the Main Model can select bounded, version-aware web/GitHub research after local investigation and return sourced findings to the same coding task. Both coding engines use the existing Coding Activity stream. See [coding research configuration and recovery](docs/regressions/coding-bug-research.md).
-
-**You define the destination. Mana-Agent helps navigate the journey.**
-
-## Meet Mana-Agent
-
-Mana-Agent is an open-source, Python-based AI agent orchestration platform combining an autonomous execution loop, specialized agents, persistent task management, supervised tool execution, and extensible integrations.
-
-It brings multiple capabilities into one coordinated environment:
-
-- **Understand:** Analyze repositories, documents, APIs, and available evidence before taking action.
-- **Decide:** Select suitable models, agents, tools, and execution strategies.
-- **Execute:** Use coding tools, browser automation, external services, and connected systems.
-- **Coordinate:** Distribute work among specialized agents while tracking dependencies and progress.
-- **Remember:** Reuse authorized context, decisions, and lessons across relevant tasks.
-- **Verify:** Evaluate actual outcomes rather than treating tool completion as success.
-- **Continue:** Replan, recover, or request human intervention when the goal remains unresolved.
-
-The objective is simple:
-
-**Make AI useful not only for thinking about work, but for carrying work through to a trustworthy result.**
-
-## What can Mana-Agent do?
-
-| Your challenge | What Mana-Agent can help with |
-|---|---|
-| "I don't understand this codebase." | Explore architecture, dependencies, execution flows, and relevant files. |
-| "Something is broken." | Investigate symptoms, identify likely causes, propose fixes, and run verification. |
-| "I want to build something complex." | Decompose goals, coordinate coding agents, manage dependencies, and review implementation. |
-| "This task has too many steps." | Track progress through the autonomous loop, TaskBoard, and execution supervisor. |
-| "I need information from an API." | Inspect API documentation, validate requests, and execute supported operations. |
-| "I keep repeating this workflow." | Create automations or teach repeatable actions using Teach Mode. |
-| "I want AI to work across tools." | Integrate browser, Git, SSH, email, Telegram, protocols, and external services. |
-| "What happened during execution?" | Inspect activity, tools, decisions, errors, checkpoints, and artifacts. |
-
-### One interface. Many kinds of work.
-
-```text
-> Explain how authentication works in this repository.
-
-> Find why the latest deployment failed.
-
-> Plan and implement a new feature, then run its tests.
-
-> Read this API documentation and help me call the right endpoint.
-
-> Analyze these files and produce an actionable report.
-
-> Break this project into independent tasks and track progress.
-
-> Review previous mistakes before attempting this operation again.
-```
-
-Mana-Agent is designed to support both focused questions and multi-step workflows.
-
----
+**Explore:** [Quick Start](#quick-start) · [Try It](#try-it) · [Coding Modes](#coding-modes) · [Architecture](#architecture) · [Safety & Controls](#safety--controls) · [Contributing](#contributing)
 
 ## Quick Start
 
-| Distribution | Installation |
-| --- | --- |
-| **Mana-Agent Core — Python package** | `pip install mana-agent` installs the Python API and existing `mana-agent` command. |
-| **Mana-Agent Desktop — Graphical application** | Use the installer for your operating system and architecture. Desktop bundles Python. |
-| **Mana-Agent TUI — Terminal application** | Extract the portable archive and run its `mana-agent` launcher. The archive bundles Python. |
+Choose the interface that fits your workflow.
 
-Download Desktop and the portable TUI from the **Verified downloads** table of a completed release on [GitHub Releases](https://github.com/manaplatform/mana-agent/releases).
-See [installation and download verification](docs/02-installation.md), [Desktop development](docs/electron-desktop.md), and the [release runbook](docs/14-release.md).
+| 🖥️ Desktop | ⌨️ Terminal (TUI) | 🐍 Python Core |
+| :--- | :--- | :--- |
+| Graphical execution workspace | Portable terminal experience | Python API and CLI |
+| Bundled Python | Bundled Python | Python 3.10–3.15.2 |
+| [Download installer](https://github.com/manaplatform/mana-agent/releases) | [Download archive](https://github.com/manaplatform/mana-agent/releases) | [Install from PyPI](https://pypi.org/project/mana-agent/) |
 
+### Install, configure, run
 
-### 1. Install Core from source
+```bash
+pip install mana-agent
+mana-agent --configure
+mana-agent
+```
 
-Core requires Python 3.10–3.14.
+Configure your preferred provider, credentials, model preferences, and supported capabilities when prompted. Run `mana-agent` from the directory of the project you want to work on.
 
-Recommended installation with pipx:
+<details>
+<summary><b>Install Core from GitHub with pipx</b></summary>
 
 ```bash
 pipx install git+https://github.com/manaplatform/mana-agent.git
+mana-agent --configure
 ```
 
-Or install directly from the repository:
+</details>
+
+<details>
+<summary><b>Install from source for development</b></summary>
 
 ```bash
 git clone https://github.com/manaplatform/mana-agent.git
 cd mana-agent
-
 python3 -m venv .venv
 source .venv/bin/activate
-
 python -m pip install -e .
-```
-
-### 2. Configure
-
-```bash
 mana-agent --configure
 ```
 
-Configure your model provider, credentials, model preferences, and supported capabilities. The setup CLI includes OpenAI-compatible providers such as xAI (Grok); see [provider configuration](docs/05-configuration.md#xai-grok) for setup details.
+The activation command above is for macOS/Linux shells. Consult the installation guide for other environments.
 
-### 3. Start
+</details>
 
-```bash
-cd /path/to/your/project
-mana-agent
-```
+<details>
+<summary><b>Download Desktop or the portable TUI</b></summary>
 
-You're ready.
+1. Open [GitHub Releases](https://github.com/manaplatform/mana-agent/releases).
+2. Choose a completed release and find its **Verified downloads** table.
+3. Download the installer or archive matching your operating system and architecture.
+4. Install Desktop, or extract the TUI archive and run its `mana-agent` launcher.
 
-### Execution & Approval Modes
+See [installation and download verification](docs/02-installation.md), [Desktop development](docs/electron-desktop.md), and the [release runbook](docs/14-release.md).
 
-Mana-Agent supports three execution approval modes:
+</details>
 
-- `default`: Interactive approval behavior (prompts for mutating/consequential operations).
-- `auto_approve_safe`: Automatically approves explicitly classified safe operations (e.g., non-destructive shell, test runs, linters, local git queries); prompts for destructive actions.
-- `full_access`: Automatically approves all supported operations without interactive confirmation prompts while preserving operating-system boundaries and security controls.
+## Try It
 
-```bash
-# Enable Full Access Mode via CLI
-mana-agent --full-access
-mana-agent --approval-mode full_access
+Start with a real task rather than learning a new set of commands.
 
-# Or set via environment variable
-export MANA_AGENT_APPROVAL_MODE=full_access
-
-# Or configure in ~/.mana/config.toml
-# [execution]
-# approval_mode = "full_access"
-```
-
-Start with a question about your repository, ask for an investigation, or describe something you want to accomplish.
-
-**Your first task doesn't need to be complicated.**
-
-Try:
+<details open>
+<summary><b>🐛 Debug a real bug</b></summary>
 
 ```text
-Analyze this project and explain its architecture,
-main components, dependencies, and potential risks.
+The login endpoint returns an unexpected error.
+Find the root cause, implement a minimal fix, and run the relevant tests.
+Report what changed and any remaining issues.
 ```
 
-### Live agent activity
+Mana-Agent can investigate relevant evidence, apply a fix, and check the result. For unresolved coding bugs, the Main Model can select bounded, version-aware web or GitHub research after local investigation and feed sourced findings back into the same task.
 
-Textual chat, Rich terminal chat, and Desktop show observable operations,
-agent explanations when provided, and supported public provider summaries while
-work is running. The Textual chat shows one inline execution stream per turn.
-Expand an operation for its redacted command, available output, diff, and
-provenance. Desktop groups general activity and coding activity in the workspace.
-Concurrent agents retain their task, attempt, and operation identities.
-Verification is recorded independently of backend completion.
+[How coding research works](docs/regressions/coding-bug-research.md)
 
-Use `/activity minimal`, `/activity normal` (default), or `/activity verbose` to
-persist `MANA_ACTIVITY_VISIBILITY` through the existing user configuration.
-`/activity` shows recent recorded activity. In Textual chat, **Ctrl+End** returns
-to the latest output, **Ctrl+O** attaches a file, and **Esc** requests interruption
-of the session’s active execution. Begin with `/` to find available commands and
-press Tab to insert the selected command. Assistant replies offer **Copy mode**
-for selecting the Markdown source. Activity details use the public projection,
-which excludes private reasoning, credentials, prompts, and raw invocation arguments.
+</details>
 
-During an active TUI or Desktop turn, submit text to steer that execution.
-The user row appears pending immediately and follows recorded delivery and
-acknowledgement. Desktop steering is text-only and requires the same runtime
-to own the live session. Execution approvals appear above the Textual composer.
-**Ctrl+G** focuses the choices. Plan Mode activity describes planning and artifact
-saving. Its revision review and clarification forms use the existing workflow.
+<details>
+<summary><b>🚀 Build a feature</b></summary>
 
-See [activity architecture, limitations, regression rules, and user verification](docs/regressions/agent-activity-visibility.md).
+```text
+Add a user settings page to this application.
+Follow the existing architecture and UI conventions.
+Implement the feature and run the relevant tests.
+```
 
-Use `/plan` to review a repository change before approving its exact revision. In
-ordinary chat, describe the failure to start an evidence-based investigation.
-See [AUTO, DEBUG, and PLAN](docs/plan-and-act-modes.md) for ordinary coding and exact revision approval.
+</details>
+
+<details>
+<summary><b>🔎 Understand an unfamiliar repository</b></summary>
+
+```text
+Explain how authentication works in this repository.
+Identify the main components, dependencies, and potential risks.
+Reference the relevant files.
+```
+
+</details>
+
+<details>
+<summary><b>📋 Review a plan before making changes</b></summary>
+
+```text
+/plan
+```
+
+Then describe your intended change. Review the plan and approve its exact revision before implementation.
+
+</details>
+
+<details>
+<summary><b>⚡ Research and automate a workflow</b></summary>
+
+```text
+Read this API documentation and identify the correct endpoint.
+Validate the request and explain how to automate this workflow.
+```
+
+Supported integrations include browser, Git, SSH, email, Telegram, external services, and Teach Mode for repeatable actions. Availability depends on configuration and granted permissions.
+
+</details>
+
+## Coding Modes
+
+Mana-Agent supports different approaches to repository work. These are not a mandatory linear sequence.
+
+| Mode | Designed for | Behavior |
+| :--- | :--- | :--- |
+| **AUTO** | Features and implementation | Adapt to the task, gather evidence where needed, implement, and verify. |
+| **DEBUG** | Bugs and regressions | Investigate the failure, narrow the cause, apply a targeted fix, and verify. |
+| **PLAN** | Changes requiring prior review | Use `/plan` to prepare and review the exact revision before approving execution. |
+
+Native Internal Coding offers scoped text and structural navigation, exact
+patches, retained verification diagnostics, and concurrent independent
+operations in the same supervised assignment. Python navigation uses the
+standard library. Other supported grammars and isolated language servers
+are optional.
+
+[Coding modes](docs/plan-and-act-modes.md) · [Adaptive runtime](docs/adaptive-coding-runtime.md) · [Repository intelligence](docs/repository-intelligence.md)
+
+## Architecture
+
+```mermaid
+flowchart TD
+    U[User goal] --> M[MainAgent]
+    M --> C[CodingAgent]
+    C --> T[Deterministic ToolRunner]
+    T --> R[Repository and supported tools]
+    R --> T
+    T --> C
+    C --> M
+    M <--> B[TaskBoard]
+    C <--> E[Repository Evidence Board]
+    M --> V[Verification and result]
+    V -->|Further work needed| M
+    V -->|Report outcome| U
+```
+
+<sub>Conceptual overview of native repository execution; external Codex retains its own tool loop.</sub>
+
+<details>
+<summary><b>Repository knowledge and execution</b></summary>
+
+Repository execution uses MainAgent → CodingAgent → deterministic ToolRunner. Investigation and understanding are TaskBoard tasks that use the selected coding engine, not a required standalone preliminary stage. The persistent Repository Evidence Board shares validated repository knowledge for reuse.
+
+Execution activity exposes commands, working directories, live output, observed diffs, and retained operation details. External Codex keeps its own tool loop with explicit backend provenance. Both coding engines use the existing Coding Activity stream.
+
+- [Repository Evidence Board](docs/regressions/repository-evidence-orchestration.md)
+- [Execution and verification contract](docs/regressions/hierarchical-tool-execution.md)
+
+</details>
+
+<details>
+<summary><b>Model providers and native inference</b></summary>
+
+Mana uses native adapters for OpenAI Responses, Chat Completions, and Anthropic Messages. Model capabilities come from scoped evidence and explicit user overrides. Repository search needs no vector index or embedding credential.
+
+Use `mana-agent --configure` to set up credentials, models, and supported capabilities. OpenAI-compatible providers such as xAI (Grok) are supported through configuration.
+
+- [Native LLM engine and user-owned acceptance](docs/native-llm-engine.md)
+- [Provider configuration](docs/05-configuration.md)
+- [xAI (Grok) setup](docs/05-configuration.md#xai-grok)
+
+</details>
+
+## Live Activity & Steering
+
+Stay involved while your agent works. Textual chat, Rich terminal chat, and Desktop expose observable operations, agent explanations when provided, and supported public provider summaries.
+
+- Expand operations to inspect available redacted commands, output, diffs, and provenance.
+- Steer an active TUI or Desktop execution by submitting text; pending delivery and acknowledgement are tracked.
+- Desktop groups general and coding activity; concurrent agents retain task, attempt, and operation identities.
+
+<details>
+<summary><b>Commands and keyboard shortcuts</b></summary>
+
+| Command / shortcut | Action |
+| :--- | :--- |
+| `/activity` | View recent recorded activity |
+| `/activity minimal` | Reduce activity detail |
+| `/activity normal` | Restore default activity detail |
+| `/activity verbose` | Show additional activity detail |
+| `/plan` | Review a proposed repository change |
+| `Ctrl+End` | Jump to latest output (Textual) |
+| `Ctrl+O` | Attach a file (Textual) |
+| `Ctrl+G` | Focus execution approval choices (Textual) |
+| `Esc` | Request interruption of active execution (Textual) |
+| `/` then `Tab` | Discover and insert a selected slash command (Textual) |
+
+Activity visibility persists through `MANA_ACTIVITY_VISIBILITY` using the existing configuration. Textual shows one inline execution stream per turn and supports Copy mode for Markdown replies. Desktop steering is text-only and requires the same runtime to own the live session. Plan Mode uses the existing clarification and revision review workflow.
+
+Public activity excludes private reasoning, credentials, prompts, and raw invocation arguments.
+
+</details>
+
+[Activity architecture, limitations, and verification](docs/regressions/agent-activity-visibility.md)
+
+## Safety & Controls
+
+Choose the approval policy that matches your environment.
+
+| Approval mode | Behavior |
+| :--- | :--- |
+| `default` | Interactive approval for mutating or consequential operations. |
+| `auto_approve_safe` | Auto-approve explicitly classified safe operations; prompt for destructive actions. |
+| `full_access` | Auto-approve all supported operations without interactive confirmation, within operating-system and security boundaries. |
+
+<details>
+<summary><b>Advanced: Full Access Mode</b></summary>
+
+> **Warning:** Full Access bypasses interactive confirmation for supported operations. Use only in a trusted, suitably isolated environment. Prefer the default approval policy for unfamiliar repositories.
+
+```bash
+mana-agent --full-access
+# Alternatively:
+mana-agent --approval-mode full_access
+```
+
+Or set the environment variable:
+
+```bash
+export MANA_AGENT_APPROVAL_MODE=full_access
+```
+
+Or configure `~/.mana/config.toml`:
+
+```toml
+[execution]
+approval_mode = "full_access"
+```
+
+</details>
+
+## Documentation
+
+| Guide | Description |
+| :--- | :--- |
+| [Installation](docs/02-installation.md) | Setup and verified downloads |
+| [Configuration](docs/05-configuration.md) | Providers, models, and preferences |
+| [Desktop](docs/electron-desktop.md) | Graphical application development |
+| [Coding modes](docs/plan-and-act-modes.md) | AUTO, DEBUG, and PLAN workflows |
+| [Native LLM engine](docs/native-llm-engine.md) | Inference and model capabilities |
+| [Repository evidence](docs/regressions/repository-evidence-orchestration.md) | Persistent repository knowledge |
+| [Release runbook](docs/14-release.md) | Distribution and release process |
+
+[Browse all documentation →](docs/)
+
+## Contributing
+
+Mana-Agent is open source under the MIT license. Help improve the project by trying it on a real repository, reporting reproducible failures, suggesting improvements, or submitting a pull request.
+
+When reporting a bug, include the Mana-Agent version, interface, model provider, expected behavior, actual behavior, and relevant redacted logs. Never include API keys or credentials.
+
+[![Report an issue](https://img.shields.io/badge/Report_an_issue-GitHub-334155?style=for-the-badge&logo=github)](https://github.com/manaplatform/mana-agent/issues/new)
+[![Pull requests](https://img.shields.io/badge/Pull_requests-Welcome-334155?style=for-the-badge&logo=github)](https://github.com/manaplatform/mana-agent/pulls)
 
 ## License
 
-Mana-Agent is open source under the [MIT License](LICENSE).
+Distributed under the [MIT License](LICENSE).
 
 ---
 
-<p align="center">
-  <strong>Mana-Agent</strong><br>
-  <em>From intention to execution. From execution to evidence.</em>
-</p>
+<div align="center">
 
-<p align="center">
-  <a href="#quick-start">Get Started</a> ·
-  <a href="https://github.com/manaplatform/mana-agent">GitHub</a> ·
-  <a href="https://github.com/manaplatform/mana-agent/issues">Report an Issue</a> ·
-  <a href="docs/">Explore the Docs</a>
-</p>
+### Think beyond prompts. Build beyond boundaries.
 
-<p align="center">
-  <strong>Have a goal in mind? Start with Mana.</strong>
-</p>
+If Mana-Agent helps you build something, consider giving it a star. ⭐
+
+[![Star Mana-Agent](https://img.shields.io/badge/Star-Mana--Agent-334155?style=for-the-badge&logo=github&logoColor=white)](https://github.com/manaplatform/mana-agent)
+
+[Get Started](#quick-start) · [Releases](https://github.com/manaplatform/mana-agent/releases) · [Documentation](docs/) · [Issues](https://github.com/manaplatform/mana-agent/issues)
+
+<sub>From intention to execution. From execution to evidence.</sub>
+
+</div>

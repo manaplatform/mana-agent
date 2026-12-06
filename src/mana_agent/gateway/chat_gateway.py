@@ -1464,6 +1464,9 @@ class AgentChatGateway:
         if protected.get("mode_task_id") == task_id:
             self.mode_workflow.resume(task_id, item, protected, resume_claim_id)
             return
+        if parent_id := protected.get("adaptive_coding_parent_task_id"):
+            self.mode_workflow.resume_adaptive_action(parent_id, item, resume_claim_id)
+            return
         branch = self._lane_coordinator.execution_supervisor.get_task(task_id)
         if protected.get("coding_research_task_id") == task_id:
             if item.task_id != task_id or item.resume_claim_id != resume_claim_id or item.status is not InboxStatus.ANSWERED:
@@ -10373,7 +10376,8 @@ class AgentChatGateway:
             if decision.route != "coding":
                 return self._execute_batch_tools(decision=decision, context=context, text=execution_text,
                     state=state, ask_service=ask_service, options=options, sink=sink)
-            engine = getattr(self._coding_agent, "_internal_engine", None)
+            get_internal_engine = getattr(self._coding_agent, "get_internal_engine", None)
+            engine = get_internal_engine() if callable(get_internal_engine) else getattr(self._coding_agent, "_internal_engine", None)
             if engine is None:
                 raise RuntimeError("Explicit OpenAI Batch requires the native internal coding engine")
             lane_execution = self._lane_coordinator.inspect_task(lane_task_id)

@@ -350,6 +350,7 @@ class LaneCoordinator:
         self._supervisor_heartbeat_stops: dict[str, threading.Event] = {}
         self._supervisor_heartbeat_threads: dict[str, threading.Thread] = {}
         self._human_resume_dispatcher: Callable[[str, str, str, dict[str, Any]], None] | None = None
+        self._active_human_resumes: set[tuple[str, str]] = set()
         self.lock_manager = GatewayLockManager(self)
         self.repository = self.taskboard.store.repository
         from mana_agent.persistence.migration import TaskboardGatewayMigrator
@@ -468,10 +469,15 @@ class LaneCoordinator:
         inbox_item_id: str,
         resume_claim_id: str,
         structured_response: dict[str, Any],
-    ) -> None:
+    ) -> bool:
         dispatcher = self._human_resume_dispatcher
         if dispatcher is None:
-            return
+            return False
+        identity = (task_id, resume_claim_id)
+        with self._condition:
+            if identity in self._active_human_resumes:
+                return False
+            self._active_human_resumes.add(identity)
 
         def run() -> None:
             try:
@@ -491,12 +497,23 @@ class LaneCoordinator:
                     resume_claim_id=resume_claim_id,
                     error_type=type(exc).__name__,
                 )
+            finally:
+                with self._condition:
+                    self._active_human_resumes.discard(identity)
+                    self._condition.notify_all()
 
-        threading.Thread(
+        resume_worker = threading.Thread(
             target=run,
             name=f"mana-human-resume-{task_id}",
             daemon=True,
-        ).start()
+        )
+        try:
+            resume_worker.start()
+        except RuntimeError:
+            with self._condition:
+                self._active_human_resumes.discard(identity)
+            raise
+        return True
 
     def dispatch_queued_human_resume(
         self,
@@ -517,13 +534,12 @@ class LaneCoordinator:
             or execution.state is not LaneTaskState.QUEUED
         ):
             return False
-        self._dispatch_human_resume(
+        return self._dispatch_human_resume(
             task_id,
             inbox_item_id=inbox_item_id,
             resume_claim_id=resume_claim_id,
             structured_response=structured_response,
         )
-        return True
 
     def _supervisor_event(self, event_type: str, payload: dict[str, Any]) -> None:
         task_id = str(payload.get("task_id") or "")

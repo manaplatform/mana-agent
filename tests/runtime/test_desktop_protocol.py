@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import io
 import os
+import signal
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -156,6 +158,49 @@ except WorkspaceBusyError:
         with workspace_writer(project):
             assert subprocess.run(runner, env=env, timeout=10).returncode == 12
     assert subprocess.run(runner, env=env, timeout=10).returncode == 0
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="Unix PTY host signals its guard with SIGHUP")
+def test_terminal_guard_forwards_host_hangup_and_releases_writer(tmp_path, monkeypatch):
+    from mana_agent.runtime.ownership import WorkspaceBusyError
+
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "home"))
+    project = tmp_path / "project"
+    project.mkdir()
+    shell = tmp_path / "fixture-shell"
+    shell.write_text(
+        "#!/bin/sh\ntrap 'printf closed > stopped; exit 0' HUP\nprintf '%s' \"$$\" > ready\n"
+        "while true; do sleep 0.1; done\n",
+        encoding="utf-8",
+    )
+    shell.chmod(0o700)
+    env = {**os.environ, "PYTHONPATH": os.path.abspath("src"), "SHELL": str(shell)}
+    guard = subprocess.Popen([sys.executable, "-m", "mana_agent.runtime.terminal"], cwd=project, env=env)
+    ready = project / "ready"
+    try:
+        deadline = time.monotonic() + 6
+        while not ready.is_file() and guard.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ready.is_file()
+        with pytest.raises(WorkspaceBusyError), workspace_writer(project):
+            pass
+        guard.send_signal(signal.SIGHUP)
+        assert guard.wait(timeout=6) == 0
+        assert (project / "stopped").read_text() == "closed"
+        with workspace_writer(project):
+            pass
+    finally:
+        if guard.poll() is None:
+            if ready.is_file() and (pid := ready.read_text()).isdigit():
+                try:
+                    os.kill(int(pid), signal.SIGHUP)
+                except ProcessLookupError:
+                    pass
+            try:
+                guard.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                guard.kill()
+                guard.wait()
 
 
 def test_git_commit_uses_approved_index_and_rejects_a_changed_preview(tmp_path, monkeypatch):

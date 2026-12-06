@@ -772,14 +772,30 @@ def test_configuration_tui_conditionally_shows_external_fields() -> None:
 def test_configuration_tui_survives_github_status_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import subprocess
     from mana_agent.tui.configuration_app import ManaConfigurationApp
 
+    events: list[str] = []
+
+    class TimedOutProcess:
+        returncode: int | None = None
+
+        async def wait(self) -> int:
+            events.append("wait")
+            if self.returncode is None:
+                raise asyncio.TimeoutError
+            return self.returncode
+
+        def kill(self) -> None:
+            events.append("kill")
+            self.returncode = -1
+
+    async def create_subprocess(*args, **kwargs):
+        assert args == ("/bin/gh", "auth", "status")
+        assert kwargs == {"stdout": asyncio.subprocess.DEVNULL, "stderr": asyncio.subprocess.DEVNULL}
+        return TimedOutProcess()
+
     monkeypatch.setattr("mana_agent.tui.configuration_app.shutil.which", lambda _name: "/bin/gh")
-    monkeypatch.setattr(
-        "mana_agent.tui.configuration_app.subprocess.run",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            subprocess.TimeoutExpired(["gh", "auth", "status"], 5)
-        ),
-    )
-    assert ManaConfigurationApp._github_cli_status() == "GitHub CLI status unavailable"
+    monkeypatch.setattr("mana_agent.tui.configuration_app.asyncio.create_subprocess_exec", create_subprocess)
+
+    assert asyncio.run(ManaConfigurationApp._github_cli_status()) == "GitHub CLI status unavailable"
+    assert events == ["wait", "kill", "wait"]

@@ -2,7 +2,32 @@
 
 All notable repository changes should be recorded here.
 
+## 0.18.0 — Coding Intelligence
+
+Prepared on 2026-12-06. Core and standalone TUI use 0.18.0. Desktop uses 0.2.0 and bundles Core 0.18.0.
+
+- Native Coding adapts its investigation, edits, checks, and recovery within one supervised assignment. PLAN keeps exact revision approval.
+- Scoped symbol navigation uses Python AST, optional Tree-sitter grammars, and optional isolated language servers. Source-aware context projection and artifact retrieval preserve the relevant evidence across turns.
+- Verification retains compiler and test diagnostics, binds approvals to current inputs, and holds dependent checks until their prerequisites succeed. Effect-aware scheduling bounds concurrent operations and preserves cancellation and recovery behavior.
+- Native schema construction and repeated source-history checks do less work. Desktop closes the local shell before releasing the workspace writer. The release notes record the measured results and remaining gates.
+
+Verify with `PYTHONPATH=src python -m pytest -q tests/test_package_version.py tests/test_publish_pypi_workflow.py`, `python .github/scripts/validate_release_version.py --tag v0.18.0`, and the [native package smoke commands](docs/electron-desktop.md#build-local-standalone-artifacts). [Release notes](docs/coding-intelligence-release-notes.md)
+
 ## Unreleased — 2026-11-29
+
+- 2026-12-06 — Coding Intelligence integration. Expose the admitted verifier contract and scoped navigation guidance. Reuse history projections, bound scheduler dispatch, bind checkout checks to task and input identity across approval, and close Desktop shells before releasing the workspace writer. Pin SWE-bench to Internal Coding and retain default approvals. Verify with `python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/test_parallel_tool_scheduler.py tests/runtime/test_desktop_protocol.py tests/test_swe_bench_runner_config.py`. See the [integration report](docs/coding-intelligence-part4.md).
+
+- 2026-12-06 — Native coding verification and tool intelligence. Distinguish acceptance checks, baselines, and diagnostics. Retain redacted command output and structured failures, bind checks to current inputs, and protect exact patches and dependent operations during recovery. Verify with `venv/bin/python -m pytest -q tests/coding/test_verification_diagnostics.py tests/coding/test_repository_intelligence.py tests/test_parallel_tool_scheduler.py tests/test_apply_patch_context_recovery.py tests/gateway/test_debug_plan_mode_contract.py`. See the [runtime guide](docs/adaptive-coding-runtime.md#verification-diagnostics-and-repair) and [durable regressions](docs/regressions/unified-adaptive-coding.md#native-verification-and-tool-recovery).
+
+- 2026-12-06 — Python 3.15 CI test fixtures. Wait for the operation row and its rendered status. Exercise tab changes using visible tabs after startup focus settles. Verify with `venv/bin/python -m pytest -q tests/test_execution_trace.py tests/test_tui_startup.py`. See the [TUI regression](docs/regressions/tui-startup-latency.md#python-315-setup-and-operation-rendering).
+
+- 2026-12-05 — Native repository intelligence. Add scoped structural navigation with Python AST and optional Tree-sitter grammars, isolated language-server navigation, source-versioned evidence retrieval, and source-aware coding context. Fix the Eval Regression workflow's credential conditionals. Verify with `actionlint .github/workflows/eval-regression.yml` and `python -m pytest -q tests/coding/test_repository_intelligence.py tests/coding/test_language_server.py tests/gateway/test_debug_plan_mode_contract.py`. See the [repository intelligence guide](docs/repository-intelligence.md) and [durable regression notes](docs/regressions/unified-adaptive-coding.md#structural-discovery-and-protected-evaluation-admission).
+
+- 2026-12-05 — Gateway and TUI regression tests. Supply explicit model prices in the lane-budget fixture, count persisted chat sessions across turns, and verify async GitHub CLI timeout cleanup. The agent did not run pytest. See the [fixture regression and verification command](docs/regressions/tui-startup-latency.md#gateway-and-setup-regression-fixtures).
+
+- 2026-12-05 — Native adaptive coding. Track goal-relevant progress, recover within a bounded strategy window, and keep scoped tools available after a rejected invocation. Settle exact action approvals through the existing inbox and preserve current-source verification and accounting across resume. Verify with `venv/bin/python -m pytest -q tests/coding/test_adaptive_progress.py tests/test_internal_coding_engine_workflow.py tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_checkpoint_resume_invariants.py tests/llm/test_engine.py tests/llm/test_providers.py`. See the [adaptive coding regressions](docs/regressions/unified-adaptive-coding.md#activity-novelty-correction-identity-and-transactional-waits).
+
+- 2026-12-05 — TUI startup. Open the composer before building the chat gateway, preserve the first submission during runtime preparation, and check GitHub CLI status only when its setup tab opens. Bound and share model metadata refreshes for requests that need them, and bump Core and portable TUI to `0.17.3`. Verify with `venv/bin/python -m pytest -q tests/test_tui_startup.py tests/test_chat_first_configuration.py tests/test_tui_auto_chat_tool_events.py tests/llm/test_discovery_and_probes.py tests/test_package_version.py`. See the [startup regression and timing instructions](docs/regressions/tui-startup-latency.md).
 
 - 2026-12-03 — Desktop release publishing. Reuse the exact published Core distributions when the rebuilt archive contents and permissions match, so Desktop updates can ship without a Core version bump. Preserve strict SHA-256 checks on partial uploads and frozen inventories. The agent did not run the tests. Verify with `python -m pytest -q tests/test_publish_pypi_workflow.py -k 'reuse_published_core or partial_pypi_upload or exact_pypi'`. See the [release regression](docs/14-release.md#a-desktop-update-conflicted-with-an-existing-pypi-release).
 

@@ -75,6 +75,7 @@ class ChatGatewayConfig:
     # Session
     session_id: str | None = None
     memory_user_id: str = ""
+    interactive_tui: bool = False
 
     # Optional injection (tests / transitional)
     chat_service: Any = None
@@ -157,6 +158,7 @@ class ChatGatewayConfig:
             ),
             session_id=self.session_id,
             memory_user_id=str(self.memory_user_id or "").strip(),
+            interactive_tui=bool(self.interactive_tui),
             chat_service=self.chat_service,
             coding_agent_instance=self.coding_agent_instance,
             tools_orchestrator=self.tools_orchestrator,

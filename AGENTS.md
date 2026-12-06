@@ -136,6 +136,29 @@ For an external Codex turn, Codex owns its own inspection, planning, file/tool s
 ### Rule 33 — Internal coding must use registered tools
 The internal engine may use repository search, file read/edit/patch, shell, Git, browser, documentation, API, and other authorized programming tools, including programmatic orchestration when supported. Validate each call. No invented shell privileges, hidden tool fallback, or bypass of the shared security gate.
 
+Repository intelligence is a model-selected capability in the active native
+assignment. Keep parsing, maps, and language servers lazy and scoped. Report
+syntax and text candidates separately from language-server resolutions. Bind
+retained source to its workspace, version, and covered range. Language-server
+startup requires the existing command authorization and isolated source
+snapshot. Context projections must preserve provider-accepted history and
+exact approval and verification receipts.
+
+The native model selects focused checks and can return directly from an observed
+diagnostic to source inspection or repair. Completion requires current,
+qualifying acceptance receipts. Preserve diagnostic observations and their scoped
+output references. Require exact patch context, recheck bound source versions,
+and reconcile partial or unknown mutations before replaying an operation.
+Derive scheduling effects from host policies and distinguish ordering from
+successful prerequisites. The model may select a different authorized tool
+after a capability fails. A denial leaves that operation's authority unchanged.
+
+Use the admitted ToolRunner contracts to expose native tool descriptions and
+schemas. Bind checkout verification approvals to the assignment, exact call,
+and observed input versions. Preserve normal transactional authorization in
+SWE-bench. The fixture benchmark's explicit exact grants apply only to its
+own disposable workspace and fixed verifier.
+
 ### Rule 34 — Never switch coding engines on failure
 If the selected Codex backend is missing, unauthenticated, unavailable, or returns an invalid result, stop with a clear backend error. Likewise, do not fall back from an internal failure to Codex without a fresh authorized selection. Explicit user-initiated reconfiguration is a separate operation.
 

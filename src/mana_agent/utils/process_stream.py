@@ -52,6 +52,10 @@ def run_streaming_process(argv, *, success_exit_codes=(0,), **kwargs) -> subproc
         try:
             result = _run_process(argv, **kwargs)
         except BaseException as exc:
+            if kwargs.get("stream_output") is False:
+                for channel in ("stdout", "stderr"):
+                    if value := getattr(exc, channel, None):
+                        operation.retain(channel, str(value))
             operation.emit("command.cancelled" if isinstance(exc, InterruptedError) else "command.failed",
                 status="cancelled" if isinstance(exc, InterruptedError) else "timed_out" if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) else "failed",
                 termination_reason=str(exc))
@@ -64,7 +68,7 @@ def run_streaming_process(argv, *, success_exit_codes=(0,), **kwargs) -> subproc
 
 def _run_process(argv, *, cwd=None, env=None, timeout=None, input=None,
                  capture_output=True, text=True, check=False, capture_limit_bytes=None,
-                 stream_stdout=True, stop_on_capture_limit=False, **kwargs) -> subprocess.CompletedProcess:
+                 stream_stdout=True, stream_output=True, stop_on_capture_limit=False, **kwargs) -> subprocess.CompletedProcess:
     """Adapter for Mana's captured text commands; display strings are never executed."""
     from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
     operation = current_operation()
@@ -180,7 +184,7 @@ def _run_process(argv, *, cwd=None, env=None, timeout=None, input=None,
             except queue.Empty:
                 continue
             if body is None:
-                if stream_stdout or channel != "stdout":
+                if stream_output and (stream_stdout or channel != "stdout"):
                     publish(channel, decoders[channel].decode(b"", final=True), final=True)
                 ended.add(channel)
                 continue
@@ -191,7 +195,7 @@ def _run_process(argv, *, cwd=None, env=None, timeout=None, input=None,
                     and termination is None and process.poll() is None):
                 stopped_at_capture_limit = True
                 stop(force_group=True)
-            if stream_stdout or channel != "stdout":
+            if stream_output and (stream_stdout or channel != "stdout"):
                 publish(channel, decoders[channel].decode(body))
         process.wait()
     finally:

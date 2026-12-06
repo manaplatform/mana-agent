@@ -75,7 +75,7 @@ class HumanInboxService:
         self.action_digest_resolver = action_digest_resolver
         self.clock = clock
 
-    def create(self, request: InboxRequest) -> InboxItem:
+    def create(self, request: InboxRequest, *, defer_branch_suspend: bool = False) -> InboxItem:
         if redact_secrets(request.minimal_context) != request.minimal_context:
             raise ValueError("minimal inbox context contains secret material")
         if redact_secrets(request.title) != request.title or redact_secrets(request.summary) != request.summary:
@@ -157,7 +157,8 @@ class HumanInboxService:
             eligible_reviewer_ids=item.eligible_reviewer_ids,
             configuration_error=item.configuration_error,
         )
-        if item.request_type is not InboxRequestType.NOTICE and self.branch_controller is not None and item.checkpoint_id:
+        if (not defer_branch_suspend and item.request_type is not InboxRequestType.NOTICE
+                and self.branch_controller is not None and item.checkpoint_id):
             self.branch_controller.suspend_for_human_input(
                 item.task_id,
                 inbox_item_id=item.inbox_item_id,
@@ -546,6 +547,8 @@ class HumanInboxService:
                 )
             else:
                 self._escalate_expired(item)
+        elif item.minimal_context.get("resume_on_expiry") is True:
+            self._resume(item)
         self._emit("inbox.item.expired", item)
         return item
 
@@ -818,11 +821,12 @@ class HumanInboxService:
                         request_type=item.request_type.value,
                     )
                     report.waiting_restored.append(item.branch_id)
-                elif item.status in {
+                elif (item.status in {
                     InboxStatus.APPROVED,
                     InboxStatus.DENIED,
                     InboxStatus.ANSWERED,
-                } and item.checkpoint_id and not item.resume_completed_at:
+                } or (item.status is InboxStatus.EXPIRED and item.minimal_context.get("resume_on_expiry") is True)
+                ) and item.checkpoint_id and not item.resume_completed_at:
                     if self.terminal_response_handler is not None:
                         self.terminal_response_handler(item)
                     self._resume(item)
@@ -1023,13 +1027,18 @@ class HumanInboxService:
 
         claimed, claim_id = self.repository.update(item.inbox_item_id, claim)
         self._audit("branch_resume_claimed", claimed, resume_claim_id=claim_id)
-        assert claimed.response is not None
+        if claimed.response is None:
+            if claimed.status is not InboxStatus.EXPIRED or claimed.minimal_context.get("resume_on_expiry") is not True:
+                raise ValueError("a durable human response or an opted-in expiration is required")
+            structured_response = {"operation": "expired"}
+        else:
+            structured_response = claimed.response.model_dump(mode="json")
         self.branch_controller.resume_from_human_input(
             claimed.task_id,
             inbox_item_id=claimed.inbox_item_id,
             checkpoint_id=claimed.checkpoint_id,
             resume_claim_id=claim_id,
-            structured_response=claimed.response.model_dump(mode="json"),
+            structured_response=structured_response,
         )
 
         def complete(current: InboxItem) -> None:
@@ -1041,7 +1050,9 @@ class HumanInboxService:
         self._audit("branch_resumed", completed, resume_claim_id=claim_id)
 
     def _resume_terminal_if_needed(self, item: InboxItem) -> None:
-        if item.status in {InboxStatus.APPROVED, InboxStatus.DENIED, InboxStatus.ANSWERED} and item.resume_completed_at is None:
+        can_resume = (item.status in {InboxStatus.APPROVED, InboxStatus.DENIED, InboxStatus.ANSWERED}
+                      or (item.status is InboxStatus.EXPIRED and item.minimal_context.get("resume_on_expiry") is True))
+        if can_resume and item.resume_completed_at is None:
             self._resume(item)
 
     def _validate_answer(self, item: InboxItem, submission: ResponseSubmission) -> dict[str, Any]:

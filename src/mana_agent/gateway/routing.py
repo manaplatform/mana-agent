@@ -19,6 +19,7 @@ from mana_agent.config.model_capabilities import resolve_model_capability
 from mana_agent.config.settings import Settings, mana_home
 from mana_agent.config.catalog_service import ModelCatalogService
 from mana_agent.config.inference_provider import resolve_inference_connection
+from mana_agent.llm.discovery import ModelDiscoveryService
 from mana_agent.model_routing.history import JsonlRoutingHistory
 from mana_agent.model_routing.models import (
     Complexity,
@@ -59,15 +60,17 @@ class GatewayRoutingAuthority:
         profiles: Iterable[ModelProfile] | None = None,
         event_sink: Callable[..., Any] | None = None,
         decision_path: Path | None = None,
+        refresh_metadata_on_init: bool = True,
     ) -> None:
         self.root = Path(root).expanduser().resolve()
         self.settings = settings or Settings()
         self._uses_configured_profiles = profiles is None
+        self.metadata_discovery = ModelDiscoveryService()
         if not bool(getattr(self.settings, "mana_gateway_routing_enforced", True)):
             raise GatewayRoutingError(
                 "Gateway-wide model routing enforcement is disabled. No model action was executed."
             )
-        if profiles is None:
+        if profiles is None and refresh_metadata_on_init:
             self._refresh_configured_metadata()
         candidates = tuple(profiles) if profiles is not None else self._configured_profiles()
         if not candidates:
@@ -80,6 +83,9 @@ class GatewayRoutingAuthority:
             retention_days=self.policy.evidence_retention_days,
         )
         self.router = ModelRouter(candidates, history=self.history, policy=self.policy)
+        self.metadata_discovery.bind_routing_models([(profile.provider, profile.model_id) for profile in candidates])
+        self.router.metadata_discovery = self.metadata_discovery
+        self.router.settings = self.settings
         self.repository = RepositoryMetadataInspector().inspect(self.root)
         self.event_sink = event_sink
         self.decision_path = decision_path or (mana_home() / "routing" / "decisions.jsonl")
@@ -117,9 +123,12 @@ class GatewayRoutingAuthority:
             # Resolve a fresh evidence snapshot so settings updates and expiry
             # affect this turn without mutating an in-flight decision.
             candidates = self._configured_profiles()
+            self.metadata_discovery.bind_routing_models([(profile.provider, profile.model_id) for profile in candidates])
             router = ModelRouter(candidates, history=self.history, policy=self.policy,
                 resource_availability=router.resource_availability, resource_scoring=router.resource_scoring,
                 decision_model=router.decision_model)
+            router.metadata_discovery = self.metadata_discovery
+            router.settings = self.settings
             self.router = router
             if self.context_cost_governor is not None:
                 self.context_cost_governor.register_model_profiles(candidates)

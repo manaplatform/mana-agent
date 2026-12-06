@@ -351,3 +351,68 @@ def test_tool_manager_attaches_reread_on_unrecoverable_context(tmp_path: Path) -
     assert payload["reread_files"][0]["path"] == "README.md"
     assert "current" in str(payload["reread_files"][0].get("content") or "")
     assert "reread target file" in str(result.error or "")
+
+
+def test_exact_patch_refuses_stale_then_uses_refreshed_source_hash(tmp_path):
+    from hashlib import sha256
+
+    target = tmp_path / "app.py"
+    target.write_text("a = 1\nb = 2\n")
+    original = sha256(target.read_bytes()).hexdigest()
+    target.write_text("# user change\na = 1\nb = 2\n")
+    patch = _update_patch("app.py", "@@\n-a = 1\n+a = 3\n")
+    stale = safe_apply_patch(repo_root=tmp_path, patch=patch, expected_sha256={"app.py": original})
+    assert stale["error_code"] == "stale_patch_source"
+    assert stale["recovery"]["expected_sha256"] == original
+    assert not stale["recovery"]["applied"]
+    fresh = sha256(target.read_bytes()).hexdigest()
+    result = safe_apply_patch(repo_root=tmp_path, patch=patch, expected_sha256={"app.py": fresh})
+    assert result["ok"] and target.read_text() == "# user change\na = 3\nb = 2\n"
+
+
+def test_exact_patch_reports_partial_write_without_touching_external_changes(tmp_path, monkeypatch):
+    from mana_agent.tools import write_file
+
+    (tmp_path / "app.py").write_text("a = 1\n")
+    target = tmp_path / "other.py"
+    target.write_text("b = 1\n")
+    original = write_file._atomic_write_bytes
+
+    def drift_after_first(path, data, **kwargs):
+        original(path, data, **kwargs)
+        target.write_text("external change\n")
+
+    monkeypatch.setattr(write_file, "_atomic_write_bytes", drift_after_first)
+    result = safe_apply_patch(repo_root=tmp_path, enable_recovery=False, patch=(
+        "*** Begin Patch\n*** Update File: app.py\n@@\n-a = 1\n+a = 2\n"
+        "*** Update File: other.py\n@@\n-b = 1\n+b = 2\n*** End Patch\n"
+    ))
+    assert result["error_code"] == "patch_write_incomplete"
+    assert result["files_changed"] == ["app.py"]
+    assert result["recovery"]["reconciliation_required"]
+    assert target.read_text() == "external change\n"
+
+
+def test_rollback_restores_only_files_that_still_hold_patch_output(tmp_path, monkeypatch):
+    from mana_agent.tools import write_file
+
+    first, second = (tmp_path / name for name in ("app.py", "other.py"))
+    first.write_text("a = 1\n")
+    second.write_text("b = 1\n")
+    write_bytes = write_file._atomic_write_bytes
+
+    def fail_second(path, data, **kwargs):
+        if path == second:
+            second.write_text("user update\n")
+            raise OSError("second write failed")
+        write_bytes(path, data, **kwargs)
+
+    monkeypatch.setattr(write_file, "_atomic_write_bytes", fail_second)
+    result = safe_apply_patch(repo_root=tmp_path, enable_recovery=False, rollback_on_failure=True, patch=(
+        "*** Begin Patch\n*** Update File: app.py\n@@\n-a = 1\n+a = 2\n"
+        "*** Update File: other.py\n@@\n-b = 1\n+b = 2\n*** End Patch\n"
+    ))
+    assert not result["ok"]
+    assert result["restored_files"] == ["app.py"] and result["files_changed"] == []
+    assert first.read_text() == "a = 1\n"
+    assert second.read_text() == "user update\n"

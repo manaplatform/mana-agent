@@ -45,6 +45,7 @@ class NativeLLMEngine:
         if not math.isfinite(timeout) or timeout <= 0 or not 1 <= max_attempts <= 3:
             raise ValueError("Inference requires a finite positive timeout and one to three transport attempts")
         self.provider, self.model, self.api_key, self.base_url = provider, model, api_key, base_url
+        self.metadata_discovery = None
         self.selected_provider, self.model_name = provider, model
         self.endpoint, self.headers, self.query = endpoint or base_url, headers or {}, query or {}
         self.parameters, self.timeout, self.max_attempts = parameters or {}, timeout, max_attempts
@@ -255,9 +256,14 @@ class NativeLLMEngine:
             return ""
         from mana_agent.context_cost.models import ContextSegment
         from mana_agent.context_cost.estimator import estimate_value_tokens
-        segments = [ContextSegment(kind="system" if m.role in {"system", "developer"} else "user" if m.role == "user" else "tool_result" if m.role == "tool" else "history",
-            content=m.model_dump(mode="json"), token_estimate=estimate_value_tokens(m.model_dump(mode="json")),
-            protected=True, source_id=f"message:{index}") for index, m in enumerate(request.messages)]
+        segments = []
+        for index, message in enumerate(request.messages):
+            kind = {"system": "system", "developer": "system", "user": "user", "tool": "tool_result"}.get(
+                message.role, "history",
+            )
+            record = message.model_dump(mode="json")
+            segments.append(ContextSegment(kind=kind, content=record, token_estimate=estimate_value_tokens(record),
+                                           protected=True, source_id=f"message:{index}"))
         segments.extend(ContextSegment(kind="schema", content=tool, token_estimate=estimate_value_tokens(tool), protected=True, source_id=f"tool:{index}") for index, tool in enumerate(request.tools))
         if request.response_schema:
             segments.append(ContextSegment(kind="schema", content=request.response_schema,
@@ -283,7 +289,7 @@ class NativeLLMEngine:
                     raise StructuredOutputError(detail, public_detail=detail)
             if not response.content and not response.tool_calls and not response.protocol_pending:
                 raise InvalidResponseError("Empty inference output is not completion evidence",
-                                           public_detail="The provider returned an empty response.")
+                                           public_detail="The provider returned an empty response.", reason_code="empty_response")
             seen = {call.id for message in request.messages for call in message.tool_calls}
             for call in response.tool_calls:
                 if call.id in seen:
@@ -291,7 +297,9 @@ class NativeLLMEngine:
                     raise InvalidResponseError(detail, public_detail=detail, reason_code="tool_call_id_reused")
                 if call.name not in offered:
                     detail = "The provider called a tool outside the offered set."
-                    raise InvalidResponseError(detail, public_detail=detail, reason_code="tool_not_offered")
+                    error = InvalidResponseError(detail, public_detail=detail, reason_code="tool_not_offered")
+                    error.selection_identity = hashlib.sha256(call.name.encode()).hexdigest()
+                    raise error
                 validator = self._tool_argument_validators.get(call.name)
                 try:
                     if validator is not None:
@@ -304,8 +312,12 @@ class NativeLLMEngine:
                     detail = f"Provider tool arguments violate the registered schema for {call.name}"
                     if validator is None:
                         detail += f" ({exc})"
-                    raise StructuredOutputError(detail, public_detail=detail,
-                                                reason_code="tool_arguments_invalid") from None
+                    error = StructuredOutputError(detail, public_detail=detail, reason_code="tool_arguments_invalid")
+                    error.tool_name = call.name
+                    error.selection_identity = hashlib.sha256(
+                        json.dumps(call.args, sort_keys=True, default=str).encode()
+                    ).hexdigest()
+                    raise error from None
                 seen.add(call.id)
         except InvalidResponseError as exc:
             exc.provider_usage, exc.response_accepted = response.usage.model_dump(), True
@@ -399,11 +411,13 @@ class NativeLLMEngine:
                     hashlib.sha256(json.dumps(self.headers, sort_keys=True).encode()).hexdigest(),
                     hashlib.sha256(json.dumps(self.query, sort_keys=True).encode()).hexdigest())
                 if (created.tzinfo and datetime.now(timezone.utc) - created < timedelta(hours=24)
-                    and any(isinstance(record, dict) and record.get("_mana_catalog_binding") == binding for record in cached.models)):
+                    and any(isinstance(record, dict) and record.get("id") == self.model
+                            and record.get("_mana_catalog_binding") == binding for record in cached.models)):
                     return selected
             except ValueError:
                 pass
-        await ModelDiscoveryService().discover(provider=self.provider, base_url=self.base_url, api_key=self.api_key,
+        discovery = self.metadata_discovery or ModelDiscoveryService()
+        await discovery.refresh_metadata(provider=self.provider, base_url=self.base_url, api_key=self.api_key, model_id=self.model,
             default_headers=self.headers, query_params=self.query)
         return self.profile(parameters)
 

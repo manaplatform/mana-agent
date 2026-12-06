@@ -419,6 +419,14 @@ def coding_tool_contracts() -> list[ToolContract]:
         "error": {"code": "string", "message": "string", "details": "object"},
     }
     email_contracts = [c.model_copy(update={"required_capability": "email", "effect": "external", "repository_operation": False}) for c in email_tool_contracts()]
+    from mana_agent.coding.working_context import CodingContextSelection
+
+    structural_location = {
+        "path": {"type": "string"}, "symbol": {"type": "string"},
+        "line": {"type": "integer", "minimum": 1}, "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    }
+    structural_scope = {**_DISCOVERY_PROPERTIES, "path": structural_location["path"],
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 1000}}
     contracts = [
         *email_contracts,
         ToolContract(
@@ -571,6 +579,7 @@ def coding_tool_contracts() -> list[ToolContract]:
             input_schema=_schema(
                 {
                     "patches": {"type": "array", "description": "List of patch items with patch text and optional approval ID"},
+                    "action_approval_id": {"type": "string"},
                     "rollback_on_failure": {"type": "boolean", "description": "Roll back touched files if any patch application fails"},
                     "check_only": {"type": "boolean", "description": "Dry-run validate all patches without mutating workspace"},
                 },
@@ -674,12 +683,14 @@ def coding_tool_contracts() -> list[ToolContract]:
         ToolContract(
             name="apply_patch",
             description=(
-                "Apply a Codex-style text patch inside the repository. "
-                "On stale context, re-reads targets, recovers via unique anchors, rebuilds, and retries within a bound."
+                "Apply a Codex-style patch. Use current file or symbol context and optional source hashes. "
+                "Refresh the affected range if the source or hunk is stale."
             ),
             input_schema=_schema(
                 {
                     "patch": {"type": "string"},
+                    "expected_sha256": {"type": "object", "additionalProperties": {"type": "string",
+                                        "pattern": "^(?:[a-f0-9]{64}|missing)$"}},
                     "check_only": {"type": "boolean"},
                     "action_approval_id": {"type": "string"},
                 },
@@ -715,7 +726,8 @@ def coding_tool_contracts() -> list[ToolContract]:
             name="apply_patch_batch",
             description=("Apply related Codex patches. Each patches entry contains a patch string beginning with "
                          "*** Begin Patch and ending with *** End Patch. Use *** Update File, *** Add File, or *** Delete File headers."),
-            input_schema=_schema({"patches": {"type": "array"}}, ["patches"]),
+            input_schema=_schema({"patches": {"type": "array"}, "action_approval_id": {"type": "string"},
+                                  "check_only": {"type": "boolean"}}, ["patches"]),
             output_schema=_schema({"ok": {"type": "boolean"}, "results": {"type": "array"}, "changed_files": {"type": "array"}}),
             error_format=common_error,
             safety_rules=[
@@ -890,8 +902,8 @@ def coding_tool_contracts() -> list[ToolContract]:
         ),
         ToolContract(
             name="find_symbols",
-            description="Find Python functions, classes, and methods by name. " + DISCOVERY_DESCRIPTION,
-            input_schema=_schema({**_DISCOVERY_PROPERTIES, "query": {"type": "string"}, "limit": {"type": "integer"}}),
+            description="Locate declarations by name and kind. Returns qualified names and ranges for read_symbol. " + DISCOVERY_DESCRIPTION,
+            input_schema=_schema({**structural_scope, "query": {"type": "string"}, "kind": {"type": "string"}}),
             output_schema=_schema({"symbols": {"type": "array"}, "truncated": {"type": "boolean"}}),
             error_format=common_error,
             safety_rules=["Read-only.", "Parse Python with ast instead of regular expressions where possible."],
@@ -899,8 +911,8 @@ def coding_tool_contracts() -> list[ToolContract]:
         ),
         ToolContract(
             name="call_graph",
-            description="Inspect Python AST call edges by caller, callee, or file path. " + DISCOVERY_DESCRIPTION,
-            input_schema=_schema({**_DISCOVERY_PROPERTIES, "query": {"type": "string"}, "limit": {"type": "integer"}}),
+            description="Inspect syntactic calls by caller, callee, or file. " + DISCOVERY_DESCRIPTION,
+            input_schema=_schema({**structural_scope, "query": {"type": "string"}}),
             output_schema=_schema({"edges": {"type": "array"}, "truncated": {"type": "boolean"}}),
             error_format=common_error,
             safety_rules=[
@@ -908,6 +920,49 @@ def coding_tool_contracts() -> list[ToolContract]:
                 "Use for control-flow/call-site questions; it reports syntactic calls, not runtime dispatch.",
             ],
             examples=[{"input": {"query": "run_tools", "limit": 50}}],
+        ),
+        ToolContract(
+            name="read_symbol",
+            description="Read one symbol by qualified name and file, or by an observed path, range, and source hash.",
+            input_schema=_schema({**structural_location, "start_line": {"type": "integer", "minimum": 1},
+                                  "end_line": {"type": "integer", "minimum": 1}}, ["path"]),
+            output_schema=_schema({"content": {"type": "string"}, "coverage": {"type": "string"}}),
+            error_format=common_error,
+            safety_rules=["Read-only within the assigned checkout and selected paths."],
+            examples=[{"input": {"path": "src/main.py", "symbol": "Application.start"}}],
+        ),
+        ToolContract(
+            name="navigate_symbol",
+            description=("Follow a symbol to definitions, references or callers within selected files or packages. "
+                         "Use structure for syntax candidates and text for literal matches."),
+            input_schema=_schema({**structural_scope, **structural_location, "query": {"type": "string"},
+                "operation": {"type": "string", "enum": ["definition", "references", "implementations", "imports",
+                                                          "related_types", "callers", "callees", "hover", "document_symbols",
+                                                          "workspace_symbols", "diagnostics"]},
+                "column": {"type": "integer", "minimum": 1},
+                "backend": {"type": "string", "enum": ["structure", "text", "lsp"]}}, ["operation"]),
+            output_schema=_schema({}), error_format=common_error,
+            safety_rules=["Read-only within the assigned checkout and selected paths."],
+            examples=[{"input": {"path": "src/main.py", "symbol": "start", "operation": "references"}}],
+        ),
+        ToolContract(
+            name="repository_map",
+            description="Find package manifests, entry points and candidate tests in one directory. Use test_symbol to locate test imports or calls.",
+            input_schema=_schema({"paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 1},
+                                  "limit": structural_scope["limit"], "include_relationships": {"type": "boolean"},
+                                  "test_symbol": {"type": "string", "minLength": 1, "maxLength": 250}}, ["paths"]),
+            output_schema=_schema({}), error_format=common_error,
+            safety_rules=["Read-only within the assigned checkout and selected paths."],
+            examples=[{"input": {"paths": ["src"]}}],
+        ),
+        ToolContract(
+            name="context_read_artifact",
+            description=("Recover retained coding observations by artifact or evidence ID, scoped source path and range, "
+                         "symbol, previous task, operation, or diagnostic text. Current source is checked before reuse."),
+            input_schema=CodingContextSelection.model_json_schema(),
+            output_schema=_schema({}), error_format=common_error,
+            safety_rules=["Read-only and scoped to the active coding conversation and workspace."],
+            examples=[{"input": {"path": "src/main.py", "line_start": 10, "line_end": 18}}],
         ),
         ToolContract(
             name="run_command",

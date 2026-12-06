@@ -194,17 +194,17 @@ version.
 
 ```sh
 python -m pip wheel --no-deps --wheel-dir dist .
-python scripts/release/bundle.py desktop --wheel dist/mana_agent-0.17.2-py3-none-any.whl --output apps/desktop/runtime-bundle
+python scripts/release/bundle.py desktop --wheel dist/mana_agent-0.18.0-py3-none-any.whl --output apps/desktop/runtime-bundle
 npm --prefix apps/desktop run package
-python scripts/release/bundle.py tui --wheel dist/mana_agent-0.17.2-py3-none-any.whl --output dist/tui
+python scripts/release/bundle.py tui --wheel dist/mana_agent-0.18.0-py3-none-any.whl --output dist/tui
 ```
 
 To exercise the packaged Desktop installers on the current machine, use the
 Desktop version in `package.json`.
 
 ```sh
-python scripts/release/desktop_release.py --version 0.1.4 --stage apps/desktop/artifacts --output dist/desktop
-python scripts/release/smoke_desktop.py --version 0.1.4 --artifacts dist/desktop
+python scripts/release/desktop_release.py --version 0.2.0 --stage apps/desktop/artifacts --output dist/desktop
+python scripts/release/smoke_desktop.py --version 0.2.0 --artifacts dist/desktop
 ```
 
 The TUI archive includes its native launcher and interpreter. Keep the runtime
@@ -226,6 +226,12 @@ using the native compiler. Pass the output directory to the bundler with
 `--native-crypto DIRECTORY` for either Desktop or TUI.
 
 ## Runtime boundaries
+
+The interactive shell holds the workspace writer lock through the Python
+terminal guard. Closing the pane or quitting Desktop asks the guard to close
+its shell and wait for it to exit. A shell that ignores hangup is terminated
+after a bounded grace period. This prevents the shell from leaving Electron
+waiting for its native PTY cleanup.
 
 The sandboxed renderer sees an allowlisted preload API. Electron Main validates
 its origin and active project, owns native file selection, and invokes the
@@ -386,3 +392,32 @@ override. Packaged Linux Desktop rejects an explicit sandbox bypass. The Linux
 smoke test checks the extracted launcher and starts the packaged app through
 it with sandboxing active. **Do not reintroduce** a fallback that launches
 Electron with the sandbox disabled when the host denies user namespaces.
+
+### Live shell shutdown on macOS
+
+The full Desktop smoke sequence could hang after the theme assertions
+passed. A process sample showed Electron waiting for node-pty's exit
+thread, while the Python workspace guard waited for an interactive zsh
+process. The PTY sent its hangup to the guard, which ignored it. Forward
+shell shutdown and retain the writer lock until the shell process exits.
+The focused Python regression sends the same hangup while the shell owns
+the lock and checks that a subsequent writer can acquire it.
+
+**Do not reintroduce** ignoring the PTY host's shutdown signal or
+releasing the writer lock while its shell remains running.
+
+```sh
+python -m pytest -q tests/runtime/test_desktop_protocol.py -k terminal_guard
+npm --prefix apps/desktop run build
+npm --prefix apps/desktop run test:e2e
+```
+
+### Packaged macOS PTY startup blocked in host device lookup
+
+A macOS 27.2 ARM64 DMG build passed its signature checks. During the local
+package smoke, the node-pty 1.1.0 helper stalled in the host device lookup
+inside `ttyname`, before it ran Python. Electron was waiting for the helper
+to exit. The source Desktop suite passed after the separate Python guard
+fix. Keep the package smoke open until the installer launches a working
+shell on a clean native runner. Preserve the test and signing checks.
+[Upstream helper source](https://github.com/microsoft/node-pty/blob/main/src/unix/spawn-helper.cc)

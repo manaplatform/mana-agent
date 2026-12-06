@@ -120,11 +120,21 @@ def read_source(root: Path, path: str, *, start_line=None, end_line=None, max_ch
     return result
 
 
+def source_rows(result: dict):
+    """Individual observations with source stamps, including projected tool results."""
+    if "source_evidence" in result:
+        yield result
+    for key in ("files", "symbols", "edges", "references", "relationships", "locations", "source_locations"):
+        rows = result.get(key)
+        if isinstance(rows, list):
+            yield from (row for row in rows if isinstance(row, dict) and "source_evidence" in row)
+
+
 def ingest_operation(authority, result) -> None:
     """Use host-bound identities, never identity fields from the tool payload."""
     context = authority.activity
     taskboard = authority.taskboard
-    if taskboard is None or context is None or not context.attempt_id:
+    if taskboard is None or context is None or not context.attempt_id or result.tool_name == "context_read_artifact":
         return
     board = taskboard.evidence_board(root=Path(result.result.get("execution", {}).get("workspace_root")
                                                 or authority.workspace.worktree_path))
@@ -137,10 +147,26 @@ def ingest_operation(authority, result) -> None:
                                if item.get("reference")), ""),
     )
     sources = ()
-    if result.tool_name in {"read_file", "ls", "list_files"} and result.status == "success" and result.result.get("source_evidence"):
+    if result.tool_name in {"read_file", "read_symbol", "ls", "list_files"} and result.status == "success" and result.result.get("source_evidence"):
         sources = (EvidenceSource.model_validate(result.result["source_evidence"]),)
     observation = {"tool": result.tool_name, "status": result.status, "exit_code": result.exit_code,
                    "operation_id": result.operation_id}
+    if result.tool_name in {"find_symbols", "call_graph", "navigate_symbol", "repository_map"} and result.status == "success":
+        locations = list(source_rows(result.result))[:32]
+        sources = tuple(dict.fromkeys(EvidenceSource.model_validate(row["source_evidence"]) for row in locations))
+        observation.update(resolution=result.result.get("resolution"), locations=[
+            {key: value for key, value in row.items() if key != "source_evidence"} for row in locations],
+            truncated=bool(result.result.get("truncated")),
+            content_digest=sha256(json.dumps(locations, sort_keys=True).encode()).hexdigest())
+    if sources and result.tool_name in {"read_file", "read_symbol"}:
+        observation["coverage"] = result.result.get("coverage") or (
+            "truncated" if result.result.get("truncated") else "file" if result.result.get("complete") else "range")
+    if result.tool_name == "verify_coding_change" or result.exit_code not in {None, 0}:
+        output = result.result.get("output") or result.result.get("stderr") or ""
+        if isinstance(output, str) and output:
+            from mana_agent.context_cost.compression import diagnostic_lines
+
+            observation["diagnostics"] = diagnostic_lines(output, limit=16)
     if result.tool_name in {"repo_search", "batch_search_files", "repo_batch_search"}:
         rows = result.result.get("results", [result.result])
         locations = list(dict.fromkeys((match["file"], match["line"])

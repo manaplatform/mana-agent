@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import subprocess
 import threading
 import time
 import uuid
@@ -42,6 +43,7 @@ def _reject_command(message: str) -> PreExecutionRejection:
 def execute_coding_shell_action(action_runtime, safe_adapter, *, approval_id: str = "",
                                 wait_for_approval: bool = True) -> dict[str, Any]:
     """Execute the exact shell action and surface the shared durable approval flow."""
+    from mana_agent.services.activity_context import current_activity_context
     from mana_agent.transactional_actions.gateway import ApprovalRequired
 
     try:
@@ -49,7 +51,8 @@ def execute_coding_shell_action(action_runtime, safe_adapter, *, approval_id: st
     except ApprovalRequired as pending:
         is_test_env = "PYTEST_CURRENT_TEST" in os.environ or "MANA_TESTING" in os.environ
         timeout = float(os.environ.get("MANA_APPROVAL_TIMEOUT", "120.0" if not is_test_env else "0.01"))
-        if wait_for_approval and timeout > 0:
+        activity = current_activity_context()
+        if wait_for_approval and timeout > 0 and not (activity and activity.defer_action_approval):
             from mana_agent.human_inbox import default_human_inbox_service
             from mana_agent.human_inbox.models import InboxStatus
             inbox_service = action_runtime.inbox_service or default_human_inbox_service()
@@ -113,6 +116,7 @@ class ProgrammaticExecutionState:
     native_continuation: dict[str, Any] | None = None
     native_messages: list[dict[str, Any]] = field(default_factory=list)
     native_pending_calls: list[str] = field(default_factory=list)
+    native_recovery: dict[str, Any] = field(default_factory=dict)
     native_model_requests: int = 0
     native_model_wait_ms: int = 0
     native_evidence_elapsed_ms: int = 0
@@ -178,10 +182,15 @@ class ToolExecutionDispatcher:
 
         self.read_cache = OperationReadCache(ttl_seconds=cache_ttl_seconds) if cache_enabled else None
         self._read_locks: dict[str | tuple, threading.Lock] = {}
+        self._structural_cache = None
+        self._language_server = None
+        self.language_servers = {}
+        self._structural_lock = threading.Lock()
         self._search_generation = 0
         self._completed_searches: dict[tuple, str] = {}
         self._search_lock = threading.Lock()
         self.runner = None
+        self.tool_contracts: dict[str, ToolContract] = {}
         self.allowed_tools: frozenset[str] | None = None
         self.evidence_tools: CodingEvidenceTools | None = None
         if execution_authority is not None:
@@ -233,6 +242,9 @@ class ToolExecutionDispatcher:
                     "environment": {"type": "object"},
                 }
                 schemas[name].pop("required", None)
+            elif name == "navigate_symbol":
+                schemas[name]["properties"] = {**schemas[name].get("properties", {}),
+                                                "action_approval_id": {"type": "string"}}
             elif name == "approval_request":
                 schemas[name]["properties"] = {
                     **schemas[name].get("properties", {}),
@@ -243,13 +255,17 @@ class ToolExecutionDispatcher:
         if registry.agents[actor_id].role.value != "coding":
             policies = {n: policy for n, policy in policies.items() if not policy.repository}
             schemas = {n: schemas[n] for n in policies}
+        self.tool_contracts = {name: contracts[name] for name in policies}
         authority = bind_tool_authority(registry=registry, actor_id=actor_id, task_id=task_id,
             workspace=self.workspace, policies=policies, schemas=schemas, cancel=cancel, authorize=authorize, taskboard=taskboard)
         from mana_agent.config.settings import Settings
         settings = Settings()
+        self._structural_cache_files = settings.mana_structural_cache_files
+        self.language_servers = settings.mana_language_servers
         self.runner = ToolRunnerAgent(authority,
             trace_limit=settings.mana_execution_trace_max_bytes,
-            retention_days=settings.mana_context_artifact_retention_days)
+            retention_days=settings.mana_context_artifact_retention_days,
+            workspace_id="coding:" + hashlib.sha256(os.fsencode(self.repo_root)).hexdigest())
         return self.runner
 
     def is_tool_allowed(self, tool_name: str) -> bool:
@@ -259,6 +275,10 @@ class ToolExecutionDispatcher:
         if self.runner is None or name not in self.runner.authority.policies:
             return False
         policy = self.runner.authority.policies[name]
+        if name == "context_read_artifact":
+            context = self.runner.authority.activity
+            if context is None or not context.conversation_id or not context.repository_id:
+                return False
         return self.workspace.sandbox != "readOnly" or policy.effect == "read_only"
 
     def invalidate_searches(self) -> None:
@@ -266,7 +286,22 @@ class ToolExecutionDispatcher:
             self._search_generation += 1
             self._completed_searches.clear()
 
-    def dispatch(self, tool_name: str, arguments: dict[str, Any], *, call_id: str = "", _cached_result: dict[str, Any] | None = None) -> dict[str, Any]:
+    def can_use_language_server(self) -> bool:
+        return bool(self.language_servers and self.workspace.sandbox == "workspaceWrite"
+                    and self.is_tool_allowed("run_command") and self.runner.authority.authorize is not None)
+
+    def close(self) -> None:
+        if self._language_server is not None:
+            self._language_server.close()
+
+    def reset_repository_context(self) -> None:
+        self.invalidate_searches()
+        self.close()
+        if self._structural_cache is not None:
+            self._structural_cache.clear()
+
+    def dispatch(self, tool_name: str, arguments: dict[str, Any], *, call_id: str = "",
+                 _cached_result: dict[str, Any] | None = None, approval_id: str = "") -> dict[str, Any]:
         """Submit exactly one selected operation to the deterministic worker."""
         from mana_agent.multi_agent.agents.tool_runner_agent import ExecutionAuthorityError
         name = str(tool_name or "").replace(".", "_")
@@ -277,12 +312,17 @@ class ToolExecutionDispatcher:
             return {"ok": False, "error_code": "TOOL_NOT_AUTHORIZED", "error": "Tool is unavailable in this assignment"}
         if policy is None:
             return {"ok": False, "error_code": "UNKNOWN_TOOL", "error": f"Tool has no registered execution capability: {tool_name}"}
+        if (approval_id and name != ISOLATED_CHECK_TOOL
+                and "action_approval_id" not in self.runner.authority.schemas[name].get("properties", {})):
+            return {"ok": False, "error_code": "UNSUPPORTED_OPERATION", "error": "This tool cannot resume an exact action grant."}
         if (policy.effect != "read_only" and name != ISOLATED_CHECK_TOOL
                 and operation_fingerprint(tool_name, arguments) in self._previous_operation_fingerprints):
             return {"ok": False, "error_code": "RECOVERY_RECONCILIATION_REQUIRED",
                     "error": "Reconcile the completed operation instead of replaying its side effect."}
         cid = call_id or uuid.uuid4().hex
         def execute_once(selected_arguments):
+            if approval_id:
+                selected_arguments["action_approval_id"] = approval_id
             if _cached_result is not None and policy.effect == "read_only":
                 return {**_cached_result, "cache_hit": True}
             if self.evidence_tools is not None and name in self.evidence_tools.definitions:
@@ -298,8 +338,10 @@ class ToolExecutionDispatcher:
                 selected_arguments["_mana_call_id"] = cid
             try:
                 return self._execute_builtin_tool(name, selected_arguments)
-            except (InterruptedError, TimeoutError):
+            except (InterruptedError, TimeoutError, subprocess.TimeoutExpired):
                 raise
+            except PermissionError as exc:
+                return {"ok": False, "error": str(exc), "error_code": "PERMISSION_DENIED"}
             except Exception as exc:
                 return {"ok": False, "error": str(exc), "error_code": "TOOL_EXECUTION_ERROR"}
 
@@ -337,8 +379,6 @@ class ToolExecutionDispatcher:
             elif name in {"repo_batch_read", "batch_read_files"}:
                 paths = [item.get("path") if isinstance(item, dict) else item
                          for item in selected_arguments.get("files", [])]
-            elif name in {"find_symbols", "call_graph"}:
-                paths = selected_arguments.get("paths") or []
             else:
                 return execute_once(selected_arguments)
             from mana_agent.tools.repository import selected_file_versions
@@ -361,12 +401,21 @@ class ToolExecutionDispatcher:
             request = self.runner.request(name, arguments, call_id=cid, decision_id=cid,
                 timeout_seconds=float(arguments.get("timeout") or 120))
             from mana_agent.multi_agent.agents.tool_runner_agent import model_result
-            if name != INVESTIGATE and callable(getattr(self, "charge_tool", None)):
+            if not approval_id and name != INVESTIGATE and callable(getattr(self, "charge_tool", None)):
                 self.charge_tool()
             result = self.runner.execute(request, execute)
             if policy.effect == "mutation" or result.mutations:
                 self.invalidate_searches()
-            return model_result(result, self.runner.authority)
+            compact = getattr(self, "compact_results", False)
+            observation = model_result(result, self.runner.authority, compact=compact)
+            if (compact and name == "repo_search" and str(arguments.get("query", "")).isidentifier()
+                    and not arguments.get("regex") and len(observation.get("matches") or ()) > 1
+                    and self.is_tool_allowed("find_symbols")):
+                observation["navigation_hint"] = (
+                    "These are text occurrences. For a declaration, use find_symbols in a matching file or "
+                    "package. Use read_symbol with the qualified name to read only its body."
+                )
+            return observation
         except (ExecutionAuthorityError, ValueError) as exc:
             return {"ok": False, "error_code": "SANDBOX_VIOLATION" if self.workspace.sandbox == "readOnly" else "EXECUTION_AUTHORITY_REJECTED", "error": str(exc)}
 
@@ -377,7 +426,7 @@ class ToolExecutionDispatcher:
     def _execute_builtin_tool(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         from mana_agent.multi_agent.agents.tool_runner_agent import assert_tool_runner
         assert_tool_runner(tool_name)
-        from mana_agent.tools.apply_patch import safe_apply_patch
+        from mana_agent.tools.apply_patch import PatchFormatError, combine_disjoint_patches, safe_apply_patch
         from mana_agent.tools.edit_file import safe_edit_file, safe_multi_edit_file
         from mana_agent.tools.repository import (
             apply_patch_batch,
@@ -395,11 +444,19 @@ class ToolExecutionDispatcher:
         if name == "read_file":
             rel_path = str(args.get("path") or args.get("file_path") or "").strip()
             target = (self.repo_root / rel_path).resolve()
-            if not target.is_relative_to(self.repo_root) or not target.is_file():
-                return {"ok": False, "error": f"File not found or outside workspace: {rel_path}"}
+            if not target.is_relative_to(self.repo_root):
+                return {"ok": False, "error_code": "SANDBOX_VIOLATION", "error": "File is outside the assigned workspace."}
+            if not target.is_file():
+                return {"ok": False, "error_code": "file_not_found", "error": f"File not found: {rel_path}"}
             from mana_agent.repository_evidence.observations import read_source
             return read_source(self.repo_root, rel_path, start_line=args.get("start_line"),
                                end_line=args.get("end_line"), max_chars=self.source_output_bytes)
+
+        elif name == "context_read_artifact":
+            from mana_agent.coding.working_context import CodingContextSelection, retrieve_coding_context
+            from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
+
+            return retrieve_coding_context(current_operation(), CodingContextSelection.model_validate(args))
 
         elif name == "read_skill":
             from mana_agent.skills.manager import read_skill
@@ -423,8 +480,51 @@ class ToolExecutionDispatcher:
             return {**manifest, "files": selected[:limit], "limit": limit,
                     "truncated": bool(manifest.get("truncated") or len(selected) >= limit)}
 
-        elif name in {"list_files", "repo_search", "repo_batch_search", "find_symbols", "call_graph",
-                      "batch_search_files", "batch_list_files"}:
+        elif name == "navigate_symbol" and args.get("backend") == "lsp":
+            if not self.can_use_language_server():
+                return {"ok": False, "error_code": "UNSUPPORTED_OPERATION",
+                        "error": "Language-server navigation is unavailable in this assignment."}
+            from mana_agent.coding.language_server import LanguageServerError, LanguageServerNavigation
+            from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
+
+            with self._structural_lock:
+                if self._language_server is None:
+                    self._language_server = LanguageServerNavigation(self.language_servers)
+            try:
+                return self._language_server.run(current_operation(), args)
+            except TimeoutError as exc:
+                return {"ok": False, "backend": "lsp", "timed_out": True,
+                        "error_code": "LSP_TIMEOUT", "error": str(exc),
+                        "guidance": "Select structural navigation or scoped text search."}
+            except (LanguageServerError, UnicodeError) as exc:
+                return {"ok": False, "backend": "lsp", "error_code": "LSP_UNAVAILABLE", "error": str(exc),
+                        "guidance": "Select structural navigation or scoped text search."}
+
+        elif name in {"find_symbols", "call_graph", "read_symbol", "navigate_symbol", "repository_map"}:
+            from mana_agent.tools.structural_analysis import StructuralAnalysis
+
+            with self._structural_lock:
+                if self._structural_cache is None:
+                    self._structural_cache = StructuralAnalysis(
+                        self.repo_root, cache_files=getattr(self, "_structural_cache_files", 32),
+                        repository_root=self.workspace.repository_path)
+            from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
+
+            operation = current_operation()
+            taskboard = operation.authority.taskboard
+            if taskboard is not None:
+                task = taskboard.get_task(operation.request.task_id)
+                allowed = (task.coding_assignment or {}).get("allowed_scope") or ()
+                if allowed and "." not in allowed:
+                    selected = args.get("paths") or ([args["path"]] if args.get("path") else [])
+                    if not selected or any(not any(path == prefix or path.startswith(prefix + "/") for prefix in allowed)
+                                           for path in selected):
+                        return {"ok": False, "error_code": "TOOL_NOT_AUTHORIZED",
+                                "error": "Select explicit source paths within the current assignment scope."}
+            return execute_repository_discovery(self.repo_root, name, args, structural_cache=self._structural_cache,
+                                                max_output_bytes=self.source_output_bytes)
+
+        elif name in {"list_files", "repo_search", "repo_batch_search", "batch_search_files", "batch_list_files"}:
             return execute_repository_discovery(self.repo_root, name, args)
 
         elif name in {"repo_batch_read", "batch_read_files"}:
@@ -474,7 +574,8 @@ class ToolExecutionDispatcher:
 
         elif name == "delete_file":
             path = str(args.get("path") or "")
-            res = safe_delete_file(repo_root=self.repo_root, path=path)
+            res = safe_delete_file(repo_root=self.repo_root, path=path,
+                                   action_approval_id=args.get("action_approval_id") or "")
             return res.to_dict() if hasattr(res, "to_dict") else res
 
         elif name == "edit_file":
@@ -493,8 +594,21 @@ class ToolExecutionDispatcher:
 
         elif name == "apply_patch":
             patch = str(args.get("patch") or "")
-            res = safe_apply_patch(repo_root=self.repo_root, patch=patch)
+            res = safe_apply_patch(repo_root=self.repo_root, patch=patch, check_only=bool(args.get("check_only")),
+                                   expected_sha256=args.get("expected_sha256"),
+                                   enable_recovery=not getattr(self, "require_exact_patch", False),
+                                   action_approval_id=args.get("action_approval_id") or "")
             return res.to_dict() if hasattr(res, "to_dict") else res
+
+        elif name in {"apply_patch_batch", "batch_apply_patches"} and getattr(self, "require_exact_patch", False):
+            try:
+                patch, versions = combine_disjoint_patches(args["patches"])
+            except (PatchFormatError, TypeError, KeyError, ValueError) as exc:
+                return PreExecutionRejection(ok=False, error_code="INVALID_PATCH_FORMAT", error=str(exc))
+            return safe_apply_patch(repo_root=self.repo_root, patch=patch, check_only=bool(args.get("check_only")),
+                                    expected_sha256=versions, enable_recovery=False,
+                                    rollback_on_failure=bool(args.get("rollback_on_failure", True)),
+                                    action_approval_id=args.get("action_approval_id") or "")
 
         elif name == "apply_patch_batch":
             patches = list(args.get("patches") or [])
@@ -586,6 +700,14 @@ class ToolExecutionDispatcher:
             working = (self.repo_root / str(cwd or ".")).resolve()
             if not working.is_relative_to(self.repo_root) or not working.is_dir():
                 return _reject_command("Command cwd escapes the assigned workspace")
+            from mana_agent.services.activity_context import current_activity_context
+            activity = current_activity_context()
+            if activity and activity.defer_action_approval and isinstance(direct_argv, list) and direct_argv:
+                from mana_agent.coding.adaptive import validate_advanced_inspection
+                try:
+                    direct_argv = validate_advanced_inspection(direct_argv, self.repo_root, working)
+                except ValueError as exc:
+                    return PreExecutionRejection(ok=False, error_code="SEARCH_SCOPE_REJECTED", error=str(exc))
             action_runtime = default_action_gateway(self.repo_root)
             approval_id = str(args.get("action_approval_id") or "").strip()
             current_task_id = self.task_id or "internal-coding"
@@ -909,7 +1031,7 @@ class ProgrammaticExecutionSession:
             payload={"call_id": program_id, "line_count": len(code.splitlines())},
         ))
 
-    def handle_function_call(self, item: dict[str, Any]) -> dict[str, Any]:
+    def handle_function_call(self, item: dict[str, Any], *, approval_id: str = "") -> dict[str, Any]:
         """Execute client-side function call requested by the running program and format function_call_output."""
         call_id = str(item.get("call_id") or "")
         tool_name = str(item.get("name") or "")
@@ -922,7 +1044,7 @@ class ProgrammaticExecutionSession:
         caller_prog_id = str(caller.get("caller_id") or caller.get("call_id") or "") if isinstance(caller, dict) else None
 
         compound = tool_name == INVESTIGATE and getattr(self.dispatcher, "evidence_tools", None) is not None
-        if not compound and self.state.tool_calls_executed >= self.state.max_tool_calls:
+        if not approval_id and not compound and self.state.tool_calls_executed >= self.state.max_tool_calls:
             err_msg = f"Maximum tool calls budget ({self.state.max_tool_calls}) exceeded for program"
             self.state.errors.append(err_msg)
             return {
@@ -931,7 +1053,7 @@ class ProgrammaticExecutionSession:
                 "output": json.dumps({"ok": False, "error": err_msg, "error_code": "BUDGET_EXCEEDED"}),
             }
 
-        if not compound:
+        if not approval_id and not compound:
             self.state.tool_calls_executed += 1
 
         logger.info("Tool call [%s]: %s", call_id, tool_name)
@@ -949,7 +1071,10 @@ class ProgrammaticExecutionSession:
         ))
 
         t0 = time.perf_counter()
-        result = self.dispatcher.dispatch(tool_name, arguments, call_id=call_id)
+        if approval_id:
+            result = self.dispatcher.dispatch(tool_name, arguments, call_id=call_id, approval_id=approval_id)
+        else:
+            result = self.dispatcher.dispatch(tool_name, arguments, call_id=call_id)
         duration_ms = int((time.perf_counter() - t0) * 1000)
         if result.get("ok") and tool_name in {"write_file", "create_file", "edit_file", "multi_edit_file", "delete_file",
                 "apply_patch", "apply_patch_batch", "batch_apply_patches", "batch_write_files", "batch_move_files", "batch_delete_files"}:
@@ -994,7 +1119,7 @@ class ProgrammaticExecutionSession:
             "call_id": call_id,
             "arguments": arguments,
             "ok": bool(result.get("ok", True)) if isinstance(result, dict) else True,
-            "status": status,
+            "status": "waiting_approval" if result.get("permission_required") else status,
             "output_preview": output_preview,
             "duration_ms": duration_ms,
         })

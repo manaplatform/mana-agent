@@ -1,0 +1,247 @@
+"""Retrieve task-linked observations and project the existing native coding state."""
+from __future__ import annotations
+
+import json
+from hashlib import sha256
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from mana_agent.repository_evidence.models import EvidenceRef, relative_source
+from mana_agent.repository_evidence.observations import source_rows
+
+
+class CodingContextSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    artifact_ref: str = Field(default="", max_length=80)
+    evidence_id: str = Field(default="", max_length=100)
+    revision: int | None = Field(default=None, ge=1)
+    path: str = Field(default="", max_length=500)
+    symbol: str = Field(default="", max_length=300)
+    sha256: str = Field(default="", pattern=r"^(?:[a-f0-9]{64})?$")
+    operation: str = Field(default="", max_length=80)
+    task_id: str = Field(default="", max_length=100)
+    query: str = Field(default="", max_length=500)
+    line_start: int | None = Field(default=None, ge=1)
+    line_end: int | None = Field(default=None, ge=1)
+    offset: int = Field(default=0, ge=0)
+    limit: int = Field(default=8000, ge=100, le=16000)
+    historical: bool = False
+
+
+def _fresh_sources(root, payload, check, allowed=()):
+    from mana_agent.tools.structural_analysis import checked_source, source_bytes
+
+    versions = {}
+    stale = set()
+    for row in source_rows(payload):
+        check()
+        stamp = row["source_evidence"]
+        path = stamp.get("path")
+        if stamp.get("source_kind") == "directory":
+            continue
+        if not path or not stamp.get("sha256"):
+            continue
+        relative_source(path)
+        if allowed and "." not in allowed and not any(path == scope or path.startswith(scope + "/") for scope in allowed):
+            raise PermissionError("Artifact source exceeds the current assignment scope")
+        if path not in versions:
+            try:
+                versions[path] = sha256(source_bytes(checked_source(root, path))).hexdigest()
+            except (OSError, ValueError):
+                versions[path] = ""
+        if stamp["sha256"] != versions[path]:
+            stale.add(path)
+    return sorted(stale)
+
+
+def _slice_source(row, selection):
+    if "content" not in row or not isinstance(row["content"], str):
+        return None
+    stamp = row.get("source_evidence") or {}
+    start, end = row.get("start_line"), row.get("end_line")
+    if not start or end is None:
+        return None
+    requested_start = selection.line_start or start
+    requested_end = selection.line_end or (requested_start if selection.line_start else end)
+    if requested_start < start or requested_end > end or requested_end < requested_start:
+        return None
+    lines = row["content"].splitlines(keepends=True)[requested_start - start:requested_end - start + 1]
+    # Respect actual retained lines even if an old tool marked a clipped excerpt as complete.
+    if len(lines) != requested_end - requested_start + 1:
+        return None
+    selected, room = [], selection.limit
+    for line in lines:
+        length = len(line.encode())
+        if length > room:
+            break
+        room -= length
+        selected.append(line)
+    if not selected:
+        return None
+    actual_end = requested_start + len(selected) - 1
+    clipped = actual_end < requested_end
+    coverage = row.get("coverage") or ("truncated" if row.get("truncated") else "file" if row.get("complete") else "range")
+    if clipped:
+        coverage = "truncated"
+    elif (requested_start, actual_end) != (start, end):
+        coverage = "partial_symbol" if "symbol" in coverage else "range"
+    return {
+        "content": "".join(selected), "path": stamp.get("path") or row.get("path"),
+        "sha256": stamp.get("sha256"), "start_line": requested_start, "end_line": actual_end,
+        "coverage": coverage, "truncated": clipped or coverage in {"truncated", "partial_symbol"},
+        "source_evidence": {**{k: v for k, v in stamp.items() if k != "excerpt"},
+                            "start_line": requested_start, "end_line": actual_end},
+    }
+
+
+def retrieve_coding_context(operation, selection: CodingContextSelection) -> dict:
+    from mana_agent.context_cost.artifact_store import ContextArtifactStore
+    from mana_agent.context_cost.compression import engineering_projection
+
+    context = operation.authority.activity
+    taskboard = operation.authority.taskboard
+    if context is None or not context.conversation_id or not context.repository_id:
+        raise PermissionError("Retained output requires a bound coding conversation and repository")
+    root = operation.authority.workspace.worktree_path.resolve()
+    operation.validate_live()
+    artifact_scope = {"session_id": context.conversation_id, "repository_id": context.repository_id,
+                      "workspace_id": operation.runner.workspace_id}
+    store = ContextArtifactStore(retention_days=operation.runner.retention_days)
+    active = taskboard.get_task(operation.request.task_id) if taskboard else None
+    allowed = (getattr(active, "coding_assignment", {}) or {}).get("allowed_scope") or ()
+
+    if selection.path:
+        relative_source(selection.path)
+        if allowed and "." not in allowed and not any(
+            selection.path == item or selection.path.startswith(item + "/") for item in allowed
+        ):
+            raise PermissionError("Retained source request exceeds the current assignment scope")
+    if selection.line_end is not None and (selection.line_start is None or selection.line_end < selection.line_start):
+        raise ValueError("Select an ordered source range")
+    reference = selection.artifact_ref
+    evidence = None
+    if not reference and active:
+        selected_task = taskboard.get_task(selection.task_id) if selection.task_id else active
+        if (selected_task.session_id != active.session_id
+                or selected_task.primary_repository_id != active.primary_repository_id
+                or selection.task_id and selection.task_id != operation.request.task_id and not active.session_id):
+            raise PermissionError("Retained evidence belongs to another conversation or repository")
+        board = taskboard.evidence_board(root=root, repository_id=active.primary_repository_id)
+        deep_queries = 0
+        for link in reversed(selected_task.evidence_refs[-80:]):
+            operation.check_active()
+            ref = link if isinstance(link, EvidenceRef) else EvidenceRef.model_validate(link)
+            if selection.evidence_id and ref.evidence_id != selection.evidence_id:
+                continue
+            if selection.revision and ref.revision != selection.revision:
+                continue
+            record = board.get(ref, refresh=False)
+            if record.source_view != str(root):
+                continue
+            if selection.operation and record.observation.get("tool") != selection.operation:
+                continue
+            if selection.path or selection.symbol or selection.sha256:
+                if not any((not selection.path or source.path == selection.path)
+                           and (not selection.symbol or source.symbol == selection.symbol)
+                           and (not selection.sha256 or source.sha256 == selection.sha256)
+                           and (not selection.line_start or source.start_line is not None and source.end_line is not None
+                                and source.start_line <= selection.line_start
+                                and source.end_line >= (selection.line_end or selection.line_start))
+                           for source in record.sources):
+                    continue
+            if selection.query and selection.query.casefold() not in json.dumps(
+                record.observation, ensure_ascii=False).casefold():
+                artifact = record.provenance.result_reference
+                if not artifact or deep_queries >= 4:
+                    continue
+                deep_queries += 1
+                try:
+                    body, _ = store.verified_content(artifact, **artifact_scope)
+                except FileNotFoundError:
+                    continue
+                if selection.query.casefold() not in body.casefold():
+                    continue
+            evidence = record
+            reference = record.provenance.result_reference
+            if reference or selection.evidence_id:
+                break
+    if not reference:
+        if evidence and evidence.observation:
+            # Records that did not store a full tool artifact can still supply an observed diagnostic.
+            return {"ok": True, "reused": True, "evidence_id": evidence.evidence_id,
+                    "freshness": "historical", "observation": engineering_projection(evidence.observation)}
+        return {"ok": False, "error_code": "RETAINED_CONTEXT_NOT_FOUND",
+                "error": "No retained observation covers the selection. Read current source or adjust the selectors."}
+
+    raw, content_type = store.verified_content(reference, **artifact_scope)
+    try:
+        payload = json.loads(raw) if content_type in {"execution/result", "json"} else None
+    except ValueError:
+        payload = None
+    payload = payload if isinstance(payload, dict) else {}
+    stale = _fresh_sources(root, payload, operation.check_active, allowed)
+    if evidence:
+        if allowed and "." not in allowed and any(
+            not any(source.path == item or source.path.startswith(item + "/") for item in allowed)
+            for source in evidence.sources
+        ):
+            raise PermissionError("Retained evidence exceeds the current assignment scope")
+        stale = sorted(set(stale) | {source.path for source in evidence.sources
+                                    if not board._source_current(source)})
+    operation.validate_live()
+    if stale and not selection.historical:
+        return {"ok": False, "stale": True, "freshness": "historical", "artifact_ref": reference,
+                "affected_paths": stale, "error_code": "STALE_EVIDENCE",
+                "error": "The retained observation describes earlier source. Read the current path or request history."}
+    freshness = "current" if list(source_rows(payload)) and not stale else "historical"
+    metadata = {"artifact_ref": reference, "reused": True, "freshness": freshness,
+                **({"evidence_id": evidence.evidence_id, "revision": evidence.revision} if evidence else {})}
+    if selection.path or selection.symbol or selection.line_start or selection.sha256:
+        for row in source_rows(payload):
+            stamp = row["source_evidence"]
+            if (selection.path and selection.path != stamp.get("path")
+                    or selection.symbol and selection.symbol != stamp.get("symbol")
+                    or selection.sha256 and selection.sha256 != stamp.get("sha256")):
+                continue
+            selected = _slice_source(row, selection)
+            if selected is not None:
+                return {"ok": True, **selected, **metadata}
+        if content_type == "execution/verification" or selection.line_start:
+            return {"ok": False, **metadata, "error_code": "RETAINED_RANGE_NOT_FOUND",
+                    "error": "The retained content does not cover that source range."}
+    if selection.query:
+        matches = [line[:700] for name in ("output", "stdout", "stderr") for line in
+                   str(payload.get(name, "")).splitlines() if selection.query.casefold() in line.casefold()]
+        if not matches:
+            matches = [line[:700] for line in raw.splitlines() if selection.query.casefold() in line.casefold()]
+        raw = "\n".join(matches[:40])
+        if not raw:
+            return {"ok": False, **metadata, "error_code": "RETAINED_QUERY_NOT_FOUND",
+                    "error": "The retained output does not contain the requested text."}
+    end = selection.offset + selection.limit
+    return {"ok": True, **metadata, "content": raw[selection.offset:end],
+            "next_offset": min(end, len(raw)), "has_more": end < len(raw)}
+
+
+def working_context_summary(progress, execution_state) -> str:
+    """Project source and check identities from existing state into the next tool schema."""
+    fields = []
+    if progress.relevant_paths:
+        files = ", ".join(path[:100] for path in progress.relevant_paths[-4:])
+        fields.append(f"Observed relevant paths: {files}.")
+    if execution_state.changed_files:
+        files = ", ".join(path[:100] for path in execution_state.changed_files[-4:])
+        fields.append(f"Changed paths: {files}.")
+    if execution_state.verification_results:
+        latest = execution_state.verification_results[-1].get("result", {})
+        if latest.get("passed") is not None:
+            fields.append("Latest recorded check passed." if latest["passed"] else "Latest recorded check failed.")
+        if progress.recovering and latest.get("passed") is False and latest.get("diagnostics"):
+            diagnostic = latest["diagnostics"][0]
+            fields.append(f"Observed diagnostic: {diagnostic.get('message', '')[:160]}.")
+            if latest.get("output_artifact_ref"):
+                fields.append(f"Retained output: {latest['output_artifact_ref']}.")
+    if progress.recovering:
+        fields.append("A bounded recovery window is active.")
+    return " ".join(fields)

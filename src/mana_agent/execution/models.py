@@ -218,6 +218,7 @@ class ExecutionResult(StrictModel):
     completed_at: datetime
     timed_out: bool = False
     cancelled: bool = False
+    capture_truncated: bool = False
     provider: str
     sandbox_id: str
     execution_id: str = ""

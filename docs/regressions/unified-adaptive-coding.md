@@ -1,5 +1,73 @@
 # Unified adaptive coding
 
+## Activity novelty, correction identity, and transactional waits
+
+In the realtime Internal AUTO and DEBUG path, distinct observation hashes
+previously reset the no-progress counter even when they had no bearing on the
+goal. Corrections used shared reason codes, so one rejected invocation could
+consume the allowance for another. A source-inspection shell error also hid
+other authorized command selections. Repeating model-facing budget messages
+enlarged continuation history.
+
+Progress now uses relevant source revisions, observed mutation results, and
+normalized verification diagnostics. Activity that remains unrelated or
+equivalent leads to one bounded strategy window. Selection corrections are
+scoped to the action and its source state. Tool availability follows the
+registered scope and budget. Budget guidance travels with the current tool
+definition. Native checkpoints keep a versioned record of recovery counters
+and witnesses, with defaults for prior checkpoints.
+
+A transactional approval could previously return from the coding engine as
+a generic failed workflow. Suspending inside the tool also revoked its lease
+before publication of the pending receipt. The adaptive gateway now settles
+the pending operation and saves the correlated provider history first. The
+durable inbox resumes the exact approved call under a new authorized lease.
+Patch execution checks the file hashes from the original stored preview.
+Denial and expiry are correlated negative results. Uncertain side effects
+still require Supervisor reconciliation.
+
+The adaptive write gate previously rejected dispatch after steering arrived
+without delivering compatible guidance to the running model. The native
+checkpoint now saves admitted guidance and discards any selection based on the
+earlier request. Steering that requires approval triggers a scope review.
+
+**Do not reintroduce** progress credit for observation novelty alone, shared
+correction allowances by error category, or a resumed mutation using a fresh
+preview in place of the one reviewed by the user.
+
+Run the adaptive progress, coding workflow, gateway mode, and continuation
+tests listed in the [adaptive runtime guide](../adaptive-coding-runtime.md#part-1-verification-and-follow-on-compatibility).
+
+## Structural discovery and protected evaluation admission
+
+At `0a42a2d1`, `find_symbols` returned Python methods as unqualified functions
+with an empty parent list. A relevant discovery could leave the native
+no-progress counter unchanged because the tool did not attach versioned source
+evidence. The issue was reproducible with a scoped search for `correction_key`.
+The Python visitor now carries lexical parents, and structural observations
+include source hashes and ranges. Progress credits a fresh source-backed
+discovery related to the current task. The same file revision seen through a
+second backend or retrieved from retention supplies no additional credit.
+
+Separate GitHub evaluation runs for `0a42a2d1` and `90507e47` failed before jobs
+were created. Four step conditions referenced the unavailable `secrets`
+context. A credential-presence step now passes only a Boolean to those
+conditions. Scheduled or explicitly required live runs still fail when the
+credential is missing. Optional live runs report the skip, and deterministic
+contracts run before either path. The original regular CI run had three
+separate fixture failures corrected in `90507e47`.
+
+**Do not reintroduce** structural progress credit for unrelated scans or
+unversioned references, or put secret expressions directly in a workflow
+`if` condition. Preserve exact approvals and provider continuation when
+projecting repository observations.
+
+```sh
+actionlint .github/workflows/eval-regression.yml
+python -m pytest -q tests/coding/test_repository_intelligence.py tests/coding/test_adaptive_progress.py tests/evals
+python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k scoped_structural
+```
+
 ## Brace globs returned false empty search results
 
 On 2026-11-26, an Internal AUTO task repairing an Aria typecheck searched for
@@ -206,12 +274,12 @@ observation as progress even when the model had made no progress toward an edit.
 The allowance appeared only after a group was rejected. The earlier staged
 patch-handoff reserve did not apply to realtime write assignments.
 
-Realtime AUTO and DEBUG now admit targeted reads, edits, and focused checks in
-one loop. The model supplies an evidence need on the read or search itself.
-The runtime bounds each whole group, shows the remaining allowance before the
-next decision, and adjusts the reserve based on observed changes and focused
-checks. The same assignment retains current observations when a selection is
-rejected. The staged tool contracts and saved checkpoint format are unchanged.
+Realtime AUTO and DEBUG admit targeted reads, edits, and focused checks in one
+loop. The runtime bounds each whole group, exposes the remaining allowance in
+the offered result tool, and adjusts the reserve based on observed changes and
+focused checks. The assignment retains observations after a rejected
+selection. The [Part 1 follow-up](#activity-novelty-correction-identity-and-transactional-waits)
+makes the evidence explanation optional.
 
 **Do not reintroduce** a mandatory discovery phase or allow optional tool work
 to consume the capacity needed to edit, check, and submit the result. Preserve
@@ -286,8 +354,9 @@ check. The repeated oversized-group test originally passed the same directory
 as the repository and worktree, so `WorkspaceContext` rejected it before the
 budget guard ran. The fixture now uses separate temporary directories. With
 two optional calls and capacity for one, it checks that every call receives a
-budget rejection, the repeated group fails after one correction, and the source
-is untouched. **Do not reintroduce** in-place workspace setup for this test.
+budget rejection and the repeated group dispatches nothing. The model then
+uses the remaining opportunity to report the blocker. **Do not reintroduce**
+in-place workspace setup for this test.
 
 The agent did not run these tests or retry the live assignment.
 
@@ -311,26 +380,22 @@ of the rejected work. The provider argument error added shell syntax guidance
 regardless of which tool failed. Earlier tests corrected distinct reason
 codes without checking which tools the model received during correction.
 
-The [adaptive validator](../../src/mana_agent/coding/adaptive.py) now describes
-the scoped repository arguments and directs builds to a separate direct
-verification call. The [native loop](../../src/mana_agent/coding/internal_engine.py)
-suppresses the generic shell tools during that correction and checkpoints its
-pending reason codes. An accepted tool group or processed budget renewal
-ends the correction sequence. Repository scope, group atomicity, approvals,
-and the existing turn and correction limits still apply. Older checkpoints
-can resume without the new optional field.
+The [adaptive validator](../../src/mana_agent/coding/adaptive.py) describes
+scoped repository arguments and directs builds to a separate direct
+verification call. The original fix hid shell tools during correction. The
+[Part 1 follow-up](#activity-novelty-correction-identity-and-transactional-waits)
+identifies the rejected invocation and retains other authorized shell
+selections within the existing scope and correction limits.
 
-**Do not reintroduce** generic shell offers during correction of shell source
-inspection or shell syntax advice for an unrelated provider schema error.
-Keep the replacement action model-selected and reject the entire invalid group.
+**Do not reintroduce** shell syntax advice for an unrelated provider schema
+error. Keep the replacement action model-selected and reject the entire
+invalid group.
 
-The regression fixtures cover a malformed `ls` response, a later mixed
-inspection and build request, completion through a direct check, and rejection
-when a model repeatedly ignores the narrowed offers after resume. The agent
-did not run the fixtures or replay the original assignment.
+The fixtures cover a malformed `ls` response, a later mixed inspection and
+build request, a passing direct check, and a scoped rejection after resume.
 
 ```sh
-venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/test_internal_coding_engine_workflow.py -k 'recovers_from_shell_inspection or rejects_shell_during_saved_inspection or corrects_shell_and_search_scope or preserves_patch_budget_after_evidence_rejection or rejects_repeated_oversized_groups'
+venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/test_internal_coding_engine_workflow.py -k 'recovers_from_shell_inspection or keeps_shell_available_after_legacy_saved_inspection or corrects_shell_and_search_scope or preserves_patch_budget_after_evidence_rejection or rejects_repeated_oversized_groups'
 ```
 
 ## Windows CI paths, source bytes, and Batch wait
@@ -660,3 +725,86 @@ npm --prefix apps/desktop run check
 
 The gateway fixtures provide deterministic model actions. Verification
 requires Docker and an appropriate local image in a live session.
+
+## Native verification and tool recovery
+
+Long compiler and assertion failures were difficult to repair when the relevant
+diagnostic preceded the final 2,000 characters of command output. Checkout
+verification reduced the output before retaining it, and equivalent failed
+checks could run again against the same observed source. A successful exit
+could also describe a test process that executed zero tests.
+
+Checkout verification now retains a bounded redacted log through the existing
+context store, records structured diagnostic groups, and returns a compact
+preview. The durable action receipt retains the observation across setup and
+verification approvals. Acceptance receipts include the selected criterion,
+command identity, output and source version references. Baselines can support
+an observed before-and-after comparison. Skipped or empty tests and obvious
+informational commands give no acceptance credit. Explicit test and
+configuration inputs, along with regular files named in the command, must
+remain current.
+
+The previous dependency builder compared file paths by equality and treated
+each ordering edge as a success dependency. It also applied only to the
+parallel route, so a native group with potential approvals could start a check
+after its edit failed. Both dispatch routes now use the same registered
+effects and dependency rules. A directory read conflicts with a mutation of
+its child, and ordered diagnostics may follow a failure. Success prerequisites
+skip dependent checks while independent siblings can still settle. A cancelled
+thread wait requests cooperative stop and waits for the worker before releasing
+ownership. ToolRunner and Supervisor retain responsibility for an uncertain
+mutation.
+
+Native patch recovery previously relied on the legacy context recovery
+strategies. Native assignments now use exact hunks and can bind current source
+hashes. Replacements recheck the previewed versions before writing. A changed
+patch requires a fresh exact preview. A partial write reports remaining
+changes, with rollback limited to files that still contain the operation's
+own output when rollback was selected. Refresh the affected source before a
+new patch. The scheduler and hash checks cover admitted operations and observed
+content. Independent processes can change the checkout outside those controls.
+
+**Do not reintroduce** tail-only command receipts, verification after a failed
+required edit, acceptance from zero executed tests, fuzzy application of
+native patches, or release of a mutation owner based solely on cancellation
+of an awaiting coroutine.
+
+```bash
+venv/bin/python -m pytest -q tests/coding/test_verification_diagnostics.py tests/coding/test_repository_intelligence.py tests/test_parallel_tool_scheduler.py tests/test_apply_patch_context_recovery.py
+venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'early_diagnostic or checkpoint_resumes_verification_commands or receipt_is_stale'
+venv/bin/python -m pytest -q tests/coding/test_tool_runner_execution.py tests/coding/test_language_server.py tests/execution/test_execution_fabric.py
+```
+
+## Part 4 approval identity and tool contract integration
+
+Two different Coding assignments could produce the same provider call ID.
+Checkout verification used that ID and the setup command's position as its
+transaction key. A second assignment could therefore conflict with a settled
+action from a different checkout. A pending check also lacked an input stamp
+to compare after a human response. Scope checkout verification actions by
+task, call attempt, and command position. Compare the stored file versions
+before using a resumed grant. A stale grant cannot execute the changed check.
+Approved commands earlier in an unchanged setup retain their own receipts.
+
+The native tool list previously rebuilt its contracts after ToolRunner
+admission. A gateway verifier registered as an extra tool could be presented
+as a generic custom tool. Use the same admitted contract for callable names,
+descriptions, and input schemas. Keep model-facing projections tailored to
+the authorized assignment. Static checks may supplement a production
+wiring check. Completion also requires a current check beyond static analysis.
+
+History polling decoded each prior tool payload to find source stamps. Cache
+the stamp projection for unchanged serialized messages within one assignment.
+Hash the current file at each boundary and preserve the exact provider
+message identities. Ready operations now notify their dependent nodes rather
+than requiring a scan of the pending graph after each settlement.
+
+**Do not reintroduce** checkout verification keys shared across assignments,
+reuse of approval after bound input drift, independent tool schemas for the
+same admission, or cached source stamps as proof that checkout bytes stayed
+the same.
+
+```sh
+python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'resumes_verification_commands or uses_scoped_structural or runtime_acceptance'
+python -m pytest -q tests/test_parallel_tool_scheduler.py tests/coding/test_tool_runner_execution.py
+```

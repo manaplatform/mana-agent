@@ -216,3 +216,89 @@ def test_parallel_executor_approval_denied_skips_downstream_action() -> None:
     assert results2["appr2"]["status"] == "completed"
     assert results2["exec2"]["status"] == "completed"
     assert "run_command" in disp_granted.executed_tools
+
+
+def test_effect_scopes_include_search_directories_and_renames():
+    from mana_agent.multi_agent.tools.operation_policy import OperationPolicy
+
+    policy = {
+        "repo_search": OperationPolicy("read", "read_only"),
+        "batch_move_files": OperationPolicy("write", "mutation"),
+        "read_file": OperationPolicy("read", "read_only"),
+    }
+    graph = DependencyGraph.build([
+        {"id": "find", "name": "repo_search", "args": {"query": "token", "paths": ["src"]}},
+        {"id": "move", "name": "batch_move_files", "args": {"moves": [{"source": "src/item.py", "destination": ".tmp/item.py"}]}},
+        {"id": "observe", "name": "read_file", "args": {"path": ".tmp/item.py"}},
+        {"id": "unknown", "name": "read_custom_unsafe", "args": {"path": "elsewhere"}},
+    ], policies=policy)
+    assert graph.nodes["move"].dependencies == {"find"}
+    assert graph.nodes["observe"].dependencies == {"move"}
+    assert graph.nodes["unknown"].dependencies == {"find", "move", "observe"}
+    assert graph.nodes["observe"].success_dependencies == set()
+
+
+def test_explicit_ordering_dependency_does_not_require_success():
+    dispatcher = MockDispatcher()
+    dispatcher.fail_tools.add("write_file")
+    graph = DependencyGraph.build([
+        {"id": "edit", "name": "write_file", "args": {"path": "src/a.py"}},
+        {"id": "check", "name": "verify_coding_change", "args": {}},
+        {"id": "inspect", "name": "read_file", "args": {"path": "src", "after": "edit"}},
+        {"id": "dependent", "name": "read_file", "args": {"path": "README.md"}, "depends_on": ["edit"]},
+    ])
+    results = asyncio.run(ParallelToolExecutor().execute_turn(graph, dispatcher))
+    assert {key: row["status"] for key, row in results.items()} == {
+        "edit": "failed", "check": "skipped", "inspect": "completed", "dependent": "skipped",
+    }
+
+
+@pytest.mark.parametrize(("dependency", "message"), [("other", "Unresolved"), ("b", "Cyclic")])
+def test_scheduler_rejects_invalid_dependency_graph(dependency, message):
+    with pytest.raises(ValueError, match=message):
+        DependencyGraph.build([
+            {"id": "a", "name": "read_file", "after": dependency},
+            {"id": "b", "name": "read_file", "after": "a"},
+        ])
+
+
+@pytest.mark.parametrize("stop_reason", ["CANCELLED", "TOOL_GROUP_TIMEOUT"])
+def test_executor_signals_running_thread_and_waits_before_returning(stop_reason):
+    import json
+    import threading
+
+    from mana_agent.coding.scheduler import dispatch_stopping
+
+    started, settled = threading.Event(), threading.Event()
+
+    class Dispatcher:
+        def dispatch(self, name, args, **kwargs):
+            assert name == "write_file"
+            started.set()
+            while not dispatch_stopping():
+                time.sleep(0.001)
+            settled.set()
+            return {"ok": True, "late": True}
+
+    graph = DependencyGraph.build([
+        {"id": "running", "name": "write_file", "args": {"path": "x.py"}},
+        {"id": "pending", "name": "read_file", "args": {"path": "x.py"}},
+        {"id": "queued", "name": "read_file", "args": {"path": "independent.py"}},
+    ])
+    async def exercise():
+        cancel = asyncio.Event()
+        timeout = 0.2 if stop_reason == "TOOL_GROUP_TIMEOUT" else 30
+        turn = asyncio.create_task(ParallelToolExecutor(max_concurrency=1).execute_turn(
+            graph, Dispatcher(), cancel_ev=cancel, timeout_seconds=timeout))
+        assert await asyncio.to_thread(started.wait, 3)
+        if stop_reason == "CANCELLED":
+            cancel.set()
+        return await asyncio.wait_for(turn, 3)
+
+    results = asyncio.run(exercise())
+    assert settled.is_set()
+    assert [row["status"] for row in results.values()] == ["cancelled", "cancelled", "cancelled"]
+    assert all(json.loads(row["output"])["error_code"] == stop_reason for row in results.values())
+    assert json.loads(results["running"]["output"])["reconciliation_required"]
+    assert not json.loads(results["pending"]["output"])["reconciliation_required"]
+    assert not json.loads(results["queued"]["output"])["reconciliation_required"]

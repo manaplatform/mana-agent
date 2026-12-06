@@ -3,6 +3,8 @@ name: eval-regression
 on:
   pull_request:
     paths:
+      - "src/mana_agent/coding/**"
+      - "src/mana_agent/context_cost/**"
       - "src/mana_agent/gateway/**"
       - "src/mana_agent/multi_agent/routing/**"
       - "src/mana_agent/multi_agent/runtime/**"
@@ -15,6 +17,8 @@ on:
   push:
     branches: [main]
     paths:
+      - "src/mana_agent/coding/**"
+      - "src/mana_agent/context_cost/**"
       - "src/mana_agent/gateway/**"
       - "src/mana_agent/multi_agent/routing/**"
       - "src/mana_agent/multi_agent/runtime/**"
@@ -86,18 +90,29 @@ jobs:
       - name: Run deterministic Eval Lab contracts and gate tests
         run: python -m pytest -q tests/evals
 
+      - name: Check provider credential availability
+        id: provider
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          if [[ -n "$OPENAI_API_KEY" ]]; then
+            echo 'available=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'available=false' >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Require configured provider
-        if: ${{ (github.event_name == 'schedule' || inputs.require_live_provider) && secrets.OPENAI_API_KEY == '' }}
+        if: ${{ (github.event_name == 'schedule' || inputs.require_live_provider) && steps.provider.outputs.available == 'false' }}
         run: |
           echo "Live evaluation is required, but OPENAI_API_KEY is unavailable. No alternate model or recorded response was used." >&2
           exit 3
 
       - name: Explain live-suite skip
-        if: ${{ github.event_name != 'schedule' && !inputs.require_live_provider && secrets.OPENAI_API_KEY == '' }}
+        if: ${{ github.event_name != 'schedule' && !inputs.require_live_provider && steps.provider.outputs.available == 'false' }}
         run: echo "Live provider evaluation skipped explicitly because this run does not require provider credentials. Deterministic protected contracts still ran."
 
       - name: Run protected live routing suite
-        if: ${{ secrets.OPENAI_API_KEY != '' }}
+        if: ${{ steps.provider.outputs.available == 'true' }}
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
@@ -108,7 +123,7 @@ jobs:
           fi
 
       - name: Compare live candidate with checked-in baseline
-        if: ${{ secrets.OPENAI_API_KEY != '' }}
+        if: ${{ steps.provider.outputs.available == 'true' }}
         run: |
           candidate_id=$(python -c 'import json; print(json.load(open("eval-run.json"))["experiment_id"])')
           mana-agent eval gate --suite evals/suites/routing-smoke.yaml --baseline evals/baselines/routing-smoke.json --candidate "$candidate_id" --json > regression-gate.json

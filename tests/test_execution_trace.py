@@ -389,16 +389,21 @@ def test_operation_expansion_survives_completion_and_sibling_activity() -> None:
         app = Host()
         async with app.run_test() as pilot:
             panel = app.query_one(ExecutionPanel)
+
+            async def rendered(predicate):
+                while not predicate(list(panel.query(OperationRow))):
+                    await pilot.pause(.03)
+
             panel.update_event({"type": "tool.started", "tool_name": "web_search",
                                 "tool_call_id": "c1", "status": "running"})
-            await pilot.pause(.12)
+            await asyncio.wait_for(rendered(lambda rows: len(rows) == 1), timeout=3)
             row = panel.query_one(OperationRow)
             row.collapsed = False
             panel.update_event({"type": "tool.finished", "tool_name": "web_search",
                                 "tool_call_id": "c1", "status": "success", "detail": "found 5 links"})
             panel.update_event({"type": "tool.started", "tool_name": "fetch_page",
                                 "tool_call_id": "c2", "status": "running"})
-            await pilot.pause(.12)
+            await asyncio.wait_for(rendered(lambda rows: len(rows) == 2 and rows[0].event["status"] == "success"), timeout=3)
             siblings = list(panel.query(OperationRow))
             assert siblings[0] is row and not row.collapsed
             assert "found 5 links" in row.output.text
@@ -407,7 +412,7 @@ def test_operation_expansion_survives_completion_and_sibling_activity() -> None:
             row.collapsed = True
             panel.update_event({"type": "tool.finished", "tool_name": "fetch_page",
                                 "tool_call_id": "c2", "status": "success"})
-            await pilot.pause(.12)
+            await asyncio.wait_for(rendered(lambda rows: len(rows) == 2 and rows[1].event["status"] == "success"), timeout=3)
             assert row.collapsed
 
     asyncio.run(run())

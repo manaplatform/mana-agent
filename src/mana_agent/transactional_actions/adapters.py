@@ -402,7 +402,7 @@ class FileActionAdapter(ActionAdapter):
 
 
 class ShellActionAdapter(ActionAdapter):
-    def __init__(self, *, argv: list[str], cwd: Path, environment: dict[str, str] | None, expected_outputs: list[str], parent_task_id: str, actor: str, originating_agent: str, idempotency_key: str, transaction_id: str = "", timeout_seconds: int = 120, runner: Callable[..., subprocess.CompletedProcess[str]] | None = None, policy_context: dict[str, Any] | None = None, allow_command_result_verification: bool = False) -> None:
+    def __init__(self, *, argv: list[str], cwd: Path, environment: dict[str, str] | None, expected_outputs: list[str], parent_task_id: str, actor: str, originating_agent: str, idempotency_key: str, transaction_id: str = "", timeout_seconds: int = 120, runner: Callable[..., subprocess.CompletedProcess[str]] | None = None, policy_context: dict[str, Any] | None = None, allow_command_result_verification: bool = False, observe_result: Callable[..., dict[str, Any]] | None = None) -> None:
         if not argv or not all(isinstance(item, str) and item for item in argv):
             raise ValueError("shell action requires a non-empty argv list")
         self.argv, self.cwd, self.environment = list(argv), cwd.resolve(), dict(environment or {})
@@ -412,6 +412,7 @@ class ShellActionAdapter(ActionAdapter):
         self.timeout_seconds, self.runner = timeout_seconds, runner
         self.policy_context = redact_secrets(dict(policy_context or {}))
         self.allow_command_result_verification = bool(allow_command_result_verification)
+        self.observe_result = observe_result
 
     def build_intent(self) -> ActionIntent:
         argv_fingerprint = hashlib.sha256(json.dumps(self.argv, ensure_ascii=False).encode("utf-8")).hexdigest()
@@ -427,10 +428,24 @@ class ShellActionAdapter(ActionAdapter):
         from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
         from mana_agent.utils.process_stream import run_streaming_process
         active_runner = self.runner or subprocess.run
+        capture = {}
         if self.runner is None and current_operation() is not None and getattr(subprocess.run, "__name__", "") == "run":
             active_runner = run_streaming_process
-        completed = active_runner(self.argv, cwd=self.cwd, env=environment, capture_output=True, text=True, shell=False, timeout=self.timeout_seconds, check=False)
-        return {"returncode": completed.returncode, "stdout": completed.stdout, "stderr": completed.stderr}
+            if self.observe_result is not None:
+                # The verifier retains one scoped, sanitized output artifact.
+                capture["stream_output"] = False
+        try:
+            completed = active_runner(self.argv, cwd=self.cwd, env=environment, capture_output=True, text=True,
+                                      shell=False, timeout=self.timeout_seconds, check=False, **capture)
+        except FileNotFoundError as exc:
+            if self.observe_result is None:
+                raise
+            completed = subprocess.CompletedProcess(self.argv, 127, "", str(exc))
+        result = {"returncode": completed.returncode, "stdout": completed.stdout, "stderr": completed.stderr}
+        if self.observe_result is not None:
+            result["command_observation"] = self.observe_result(
+                result, capture_truncated=getattr(completed, "capture_truncated", False))
+        return result
 
     def verify(self, action: ActionIntent, result: dict[str, Any]) -> VerificationEvidence:
         checks = [{"check": "exit_status", "expected": 0, "observed": result.get("returncode")}]
@@ -459,6 +474,7 @@ class ShellActionAdapter(ActionAdapter):
             "stderr_sha256": _sha(stderr),
             "stdout_bytes": len(stdout),
             "stderr_bytes": len(stderr),
+            **({"command_observation": result["command_observation"]} if "command_observation" in result else {}),
         }
 
 

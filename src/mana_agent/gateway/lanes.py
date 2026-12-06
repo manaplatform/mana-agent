@@ -380,6 +380,8 @@ TOOL_CAPABILITIES: dict[str, frozenset[str]] = {
     "cancel_media_generation": frozenset({"media.generation.cancel"}),
     "ls": frozenset({"repository_read"}), "list_files": frozenset({"repository_read"}),
     "find_symbols": frozenset({"repository_read"}),
+    "read_symbol": frozenset({"repository_read"}), "navigate_symbol": frozenset({"repository_read"}),
+    "repository_map": frozenset({"repository_read"}),
     "repo_search": frozenset({"repository_read"}), "call_graph": frozenset({"repository_read"}),
     "read_skill": frozenset({"repository_read"}),
     "edit_file": frozenset({"repository_write"}), "multi_edit_file": frozenset({"repository_write"}),

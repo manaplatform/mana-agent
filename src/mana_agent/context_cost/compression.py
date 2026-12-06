@@ -195,8 +195,136 @@ def _compact(value: Any, content_type: str) -> tuple[str, list[Any], dict[str, i
     return f"Text with {len(lines)} lines; headings, head, and tail retained.", retained, {"lines": max(0, len(lines) - len(retained))}
 
 
+_DIAGNOSTIC = re.compile(
+    r"\b(?:error(?:\[[A-Za-z0-9]+\]|\s+[A-Z]+\d+)?|warning|FAILED|AssertionError|Traceback|expected|actual|note)\b"
+    r"|^\s*(?:E {2,}|[+-] (?![+-]))|\b[A-Za-z][\w/.-]+\.\w+[:(]\d+",
+    re.IGNORECASE,
+)
+_DECLARATION = re.compile(
+    r"^\s*(?:(?:export|pub|async|public|private|static|abstract)\s+)*"
+    r"(?:def|fn|func|function|class|struct|interface|type|enum|record|trait|import|from|use|package|#include)\b"
+)
+
+
+def diagnostic_lines(output: str, *, limit: int = 32) -> list[dict]:
+    """Preserve the original location and nearby notes of distinct failure groups."""
+    lines = output.splitlines()
+    selected: dict[int, str] = {}
+    seen: set[str] = set()
+    for index, line in enumerate(lines):
+        if len(selected) >= limit:
+            break
+        signature = line.strip()
+        if not signature or signature in seen or not _DIAGNOSTIC.search(line):
+            continue
+        seen.add(signature)
+        for number in range(max(0, index - 1), min(len(lines), index + 3)):
+            if len(selected) >= limit:
+                break
+            selected.setdefault(number, lines[number][:360])
+    if not selected:
+        selected.update((index, line[:360]) for index, line in enumerate(lines[:min(8, limit)]))
+    return [{"line": number + 1, "text": selected[number]} for number in sorted(selected)]
+
+
+def _source_projection(row: dict, focus: str = "") -> dict:
+    content = row.get("content")
+    if not isinstance(content, str) or len(content) <= 1800:
+        return row
+    lines = content.splitlines()
+    start = row.get("start_line", 1)
+    selected = set(range(min(6, len(lines))))
+    declarations = [index for index, line in enumerate(lines) if _DECLARATION.match(line)]
+    relevant = {word.casefold() for word in re.findall(r"[A-Za-z_][A-Za-z0-9_]{4,}", focus[:4000])}
+    if relevant:
+        declarations.sort(key=lambda index: (-len(relevant.intersection(
+            word.casefold() for word in re.findall(r"[A-Za-z_][A-Za-z0-9_]+", lines[index]))), index))
+    for index in declarations:
+        if len(selected) >= 15:
+            break
+        selected.add(index)
+        if not lines[index].rstrip().endswith((";", ":", "{", "}")):
+            for follow in range(index + 1, min(index + 8, len(lines))):
+                selected.add(follow)
+                if lines[follow].rstrip().endswith((";", ":", "{", "}")):
+                    break
+    ranges, omitted = [], []
+    cursor = 0
+    for index in sorted(selected):
+        if index > cursor:
+            omitted.append([start + cursor, start + index - 1])
+        if ranges and index == cursor:
+            ranges[-1]["end_line"] = start + index
+            ranges[-1]["lines"].append(lines[index][:500])
+        else:
+            ranges.append({"start_line": start + index, "end_line": start + index,
+                           "lines": [lines[index][:500]]})
+        cursor = index + 1
+    if cursor < len(lines):
+        omitted.append([start + cursor, start + len(lines) - 1])
+    return {key: item for key, item in row.items() if key not in {"content", "source_evidence"}} | {
+        "source_evidence": {key: item for key, item in row.get("source_evidence", {}).items() if key != "excerpt"},
+        "source_preview": ranges, "omitted_ranges": omitted, "context_truncated": True,
+        "trimmed_lines": [start + index for index in sorted(selected) if len(lines[index]) > 500],
+    }
+
+
+def engineering_projection(value: dict, *, focus: str = "") -> dict:
+    """Project source, compiler, test, Git, and search output while retaining provenance."""
+    projected = dict(value)
+    if isinstance(value.get("source_evidence"), dict):
+        projected = _source_projection(projected, focus)
+    files = value.get("files")
+    if isinstance(files, list) and any(isinstance(row, dict) and "source_evidence" in row for row in files):
+        projected["files"] = [_source_projection(row, focus) if isinstance(row, dict) else row for row in files[:8]]
+        if len(files) > 8:
+            projected["omitted_files"] = len(files) - 8
+    for name in ("output", "stdout", "stderr", "diff"):
+        output = value.get(name)
+        if not isinstance(output, str) or len(output) <= 1800:
+            continue
+        if name == "diff" or output.startswith("diff --git") or "\ndiff --git " in output:
+            lines = output.splitlines()
+            headers = ("diff --git", "index ", "rename from ", "rename to ", "--- ", "+++ ", "@@")
+            candidates = [(index, line) for index, line in enumerate(lines) if line.startswith(headers + ("+", "-"))]
+            priority = [item for item in candidates if item[1].startswith(headers) or _DECLARATION.match(item[1][1:])]
+            selected = {index for index, _ in priority[:36]}
+            selected.update(index for index, _ in [item for item in candidates if item[0] not in selected][:48-len(selected)])
+            selection = [(index, lines[index]) for index in sorted(selected)]
+            projected[f"{name}_hunks"] = [{"line": index + 1, "text": line[:360]} for index, line in selection]
+            projected[f"{name}_omitted_lines"] = len(lines) - len(selection)
+        else:
+            projected[f"{name}_diagnostics"] = diagnostic_lines(output, limit=18)
+            projected[f"{name}_omitted_lines"] = max(0, len(output.splitlines()) - len(projected[f"{name}_diagnostics"]))
+        del projected[name]
+        projected["context_truncated"] = True
+    for name in ("matches", "symbols", "edges", "locations", "references", "relationships"):
+        rows = value.get(name)
+        if not isinstance(rows, list) or len(rows) <= 12:
+            continue
+        selected = rows[:12]
+        stamps = [row for row in rows[12:] if isinstance(row, dict) and row.get("source_evidence")]
+        if stamps:
+            identities = {}
+            for row in stamps:
+                tag = row["source_evidence"]
+                identities.setdefault((tag.get("path"), tag.get("sha256")), tag)
+            projected["source_locations"] = [{"source_evidence": tag} for tag in list(identities.values())[:32]]
+        projected[name] = selected
+        projected[f"omitted_{name}"] = len(rows) - len(selected)
+        projected["context_truncated"] = True
+    return projected
+
+
 def _compact_json(value: Any) -> tuple[str, list[Any], dict[str, int]]:
     if isinstance(value, dict):
+        projection = engineering_projection(value)
+        if projection != value:
+            omitted = {key: count for key, count in projection.items()
+                       if isinstance(count, int) and ("omitted" in key or key == "omitted_files")}
+            if "omitted_ranges" in projection:
+                omitted["source_lines"] = sum(end - start + 1 for start, end in projection["omitted_ranges"])
+            return "Source and diagnostic observations with retained provenance.", [projection], omitted
         keys = list(value)
         important_keys = [key for key in keys if str(key).lower() in {"error", "errors", "status", "id", "ids", "ok", "success", "path", "paths", "count", "total", "exit_code", "decision"}]
         selected = important_keys + [key for key in keys if key not in important_keys][:12]

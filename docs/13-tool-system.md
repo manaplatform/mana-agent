@@ -84,6 +84,12 @@ See [Desktop development](electron-desktop.md).
 
 ## Tool Use Rules
 
+Native Internal Coding offers the contracts admitted by ToolRunner for the
+current assignment. Scoped text search can help locate the owning package.
+Structural tools can find a declaration or read a qualified symbol without
+loading the surrounding file. Select focused verification against the
+current source and bind each exact approval to its check inputs.
+
 - Prefer `repo_batch_search` when searching more than one pattern.
 - Prefer `repo_batch_read` when reading more than one file.
 - Prefer `run_script_once` when several safe commands/checks are needed.

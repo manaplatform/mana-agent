@@ -42,6 +42,7 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
         default_mode: CodingEngineMode = "external",
         codex_settings: CodexSettings | None = None,
         internal_engine: InternalCodingEngine | None = None,
+        internal_engine_factory: Callable[[], InternalCodingEngine] | None = None,
         repository_id: str | None = None,
         session_id: str = "",
         event_sink: Callable[..., Any] | None = None,
@@ -63,12 +64,21 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
         )
         norm_mode: CodingEngineMode = "internal" if str(default_mode).strip().lower() == "internal" else "external"
         self._active_mode: CodingEngineMode = norm_mode
-        self._internal_engine = internal_engine or InternalCodingEngine()
+        self._internal_engine = internal_engine
+        self._internal_engine_factory = internal_engine_factory or InternalCodingEngine
+        if internal_engine is None and internal_engine_factory is None:
+            self._internal_engine = self._internal_engine_factory()
         self._task_in_progress = False
         self._active_task_id: str | None = None
         self._running_internal_engine = None
         self._assignment_workers = {}
         self._assignment_parent = None
+
+    def get_internal_engine(self) -> InternalCodingEngine:
+        with self._execution_lock:
+            if self._internal_engine is None:
+                self._internal_engine = self._internal_engine_factory()
+            return self._internal_engine
 
     def for_assignment(self, *, root: Path, task_id: str = ""):
         """Task-local execution state; the lane remains the capacity authority."""
@@ -79,9 +89,13 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
             raise PermissionError("Task-local coding execution requires an admitted task identity")
         # The admitted lane has already selected and isolated this exact checkout.
         settings = self.codex_settings.model_copy(update={"worktree_isolation": False})
+        internal_engine = self._internal_engine
+        if self._active_mode == "internal":
+            internal_engine = self.get_internal_engine()
         worker = UnifiedCodingAgentFacade(repo_root=root, working_directory=root,
             default_mode=self._active_mode, codex_settings=settings,
-            internal_engine=copy.copy(self._internal_engine), repository_id=self.repository_id,
+            internal_engine=copy.copy(internal_engine), internal_engine_factory=self._internal_engine_factory,
+            repository_id=self.repository_id,
             session_id=f"{self.session_id or 'assignment'}-{task_id}", event_sink=self.event_sink, workspace_id=self.workspace_id,
             context_cost_governor=self.context_cost_governor, routing_authority=self.routing_authority)
         worker._assignment_parent = self
@@ -231,9 +245,10 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
 
     def _execute_internal(self, task_id: str, request: str, kwargs: dict[str, Any]) -> dict[str, Any]:
         import copy
-        engine = copy.copy(self._internal_engine)
+        template = self.get_internal_engine()
+        engine = copy.copy(template)
         engine.context_cost_governor = self.context_cost_governor
-        engine.extra_tools = dict(self._internal_engine.extra_tools)
+        engine.extra_tools = dict(template.extra_tools)
         engine._active_sessions = {}
         engine._cancellation_events = {}
         engine._pending_model_calls = {}
@@ -244,7 +259,7 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
         for name in ("execution_registry", "tool_authorize", "execution_supervisor", "taskboard", "batch_manager", "batch_authorize",
                      "batch_authority", "batch_autonomous_config", "model", "provider", "charge_model", "charge_tool",
                      "save_native_continuation", "validate_adaptive_completion", "allowed_tools", "renew_coding_budget",
-                     "renewal_tool_headroom", "renewal_turn_headroom"):
+                     "renewal_tool_headroom", "renewal_turn_headroom", "resume_coding_action"):
             if name in runtime:
                 setattr(engine, name, runtime[name])
         available_calls = engine.max_tool_calls + runtime.get("adaptive_tool_calls_added", 0) - runtime.get("adaptive_tool_calls_used", 0)

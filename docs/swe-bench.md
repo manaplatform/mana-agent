@@ -30,19 +30,23 @@ pip install swebench
 docker info
 ```
 
-API credentials still come from your normal Mana config (`~/.mana/config.toml` /
-secrets), copied into an **isolated per-instance `MANA_HOME`**. The runner then
-rewrites that isolated config so:
+Use a dedicated `MANA_SWE_BENCH_API_KEY` for a cost-authorized OpenAI,
+OpenRouter, or NVIDIA prediction run. The runner gives the selected provider
+that key in an otherwise minimal environment and creates a private runtime
+directory per attempt. It uses the normal approval policy and starts with a
+fresh approval store. Run outside production environments. Use the independent
+SWE-bench harness for grading.
 
 * **Provider** defaults to `MANA_AI_PROVIDER` from `~/.mana/config.toml` when
   `--provider` is omitted.
 * **Model** defaults to `MANA_PRIMARY_MODEL` / `OPENAI_CHAT_MODEL` /
   `LLM_MODEL` from that same config when `--model` is omitted.
-* If you pass `--model` without `--provider`, the **configured provider** is
-  still used (so NVIDIA models keep using NVIDIA credentials).
+* If you pass `--model` without `--provider`, the configured provider is still
+  used. Supply the dedicated key for that provider.
 * The resolved provider + model pin **all** model roles in the isolated config
   (Mana file config wins over process env, so env-only overrides are not enough).
-* `MANA_MEMORY_MODE=internal` — external supermemory is disabled for the run so
+* The selected Coding backend is `internal`. `MANA_MEMORY_MODE=internal`
+  disables external memory so
   chat startup does not block on remote memory HTTP.
 * Chat is launched non-interactively (`--no-interactive --no-tui`), without a
   synchronous full-repo index (`--no-auto-index-missing`), and exits after the
@@ -178,7 +182,7 @@ python scripts/swe_bench/runner.py \
 4. Invoke mana-agent **non-interactively**:
 
    ```text
-   mana-agent --no-interactive --no-banner chat --no-tui --root-dir <worktree> \
+   mana-agent --no-interactive --no-banner --approval-mode default chat --no-tui --root-dir <worktree> \
      --model <forced> --full-auto --no-auto-index-missing --no-coding-memory \
      --auto-continue --execution-profile full-auto \
      --auto-execute-max-passes 10 --agent-timeout-seconds <N> \
@@ -198,9 +202,9 @@ python scripts/swe_bench/runner.py \
      `sh -c` (not `sh -lc`) so that shim stays first on `PATH`; login shells
      re-source profile files and often restore host Python 2.7. Default
      verification commands prefer `python3 -m compileall`.
-   * Isolated `MANA_HOME` disables browser / computer-control / canvas / web
-     search / fleet / gateway noise so the coding agent is not flooded with
-     100+ unrelated tools copied from the operator config.
+   * Isolated `MANA_HOME` starts with a pinned model configuration and disables
+     browser, computer control, canvas, web search, fleet, and other unrelated
+     integrations. Approval waits require the normal exact authorization.
    * `MANA_CHAT_QUIET=1` skips the full auto-chat tool catalog dump in
      `mana_stdout.log`.
    * Coding-agent timeouts honor large `--timeout` values (no silent 600s
@@ -344,7 +348,7 @@ Inspect harness output under the report path printed by the harness
 | mana-agent hang | Heartbeat every ~30s; kill process group at `--timeout`; status `timeout`; empty or partial patch |
 | mana-agent non-zero exit | Status `agent_error`; still capture any partial patch |
 | Empty patch after success | Status `empty_patch`; still write a valid JSONL line |
-| Operator external memory / model pins | Isolated `MANA_HOME` rewritten to internal memory + resolved provider/model |
+| Operator external memory / model pins | Fresh `MANA_HOME` pins internal memory, Internal Coding, and the selected provider/model |
 | Large-repo semantic index | Not built synchronously (`--no-auto-index-missing`; no `--ephemeral-index`) |
 | Missing `datasets` package | Exit with install instructions |
 
@@ -361,6 +365,21 @@ Inspect harness output under the report path printed by the harness
 - Network required for HuggingFace dataset load and GitHub clones.
 - No SWE-bench Pro / Multilingual / Terminal-Bench support in this runner.
 - Agent may still ask for clarification or stop early; empty patches are recorded rather than retried automatically.
+- An output patch and a successful CLI exit are prediction evidence. A scored
+  resolution requires the official harness. Production command approvals can
+  still stop unattended assignments. The exact fixture policy is limited to
+  the fixed disposable [repository benchmark](coding-intelligence-part4.md#paired-fixture-evaluation).
+
+## Paired native comparisons
+
+Use the current runner for both variants. Set `--mana-bin` to the installed
+CLI for each revision, and supply identical model, provider, instance IDs,
+timeout, and `--dataset-revision`. Choose a separate `--work-dir` and
+`--output` per revision. Keep the same approval policy and score the same
+submitted IDs. Start with `--skip-agent` to validate the pinned dataset and
+prediction format without inference. Use independently budgeted smoke and
+full runs to measure resolution. Record resolution over all selected IDs and
+over all attempted IDs, including empty predictions and infrastructure errors.
 
 ## Recommended verification (user-owned)
 

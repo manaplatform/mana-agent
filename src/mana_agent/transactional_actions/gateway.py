@@ -642,6 +642,8 @@ class ActionGateway:
         return action
 
     def _ensure_inbox(self, action: ActionIntent) -> str:
+        from mana_agent.services.activity_context import current_activity_context
+
         if self.inbox_service is None:
             return ""
         existing = self.inbox_service.repository.find_for_action(action.action_id)
@@ -672,6 +674,8 @@ class ActionGateway:
         parent_task_id = action.parent_task_id
         project_id = "local"
         branch_controller = self.inbox_service.branch_controller
+        activity = current_activity_context()
+        defer_suspend = bool(activity and activity.defer_action_approval and activity.task_id == action.parent_task_id)
         if branch_controller is not None:
             task = branch_controller.store.get_task_or_none(action.parent_task_id)
             if task is not None:
@@ -679,6 +683,12 @@ class ActionGateway:
                     raise ValueError(
                         "a supervised action approval requires the branch's durable checkpoint"
                     )
+                if defer_suspend and activity.coordinator is not None:
+                    checkpoint = branch_controller.store.get_checkpoint(task.checkpoint_id)
+                    if checkpoint is None or checkpoint.attempt_id != task.attempt_id:
+                        activity.coordinator.checkpoint(task.task_id, boundary="adaptive_action_approval",
+                            resume_payload={"mode_task_id": task.parent_task_id})
+                        task = branch_controller.store.get_task(task.task_id)
                 checkpoint_id = task.checkpoint_id
                 execution_attempt_id = task.attempt_id
                 parent_task_id = task.parent_task_id
@@ -708,6 +718,7 @@ class ActionGateway:
                 "resource_count": len(action.target_resources),
                 "side_effect_count": len(action.expected_side_effects),
                 "effect_labels": effect_labels,
+                **({"resume_on_expiry": True} if defer_suspend else {}),
             },
             protected_context={
                 "action_id": action.action_id,
@@ -719,6 +730,7 @@ class ActionGateway:
                 "action_context_ref": action.protected_context_ref,
                 "action_context_digest": action.protected_context_digest,
                 "effect_labels": effect_labels,
+                **({"adaptive_coding_parent_task_id": parent_task_id} if defer_suspend else {}),
             },
             disclosed_fields=["action_type", "operation", "action_count", "resource_count", "side_effect_count", "effect_labels"],
             reversibility=action.reversibility.value,
@@ -728,7 +740,7 @@ class ActionGateway:
                 "action_digest": action.approval_digest(),
                 "reviewer": reviewer.model_dump(mode="json"),
             }),
-        ))
+        ), **({"defer_branch_suspend": True} if defer_suspend else {}))
         if action.inbox_item_id != item.inbox_item_id:
             action.inbox_item_id = item.inbox_item_id
             self.store.save_action(action)
@@ -775,13 +787,33 @@ class ActionGateway:
         if checkpoint_id and task.checkpoint_id != checkpoint_id:
             raise PermissionError("approved action checkpoint no longer matches the branch")
         attempt_id = item.get("execution_attempt_id", "") if isinstance(item, dict) else getattr(item, "execution_attempt_id", "")
-        if attempt_id and task.attempt_id != attempt_id:
+        if attempt_id and task.attempt_id != attempt_id and not self._is_coding_approval_resume(item, task, controller):
             raise PermissionError("approved action attempt no longer matches the branch attempt")
         inbox_item_id = item.get("inbox_item_id", "") if isinstance(item, dict) else getattr(item, "inbox_item_id", "")
         if task.state is ExecutionState.WAITING or (
             task.waiting_inbox_item_id and task.waiting_inbox_item_id == inbox_item_id
         ):
             raise PermissionError("approved action branch has not resumed from human wait")
+
+    @staticmethod
+    def _is_coding_approval_resume(item: Any, task: Any, controller: Any) -> bool:
+        """Accept the new leased worker only for the exact checkpointed inbox response."""
+        from mana_agent.services.activity_context import current_activity_context
+
+        activity = current_activity_context()
+        if (isinstance(item, dict) or not activity or not activity.defer_action_approval
+                or not activity.action_approval_resume_claim or activity.task_id != task.task_id
+                or activity.attempt_id != task.attempt_id or activity.attempt_generation != task.attempt_generation
+                or activity.action_approval_resume_claim != item.resume_claim_id
+                or task.state is not ExecutionState.RUNNING or not task.human_inputs):
+            return False
+        activity.supervisor._validate_lease(task, attempt_id=activity.attempt_id, lease_token=activity.lease_token)
+        response = task.human_inputs[-1]
+        checkpoint = controller.store.get_checkpoint(item.checkpoint_id)
+        return bool(checkpoint and checkpoint.task_id == task.task_id and checkpoint.attempt_id == item.execution_attempt_id
+                    and response.get("inbox_item_id") == item.inbox_item_id
+                    and response.get("checkpoint_id") == item.checkpoint_id
+                    and response.get("resume_claim_id") == item.resume_claim_id)
 
     def _claim_branch_execution(self, item: Any) -> None:
         if self.inbox_service is None:
@@ -828,7 +860,7 @@ class ActionGateway:
                 raise PermissionError(f"approved action branch is terminal ({task.state.value})")
             if checkpoint_id and task.checkpoint_id != checkpoint_id:
                 raise PermissionError("approved action checkpoint no longer matches the branch")
-            if attempt_id and task.attempt_id != attempt_id:
+            if attempt_id and task.attempt_id != attempt_id and not self._is_coding_approval_resume(item, task, controller):
                 raise PermissionError("approved action attempt no longer matches the branch attempt")
             if task.state is ExecutionState.WAITING or (
                 task.waiting_inbox_item_id and task.waiting_inbox_item_id == inbox_item_id

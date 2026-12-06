@@ -2,13 +2,20 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import Future
 import json
 import hashlib
+from threading import Lock
+from time import monotonic
 from typing import Any
 from urllib.parse import quote
 import httpx
 from mana_agent.llm.capabilities import ModelProfile, metadata_facts, observation
 from mana_agent.llm.registry import GLOBAL_CAPABILITY_REGISTRY, ModelCapabilityRegistry, metadata_binding
+from mana_agent.startup_timing import mark_startup, runtime_startup_cancellation
+
+
+_REFRESH_DEADLINE_SECONDS = 10
 
 
 class ModelMetadataResolver:
@@ -35,18 +42,110 @@ class ModelDiscoveryService:
         self.registry = registry or GLOBAL_CAPABILITY_REGISTRY
         self.resolver = resolver or ModelMetadataResolver(self.registry)
         self.client = client
+        self._refresh_lock = Lock()
+        self._refreshes: dict[tuple[str, tuple[str, ...]], tuple[Future[list[ModelProfile]], float]] = {}
+        self._detail_models: dict[str, set[str]] = {}
+
+    def bind_routing_models(self, models: list[tuple[str, str]]) -> None:
+        by_provider: dict[str, set[str]] = {}
+        for provider, model in models:
+            by_provider.setdefault(provider, set()).add(model)
+        with self._refresh_lock:
+            self._detail_models = by_provider
+
+    async def refresh_metadata(self, *, provider: str, base_url: str, api_key: str,
+                               model_id: str, timeout_seconds: float = 10, default_headers: dict | None = None,
+                               query_params: dict | None = None) -> list[ModelProfile]:
+        """Share a bounded on-demand refresh across callers and event loops."""
+        binding = self._connection_binding(provider, base_url, api_key, default_headers or {}, query_params or {})
+        with self._refresh_lock:
+            detail_models = frozenset(self._detail_models.get(provider, ())) | {model_id}
+            key = binding, tuple(sorted(detail_models))
+            now = monotonic()
+            self._refreshes = {
+                key: entry for key, entry in self._refreshes.items()
+                if not entry[0].done() or entry[1] > now
+            }
+            entry = self._refreshes.get(key)
+            owner = entry is None
+            if owner:
+                future: Future[list[ModelProfile]] = Future()
+                self._refreshes[key] = (future, 0)
+            else:
+                future = entry[0]
+        if not owner:
+            return await asyncio.wait_for(
+                asyncio.shield(asyncio.wrap_future(future)), timeout=_REFRESH_DEADLINE_SECONDS,
+            )
+
+        mark_startup("catalog_refresh_started")
+        try:
+            task = asyncio.create_task(self.discover(
+                provider=provider, base_url=base_url, api_key=api_key,
+                timeout_seconds=min(timeout_seconds, _REFRESH_DEADLINE_SECONDS),
+                default_headers=default_headers, query_params=query_params,
+                detail_models=detail_models, refresh_deadline=monotonic() + _REFRESH_DEADLINE_SECONDS,
+            ))
+            profiles = await asyncio.wait_for(
+                self._wait_for_refresh(task), timeout=_REFRESH_DEADLINE_SECONDS,
+            )
+        except asyncio.CancelledError:
+            with self._refresh_lock:
+                self._refreshes.pop(key, None)
+            future.set_exception(TimeoutError("Model metadata refresh was cancelled"))
+            mark_startup("catalog_refresh_finished", "cancelled")
+            raise
+        except Exception as exc:
+            with self._refresh_lock:
+                self._refreshes[key] = (future, monotonic() + 10)
+                future.set_exception(exc)
+            mark_startup("catalog_refresh_finished", "failed")
+            raise
+        with self._refresh_lock:
+            self._refreshes[key] = (future, monotonic() + 30)
+            future.set_result(profiles)
+        mark_startup("catalog_refresh_finished")
+        return profiles
+
+    @staticmethod
+    async def _wait_for_refresh(task: asyncio.Task[list[ModelProfile]]) -> list[ModelProfile]:
+        cancelled = runtime_startup_cancellation()
+        try:
+            while cancelled is not None:
+                done, _ = await asyncio.wait((task,), timeout=0.05)
+                if done:
+                    break
+                if cancelled.is_set():
+                    raise asyncio.CancelledError
+            return await task
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    @staticmethod
+    def _connection_binding(provider: str, base_url: str, api_key: str, headers: dict, query: dict) -> str:
+        return metadata_binding(
+            provider, base_url, hashlib.sha256(api_key.encode()).hexdigest(),
+            hashlib.sha256(json.dumps(headers, sort_keys=True).encode()).hexdigest(),
+            hashlib.sha256(json.dumps(query, sort_keys=True).encode()).hexdigest(),
+        )
 
     async def fetch_records(self, *, provider: str, base_url: str, api_key: str, timeout_seconds: float = 15,
-                            default_headers: dict | None = None, query_params: dict | None = None) -> list[dict[str, Any]]:
+                            default_headers: dict | None = None, query_params: dict | None = None,
+                            detail_models: frozenset[str] | None = None) -> list[dict[str, Any]]:
         from mana_agent.config.provider_registry import PROVIDERS
         from mana_agent.config.inference_provider import resolve_inference_connection
         from mana_agent.config.settings import Settings
         definition = PROVIDERS.get(provider)
         if not api_key and definition.auth_method.value != "none":
             raise ValueError(f"{definition.display_name} credentials are required for model discovery")
-        connection = resolve_inference_connection(Settings(), provider=provider, require_api_key=False)
-        headers = dict(connection.headers if default_headers is None else default_headers)
-        query = connection.query_params if query_params is None else query_params
+        if default_headers is None or query_params is None:
+            connection = resolve_inference_connection(Settings(), provider=provider, require_api_key=False)
+            default_headers = connection.headers if default_headers is None else default_headers
+            query_params = connection.query_params if query_params is None else query_params
+        headers = dict(default_headers)
+        query = query_params
         if definition.inference_protocol == "anthropic_messages":
             headers.setdefault("anthropic-version", "2023-06-01")
             headers["x-api-key"] = api_key
@@ -100,8 +199,9 @@ class ModelDiscoveryService:
                         if not isinstance(value, dict) or value.get("id") != record["id"]:
                             raise ValueError("Provider detail identity does not match the requested model")
                         return {**record, **value}
-                detailed = await asyncio.gather(*(detail(record) for record in records.values()))
-                records = {record["id"]: record for record in detailed}
+                detailed = await asyncio.gather(*(detail(record) for model, record in records.items()
+                                                  if detail_models is None or model in detail_models))
+                records.update((record["id"], record) for record in detailed)
             return list(records.values())
         finally:
             if self.client is None:
@@ -151,33 +251,44 @@ class ModelDiscoveryService:
                 await client.aclose()
 
     async def discover(self, *, provider: str, base_url: str, api_key: str, timeout_seconds: float = 15,
-                       default_headers: dict | None = None, query_params: dict | None = None) -> list[ModelProfile]:
+                       default_headers: dict | None = None, query_params: dict | None = None,
+                       detail_models: frozenset[str] | None = None,
+                       refresh_deadline: float | None = None) -> list[ModelProfile]:
         from mana_agent.config.user_config import save_model_cache
         from mana_agent.evals.recorder import record_current
         from mana_agent.config.inference_provider import resolve_inference_connection
         from mana_agent.config.settings import Settings
         from mana_agent.config.provider_registry import PROVIDERS
         provider = PROVIDERS.get(provider).id
-        connection = resolve_inference_connection(Settings(), provider=provider, require_api_key=False)
-        headers = connection.headers if default_headers is None else default_headers
-        query = connection.query_params if query_params is None else query_params
-        binding = metadata_binding(provider, base_url, hashlib.sha256(api_key.encode()).hexdigest(),
-            hashlib.sha256(json.dumps(headers, sort_keys=True).encode()).hexdigest(),
-            hashlib.sha256(json.dumps(query, sort_keys=True).encode()).hexdigest())
+        if default_headers is None or query_params is None:
+            connection = resolve_inference_connection(Settings(), provider=provider, require_api_key=False)
+            default_headers = connection.headers if default_headers is None else default_headers
+            query_params = connection.query_params if query_params is None else query_params
+        headers, query = default_headers, query_params
+        binding = self._connection_binding(provider, base_url, api_key, headers, query)
         records = await self.fetch_records(provider=provider, base_url=base_url, api_key=api_key, timeout_seconds=timeout_seconds,
-            default_headers=default_headers, query_params=query_params)
+            default_headers=headers, query_params=query, detail_models=detail_models)
         from mana_agent.utils.redaction import redact_secrets
-        records = [{**redact_secrets(record), "id": record["id"], "_mana_catalog_binding": binding} for record in records]
+        records = [{**redact_secrets(record), "id": record["id"]} for record in records]
+        selected = [record for record in records if detail_models is None or record["id"] in detail_models]
+        for record in records:
+            record.pop("_mana_catalog_binding", None)
+        for record in selected:
+            record["_mana_catalog_binding"] = binding
         save_model_cache(provider, base_url, records)
         try:
-            catalog = await self.catalog()
-        except (httpx.HTTPError, ValueError, OSError) as exc:
+            if refresh_deadline is None:
+                catalog = await self.catalog()
+            else:
+                remaining = max(0, min(2, refresh_deadline - monotonic() - 0.1))
+                catalog = await asyncio.wait_for(self.catalog(), timeout=remaining)
+        except (httpx.HTTPError, ValueError, OSError, asyncio.TimeoutError) as exc:
             # Previously observed metadata retains its original expiry on transport failure.
             record_current("model.catalog.failed", {"source": "models.dev", "error_type": type(exc).__name__})
             catalog = None
         provider_models = ((catalog or {}).get(provider) or {}).get("models") or {}
         profiles = []
-        for record in records:
+        for record in selected:
             profile = self.resolver.resolve(record["id"], provider, record, binding=binding, endpoint=base_url)
             external = provider_models.get(record["id"])
             if catalog is not None:
@@ -229,10 +340,11 @@ class ModelDiscoveryService:
         if not conn.api_key and PROVIDERS.get(provider).auth_method.value != "none":
             return None
         try:
-            profiles = await self.discover(
+            profiles = await self.refresh_metadata(
                 provider=conn.provider,
                 base_url=conn.base_url,
                 api_key=conn.api_key,
+                model_id=model_id,
                 timeout_seconds=timeout_seconds,
                 default_headers=conn.headers,
                 query_params=conn.query_params,

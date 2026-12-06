@@ -202,7 +202,7 @@ def _resolve_target_path(
     return target, rel_posix, None
 
 
-def _atomic_write_bytes(target: Path, data: bytes) -> None:
+def _atomic_write_bytes(target: Path, data: bytes, *, mode: int | None = None) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=str(target.parent))
     try:
@@ -210,6 +210,8 @@ def _atomic_write_bytes(target: Path, data: bytes) -> None:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
+        if mode is not None:
+            os.chmod(tmp_name, mode)
         os.replace(tmp_name, target)
     finally:
         # If something went wrong before replace, cleanup temp file
@@ -610,7 +612,11 @@ def safe_delete_file(
             return DeleteFileResult(ok=False, path=rel_posix, error="Blocked: target is not a file").to_dict()
 
         from mana_agent.transactional_actions.runtime import execute_file_action
-        gated = execute_file_action(workspace_root=repo_root, operation="delete", path=rel_posix, approval_id=action_approval_id)
+        from mana_agent.services.activity_context import current_activity_context
+        activity = current_activity_context()
+        binding = {"parent_task_id": activity.task_id} if activity and activity.defer_action_approval else {}
+        gated = execute_file_action(workspace_root=repo_root, operation="delete", path=rel_posix,
+                                    approval_id=action_approval_id, **binding)
         if not gated.get("ok"):
             return gated
 

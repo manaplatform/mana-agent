@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from typing import Any
 import sys
 import uuid
@@ -54,6 +57,8 @@ from mana_agent.cli.renderers import InlineChatRenderer
 from mana_agent.tui.menu import NonInteractivePromptError
 from mana_agent.tui.wizard import ensure_setup
 from mana_agent.skills.chat import ChatSkillCoordinator
+from mana_agent.startup_timing import mark_startup
+from mana_agent.tui.startup import TuiRuntime
 from mana_agent.connectors.browser.session import BrowserSessionManager
 from mana_agent.gateway import AgentChatGateway, ChatGatewayConfig, ShutdownCoordinator
 from mana_agent.integrations.codex.coding_agent_shim import CodexCodingAgentShim
@@ -444,6 +449,111 @@ def _render_auto_execute_pass_status(
 
 
 
+def _launch_interactive_chat(
+    *,
+    root_dir: str | None,
+    config: ChatGatewayConfig,
+    initial_prompt: str | None,
+    ephemeral_index: bool,
+    planning_mode: bool,
+) -> None:
+    from mana_agent.chat.history import reset_global_history
+    from mana_agent.tui.app import run_chat_tui
+    from mana_agent.workspaces.service import WorkspaceService
+
+    root = Path(root_dir).resolve() if root_dir else Path.cwd().resolve()
+    if root.is_file():
+        root = root.parent
+    requested_session = config.session_id
+    composer_session_id = requested_session or f"session_{uuid.uuid4().hex[:20]}"
+
+    def read_saved_transcript() -> list[dict[str, Any]]:
+        from mana_agent.services.chat_session_history import ChatSessionHistory
+
+        if not requested_session:
+            return []
+        workspace = WorkspaceService().context_for_session(requested_session)
+        if workspace.primary_root != root:
+            raise ValueError("The saved session belongs to a different workspace.")
+        return [message.to_dict() for message in ChatSessionHistory().list(requested_session, limit=500)]
+
+    def build_runtime(cancelled: Event, model_override: str | None) -> TuiRuntime | None:
+        with ExitStack() as cleanup:
+            if cancelled.is_set():
+                return None
+            settings = _public_symbol("Settings", Settings)()
+            mark_startup("settings_ready")
+            if config.tool_exec_backend not in {"local", "redis"}:
+                raise ValueError("--tool-exec-backend must be 'local' or 'redis'.")
+            workspace_service = WorkspaceService()
+            if requested_session:
+                workspace = workspace_service.context_for_session(requested_session)
+                if workspace.primary_root != root:
+                    raise ValueError("The saved session belongs to a different workspace.")
+                sid = workspace.session.session_id
+            else:
+                sid = workspace_service.open_chat_session(root, session_id=composer_session_id).session_id
+                cleanup.callback(workspace_service.close_session, sid)
+            mark_startup("workspace_ready")
+            if cancelled.is_set():
+                return None
+
+            runtime_config = replace(
+                config, model=model_override or config.model, session_id=sid, interactive_tui=True,
+                redis_url=config.redis_url or getattr(settings, "redis_url", None),
+            )
+            gateway = AgentChatGateway(root, config=runtime_config, settings=settings)
+            mark_startup("gateway_ready")
+            worker = gateway.get_stack().tool_worker_client
+            if callable(getattr(worker, "stop", None)):
+                cleanup.callback(worker.stop)
+            if cancelled.is_set():
+                return None
+
+            index_dir = Path(config.index_dir).resolve() if config.index_dir else default_index_dir(root)
+            index_dirs = None
+            if config.dir_mode:
+                projects = _public_symbol("discover_subprojects", discover_subprojects)(root)
+                index_dirs = sorted({project.root_path.resolve() for project in projects}) or [root]
+                if config.max_indexes > 0:
+                    index_dirs = index_dirs[:config.max_indexes]
+                index_dir = None
+            if ephemeral_index and not config.index_dir:
+                temporary, base = _make_ephemeral_index_dir(prefix="mana_chat_indexes_")
+                cleanup.callback(temporary.cleanup)
+                service = _public_symbol("build_index_service", build_index_service)(settings)
+                for repository in index_dirs or [root]:
+                    if cancelled.is_set():
+                        return None
+                    destination = base / _stable_subdir_name(repository) if index_dirs else base
+                    _index_service_index_compat(service, target_path=repository, index_dir=destination)
+                if not index_dirs:
+                    index_dir = base
+            gateway.set_index_dirs(index_dir=index_dir, index_dirs=index_dirs)
+            if cancelled.is_set():
+                return None
+            gateway.create_session(frontend="tui", session_id=sid)
+            cleanup.callback(gateway.close_session, sid)
+            if planning_mode:
+                gateway.set_session_execution_mode(sid, "plan")
+            if (not cancelled.is_set() and config.auto_index_missing and not ephemeral_index
+                    and index_dir and not _index_has_search_data(index_dir)):
+                _start_background_index(
+                    settings=settings, target_root=root, index_dir=index_dir, state={},
+                )
+            return TuiRuntime(gateway, sid, cleanup.pop_all().close)
+
+    reset_global_history()
+    run_chat_tui(
+        repo_root=root,
+        model=config.model,
+        initial_prompt=initial_prompt,
+        composer_session_id=composer_session_id,
+        runtime_factory=build_runtime,
+        transcript_loader=read_saved_transcript if requested_session else None,
+    )
+
+
 def chat(
     prompt: str | None = typer.Argument(None, help="Optional first chat prompt."),
     # --tui/--no-tui: TUI is used only in real interactive terminals by default.
@@ -687,6 +797,7 @@ def chat(
         ensure_setup(command_needs_llm=True, console=console)
     except NonInteractivePromptError as exc:
         raise typer.BadParameter(str(exc)) from exc
+    mark_startup("configuration_checked")
     # Keep noisy indexing/parsing logs off the interactive console (the file log
     # still captures everything) so the prompt is usable while the index builds.
     _install_quiet_chat_console_logging()
@@ -776,6 +887,47 @@ def chat(
         min_steps=8,
         cap=200,
     )
+    gateway_config = ChatGatewayConfig(
+        model=model,
+        index_dir=index_dir,
+        dir_mode=dir_mode,
+        max_indexes=max_indexes,
+        auto_index_missing=auto_index_missing,
+        k=k,
+        agent_tools=bool(agent_tools),
+        coding_agent=bool(coding_agent),
+        tool_worker_process=tool_worker_process,
+        tool_worker_strict=tool_worker_strict,
+        tool_exec_backend=str(tool_exec_backend or "local").strip().lower(),
+        redis_url=redis_url,
+        toolsmanager_parallel_requests=toolsmanager_parallel_requests,
+        redis_queue_name=redis_queue_name,
+        redis_ttl_seconds=redis_ttl_seconds,
+        coding_memory=coding_memory,
+        flow_id=flow_id,
+        coding_plan_max_steps=coding_plan_max_steps,
+        coding_search_budget=coding_search_budget,
+        coding_read_budget=coding_read_budget,
+        coding_require_read_files=coding_require_read_files,
+        auto_execute_plan=auto_execute_plan,
+        auto_execute_max_passes=auto_execute_max_passes,
+        auto_continue=chat_auto_continue,
+        execution_profile=execution_profile,
+        full_auto=full_auto,
+        full_auto_status_every=full_auto_status_every,
+        agent_max_steps=agent_max_steps,
+        agent_unlimited=agent_unlimited,
+        agent_timeout_seconds=agent_timeout_seconds,
+        session_id=session_id,
+        extra={"read_only_workspace_startup": planning_mode},
+    )
+    if use_tui and _is_interactive_terminal():
+        _launch_interactive_chat(
+            root_dir=root_dir, config=gateway_config, initial_prompt=prompt,
+            ephemeral_index=ephemeral_index, planning_mode=planning_mode,
+        )
+        return
+
     settings = _public_symbol("Settings", Settings)()
     resolved_tool_exec_backend = str(
         (tool_exec_backend or getattr(settings, "tool_exec_backend", "local")) or "local"
@@ -857,45 +1009,14 @@ def chat(
         else default_diagrams_dir(root).resolve()
     )
 
-    # ------------------------------------------------------------------
-    # Gateway owns stack construction (ask / chat / coding agent / tools).
-    # chat_cli is a frontend: flags → config → gateway → I/O loops.
-    # ------------------------------------------------------------------
-    gateway_config = ChatGatewayConfig(
-        model=model,
-        index_dir=index_dir,
-        dir_mode=dir_mode,
-        max_indexes=max_indexes,
-        auto_index_missing=auto_index_missing,
-        k=resolved_k,
-        agent_tools=bool(agent_tools),
-        coding_agent=bool(coding_agent),
-        tool_worker_process=tool_worker_process,
-        tool_worker_strict=tool_worker_strict,
-        tool_exec_backend=resolved_tool_exec_backend,
-        redis_url=resolved_redis_url,
-        toolsmanager_parallel_requests=resolved_parallel_requests,
-        redis_queue_name=resolved_redis_queue_name,
-        redis_ttl_seconds=resolved_redis_ttl_seconds,
-        coding_memory=coding_memory,
-        flow_id=flow_id,
-        coding_plan_max_steps=coding_plan_max_steps,
-        coding_search_budget=coding_search_budget,
-        coding_read_budget=coding_read_budget,
-        coding_require_read_files=coding_require_read_files,
-        auto_execute_plan=auto_execute_plan,
-        auto_execute_max_passes=auto_execute_max_passes,
-        auto_continue=chat_auto_continue,
-        execution_profile=execution_profile,
-        full_auto=full_auto,
-        full_auto_status_every=full_auto_status_every,
-        agent_max_steps=agent_max_steps,
-        agent_unlimited=agent_unlimited,
-        agent_timeout_seconds=agent_timeout_seconds,
-        session_id=gateway_session_id,
-        memory_user_id=resolve_local_user_id(settings),
-        extra={"read_only_workspace_startup": planning_mode},
-    )
+    gateway_config.session_id = gateway_session_id
+    gateway_config.k = resolved_k
+    gateway_config.memory_user_id = resolve_local_user_id(settings)
+    gateway_config.tool_exec_backend = resolved_tool_exec_backend
+    gateway_config.redis_url = resolved_redis_url
+    gateway_config.redis_ttl_seconds = resolved_redis_ttl_seconds
+    gateway_config.toolsmanager_parallel_requests = resolved_parallel_requests
+    gateway_config.redis_queue_name = resolved_redis_queue_name
     try:
         gateway = AgentChatGateway(root, config=gateway_config, settings=settings)
         stack = gateway.get_stack()
@@ -1915,44 +2036,6 @@ def chat(
         # Write-required coding failures must not exit 0 for harnesses that treat
         # returncode as success (SWE-bench empty_patch previously looked like ok).
         single_shot_exit_code = 0
-
-        # TUI for interactive terminals (the enhanced experience).
-        # For non-TTY (tests/CliRunner, pipes, CI, or explicit --no-tui) fall back
-        # to the plain console loop below. This restores working behavior for
-        # planning-mode tests and prevents app.run() from freezing.
-        if bool(use_tui) and _is_interactive_terminal():
-            from mana_agent.tui.app import run_chat_tui
-            from mana_agent.chat.history import reset_global_history
-
-            reset_global_history()
-
-            effective_model_for_tui = model or getattr(settings, "openai_chat_model", None)
-            api_key = effective_api_key or None
-            base_url = effective_base_url or None
-
-            # Gateway already owns the stack (built at chat start). TUI connects
-            # through the gateway and also receives rich objects for tool-card UI.
-            rich_ctx = gateway.get_rich_context(chat_ui_state.session_id)
-            run_chat_tui(
-                repo_root=root,
-                model=effective_model_for_tui,
-                initial_prompt=prompt,
-                api_key=api_key,
-                base_url=base_url,
-                chat_service=rich_ctx.chat_service,
-                coding_agent=rich_ctx.coding_agent,
-                tools_orchestrator=rich_ctx.tools_orchestrator,
-                dir_mode=rich_ctx.dir_mode,
-                index_dir=resolved_index_dir,
-                index_dirs=dir_mode_index_dirs,
-                auto_execute_plan=rich_ctx.auto_execute_plan,
-                auto_execute_max_passes=rich_ctx.auto_execute_max_passes,
-                coding_agent_max_steps=rich_ctx.coding_agent_max_steps,
-                resolved_k=rich_ctx.resolved_k,
-                agent_timeout_seconds=rich_ctx.agent_timeout_seconds,
-                gateway=gateway,
-            )
-            return
 
         # --- Plain console loop (used by tests, non-tty sessions, --no-tui) ---
         # Contains the full planning Q&A, auto-execute, slash commands, etc.

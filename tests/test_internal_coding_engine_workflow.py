@@ -179,6 +179,7 @@ def test_adaptive_coding_corrects_a_missing_tool_call(tmp_path, monkeypatch, out
 
 
 def test_adaptive_coding_rejects_repeated_oversized_groups_without_dispatch(tmp_path):
+    from mana_agent.coding.models import CODING_RESULT_TOOL
     from mana_agent.llm.messages import validate_conversation
 
     repository = tmp_path / "repo"
@@ -195,11 +196,15 @@ def test_adaptive_coding_rejects_repeated_oversized_groups_without_dispatch(tmp_
             validate_conversation(messages)
             if self.turns:
                 errors = [json.loads(message.content) for message in messages if message.role == "tool"]
-                assert len(errors) == 3
+                assert len(errors) == self.turns * 3
                 assert all(error["error_code"] == "BUDGET_EXCEEDED" for error in errors)
                 assert all(not error["ok"] and error["executed"] == 0 for error in errors)
                 assert all(error["remaining"] == 3 and error["optional_remaining"] == 1 for error in errors)
             self.turns += 1
+            if self.turns == 3:
+                assert "same selection was rejected" in messages[-1].content
+                return SimpleNamespace(tool_calls=[{"id": "blocked", "name": CODING_RESULT_TOOL,
+                    "args": {"disposition": "blocked", "summary": "The requested group exceeds the allowance."}}])
             selections = [
                 ("read_file", {"path": "app.py", "evidence_need": "Confirm the value to edit."}),
                 ("repo_search", {"query": "before", "paths": ["app.py"],
@@ -217,14 +222,15 @@ def test_adaptive_coding_rejects_repeated_oversized_groups_without_dispatch(tmp_
     result = asyncio.run(engine.execute(task, workspace))
 
     assert result.status == "failed"
-    assert "rejected after correction" in result.errors[0]
-    assert model.turns == 2
+    assert result.summary == "The requested group exceeds the allowance."
+    assert model.turns == 3
     assert result.continuation_context["executed_operations"] == []
     assert target.read_text() == "before\n"
 
 
-def test_adaptive_coding_rejects_shell_during_saved_inspection_correction(tmp_path):
+def test_adaptive_coding_keeps_shell_available_after_legacy_saved_inspection_correction(tmp_path):
     from mana_agent.coding.adaptive import SHELL_TOOL_NAMES, USE_REPOSITORY_TOOL
+    from mana_agent.coding.models import CODING_RESULT_TOOL
 
     repository = tmp_path / "repo"
     repository.mkdir()
@@ -238,12 +244,17 @@ def test_adaptive_coding_rejects_shell_during_saved_inspection_correction(tmp_pa
 
         def with_tools(self, tools):
             offered = {tool["function"]["name"] for tool in tools}
-            assert SHELL_TOOL_NAMES.isdisjoint(offered)
+            assert SHELL_TOOL_NAMES <= offered
             assert {"read_file", "write_file"} <= offered
             return self
 
         async def generate(self, messages, *, continuation):
             self.turns += 1
+            if self.turns == 2:
+                error = next(json.loads(message.content) for message in messages if message.role == "tool")
+                assert error["error_code"] == USE_REPOSITORY_TOOL and error["executed"] == 0
+                return SimpleNamespace(tool_calls=[{"id": "blocked", "name": CODING_RESULT_TOOL,
+                    "args": {"disposition": "blocked", "summary": "The requested inspection syntax was rejected."}}])
             return SimpleNamespace(tool_calls=[
                 {"id": f"shell-{self.turns}", "name": "shell", "args": {"action": {"commands": ["ls"]}}},
                 {"id": f"write-{self.turns}", "name": "write_file", "args": {"path": "app.py", "content": "unexpected\n"}},
@@ -259,7 +270,7 @@ def test_adaptive_coding_rejects_shell_during_saved_inspection_correction(tmp_pa
     result = asyncio.run(engine.execute(task, workspace))
 
     assert result.status == "failed"
-    assert "rejected after correction" in result.errors[0]
+    assert result.summary == "The requested inspection syntax was rejected."
     assert model.turns == 2
     assert result.continuation_context["executed_operations"] == []
     assert target.read_text() == "before\n"
@@ -270,9 +281,9 @@ def test_adaptive_coding_protects_model_turns_for_edit_check_and_result():
     from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
 
     budget = AdaptiveWriteBudget(remaining_tools=10, remaining_turns=3, tool_reserve=2)
-    assert budget.optional_calls == 0
-    assert not budget.allows("read_file")
-    assert budget.reject_group([ISOLATED_CHECK_TOOL])[0] == "BUDGET_EXCEEDED"
+    assert budget.optional_calls == 8
+    assert budget.allows("read_file")
+    assert budget.reject_group([ISOLATED_CHECK_TOOL]) is None
     assert budget.reject_group(["apply_patch"]) is None
 
     mixed = AdaptiveWriteBudget(remaining_tools=3, remaining_turns=4, tool_reserve=2)
@@ -362,7 +373,7 @@ def test_adaptive_coding_reports_blocker_after_repeated_reads(tmp_path):
 
     engine = InternalCodingEngine(llm_client=Model(), programmatic_tool_calling_enabled=False)
     engine.max_no_progress_cycles = 1
-    task = CodingTask(task_id="stalled", goal="Diagnose setting", requires_repository_write=False,
+    task = CodingTask(task_id="stalled", goal="Diagnose a.py", requires_repository_write=False,
                       context={"adaptive_mode": "debug"})
     workspace = WorkspaceContext(repository_path=tmp_path, worktree_path=tmp_path, sandbox="readOnly")
     result = asyncio.run(engine.execute(task, workspace))
@@ -370,6 +381,38 @@ def test_adaptive_coding_reports_blocker_after_repeated_reads(tmp_path):
     assert result.status == "failed"
     assert result.summary == "The required setting could not be found."
     assert len(result.continuation_context["executed_operations"]) == 3
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_adaptive_coding_retries_only_one_pre_acceptance_connection_failure(tmp_path, recover):
+    from httpx import ConnectError
+    from mana_agent.coding.models import CODING_RESULT_TOOL
+
+    (tmp_path / "app.py").write_text("value = True\n")
+    requests = []
+    charges = []
+
+    class Model:
+        async def generate(self, messages, *, continuation):
+            requests.append([message.model_dump(mode="json") for message in messages])
+            if len(requests) == 1 or not recover:
+                raise ConnectError("connection failed before acceptance")
+            if len(requests) == 2:
+                return SimpleNamespace(tool_calls=[{"id": "read", "name": "read_file", "args": {"path": "app.py"}}])
+            return SimpleNamespace(tool_calls=[{"id": "done", "name": CODING_RESULT_TOOL,
+                "args": {"disposition": "complete", "summary": "Observed the setting in app.py."}}])
+
+    engine = InternalCodingEngine(llm_client=Model(), programmatic_tool_calling_enabled=False)
+    engine.max_model_turns = 3
+    engine.charge_model = lambda: charges.append(True)
+    task = CodingTask(task_id="connection", goal="Inspect app.py", requires_repository_write=False,
+                      context={"adaptive_mode": "debug"})
+    workspace = WorkspaceContext(repository_path=tmp_path, worktree_path=tmp_path, sandbox="readOnly")
+    result = asyncio.run(engine.execute(task, workspace))
+
+    assert requests[0] == requests[1]
+    assert len(charges) == len(requests) == (3 if recover else 2)
+    assert result.status == ("completed" if recover else "failed")
 
 
 @pytest.mark.parametrize(("max_tool_calls", "max_model_turns", "expected_reads"), [(1, 4, 1), (5, 2, 1), (5, 5, 2)])

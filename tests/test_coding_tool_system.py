@@ -165,5 +165,8 @@ class Runner:
 
     assert result["ok"] is True
     edges = result["edges"]
-    assert {"file": "pkg/demo.py", "line": 6, "caller": "Runner.run", "callee": "helper"} in edges
-    assert {"file": "pkg/demo.py", "line": 7, "caller": "Runner.run", "callee": "self.finish"} in edges
+    assert [(row["file"], row["line"], row["caller"], row["callee"]) for row in edges] == [
+        ("pkg/demo.py", 6, "Runner.run", "helper"),
+        ("pkg/demo.py", 7, "Runner.run", "self.finish"),
+    ]
+    assert all(row["resolution"] == "syntactic" and row["source_evidence"]["sha256"] for row in edges)

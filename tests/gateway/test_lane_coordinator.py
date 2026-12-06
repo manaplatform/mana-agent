@@ -332,9 +332,13 @@ def test_recovered_human_resume_dispatches_only_the_matching_queued_branch(
     coordinator: LaneCoordinator,
 ) -> None:
     dispatched = threading.Event()
-    coordinator.set_human_resume_dispatcher(
-        lambda *_args: dispatched.set()
-    )
+    release = threading.Event()
+
+    def dispatch(*_args):
+        dispatched.set()
+        assert release.wait(timeout=5)
+
+    coordinator.set_human_resume_dispatcher(dispatch)
     reservation = _reserve(coordinator, LaneId.CODING, intent="recover approval")
     coordinator.start(reservation)
     task_id = reservation.execution.task_id
@@ -353,6 +357,15 @@ def test_recovered_human_resume_dispatches_only_the_matching_queued_branch(
         structured_response={"operation": "approve"},
     )
     assert dispatched.wait(timeout=1)
+    assert not coordinator.dispatch_queued_human_resume(
+        task_id,
+        inbox_item_id="inbox-recovery-1",
+        resume_claim_id="resume-claim-recovery-1",
+        structured_response={"operation": "approve"},
+    )
+    release.set()
+    with coordinator._condition:
+        assert coordinator._condition.wait_for(lambda: not coordinator._active_human_resumes, timeout=1)
     dispatched.clear()
 
     assert coordinator.dispatch_queued_human_resume(

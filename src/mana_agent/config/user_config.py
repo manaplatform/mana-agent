@@ -452,6 +452,8 @@ DEFAULT_USER_CONFIG: dict[str, Any] = {
 
 
 FIELD_NAME_BY_ENV: dict[str, str] = {
+    "MANA_LANGUAGE_SERVERS": "mana_language_servers",
+    "MANA_STRUCTURAL_CACHE_FILES": "mana_structural_cache_files",
     "media": "media",
     "spirit": "spirit",
     "live": "live",

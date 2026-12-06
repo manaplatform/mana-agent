@@ -52,7 +52,7 @@ class ExecutionAuthorityError(PermissionError):
 
 _INVESTIGATION_READ_TOOLS = frozenset({
     "read_file", "repo_read", "repo_batch_read", "batch_read_files", "ls",
-    "list_files", "repo_search", "find_symbols", "call_graph",
+    "list_files", "repo_search", "find_symbols", "call_graph", "read_symbol", "navigate_symbol", "repository_map",
 })
 _EVIDENCE_CONTEXT_TOOLS = frozenset({"repository_evidence_query", "repository_evidence_get"})
 
@@ -164,13 +164,13 @@ def _protected_text(authority: ToolExecutionAuthority) -> tuple[str, ...]:
     return (*tuple(getattr(authority.activity, "protected_text", ())), *environment)
 
 
-def model_result(result: ToolOperationResult, authority: ToolExecutionAuthority) -> dict[str, Any]:
+def model_result(result: ToolOperationResult, authority: ToolExecutionAuthority, *, compact: bool = False) -> dict[str, Any]:
     """Bound/redact model context; full execution evidence stays in scoped artifacts."""
     from mana_agent.repository_evidence.observations import SOURCE_OUTPUT_BYTES
 
     remaining = 64_000
     truncated = False
-    source_read = result.tool_name in {"read_file", "batch_read_files", "repo_batch_read", "investigate_repository"}
+    source_read = result.tool_name in {"read_file", "batch_read_files", "repo_batch_read", "investigate_repository", "read_symbol"}
     def bounded(value, depth=0, key=""):
         nonlocal remaining, truncated
         if depth > 12 or remaining <= 0:
@@ -191,6 +191,22 @@ def model_result(result: ToolOperationResult, authority: ToolExecutionAuthority)
             return [bounded(item, depth + 1) for item in value[:100]]
         return value
     payload = _public_value(result.result, _protected_text(authority))
+    if compact and isinstance(payload.get("execution"), dict):
+        execution = payload["execution"]
+        payload["execution"] = {key: execution[key] for key in (
+            "operation_id", "operation_attempt_id", "status", "duration_ms", "exit_code", "trace_complete"
+        ) if key in execution and execution[key] is not None}
+        if not execution.get("trace_complete", True):
+            payload["execution"]["omitted_bytes"] = execution.get("omitted_bytes", 0)
+    if result.tool_name == "verify_coding_change" and payload.get("diagnostics"):
+        # The persisted receipt keeps the preview. The model gets the observed
+        # diagnostic groups and a direct reference to the full available log.
+        payload["output"] = str(payload.get("output") or "")[-400:]
+        payload["diagnostics"] = payload["diagnostics"][:3]
+        if "setup_receipts" in payload:
+            payload["setup_receipts"] = [{key: row[key] for key in
+                ("exit_code", "action_id", "output_artifact_ref", "capture_truncated") if key in row}
+                for row in payload["setup_receipts"]]
     if source_read:
         # Keep the stamp, but don't duplicate the returned source in model context.
         rows = payload.get("files", [payload])
@@ -200,6 +216,10 @@ def model_result(result: ToolOperationResult, authority: ToolExecutionAuthority)
             if isinstance(row.get("source_evidence"), dict):
                 row["source_evidence"].pop("excerpt", None)
     public = bounded(payload)
+    if result.trace_complete and (artifacts := result.output_references.get("result")):
+        reference = artifacts[0].get("reference")
+        if reference:
+            public["artifact_ref"] = reference
     if truncated:
         public["model_context_truncated"] = True
         public["retained_detail_identity"] = {"execution_id": result.execution_id,
@@ -257,7 +277,7 @@ class RunningOperation:
             CodingActivity.VERIFYING if tool in {ISOLATED_CHECK_TOOL, "verify_project"}
             else CodingActivity.INVESTIGATING if tool in {"investigate_repository", "integrate_repository_evidence"}
             else CodingActivity.REVIEWING if tool == "git_diff"
-            else CodingActivity.SEARCHING if "search" in tool or tool in {"list_files", "batch_list_files", "find_symbols", "call_graph"}
+            else CodingActivity.SEARCHING if "search" in tool or tool in {"list_files", "batch_list_files", "find_symbols", "call_graph", "navigate_symbol", "repository_map"}
             else {
                 OperationKind.READ: CodingActivity.READING, OperationKind.WRITE: CodingActivity.EDITING,
                 OperationKind.EXECUTE: CodingActivity.EXECUTING,
@@ -273,7 +293,9 @@ class RunningOperation:
             "delegation_path": [self.request.requested_by_agent_id, self.request.agent_id]}, self.protected)
 
     def check_active(self) -> None:
-        if self.authority.cancel():
+        from mana_agent.coding.scheduler import dispatch_stopping
+
+        if self.authority.cancel() or dispatch_stopping():
             raise InterruptedError("Execution cancelled by its owner")
         if self.request.deadline and datetime.now(timezone.utc) >= self.request.deadline:
             raise TimeoutError("Execution deadline expired")
@@ -383,7 +405,7 @@ class RunningOperation:
             self.offsets[channel] = offset + len(retained)
             self.retained_bytes += byte_count
             self.emit(f"tool.{channel}" if channel in {"stdout", "stderr"} else "tool.output",
-                stream_channel=channel, stream_offset=offset, output_preview=retained[:3000],
+                stream_channel=channel, stream_offset=offset, output_preview="" if channel == "verification" else retained[:3000],
                 content_reference=reference or "", content_length=len(retained), content_bytes=byte_count,
                 preview_truncated=len(retained) > 3000)
 
@@ -598,6 +620,8 @@ class ToolRunnerAgent:
         try:
             operation.validate_live()
             raw = implementation(copy.deepcopy(request.arguments))
+            if not observe_mutations:
+                operation.check_active()
             if not isinstance(raw, dict):
                 raw = {"ok": True, "result": raw}
             if raw.get("permission_required") or raw.get("status") in {"awaiting_approval", "waiting_approval"}:
@@ -633,6 +657,19 @@ class ToolRunnerAgent:
                 raw[status] = True
                 raw.setdefault("error", str(exc))
         mutations = _mutations(before, after, partial=status != "success")
+        if (request.tool_name in {"apply_patch", "apply_patch_batch", "batch_apply_patches"}
+                and isinstance(raw.get("files_changed"), list) and isinstance(raw.get("verification"), dict)):
+            applied = set(raw["files_changed"])
+            expected = {row["path"]: "missing" if row["check"] == "deleted" else row["expected"]
+                        for row in raw["verification"].get("checks", ())
+                        if row.get("check") in {"deleted", "content_sha256"} and row.get("path")}
+            for mutation in mutations:
+                if mutation.path not in applied or expected.get(mutation.path) != (mutation.after_sha256 or "missing"):
+                    mutation.status = "unknown"
+            if status == "success" and any(mutation.status == "unknown" for mutation in mutations):
+                status = "interrupted"
+                raw.update(ok=False, error_code="RECOVERY_RECONCILIATION_REQUIRED",
+                           error="Observed checkout changes did not match the patch's applied-file receipt.")
         if not before.complete or not after.complete or any(
             version is None or version.content is None
             for snapshot in (before, after) for version in snapshot.values()
@@ -651,7 +688,8 @@ class ToolRunnerAgent:
             if raw.get(channel) and not operation.offsets.get(channel) and not operation.public.get("child_operation_ids"):
                 operation.retain(channel, str(raw[channel]))
         public_result = _public_value(raw, operation.protected)
-        operation.retain("result", json.dumps(public_result, ensure_ascii=False, default=str))
+        if request.tool_name != "context_read_artifact":
+            operation.retain("result", json.dumps(public_result, ensure_ascii=False, default=str))
         result = ToolOperationResult(tool_call_id=request.tool_call_id, operation_id=request.operation_id,
             operation_attempt_id=request.operation_attempt_id, task_id=request.task_id, attempt_id=request.attempt_id,
             root_task_id=request.root_task_id, parent_task_id=request.parent_task_id,
@@ -665,13 +703,19 @@ class ToolRunnerAgent:
             termination_reason=str(raw.get("error") or "") if status != "success" else "",
             mutations=mutations, retained_bytes=operation.retained_bytes, omitted_bytes=operation.omitted_bytes,
             trace_complete=operation.trace_complete)
-        if action is not None and status != "waiting_approval":
+        deferred_approval = (status == "waiting_approval" and context and context.defer_action_approval
+                             and not mutations and before.complete and after.complete
+                             and raw.get("action_id") and raw.get("inbox_item_id"))
+        if action is not None and (status != "waiting_approval" or deferred_approval):
             action_state = ActionRequestState.FAILED
             verification_state: dict[str, Any] = {"operation_attempt_id": request.operation_attempt_id, "status": status}
             if status == "success":
                 action_state = ActionRequestState.SUCCEEDED
             elif status in {"cancelled", "timed_out", "interrupted"} or mutations:
                 action_state = ActionRequestState.OUTCOME_UNKNOWN
+            elif deferred_approval:
+                action_state = ActionRequestState.RECONCILED
+                verification_state.update(execution_started=False, approval_inbox_id=raw["inbox_item_id"])
             elif (isinstance(raw, PreExecutionRejection) and policy.repository
                     and policy.effect in {"mutation", "command"}):
                 action_state = ActionRequestState.RECONCILED

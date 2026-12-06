@@ -146,14 +146,17 @@ _BUILTIN_AUTO_CHAT_TOOLS: tuple[tuple[str, str, str], ...] = (
     ),
     (
         "find_symbols",
-        "Find Python classes, functions, and methods via AST.",
+        "Find source declarations by name and scope.",
         "repository",
     ),
     (
         "call_graph",
-        "Inspect Python call edges by caller, callee, or file.",
+        "Inspect syntactic calls by caller, callee, or file.",
         "repository",
     ),
+    ("read_symbol", "Read a qualified symbol or versioned source range.", "repository"),
+    ("navigate_symbol", "Navigate scoped symbol candidates and relationships.", "repository"),
+    ("repository_map", "Inspect the layout of a selected package.", "repository"),
     (
         "chunk_file",
         "Chunk a large file into text parts when a full read is blocked.",
