@@ -15,9 +15,23 @@ def check_identity(receipt: dict) -> tuple:
             receipt.get("expected", "pass"), receipt.get("output_marker", ""))
 
 
-def qualifies_for_completion(receipt: dict) -> bool:
+def verification_kind(argv: list[str] | tuple[str, ...]) -> str:
+    """Recognize commands that check syntax or types without exercising behavior."""
+    executable, *arguments = argv
+    name = PurePosixPath(executable.replace("\\", "/")).name.lower().removesuffix(".exe")
+    if (name in {"tsc", "mypy", "pyright", "ruff", "eslint", "compileall", "py_compile"}
+            or name.startswith("python") and arguments[:2] in (
+                ["-m", "compileall"], ["-m", "py_compile"], ["-m", "mypy"], ["-m", "ruff"],
+            )):
+        return "static"
+    return "project_check"
+
+
+def qualifies_for_completion(receipt: dict, *, require_runtime: bool = False) -> bool:
     if (receipt.get("purpose", "acceptance") != "acceptance" or receipt.get("passed") is not True
             or receipt.get("exit_code") != 0 or receipt.get("verification_available") is False):
+        return False
+    if require_runtime and verification_kind(receipt["argv"]) == "static":
         return False
     executable, *arguments = receipt["argv"]
     name = PurePosixPath(executable.replace("\\", "/")).name.lower().removesuffix(".exe")

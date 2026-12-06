@@ -3916,7 +3916,8 @@ def test_adaptive_coding_resumes_exact_action_or_receives_denial(mode_gateway, m
     assert completions == [item.task_id] and model.turns == 3
 
 
-def test_adaptive_coding_checkpoint_resumes_verification_commands_without_replaying_setup(mode_gateway):
+@pytest.mark.parametrize("change_check", (False, True))
+def test_adaptive_coding_checkpoint_resumes_verification_commands_without_replaying_setup(mode_gateway, change_check):
     import getpass
     import sys
 
@@ -3953,6 +3954,10 @@ def test_adaptive_coding_checkpoint_resumes_verification_commands_without_replay
                               "setup_argv": [[sys.executable, "-B", "setup.py"]]}},
                 ])
             check = next(json.loads(message.content) for message in messages if message.tool_call_id == "check")
+            if change_check:
+                assert check["error_code"] == "STALE_VERIFICATION_APPROVAL" and check["executed"] == 0, check
+                return ModelResponse(tool_calls=[{"id": "stale", "name": CODING_RESULT_TOOL,
+                    "args": {"disposition": "blocked", "summary": "Verification inputs changed during approval."}}])
             assert check["passed"] and len(check["setup_receipts"]) == 1
             return ModelResponse(tool_calls=[{"id": "done", "name": CODING_RESULT_TOOL,
                 "args": {"disposition": "complete", "summary": "The native verification passed."}}])
@@ -3966,6 +3971,8 @@ def test_adaptive_coding_checkpoint_resumes_verification_commands_without_replay
     for expected_setup in (False, True):
         assert (gateway.root / "build/ready").exists() == expected_setup
         item = workflow.inbox.repository.get(pending)
+        if expected_setup and change_check:
+            (gateway.root / "check.py").write_text("from pathlib import Path\nPath('check-ran').touch()\n")
         workflow.inbox.respond(ResponseSubmission(
             inbox_item_id=pending, operation=ResponseOperation.APPROVE, actor_id=getpass.getuser(),
             current_action_digest=item.action_digest, idempotency_key=f"verification:{pending}",
@@ -3976,6 +3983,10 @@ def test_adaptive_coding_checkpoint_resumes_verification_commands_without_replay
             assert state["adaptive_action_wait"]["inbox_item_id"] != pending, (result.message, model.turns)
             pending = state["adaptive_action_wait"]["inbox_item_id"]
 
+    if change_check:
+        assert result.status == "error" and "Verification inputs changed" in result.message
+        assert not (gateway.root / "check-ran").exists()
+        return
     assert result.status == "success", result.message
     assert result.data["changed_files"] == ["app.py"] and model.turns == 2
 
@@ -4064,6 +4075,11 @@ def test_adaptive_coding_uses_scoped_structural_discovery_and_retained_range(mod
 
         def with_tools(self, tools):
             self.offered = {tool["function"]["name"] for tool in tools}
+            definitions = {tool["function"]["name"]: tool["function"] for tool in tools}
+            if ISOLATED_CHECK_TOOL in definitions:
+                check = definitions[ISOLATED_CHECK_TOOL]
+                assert "focused check" in check["description"]
+                assert "argv" in check["parameters"]["properties"]
             return self
 
         async def generate(self, messages, *, continuation):
@@ -4197,3 +4213,14 @@ def test_acceptance_receipt_is_stale_when_the_test_input_changes(mode_gateway):
     test_path.write_text("assert False\n")
     with pytest.raises(ValueError, match="passing focused verification"):
         workflow._adaptive_checks(state, gateway.root, write=True)
+
+
+def test_runtime_acceptance_requires_more_than_static_checks(mode_gateway):
+    gateway, workflow = mode_gateway
+    receipt = {"argv": ["python", "-m", "compileall", "app.py"], "cwd": ".", "image": "",
+               "expected": "pass", "passed": True, "exit_code": 0, "source_versions": {}}
+    state = {"runtime_capability_change": True, "verification": [receipt]}
+    with pytest.raises(ValueError, match="exercises the changed runtime path"):
+        workflow._adaptive_checks(state, gateway.root, write=True)
+    state["verification"].append({**receipt, "argv": ["python", "check.py"]})
+    workflow._adaptive_checks(state, gateway.root, write=True)

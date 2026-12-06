@@ -8,6 +8,7 @@ from contextlib import contextmanager, nullcontext
 from copy import copy
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 import getpass
 from hashlib import sha256
 import json
@@ -660,6 +661,7 @@ class ModeWorkflow:
                 operation(task_id, state)
 
         receipt_versions = self._adaptive_mutations(child_id, root=root)
+        source_stamps = lru_cache(maxsize=128)(self._adaptive_source_stamps)
 
         def synchronize(context, *, poll=False, starting=False):
             nonlocal receipt_versions
@@ -675,7 +677,9 @@ class ModeWorkflow:
                     raise PermissionError("Coding received new guidance while an action awaited approval. Review the pending action before resuming.")
                 if not (poll or starting):
                     receipt_versions = self._adaptive_mutations(child_id, root=root)
-                refreshed = self._reconcile_adaptive_context(root, state, context, receipt_versions, poll=poll)
+                refreshed = self._reconcile_adaptive_context(
+                    root, state, context, receipt_versions, poll=poll, source_stamps=source_stamps,
+                )
                 accepted = set(state.get("adaptive_steering_ids") or ())
                 new_guidance = [item for item in guidance if item["request_id"] not in accepted]
                 if new_guidance:
@@ -887,11 +891,11 @@ class ModeWorkflow:
                     "renewals_remaining": renewal.adaptive_renewals_remaining(len(grants) + 1)}
 
     def _reconcile_adaptive_context(self, root: Path, state: dict, resume: dict,
-                                    receipts: dict[str, str], *, poll: bool) -> dict:
+                                    receipts: dict[str, str], *, poll: bool, source_stamps=None) -> dict:
         # A settled tool receipt identifies an edit. The checkout supplies the inputs for the next check.
         read_paths = set(state.get("adaptive_read_drift_paths", ()))
         observed = {path: self._file_digest(root, path) for path in receipts.keys() | read_paths}
-        messages, stale_reads = self._refresh_adaptive_history(root, resume, observed)
+        messages, stale_reads = self._refresh_adaptive_history(root, resume, observed, source_stamps=source_stamps)
         read_paths.update(path for path in stale_reads if path not in receipts and observed[path] != "unavailable")
         versions = {path: observed[path] for path in sorted(receipts.keys() | read_paths)}
         owned = {path: digest for path, digest in receipts.items() if versions[path] == digest}
@@ -922,50 +926,63 @@ class ModeWorkflow:
                                          if row.get("tool") != ISOLATED_CHECK_TOOL
                                          or row.get("result", {}).get("source_versions") == versions]}
 
-    def _refresh_adaptive_history(self, root: Path, resume: dict, versions: dict[str, str]) -> tuple[list[dict], set[str]]:
+    @staticmethod
+    def _adaptive_source_rows(result: dict):
         from mana_agent.repository_evidence.observations import source_rows
 
+        for row in source_rows(result):
+            source = row["source_evidence"]
+            if (not row.get("stale") and isinstance(source, dict) and source.get("source_kind") == "file"
+                    and isinstance(source.get("path"), str) and source["path"]
+                    and isinstance(source.get("sha256"), str) and source["sha256"]):
+                yield row, source
+
+    @classmethod
+    def _adaptive_source_stamps(cls, content: str) -> tuple[tuple[str, str], ...]:
+        try:
+            result = json.loads(content)
+        except (TypeError, ValueError):
+            return ()
+        if not isinstance(result, dict):
+            return ()
+        return tuple(dict.fromkeys((source["path"], source["sha256"]) for _, source in cls._adaptive_source_rows(result)))
+
+    def _refresh_adaptive_history(self, root: Path, resume: dict, versions: dict[str, str], *,
+                                  source_stamps=None) -> tuple[list[dict], set[str]]:
+        stamps_for = source_stamps or self._adaptive_source_stamps
         messages = []
         stale = set()
         for message in resume.get("native_messages", []):
-            if message.get("role") != "tool":
+            content = message.get("content")
+            if message.get("role") != "tool" or not isinstance(content, str):
                 messages.append(message)
                 continue
-            try:
-                result = json.loads(message["content"])
-            except (TypeError, ValueError):
+            changed = set()
+            for path, revision in stamps_for(content):
+                if path not in versions:
+                    try:
+                        versions[path] = self._file_digest(root, path)
+                    except ValueError:
+                        versions[path] = "unavailable"
+                if versions[path] != revision:
+                    changed.add(path)
+            if not changed:
                 messages.append(message)
                 continue
-            if not isinstance(result, dict):
-                messages.append(message)
-                continue
-            updated = False
-            for row in source_rows(result):
-                if row.get("stale"):
-                    continue
-                source = row.get("source_evidence")
-                if not isinstance(source, dict) or source.get("source_kind") != "file":
-                    continue
-                path, revision = source.get("path"), source.get("sha256")
-                if path and revision:
-                    if path not in versions:
-                        try:
-                            versions[path] = self._file_digest(root, path)
-                        except ValueError:
-                            versions[path] = "unavailable"
-                    if versions[path] != revision:
-                        for key in ("content", "signature", "hover", "preview", "source_preview", "symbol"):
-                            row.pop(key, None)
-                        source.pop("excerpt", None)
-                        row.update(ok=False, stale=True, error="The file changed since this observation. Refresh only if needed.")
-                        stale.add(path)
-                        updated = True
-            messages.append({**message, "content": json.dumps(result, ensure_ascii=False)} if updated else message)
+            result = json.loads(content)
+            for row, source in self._adaptive_source_rows(result):
+                if versions[source["path"]] != source["sha256"]:
+                    for key in ("content", "signature", "hover", "preview", "source_preview", "symbol"):
+                        row.pop(key, None)
+                    source.pop("excerpt", None)
+                    row.update(ok=False, stale=True, error="The file changed since this observation. Refresh only if needed.")
+            stale.update(changed)
+            messages.append({**message, "content": json.dumps(result, ensure_ascii=False)})
         return messages, stale
 
     def _verify_adaptive(self, task_id, child_id, root, state, command, *, approval_id=""):
         from mana_agent.coding.adaptive import AdaptiveVerificationCommand
-        from mana_agent.coding.verification_evidence import check_identity, compare_check
+        from mana_agent.coding.verification_evidence import check_identity, compare_check, verification_kind
         from mana_agent.multi_agent.agents.tool_runner_agent import assert_tool_runner, current_operation
         from mana_agent.transactional_actions.adapters import _redact_argv
 
@@ -987,13 +1004,27 @@ class ModeWorkflow:
                         inputs.add(name)
                 except (OSError, ValueError, RuntimeError):
                     continue
-        input_versions = {path: self._file_digest(root, path) for path in sorted(inputs)}
+        input_versions = {path: versions[path] if path in versions else self._file_digest(root, path)
+                          for path in sorted(inputs)}
+        if approval_id:
+            from mana_agent.transactional_actions.runtime import default_action_gateway
+
+            approvals = default_action_gateway(root).approvals
+            grant = approvals.get(approval_id)
+            bound = state.get("adaptive_verification_wait") or {}
+            if (grant is None or bound.get("action_id") != grant.action_id
+                    or bound.get("versions") != versions or bound.get("input_versions") != input_versions):
+                if grant is not None and grant.action_id == bound.get("action_id"):
+                    approvals.invalidate_for_action(grant.action_id)
+                return {"ok": False, "executed": 0, "error_code": "STALE_VERIFICATION_APPROVAL",
+                        "error": "The approval could not be matched to current verification inputs. "
+                                 "Review the changed inputs and request a fresh check."}
         requested = {"argv": command.argv, "cwd": command.cwd, "image": command.image,
                      "setup_argv": getattr(command, "setup_argv", ()), "expected": command.expected,
                      "output_marker": command.output_marker}
         identity = canonical_digest(check_identity(requested))
         comparable = [row for row in state.get("verification", ())
-                      if row.get("command_identity", canonical_digest(check_identity(row))) == identity]
+                      if (row.get("command_identity") or canonical_digest(check_identity(row))) == identity]
         previous = comparable[-1] if comparable else None
         if (isinstance(command, AdaptiveVerificationCommand) and previous and previous.get("passed") is False
                 and previous.get("source_versions") == versions and not command.repeat_reason.strip() and not approval_id
@@ -1007,12 +1038,21 @@ class ModeWorkflow:
         run = run_checkout_verification if isinstance(command, AdaptiveVerificationCommand) else run_isolated_verification
         outcome = asyncio.run(run(root, command, task_id=child_id, **({"approval_id": approval_id} if approval_id else {})))
         operation.validate_live()
-        if outcome.get("permission_required"):
-            return outcome
         activity = current_activity_context()
         with activity.publication():
             self._check_live(task_id)
             self._check_live(child_id)
+            if outcome.get("permission_required"):
+                # A prerequisite may already have produced inputs while this
+                # exact later command was waiting for approval.
+                state["adaptive_verification_wait"] = {
+                    "action_id": outcome.get("action_id"),
+                    "versions": {path: self._file_digest(root, path) for path in versions},
+                    "input_versions": {path: self._file_digest(root, path) for path in input_versions},
+                }
+                self._persist(task_id, state)
+                return outcome
+            state.pop("adaptive_verification_wait", None)
             if any(self._file_digest(root, path) != digest for path, digest in (versions | input_versions).items()):
                 raise PermissionError("Verification inputs changed while the check was running.")
             def public_argv(argv):
@@ -1022,6 +1062,7 @@ class ModeWorkflow:
                 "output_marker": safe_text(command.output_marker, protected=operation.protected),
                 "setup_argv": [public_argv(argv) for argv in getattr(command, "setup_argv", ())],
                 "purpose": getattr(command, "purpose", "acceptance"),
+                "verification_kind": verification_kind(command.argv),
                 "criterion": safe_text(getattr(command, "criterion", ""), protected=operation.protected),
                 "operation_id": operation.request.operation_id, "attempt_id": activity.attempt_id,
                 "source_versions": versions, "input_versions": input_versions,
@@ -1088,17 +1129,24 @@ class ModeWorkflow:
         if any(self._file_digest(root, path) != digest for path, digest in versions.items()):
             raise ValueError("Repository files changed. Refresh affected evidence and verify the current versions.")
         checks = {}
+        require_runtime = state.get("runtime_capability_change", False)
+        input_digests = dict(versions)
         for row in state.get("verification", []):
             if row["expected"] == "pass" and row.get("purpose", "acceptance") == "acceptance":
                 key = check_identity(row)
-                identity = row.get("command_identity", canonical_digest(key))
-                current_inputs = all(self._file_digest(root, path) == digest
-                                     for path, digest in row.get("input_versions", {}).items())
-                checks[identity] = (key, row["source_versions"] == versions and current_inputs and qualifies_for_completion(row))
-        if write and (not checks or not all(passed for _, passed in checks.values())):
-            missing = [f"{shlex.join(key[0])} in {key[1]}" for key, passed in checks.values() if not passed]
+                identity = row.get("command_identity") or canonical_digest(key)
+                inputs = row.get("input_versions", {})
+                for path in inputs.keys() - input_digests.keys():
+                    input_digests[path] = self._file_digest(root, path)
+                current = row["source_versions"] == versions and all(input_digests[path] == digest for path, digest in inputs.items())
+                checks[identity] = (key, current and qualifies_for_completion(row),
+                                    current and qualifies_for_completion(row, require_runtime=True))
+        if write and (not checks or not all(passed for _, passed, _ in checks.values())):
+            missing = [f"{shlex.join(key[0])} in {key[1]}" for key, passed, _ in checks.values() if not passed]
             raise ValueError("Completion requires passing focused verification against the current changes."
                              + (f" Re-run {', '.join(missing)}." if missing else ""))
+        if write and require_runtime and not any(runtime for _, _, runtime in checks.values()):
+            raise ValueError("Run a check that exercises the changed runtime path. Static checks only cover syntax or types.")
 
     def _saved_investigation(self, task_id: str, child_id: str) -> tuple[TaskBoardItem, TaskRecord, SavedInvestigation] | None:
         child = self.board.store.repository.get_task_or_none(child_id) if child_id else None
@@ -3235,7 +3283,7 @@ async def run_checkout_verification(root: Path, command: AdaptiveVerificationCom
             argv=list(argv), cwd=cwd, environment={}, expected_outputs=[],
             parent_task_id=task_id, actor="user", originating_agent="internal_coding",
             policy_context={"tool": ISOLATED_CHECK_TOOL}, allow_command_result_verification=True,
-            idempotency_key=f"checkout-verification:{operation.request.operation_attempt_id}:{index}",
+            idempotency_key=f"checkout-verification:{task_id}:{operation.request.operation_attempt_id}:{index}",
             timeout_seconds=command.timeout, observe_result=observe,
         )
         exact_grant = approval_id if approved and approved.idempotency_key == adapter.idempotency_key else ""

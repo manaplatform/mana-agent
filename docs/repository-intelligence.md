@@ -48,6 +48,12 @@ A compatible session reuses the same language, image configuration, checkout, an
 
 ## Working Context and retrieval
 
+When a literal identifier search returns several occurrences, the result can
+point to declaration tools already available in the assignment. Use package
+scope and declaration kind with `find_symbols`. Use a qualified name with
+`read_symbol` for an ambiguous method or a large source file. Text search and
+direct reads remain available.
+
 The active task and provider messages retain the user's goal, requirements, acceptance criteria, exact approvals, and continuation. Coding projects useful file identities, current edits, recent check state, and recovery status from the existing assignment checkpoint into the next decision. No additional conversation store is required. Source versions and read coverage stay tied to Evidence Board records and retained result artifacts.
 
 Use `context_read_artifact` with the returned artifact ID, evidence ID, operation, diagnostic text, path and line range, qualified symbol, or a same-conversation prior task. Artifact reads recheck the conversation, checkout scope and source identity. Historical retrieval is explicit after a content mismatch. A retained range can satisfy only the lines actually present, and a symbol truncated by the tool budget remains partial. A structurally located symbol can be read separately with `read_symbol`.
@@ -55,6 +61,11 @@ Use `context_read_artifact` with the returned artifact ID, evidence ID, operatio
 Source-aware projections retain declarations and line ranges, diagnostic excerpts, failing assertions, and diff and search locations, with omitted ranges or counts. The underlying authorized output stays available through its artifact reference. Projection runs on new tool results before provider acceptance, and window recovery can reduce only the unaccepted suffix. Provider call/result identities and accepted messages remain intact. Read reuse and layout growth do not replenish progress or budget. A fresh structural discovery counts when the source supports a relevant target, diagnostic, symbol, or task behavior.
 
 Part 3 can consume these existing source stamps, diagnostic projections, and operation receipts for verification and repair. The existing completion and exact approval contracts govern that work.
+
+The gateway caches only the parsed stamp projection for recent result
+messages. Every reconciliation still validates the observed content hashes
+against the checkout. Stale excerpts are removed before reselection, with
+provider continuation invalidated when source observations change.
 
 ## Scoped test discovery
 

@@ -14,6 +14,7 @@ from scripts.swe_bench.runner import (
     SweBenchRunnerError,
     WorktreeChangeSummary,
     _benchmark_config_overrides,
+    _sanitize_id,
     _disable_non_coding_integrations,
     _set_toml_table_key,
     _upsert_toml_keys,
@@ -28,6 +29,7 @@ from scripts.swe_bench.runner import (
     resolve_agent_inference,
     resolve_model_name_or_path,
     resolve_runner_timeout_seconds,
+    run,
     summarize_worktree_changes,
     worktree_lock_holder,
 )
@@ -38,6 +40,22 @@ def _write_config(path: Path, body: str) -> Path:
     config = path / "config.toml"
     config.write_text(body, encoding="utf-8")
     return path
+
+
+@pytest.mark.parametrize("identity", (".", "..", "../fixture", "/fixture"))
+def test_dataset_identity_stays_within_run_directories(identity):
+    path = Path(_sanitize_id(identity))
+    assert path.name == str(path) and path.name and path.name not in {".", ".."}
+
+
+def test_missing_benchmark_credential_preserves_prior_predictions(tmp_path, monkeypatch):
+    monkeypatch.delenv("MANA_SWE_BENCH_API_KEY", raising=False)
+    output = tmp_path / "predictions.jsonl"
+    output.write_text("previous predictions\n", encoding="utf-8")
+    with pytest.raises(SweBenchRunnerError, match="MANA_SWE_BENCH_API_KEY"):
+        run(RunnerConfig(output=output, work_dir=tmp_path / "work"))
+    assert output.read_text(encoding="utf-8") == "previous predictions\n"
+    assert not (tmp_path / "work").exists()
 
 
 def test_load_operator_defaults_from_mana_config(tmp_path: Path) -> None:
@@ -108,7 +126,6 @@ def test_benchmark_overrides_pin_provider_and_model() -> None:
     overrides = _benchmark_config_overrides(
         "deepseek-ai/deepseek-v4-flash-0731",
         agent_provider="nvidia",
-        timeout_seconds=3600,
     )
     assert overrides["MANA_AI_PROVIDER"] == "nvidia"
     assert overrides["OPENAI_CHAT_MODEL"] == "deepseek-ai/deepseek-v4-flash-0731"
@@ -120,13 +137,10 @@ def test_benchmark_overrides_pin_provider_and_model() -> None:
     assert overrides["MANA_CANVAS_ENABLED"] is False
     assert overrides["MANA_SEARCH_ENABLE_WEB"] is False
     assert overrides["MANA_MANAGED_WORKTREES_ENABLED"] is False
-    assert overrides["MANA_CODEX_WORKTREE_ISOLATION"] is False
-    assert overrides["MANA_TRANSACTIONAL_ALWAYS_APPROVE"] is True
-    assert overrides["MANA_CODEX_TASK_TIMEOUT_SECONDS"] == 3600
-    # Stale operator MANA_CODEX_MODEL=gpt-5.6-luna must not survive isolation.
-    assert overrides["MANA_CODEX_MODEL"] == "deepseek-ai/deepseek-v4-flash-0731"
-    assert overrides["MANA_CODEX_ENABLED"] is True
-    assert overrides["MANA_CODING_BACKEND"] == "codex"
+    assert overrides["MANA_TRANSACTIONAL_ALWAYS_APPROVE"] is False
+    assert overrides["MANA_AGENT_APPROVAL_MODE"] == "default"
+    assert overrides["MANA_CODEX_ENABLED"] is False
+    assert overrides["MANA_CODING_BACKEND"] == "internal"
     assert overrides["MANA_AUTO_CHAT_TOOL_SURFACE"] == "coding"
     assert overrides["MANA_CONTEXT_UNKNOWN_MODEL_CONTEXT_WINDOW"] == 1_000_000
     assert overrides["MANA_CONTEXT_UNKNOWN_MODEL_MAX_OUTPUT_TOKENS"] == 65_536
@@ -236,14 +250,14 @@ def test_benchmark_isolation_settings_reach_settings_object(
     for key in (
         "MANA_MANAGED_WORKTREES_ENABLED",
         "MANA_TRANSACTIONAL_ALWAYS_APPROVE",
-        "MANA_CODEX_WORKTREE_ISOLATION",
+        "MANA_CODING_BACKEND",
     ):
         monkeypatch.delenv(key, raising=False)
 
     settings = Settings()
     assert settings.mana_managed_worktrees_enabled is False
-    assert settings.mana_transactional_always_approve is True
-    assert settings.mana_codex_worktree_isolation is False
+    assert settings.mana_transactional_always_approve is False
+    assert settings.mana_coding_backend == "internal"
 
 
 def test_model_name_or_path_includes_non_openai_provider() -> None:

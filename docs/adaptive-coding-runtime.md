@@ -210,7 +210,16 @@ known inputs. The host also captures regular files passed directly in command
 arguments. Required acceptance checks must pass against the current checkout.
 Tool version queries, collection-only runs and recognized empty test runs
 cannot establish completion. Production capability changes still require the
-existing source-backed wiring chain and integration verification.
+existing source-backed wiring chain and a current check beyond recognized
+static analysis. A passing receipt establishes the observed command result.
+Coverage of project behavior still depends on the selected test and its inputs.
+
+Checkout verification records the exact pending action and the observed
+versions of changed files and check inputs. When approval resumes, changed
+inputs require a fresh check and bound approval. Checkout action keys include
+the Coding task ID and command position. A settled setup command can reuse its
+own receipt while a later check waits. A pending check created before input
+binding was recorded requires reselection.
 
 Matching command, setup, and environment identities allow the loop to compare
 baseline and current receipts. Outcomes include a failure after an observed
@@ -314,12 +323,17 @@ Mana-Agent's **Internal Coding Engine** provides high-throughput, native softwar
 
 When a model response returns multiple tool calls within a single turn, the engine uses an intelligent, dependency-aware scheduler (`DependencyGraph` and `ParallelToolExecutor`) to analyze and schedule operations:
 
-1. Independent reads and searches can run concurrently under the configured semaphore.
+1. Independent reads and searches can run concurrently. The scheduler starts at
+   most the configured number of workers and unblocks dependents as their
+   prerequisites settle.
 2. The scheduler uses registered operation effects and canonical file and directory scopes. Unknown commands and Git changes conservatively claim the checkout. Parent and child paths, patch targets, and both sides of a move conflict.
 3. Ordering edges allow diagnostics after a failed command. Success edges prevent an acceptance check after a failed prerequisite and preserve independent siblings. Explicit dependencies are validated before dispatch. The same prerequisites apply to approval-capable groups, which keep serial dispatch and the existing inbox suspension.
 4. Disjoint writes can be scheduled independently where the host permits it. ToolRunner retains the workspace mutation lock, so dispatch independence can still result in serialized filesystem writes.
 5. Cancellation and the group deadline stop new dispatch, signal compatible workers and subprocesses, and wait for running threads to settle. A timed-out or cancelled wait does not prove the operation stopped without side effects. Uncertain receipts still require reconciliation.
-6. Read reuse stays versioned by the native dispatcher. A broad write invalidates overlapping cached reads, including directory results.
+6. Read reuse stays versioned by the native dispatcher. Mutations invalidate
+   earlier equivalent searches. The gateway rechecks source bytes at each
+   reconciliation boundary and reuses the parsed stamps from unchanged
+   observations within the current assignment.
 
 ### Batch Filesystem Layer
 

@@ -44,6 +44,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -127,6 +128,7 @@ class OperatorInferenceDefaults:
 @dataclass
 class RunnerConfig:
     dataset_name: str = DEFAULT_DATASET
+    dataset_revision: str | None = None
     split: str = DEFAULT_SPLIT
     limit: int | None = None
     instance_ids: list[str] = field(default_factory=list)
@@ -339,7 +341,7 @@ def resolve_agent_inference(
 
 
 def _sanitize_id(instance_id: str) -> str:
-    cleaned = SAFE_INSTANCE_ID.sub("_", instance_id.strip())
+    cleaned = SAFE_INSTANCE_ID.sub("_", instance_id.strip()).lstrip(".")
     return cleaned or "instance"
 
 
@@ -391,7 +393,7 @@ def shutil_which(name: str) -> str | None:
     return which(name)
 
 
-def load_dataset_rows(*, dataset_name: str, split: str) -> list[dict[str, Any]]:
+def load_dataset_rows(*, dataset_name: str, split: str, revision: str | None = None) -> list[dict[str, Any]]:
     """Load every row from a HuggingFace SWE-bench dataset split."""
     try:
         from datasets import load_dataset
@@ -401,7 +403,7 @@ def load_dataset_rows(*, dataset_name: str, split: str) -> list[dict[str, Any]]:
         ) from exc
 
     LOG.info("Loading dataset %s split=%s", dataset_name, split)
-    ds = load_dataset(dataset_name, split=split)
+    ds = load_dataset(dataset_name, split=split, revision=revision)
     return [dict(row) for row in ds]
 
 
@@ -483,9 +485,10 @@ def load_instances(
     split: str,
     limit: int | None,
     instance_ids: Sequence[str],
+    revision: str | None = None,
 ) -> list[dict[str, Any]]:
     """Load SWE-bench rows and apply the instance selection contract."""
-    rows = load_dataset_rows(dataset_name=dataset_name, split=split)
+    rows = load_dataset_rows(dataset_name=dataset_name, split=split, revision=revision)
     return select_instances(rows, instance_ids=instance_ids, limit=limit)
 
 
@@ -1243,7 +1246,6 @@ def _benchmark_config_overrides(
     agent_model: str,
     *,
     agent_provider: str = DEFAULT_AGENT_PROVIDER,
-    timeout_seconds: int | None = None,
 ) -> dict[str, str | bool | int]:
     """Settings that must be forced for reliable non-interactive SWE-bench runs."""
     model = str(agent_model).strip()
@@ -1278,13 +1280,8 @@ def _benchmark_config_overrides(
         "MANA_MODEL_TOOL": model,
         "MANA_MODEL_TOOL_WORKER": model,
         "MANA_MODEL_SUMMARIZER": model,
-        # Operator ~/.mana often pins MANA_CODEX_MODEL to a leftover OpenAI id
-        # (e.g. gpt-5.6-luna) from an older setup. Force Codex onto the same
-        # measured agent model and require the Codex coding backend so coding
-        # never falls through to the internal runtime mid-bench.
-        "MANA_CODEX_MODEL": model,
-        "MANA_CODEX_ENABLED": True,
-        "MANA_CODING_BACKEND": "codex",
+        "MANA_CODEX_ENABLED": False,
+        "MANA_CODING_BACKEND": "internal",
         # Coding-only surface: operator ~/.mana often enables desktop/server
         # integrations that dump 100+ irrelevant tools into SWE-bench logs and
         # dilute the coding agent.
@@ -1300,27 +1297,16 @@ def _benchmark_config_overrides(
         # Restrict auto-chat tool catalog to repository/edit/verify tools so
         # the header no longer advertises canvas/server/email/api (~116 tools).
         "MANA_AUTO_CHAT_TOOL_SURFACE": "coding",
-        # Bench isolation: edit the SWE worktree in place (not a nested managed
-        # worktree under ~/.mana/repositories) and auto-allow shell/git
-        # transactional REQUIRE_APPROVAL outcomes so non-interactive runs do not
-        # stall on human inbox grants. DENY (secrets, workspace escapes, etc.)
-        # remains deny.
+        # Bench isolation: edit the disposable worktree in place. Real project
+        # commands continue to require normal transactional authorization.
         "MANA_MANAGED_WORKTREES_ENABLED": False,
-        "MANA_CODEX_WORKTREE_ISOLATION": False,
-        "MANA_TRANSACTIONAL_ALWAYS_APPROVE": True,
+        "MANA_TRANSACTIONAL_ALWAYS_APPROVE": False,
+        "MANA_AGENT_APPROVAL_MODE": "default",
         # Avoid 16k unknown-model fallback when Codex/DeepSeek ids are not yet
         # in every local catalog (DeepSeek V4 supports ~1M context).
         "MANA_CONTEXT_UNKNOWN_MODEL_CONTEXT_WINDOW": 1_000_000,
         "MANA_CONTEXT_UNKNOWN_MODEL_MAX_OUTPUT_TOKENS": 65_536,
     }
-    if timeout_seconds is not None:
-        # Keep Codex task timeout aligned with the runner wall clock.
-        # Unlimited runner timeout → long finite Codex ceiling (no silent 1800s).
-        overrides["MANA_CODEX_TASK_TIMEOUT_SECONDS"] = (
-            int(timeout_seconds)
-            if int(timeout_seconds) > 0
-            else 7 * 24 * 60 * 60
-        )
     return overrides
 
 
@@ -1390,29 +1376,9 @@ def _seed_isolated_mana_home(
     *,
     agent_model: str,
     agent_provider: str = DEFAULT_AGENT_PROVIDER,
-    timeout_seconds: int | None = None,
 ) -> Path:
-    """Create a per-instance MANA_HOME that still has user credentials/config.
-
-    Isolation keeps run/session state out of the operator's primary ~/.mana while
-    copying config.toml and secrets.toml so non-interactive chat can authenticate.
-
-    Mana loads explicit file settings over process env, so this also rewrites the
-    isolated config for internal memory, the selected provider, and the model.
-    """
-    import shutil
-
-    target.mkdir(parents=True, exist_ok=True)
-    source = operator_mana_home()
-    if source.is_dir() and source != target.resolve():
-        for name in ("config.toml", "secrets.toml"):
-            src = source / name
-            dst = target / name
-            if src.is_file() and not dst.exists():
-                try:
-                    shutil.copy2(src, dst)
-                except OSError as exc:
-                    LOG.warning("Could not copy %s into isolated MANA_HOME: %s", src, exc)
+    """Create a fresh per-instance configuration without copying operator secrets."""
+    target.mkdir(mode=0o700)
     config_path = target / "config.toml"
     try:
         _upsert_toml_keys(
@@ -1420,12 +1386,11 @@ def _seed_isolated_mana_home(
             _benchmark_config_overrides(
                 agent_model,
                 agent_provider=agent_provider,
-                timeout_seconds=timeout_seconds,
             ),
         )
         _disable_non_coding_integrations(config_path)
     except OSError as exc:
-        LOG.warning("Could not apply SWE-bench isolation overrides to %s: %s", config_path, exc)
+        raise SweBenchRunnerError("Could not create the isolated benchmark configuration") from exc
     return target
 
 
@@ -1500,29 +1465,32 @@ def run_mana_agent(
     exits after the coding turn (EOF / single-shot non-TTY), leaving patches in
     the worktree.
     """
+    credential_name, credential = benchmark_credential(agent_provider)
     run_dir.mkdir(parents=True, exist_ok=True)
     stdout_path = run_dir / "mana_stdout.log"
     stderr_path = run_dir / "mana_stderr.log"
     prompt_path = run_dir / "prompt.txt"
     prompt_path.write_text(prompt, encoding="utf-8")
 
-    # Isolate mana state for this instance to avoid cross-run contamination, but
-    # seed credentials from the operator's real MANA_HOME / ~/.mana and pin
-    # provider + model + internal memory in the isolated config file.
+    # Reused run directories may contain state or credentials from older
+    # runners. Each attempt starts with its own config and approval store.
+    runtime_dir = Path(tempfile.mkdtemp(prefix="runtime-", dir=run_dir))
     mana_home = _seed_isolated_mana_home(
-        run_dir / "mana_home",
+        runtime_dir / "mana_home",
         agent_model=agent_model,
         agent_provider=agent_provider,
-        timeout_seconds=timeout_seconds,
     )
 
-    env = os.environ.copy()
+    env = {name: os.environ[name] for name in ("PATH", "SystemRoot", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL")
+           if name in os.environ}
+    env[credential_name] = credential
+    env["HOME"] = str(runtime_dir)
+    env["USERPROFILE"] = str(runtime_dir)
     env["MANA_HOME"] = str(mana_home)
     # Also set env (fills gaps if a key is missing from the rewritten config).
     for key, value in _benchmark_config_overrides(
         agent_model,
         agent_provider=agent_provider,
-        timeout_seconds=timeout_seconds,
     ).items():
         if isinstance(value, bool):
             env[key] = "true" if value else "false"
@@ -1552,6 +1520,8 @@ def run_mana_agent(
         *mana_argv,
         "--no-interactive",
         "--no-banner",
+        "--approval-mode",
+        "default",
         "chat",
         "--no-tui",
         "--root-dir",
@@ -1678,11 +1648,13 @@ def process_instance(
 
     repo = str(instance.get("repo") or "").strip()
     base_commit = str(instance.get("base_commit") or "").strip()
-    if not repo or not base_commit:
+    if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*", repo) or not re.fullmatch(
+        r"[0-9a-fA-F]{40}", base_commit
+    ):
         return InstanceResult(
             instance_id=instance_id,
             status="error",
-            error="repo or base_commit missing",
+            error="dataset row must name a GitHub owner/repository and a full base commit",
         )
 
     started = time.monotonic()
@@ -1946,6 +1918,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_SPLIT,
         help=f"Dataset split (default: {DEFAULT_SPLIT})",
     )
+    parser.add_argument("--dataset-revision", help="Pinned Hugging Face dataset commit for paired comparisons.")
     parser.add_argument(
         "--limit",
         type=int,
@@ -2102,7 +2075,19 @@ def configure_logging(verbose: bool) -> None:
     )
 
 
+def benchmark_credential(provider: str) -> tuple[str, str]:
+    names = {"openai": "OPENAI_API_KEY", "openrouter": "OPENROUTER_API_KEY", "nvidia": "NVIDIA_API_KEY"}
+    credential = os.getenv("MANA_SWE_BENCH_API_KEY", "").strip()
+    if provider not in names or not credential:
+        raise SweBenchRunnerError(
+            "Set MANA_SWE_BENCH_API_KEY for the explicitly selected OpenAI, OpenRouter, or NVIDIA provider."
+        )
+    return names[provider], credential
+
+
 def run(cfg: RunnerConfig) -> list[InstanceResult]:
+    if not cfg.skip_agent:
+        benchmark_credential(cfg.agent_provider)
     work_dir = cfg.work_dir.expanduser().resolve()
     repos_dir = work_dir / "repos"
     worktrees_dir = work_dir / "worktrees"
@@ -2111,10 +2096,6 @@ def run(cfg: RunnerConfig) -> list[InstanceResult]:
         path.mkdir(parents=True, exist_ok=True)
 
     output = cfg.output.expanduser().resolve()
-    if output.exists():
-        LOG.info("Removing existing predictions file %s", output)
-        output.unlink()
-
     mana_argv = resolve_mana_bin(cfg.mana_bin)
     model_name_or_path = resolve_model_name_or_path(cfg)
     LOG.info("mana-agent argv: %s", mana_argv)
@@ -2142,12 +2123,16 @@ def run(cfg: RunnerConfig) -> list[InstanceResult]:
         split=cfg.split,
         limit=cfg.limit,
         instance_ids=cfg.instance_ids,
+        revision=cfg.dataset_revision,
     )
     if not instances:
         raise SweBenchRunnerError(
             "No instances selected. Check --limit / --instance-ids / "
             "--instance-ids-file (omit id filters to run all dataset ids)."
         )
+    if output.exists():
+        LOG.info("Replacing predictions for this run at %s", output)
+        output.unlink()
 
     results: list[InstanceResult] = []
     for index, instance in enumerate(instances, start=1):
@@ -2207,15 +2192,7 @@ def run(cfg: RunnerConfig) -> list[InstanceResult]:
                 f"Fail-fast: {result.instance_id} failed with {result.status}: {result.error}"
             )
 
-    _write_run_summary(
-        work_dir / "run_summary.json",
-        results,
-        output,
-        agent_name=cfg.agent_name,
-        agent_provider=cfg.agent_provider,
-        agent_model=cfg.agent_model,
-        model_name_or_path=model_name_or_path,
-    )
+    _write_run_summary(work_dir / "run_summary.json", results, output, cfg, model_name_or_path)
     LOG.info("Wrote %d prediction(s) to %s", len(results), output)
     LOG.info(
         "Prediction identity: agent_name=%s agent_provider=%s agent_model=%s "
@@ -2232,18 +2209,21 @@ def _write_run_summary(
     path: Path,
     results: Iterable[InstanceResult],
     output: Path,
-    *,
-    agent_name: str,
-    agent_provider: str,
-    agent_model: str,
+    cfg: RunnerConfig,
     model_name_or_path: str,
 ) -> None:
     rows = list(results)
     summary = {
         "predictions_path": str(output),
-        "agent_name": agent_name,
-        "agent_provider": agent_provider,
-        "agent_model": agent_model,
+        "agent_name": cfg.agent_name,
+        "agent_provider": cfg.agent_provider,
+        "agent_model": cfg.agent_model,
+        "coding_backend": "internal",
+        "approval_mode": "default",
+        "dataset": cfg.dataset_name,
+        "dataset_revision": cfg.dataset_revision,
+        "split": cfg.split,
+        "timeout_seconds": cfg.timeout_seconds,
         "model_name_or_path": model_name_or_path,
         "count": len(rows),
         "empty_patches": sum(1 for r in rows if r.empty_patch),
@@ -2301,6 +2281,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 split=str(args.split),
                 limit=args.limit,
                 instance_ids=requested_ids,
+                revision=args.dataset_revision,
             )
         except SweBenchRunnerError as exc:
             LOG.error("%s", exc)
@@ -2328,6 +2309,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     warn_if_timeout_likely_dropped(timeout_source=timeout_source, argv=raw_argv)
     cfg = RunnerConfig(
         dataset_name=str(args.dataset),
+        dataset_revision=args.dataset_revision,
         split=str(args.split),
         limit=args.limit,
         instance_ids=requested_ids,

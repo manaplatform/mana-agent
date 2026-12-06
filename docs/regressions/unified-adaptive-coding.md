@@ -774,3 +774,37 @@ venv/bin/python -m pytest -q tests/coding/test_verification_diagnostics.py tests
 venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'early_diagnostic or checkpoint_resumes_verification_commands or receipt_is_stale'
 venv/bin/python -m pytest -q tests/coding/test_tool_runner_execution.py tests/coding/test_language_server.py tests/execution/test_execution_fabric.py
 ```
+
+## Part 4 approval identity and tool contract integration
+
+Two different Coding assignments could produce the same provider call ID.
+Checkout verification used that ID and the setup command's position as its
+transaction key. A second assignment could therefore conflict with a settled
+action from a different checkout. A pending check also lacked an input stamp
+to compare after a human response. Scope checkout verification actions by
+task, call attempt, and command position. Compare the stored file versions
+before using a resumed grant. A stale grant cannot execute the changed check.
+Approved commands earlier in an unchanged setup retain their own receipts.
+
+The native tool list previously rebuilt its contracts after ToolRunner
+admission. A gateway verifier registered as an extra tool could be presented
+as a generic custom tool. Use the same admitted contract for callable names,
+descriptions, and input schemas. Keep model-facing projections tailored to
+the authorized assignment. Static checks may supplement a production
+wiring check. Completion also requires a current check beyond static analysis.
+
+History polling decoded each prior tool payload to find source stamps. Cache
+the stamp projection for unchanged serialized messages within one assignment.
+Hash the current file at each boundary and preserve the exact provider
+message identities. Ready operations now notify their dependent nodes rather
+than requiring a scan of the pending graph after each settlement.
+
+**Do not reintroduce** checkout verification keys shared across assignments,
+reuse of approval after bound input drift, independent tool schemas for the
+same admission, or cached source stamps as proof that checkout bytes stayed
+the same.
+
+```sh
+python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'resumes_verification_commands or uses_scoped_structural or runtime_acceptance'
+python -m pytest -q tests/test_parallel_tool_scheduler.py tests/coding/test_tool_runner_execution.py
+```

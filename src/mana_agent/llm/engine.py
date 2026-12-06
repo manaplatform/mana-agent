@@ -256,9 +256,14 @@ class NativeLLMEngine:
             return ""
         from mana_agent.context_cost.models import ContextSegment
         from mana_agent.context_cost.estimator import estimate_value_tokens
-        segments = [ContextSegment(kind="system" if m.role in {"system", "developer"} else "user" if m.role == "user" else "tool_result" if m.role == "tool" else "history",
-            content=m.model_dump(mode="json"), token_estimate=estimate_value_tokens(m.model_dump(mode="json")),
-            protected=True, source_id=f"message:{index}") for index, m in enumerate(request.messages)]
+        segments = []
+        for index, message in enumerate(request.messages):
+            kind = {"system": "system", "developer": "system", "user": "user", "tool": "tool_result"}.get(
+                message.role, "history",
+            )
+            record = message.model_dump(mode="json")
+            segments.append(ContextSegment(kind=kind, content=record, token_estimate=estimate_value_tokens(record),
+                                           protected=True, source_id=f"message:{index}"))
         segments.extend(ContextSegment(kind="schema", content=tool, token_estimate=estimate_value_tokens(tool), protected=True, source_id=f"tool:{index}") for index, tool in enumerate(request.tools))
         if request.response_schema:
             segments.append(ContextSegment(kind="schema", content=request.response_schema,

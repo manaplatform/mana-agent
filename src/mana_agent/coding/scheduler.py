@@ -23,6 +23,7 @@ import logging
 import ntpath
 import posixpath
 import threading
+from collections import deque
 from contextvars import ContextVar
 import re
 import time
@@ -431,22 +432,15 @@ class ParallelToolExecutor:
         timeout_seconds: float = 120.0,
     ) -> dict[str, dict[str, Any]]:
         """Execute all nodes in the DependencyGraph according to dependency order and concurrency bounds."""
-        semaphore = asyncio.Semaphore(self.max_concurrency)
         completed_nodes: set[str] = set()
         failed_nodes: set[str] = set()
-        pending_dependencies: dict[str, set[str]] = {
-            cid: set(node.dependencies) for cid, node in graph.nodes.items()
-        }
-
-        ready_queue: asyncio.Queue[str] = asyncio.Queue()
-        for cid, deps in pending_dependencies.items():
-            if not deps:
-                ready_queue.put_nowait(cid)
+        unresolved = {cid: len(node.dependencies) for cid, node in graph.nodes.items()}
+        ready_queue = deque(cid for cid in graph.order if not unresolved[cid])
 
         total_nodes = len(graph.nodes)
-        processed_count = 0
-        deadline = time.monotonic() + timeout_seconds
-        running_tasks: set[asyncio.Task] = set()
+        started = time.monotonic()
+        deadline = started + timeout_seconds
+        running_tasks: dict[asyncio.Task, str] = {}
         active_concurrency = 0
 
         # Notify active parallel group started
@@ -485,109 +479,81 @@ class ParallelToolExecutor:
                     )
                 return
 
-            async with semaphore:
-                if (cancel_ev is not None and cancel_ev.is_set()) or time.monotonic() >= deadline:
-                    node.status = "cancelled"
-                    node.result = {"ok": False, "error_code": "CANCELLED", "executed": 0}
-                    return
-                active_concurrency += 1
-                node.status = "running"
+            if (cancel_ev is not None and cancel_ev.is_set()) or time.monotonic() >= deadline:
+                node.status = "cancelled"
+                node.result = {"ok": False, "error_code": "CANCELLED", "executed": 0}
+                return
+            active_concurrency += 1
+            node.status = "running"
 
-                if on_event is not None:
-                    on_event(
-                        "tool.started",
-                        {
-                            "call_id": node.call_id,
-                            "tool_name": node.tool_name,
-                            "arguments": node.arguments,
-                            "active_concurrency": active_concurrency,
-                            "queue_wait_ms": round((time.monotonic() - (deadline - timeout_seconds)) * 1000),
-                            "dependency_count": len(node.dependencies),
-                            "success_dependency_count": len(node.success_dependencies),
-                            "approval_dependency_count": len(node.approval_dependencies),
-                        },
-                    )
+            if on_event is not None:
+                on_event(
+                    "tool.started",
+                    {
+                        "call_id": node.call_id,
+                        "tool_name": node.tool_name,
+                        "arguments": node.arguments,
+                        "active_concurrency": active_concurrency,
+                        "queue_wait_ms": round((time.monotonic() - started) * 1000),
+                        "dependency_count": len(node.dependencies),
+                        "success_dependency_count": len(node.success_dependencies),
+                        "approval_dependency_count": len(node.approval_dependencies),
+                    },
+                )
 
-                t0 = time.perf_counter()
-                try:
-                    # In-flight read deduplication & caching for read operations
-                    result: dict[str, Any]
-                    is_cached = False
-                    cache_key = ""
+            t0 = time.perf_counter()
+            try:
+                # In-flight read deduplication & caching for read operations
+                result: dict[str, Any]
+                is_cached = False
 
-                    if self.cache_enabled and node.kind == OperationKind.READ and not getattr(dispatcher, "owns_read_cache", False):
-                        cached = self.cache.get(node.tool_name, node.arguments)
-                        if cached is not None:
-                            result = cached
-                            is_cached = True
+                if self.cache_enabled and node.kind == OperationKind.READ and not getattr(dispatcher, "owns_read_cache", False):
+                    cached = self.cache.get(node.tool_name, node.arguments)
+                    if cached is not None:
+                        result = cached
+                        is_cached = True
 
-                    if is_cached:
-                        result = await settled_thread(dispatcher.dispatch, node.tool_name, node.arguments, call_id=node.call_id, _cached_result=result)
-                    if not is_cached:
-                        # Dispatch tool call asynchronously in worker thread
-                        result = await settled_thread(dispatcher.dispatch, node.tool_name, node.arguments, call_id=node.call_id)
+                if is_cached:
+                    result = await settled_thread(dispatcher.dispatch, node.tool_name, node.arguments, call_id=node.call_id, _cached_result=result)
+                if not is_cached:
+                    # Dispatch tool call asynchronously in worker thread
+                    result = await settled_thread(dispatcher.dispatch, node.tool_name, node.arguments, call_id=node.call_id)
 
-                        # Write-invalidation or cache storage
-                        if node.kind != OperationKind.READ:
-                            # Invalidate cached reads for touched paths
-                            modified = node.target_paths | set(result.get("files_changed") or result.get("changed_files") or [])
-                            self.cache.invalidate_paths(modified)
-                        elif (self.cache_enabled and node.kind == OperationKind.READ and result.get("ok")
-                              and not getattr(dispatcher, "owns_read_cache", False)):
-                            self.cache.put(node.tool_name, node.arguments, result, node.target_paths)
+                    # Write-invalidation or cache storage
+                    if node.kind != OperationKind.READ:
+                        # Invalidate cached reads for touched paths
+                        modified = node.target_paths | set(result.get("files_changed") or result.get("changed_files") or [])
+                        self.cache.invalidate_paths(modified)
+                    elif (self.cache_enabled and node.kind == OperationKind.READ and result.get("ok")
+                          and not getattr(dispatcher, "owns_read_cache", False)):
+                        self.cache.put(node.tool_name, node.arguments, result, node.target_paths)
 
-                    node.duration_ms = int((time.perf_counter() - t0) * 1000)
-                    node.result = result
+                node.duration_ms = int((time.perf_counter() - t0) * 1000)
+                node.result = result
 
-                    is_ok = result.get("ok") is True and not result.get("permission_required")
-                    if node.tool_name in {"approval_request", "request_user_approval", "wait_for_approval"}:
-                        if not bool(result.get("approved", False)):
-                            is_ok = False
+                is_ok = result.get("ok") is True and not result.get("permission_required")
+                if node.tool_name in {"approval_request", "request_user_approval", "wait_for_approval"}:
+                    if not bool(result.get("approved", False)):
+                        is_ok = False
 
-                    if is_ok:
-                        node.status = "completed"
-                        completed_nodes.add(node.call_id)
-                        if on_event is not None:
-                            on_event(
-                                "tool.completed",
-                                {
-                                    "call_id": node.call_id,
-                                    "tool_name": node.tool_name,
-                                    "status": "success",
-                                    "duration_ms": node.duration_ms,
-                                    "active_concurrency": active_concurrency - 1,
-                                    "result": result,
-                                },
-                            )
-                    else:
-                        node.status = "failed"
-                        node.error = str(result.get("error") or result.get("message") or "Tool execution returned not ok")
-                        failed_nodes.add(node.call_id)
-                        if on_event is not None:
-                            on_event(
-                                "tool.failed",
-                                {
-                                    "call_id": node.call_id,
-                                    "tool_name": node.tool_name,
-                                    "status": "failed",
-                                    "duration_ms": node.duration_ms,
-                                    "error": node.error,
-                                    "active_concurrency": active_concurrency - 1,
-                                },
-                            )
-
-                except asyncio.CancelledError:
-                    node.duration_ms = max(1, int((time.perf_counter() - t0) * 1000))
-                    node.status = "cancelled"
-                    node.error = "Operation cancelled"
-                    node.result = {"ok": False, "error": node.error, "error_code": "CANCELLED"}
-                    failed_nodes.add(node.call_id)
-                    raise
-                except Exception as exc:
-                    node.duration_ms = int((time.perf_counter() - t0) * 1000)
+                if is_ok:
+                    node.status = "completed"
+                    completed_nodes.add(node.call_id)
+                    if on_event is not None:
+                        on_event(
+                            "tool.completed",
+                            {
+                                "call_id": node.call_id,
+                                "tool_name": node.tool_name,
+                                "status": "success",
+                                "duration_ms": node.duration_ms,
+                                "active_concurrency": active_concurrency - 1,
+                                "result": result,
+                            },
+                        )
+                else:
                     node.status = "failed"
-                    node.error = str(exc)
-                    node.result = {"ok": False, "error": str(exc), "error_code": "TOOL_EXCEPTION"}
+                    node.error = str(result.get("error") or result.get("message") or "Tool execution returned not ok")
                     failed_nodes.add(node.call_id)
                     if on_event is not None:
                         on_event(
@@ -601,25 +567,48 @@ class ParallelToolExecutor:
                                 "active_concurrency": active_concurrency - 1,
                             },
                         )
-                finally:
-                    active_concurrency -= 1
+
+            except asyncio.CancelledError:
+                node.duration_ms = max(1, int((time.perf_counter() - t0) * 1000))
+                node.status = "cancelled"
+                node.error = "Operation cancelled"
+                node.result = {"ok": False, "error": node.error, "error_code": "CANCELLED"}
+                failed_nodes.add(node.call_id)
+                raise
+            except Exception as exc:
+                node.duration_ms = int((time.perf_counter() - t0) * 1000)
+                node.status = "failed"
+                node.error = str(exc)
+                node.result = {"ok": False, "error": str(exc), "error_code": "TOOL_EXCEPTION"}
+                failed_nodes.add(node.call_id)
+                if on_event is not None:
+                    on_event(
+                        "tool.failed",
+                        {
+                            "call_id": node.call_id,
+                            "tool_name": node.tool_name,
+                            "status": "failed",
+                            "duration_ms": node.duration_ms,
+                            "error": node.error,
+                            "active_concurrency": active_concurrency - 1,
+                        },
+                    )
+            finally:
+                active_concurrency -= 1
 
         cancel_wait = asyncio.create_task(cancel_ev.wait()) if cancel_ev is not None else None
         stop_reason = "CANCELLED"
         try:
-            while processed_count < total_nodes:
+            while ready_queue or running_tasks:
                 if cancel_ev is not None and cancel_ev.is_set():
                     break
                 if time.monotonic() >= deadline:
                     stop_reason = "TOOL_GROUP_TIMEOUT"
                     break
-                while not ready_queue.empty():
-                    ready_cid = ready_queue.get_nowait()
-                    pending_dependencies.pop(ready_cid, None)
-                    running_tasks.add(asyncio.create_task(_run_single_node(graph.nodes[ready_cid])))
-                if not running_tasks:
-                    break
-                waiting = running_tasks | ({cancel_wait} if cancel_wait is not None else set())
+                while ready_queue and len(running_tasks) < self.max_concurrency:
+                    ready_cid = ready_queue.popleft()
+                    running_tasks[asyncio.create_task(_run_single_node(graph.nodes[ready_cid]))] = ready_cid
+                waiting = set(running_tasks) | ({cancel_wait} if cancel_wait is not None else set())
                 done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED,
                                              timeout=max(0, deadline - time.monotonic()))
                 if cancel_wait in done:
@@ -627,15 +616,13 @@ class ParallelToolExecutor:
                 if not done:
                     stop_reason = "TOOL_GROUP_TIMEOUT"
                     break
-                running_tasks.difference_update(done)
-                processed_count += len(done)
-                for finished in done:
+                for finished in sorted(done, key=lambda task: graph.nodes[running_tasks[task]].index):
                     await finished
-                for cid, remaining_deps in pending_dependencies.items():
-                    remaining_deps.difference_update(
-                        parent for parent in tuple(remaining_deps) if graph.nodes[parent].result is not None)
-                    if not remaining_deps:
-                        ready_queue.put_nowait(cid)
+                    node = graph.nodes[running_tasks.pop(finished)]
+                    for child in sorted(node.dependents, key=lambda cid: graph.nodes[cid].index):
+                        unresolved[child] -= 1
+                        if not unresolved[child]:
+                            ready_queue.append(child)
         finally:
             if cancel_wait is not None:
                 cancel_wait.cancel()

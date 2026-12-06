@@ -190,6 +190,7 @@ class ToolExecutionDispatcher:
         self._completed_searches: dict[tuple, str] = {}
         self._search_lock = threading.Lock()
         self.runner = None
+        self.tool_contracts: dict[str, ToolContract] = {}
         self.allowed_tools: frozenset[str] | None = None
         self.evidence_tools: CodingEvidenceTools | None = None
         if execution_authority is not None:
@@ -254,6 +255,7 @@ class ToolExecutionDispatcher:
         if registry.agents[actor_id].role.value != "coding":
             policies = {n: policy for n, policy in policies.items() if not policy.repository}
             schemas = {n: schemas[n] for n in policies}
+        self.tool_contracts = {name: contracts[name] for name in policies}
         authority = bind_tool_authority(registry=registry, actor_id=actor_id, task_id=task_id,
             workspace=self.workspace, policies=policies, schemas=schemas, cancel=cancel, authorize=authorize, taskboard=taskboard)
         from mana_agent.config.settings import Settings
@@ -404,7 +406,16 @@ class ToolExecutionDispatcher:
             result = self.runner.execute(request, execute)
             if policy.effect == "mutation" or result.mutations:
                 self.invalidate_searches()
-            return model_result(result, self.runner.authority, compact=getattr(self, "compact_results", False))
+            compact = getattr(self, "compact_results", False)
+            observation = model_result(result, self.runner.authority, compact=compact)
+            if (compact and name == "repo_search" and str(arguments.get("query", "")).isidentifier()
+                    and not arguments.get("regex") and len(observation.get("matches") or ()) > 1
+                    and self.is_tool_allowed("find_symbols")):
+                observation["navigation_hint"] = (
+                    "These are text occurrences. For a declaration, use find_symbols in a matching file or "
+                    "package. Use read_symbol with the qualified name to read only its body."
+                )
+            return observation
         except (ExecutionAuthorityError, ValueError) as exc:
             return {"ok": False, "error_code": "SANDBOX_VIOLATION" if self.workspace.sandbox == "readOnly" else "EXECUTION_AUTHORITY_REJECTED", "error": str(exc)}
 

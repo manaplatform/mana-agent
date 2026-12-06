@@ -283,11 +283,12 @@ def test_executor_signals_running_thread_and_waits_before_returning(stop_reason)
     graph = DependencyGraph.build([
         {"id": "running", "name": "write_file", "args": {"path": "x.py"}},
         {"id": "pending", "name": "read_file", "args": {"path": "x.py"}},
+        {"id": "queued", "name": "read_file", "args": {"path": "independent.py"}},
     ])
     async def exercise():
         cancel = asyncio.Event()
         timeout = 0.2 if stop_reason == "TOOL_GROUP_TIMEOUT" else 30
-        turn = asyncio.create_task(ParallelToolExecutor().execute_turn(
+        turn = asyncio.create_task(ParallelToolExecutor(max_concurrency=1).execute_turn(
             graph, Dispatcher(), cancel_ev=cancel, timeout_seconds=timeout))
         assert await asyncio.to_thread(started.wait, 3)
         if stop_reason == "CANCELLED":
@@ -296,7 +297,8 @@ def test_executor_signals_running_thread_and_waits_before_returning(stop_reason)
 
     results = asyncio.run(exercise())
     assert settled.is_set()
-    assert [row["status"] for row in results.values()] == ["cancelled", "cancelled"]
+    assert [row["status"] for row in results.values()] == ["cancelled", "cancelled", "cancelled"]
     assert all(json.loads(row["output"])["error_code"] == stop_reason for row in results.values())
     assert json.loads(results["running"]["output"])["reconciliation_required"]
     assert not json.loads(results["pending"]["output"])["reconciliation_required"]
+    assert not json.loads(results["queued"]["output"])["reconciliation_required"]

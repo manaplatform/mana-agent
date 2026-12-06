@@ -111,6 +111,11 @@ timings remain unverified.
 
 ### Python 3.15 setup and operation rendering
 
+The [Part 3 Linux Python 3.15 rerun](https://github.com/manaplatform/mana-agent/actions/runs/47651768964/job/146089208035)
+passed with both updated fixtures and the optional grammar tests. The
+[Part 4 integration report](../coding-intelligence-part4.md) records launch
+probes and candidate verification separately.
+
 The feature-branch CI run at `9d137584` reported two TUI test failures in the
 Ubuntu Python 3.15 job. The operation-row test queried the widget after a
 fixed pause even though the panel schedules rendering and mounts the row

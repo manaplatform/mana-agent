@@ -37,8 +37,9 @@ BUDGET_RENEWAL_TOOL = "renew_coding_budget"
 SHELL_TOOL_NAMES = frozenset({"run_command", "run_script_once", "shell"})
 USE_REPOSITORY_TOOL = "USE_REPOSITORY_TOOL"
 REPOSITORY_INSPECTION_DESCRIPTION = (
-    "Use read_file for a known range or repo_search for text. For declarations, types, or callers, "
-    "consider find_symbols, read_symbol, or navigate_symbol within the relevant package. "
+    "Use read_file for a known range and repo_search for text. For an ambiguous identifier or a type "
+    "definition, use find_symbols with the owning package and declaration kind. For a known method in "
+    "a large file, read_symbol with its qualified name. Use navigate_symbol for references or callers. "
     "For advanced rg or grep, select run_command with literal argv, using -e for the pattern and -- before explicit source files. "
     "For the top-level layout, call ls. Use git_status or git_diff for checkout state. "
     f"Select {ISOLATED_CHECK_TOOL} separately with direct argv for a build or check."

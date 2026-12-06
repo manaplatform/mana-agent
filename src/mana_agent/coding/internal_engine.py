@@ -12,7 +12,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import re
 import time
 import threading
 import uuid
@@ -95,18 +94,13 @@ from mana_agent.tools.batch_file_ops import (
     batch_move_files,
     batch_delete_files,
 )
-from mana_agent.tools.contracts import ToolContract, coding_tool_contracts
 from mana_agent.utils.text import extract_model_text
 
 
-def _evidence_result_fingerprint(content: str) -> str | None:
+def _evidence_result_fingerprint(result: Any) -> str | None:
     from mana_agent.agent.repository_investigation import observation_fingerprint
     from mana_agent.human_inbox.models import canonical_digest
 
-    try:
-        result = json.loads(content)
-    except (TypeError, ValueError):
-        return None
     if not isinstance(result, dict):
         return None
     def stable(value):
@@ -116,6 +110,7 @@ def _evidence_result_fingerprint(content: str) -> str | None:
                 "execution", "repository_evidence_refs", "repository_evidence_warning", "reused", "evidence",
                 "backend", "duration_ms", "returncode", "summary", "unavailable_executables",
                 "index", "query", "glob", "regex", "pattern", "artifact_ref", "files_parsed", "cache_hits", "backends",
+                "navigation_hint",
             }}
         if isinstance(value, list):
             return [stable(item) for item in value]
@@ -123,13 +118,13 @@ def _evidence_result_fingerprint(content: str) -> str | None:
 
     result = stable(result)
     if isinstance(result.get("results"), list):
-        rows = [_evidence_result_fingerprint(json.dumps(row)) for row in result["results"]]
+        rows = [_evidence_result_fingerprint(row) for row in result["results"]]
         ids = sorted({row for row in rows if row is not None})
         return canonical_digest(ids) if ids else None
     if result.get("ok") is False:
         return None
     if isinstance(result.get("observations"), list):
-        rows = [_evidence_result_fingerprint(json.dumps(row.get("result"))) for row in result["observations"]]
+        rows = [_evidence_result_fingerprint(row.get("result")) for row in result["observations"]]
         ids = sorted({row for row in rows if row is not None})
         return canonical_digest(ids) if ids else None
     if result.get("records"):
@@ -137,10 +132,9 @@ def _evidence_result_fingerprint(content: str) -> str | None:
     return observation_fingerprint({"result": result})
 
 
-def _coding_action_fingerprint(content: str) -> str | None:
+def _coding_action_fingerprint(result: Any) -> str | None:
     from mana_agent.human_inbox.models import canonical_digest
 
-    result = json.loads(content)
     if not isinstance(result, dict):
         return None
     digest = result.get("verification_progress_digest")
@@ -310,50 +304,24 @@ class InternalCodingEngine(CodingEngine):
 
     def _build_tool_definitions(self, dispatcher: ToolExecutionDispatcher) -> list[dict[str, Any]]:
         tool_schemas: list[dict[str, Any]] = []
-        seen_names: set[str] = set()
-        contracts = list(coding_tool_contracts())
-        if getattr(dispatcher, "evidence_tools", None) is not None:
-            contracts.extend(dispatcher.evidence_tools.contract(name) for name in dispatcher.evidence_tools.definitions)
-        for c in contracts:
-            if not dispatcher.is_tool_allowed(c.name):
+        for name, contract in dispatcher.tool_contracts.items():
+            if not dispatcher.is_tool_allowed(name):
                 continue
-            sanitized_name = re.sub(r"[^a-zA-Z0-9_-]", "_", c.name)
-            if sanitized_name in seen_names:
-                continue
-            seen_names.add(sanitized_name)
-            bound_schema = getattr(dispatcher.extra_tools.get(c.name), "input_model", None)
-            parameters = bound_schema.model_json_schema() if bound_schema is not None else dict(c.input_schema)
-            if c.name == "navigate_symbol" and not dispatcher.can_use_language_server():
+            parameters = dict(contract.input_schema)
+            if name == "navigate_symbol" and not dispatcher.can_use_language_server():
                 properties = dict(parameters["properties"])
                 properties["backend"] = {"type": "string", "enum": ["structure", "text"]}
                 properties["operation"] = {"type": "string", "enum": [
                     "definition", "references", "implementations", "imports", "related_types", "callers", "callees"]}
                 parameters["properties"] = properties
-            if c.name in {"run_command", "run_script_once", "shell"}:
+            if name in {"run_command", "run_script_once", "shell"}:
                 parameters["properties"] = {**parameters.get("properties", {}), "action_approval_id": {"type": "string"}}
             tool_schemas.append({
                 "type": "function",
                 "function": {
-                    "name": sanitized_name,
-                    "description": c.description,
+                    "name": name,
+                    "description": contract.description,
                     "parameters": parameters,
-                },
-            })
-        for extra_name, extra_fn in dispatcher.extra_tools.items():
-            if not dispatcher.is_tool_allowed(extra_name):
-                continue
-            sanitized_name = re.sub(r"[^a-zA-Z0-9_-]", "_", extra_name)
-            if sanitized_name in seen_names:
-                continue
-            seen_names.add(sanitized_name)
-            doc = getattr(extra_fn, "__doc__", "") or f"Custom tool {sanitized_name}"
-            schema = getattr(extra_fn, "input_model", None)
-            tool_schemas.append({
-                "type": "function",
-                "function": {
-                    "name": sanitized_name,
-                    "description": doc,
-                    "parameters": schema.model_json_schema() if schema is not None else {"type": "object", "properties": {}},
                 },
             })
         return tool_schemas
@@ -972,11 +940,22 @@ class InternalCodingEngine(CodingEngine):
         steering = steering_context(saved_native.get("native_messages", []))
         progress_goal = "\n".join((goal_context, *steering))
         progress_targets = set(task.allowed_files)
+        history_records = {}
 
         def checkpoint(*, poll=False):
-            nonlocal continuation, messages, source_changes, progress_goal, steering
+            nonlocal continuation, messages, source_changes, progress_goal, steering, history_records
             save = getattr(self, "save_native_continuation", None)
-            session.state.native_messages = [message.model_dump(mode="json") for message in messages]
+            current_records = {}
+            for message in messages:
+                identity = id(message)
+                entry = history_records.get(identity)
+                if entry is None:
+                    entry = (message, message.model_dump(mode="json"))
+                current_records[identity] = entry
+            # Holding the original object prevents identity reuse. Replaced or
+            # removed provider messages are serialized from their current objects.
+            history_records = current_records
+            session.state.native_messages = [current_records[id(message)][1] for message in messages]
             if adaptive_mode:
                 session.state.native_recovery = {
                     "native_seen_evidence": sorted(seen_evidence),
@@ -1787,14 +1766,17 @@ class InternalCodingEngine(CodingEngine):
                     call = calls[message.tool_call_id]
                     name = call["name"]
                     is_evidence = name in REPOSITORY_EVIDENCE_TOOLS
-                    fingerprint = (_evidence_result_fingerprint(message.content) if is_evidence or not adaptive_mode
-                                   else _coding_action_fingerprint(message.content))
+                    try:
+                        result = json.loads(message.content)
+                    except (TypeError, ValueError):
+                        continue
+                    if not isinstance(result, dict):
+                        continue
+                    fingerprint = (_evidence_result_fingerprint(result) if is_evidence or not adaptive_mode
+                                   else _coding_action_fingerprint(result))
                     if fingerprint is not None:
                         observed.add(fingerprint)
                     if not adaptive_mode:
-                        continue
-                    result = json.loads(message.content)
-                    if not isinstance(result, dict):
                         continue
                     if is_evidence and fingerprint in seen_evidence:
                         result = {"ok": True, "reused": True, "path": result.get("path"),

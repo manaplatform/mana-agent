@@ -3,6 +3,8 @@ name: eval-regression
 on:
   pull_request:
     paths:
+      - "src/mana_agent/coding/**"
+      - "src/mana_agent/context_cost/**"
       - "src/mana_agent/gateway/**"
       - "src/mana_agent/multi_agent/routing/**"
       - "src/mana_agent/multi_agent/runtime/**"
@@ -15,6 +17,8 @@ on:
   push:
     branches: [main]
     paths:
+      - "src/mana_agent/coding/**"
+      - "src/mana_agent/context_cost/**"
       - "src/mana_agent/gateway/**"
       - "src/mana_agent/multi_agent/routing/**"
       - "src/mana_agent/multi_agent/runtime/**"

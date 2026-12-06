@@ -61,7 +61,7 @@ Choose the interface that fits your workflow.
 | 🖥️ Desktop | ⌨️ Terminal (TUI) | 🐍 Python Core |
 | :--- | :--- | :--- |
 | Graphical execution workspace | Portable terminal experience | Python API and CLI |
-| Bundled Python | Bundled Python | Python 3.10–3.14 |
+| Bundled Python | Bundled Python | Python 3.10–3.15.2 |
 | [Download installer](https://github.com/manaplatform/mana-agent/releases) | [Download archive](https://github.com/manaplatform/mana-agent/releases) | [Install from PyPI](https://pypi.org/project/mana-agent/) |
 
 ### Install, configure, run
@@ -186,7 +186,13 @@ Mana-Agent supports different approaches to repository work. These are not a man
 | **DEBUG** | Bugs and regressions | Investigate the failure, narrow the cause, apply a targeted fix, and verify. |
 | **PLAN** | Changes requiring prior review | Use `/plan` to prepare and review the exact revision before approving execution. |
 
-[Read the AUTO, DEBUG, and PLAN workflow](docs/plan-and-act-modes.md)
+Native Internal Coding offers scoped text and structural navigation, exact
+patches, retained verification diagnostics, and concurrent independent
+operations in the same supervised assignment. Python navigation uses the
+standard library. Other supported grammars and isolated language servers
+are optional.
+
+[Coding modes](docs/plan-and-act-modes.md) · [Adaptive runtime](docs/adaptive-coding-runtime.md) · [Repository intelligence](docs/repository-intelligence.md)
 
 ## Architecture
 
