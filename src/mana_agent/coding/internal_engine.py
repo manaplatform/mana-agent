@@ -84,6 +84,7 @@ from mana_agent.coding.scheduler import (
     ParallelToolExecutor,
     classify_tool_operation,
     extract_target_paths,
+    settled_thread,
 )
 from mana_agent.tools.batch_file_ops import (
     batch_read_files,
@@ -746,6 +747,7 @@ class InternalCodingEngine(CodingEngine):
         from pydantic import ValidationError
         from httpx import ConnectError, ConnectTimeout
 
+        from mana_agent.chat.activity import safe_text
         from mana_agent.llm.engine import NativeLLMEngine
         from mana_agent.llm.errors import InvalidResponseError, StructuredOutputError, describe_decision_validation
         from mana_agent.llm.messages import AssistantMessage, SystemMessage, ToolResultMessage, UserMessage, messages_from_records
@@ -758,7 +760,8 @@ class InternalCodingEngine(CodingEngine):
         from mana_agent.coding.adaptive import (
             BUDGET_RENEWAL_TOOL, EVIDENCE_NEED, EVIDENCE_NEED_DESCRIPTION, EVIDENCE_NEED_MAX_LENGTH,
             REPOSITORY_EVIDENCE_TOOLS, REPOSITORY_INSPECTION_DESCRIPTION, SCOPED_SOURCE_TOOLS,
-            AdaptiveBudgetRenewal, AdaptiveCodingResult, AdaptiveWriteBudget, compact_adaptive_history, renewal_tool, result_tool,
+            AdaptiveBudgetRenewal, AdaptiveCodingResult, AdaptiveWriteBudget, compact_adaptive_history,
+            compact_tool_schema, renewal_tool, result_tool,
             validate_adaptive_group,
         )
         from mana_agent.coding.adaptive_progress import AdaptiveProgress, recovery_feedback
@@ -772,6 +775,8 @@ class InternalCodingEngine(CodingEngine):
         investigation = task.context.get("repository_investigation")
         adaptive_mode = task.context.get("adaptive_mode")
         adaptive_write = bool(adaptive_mode and task.requires_repository_write)
+        session.dispatcher.require_exact_patch = adaptive_write
+        session.dispatcher.compact_results = bool(adaptive_mode)
         activity = current_activity_context()
         durable_approvals = bool(adaptive_write and activity and activity.defer_action_approval)
         renew_budget = getattr(self, "renew_coding_budget", None) if adaptive_write else None
@@ -795,13 +800,17 @@ class InternalCodingEngine(CodingEngine):
                     properties[EVIDENCE_NEED] = {"type": "string", "maxLength": EVIDENCE_NEED_MAX_LENGTH,
                                                  "description": EVIDENCE_NEED_DESCRIPTION}
                     if function["name"] == "repo_search":
-                        function["description"] = ("Find a symbol or text. Supply repository-relative files or directories in paths, "
+                        function["description"] = ("Find literal text, identifier occurrences or patterns. Supply relevant files or directories in paths, "
                                                    "or a targeted filename glob in glob. Use ls if the top-level location is unknown.")
                         properties.pop("repository_reason", None)
                     elif function["name"] == "ls":
                         function["description"] = "List top-level repository entries."
                     schema["properties"] = properties
                     function["parameters"] = schema
+        if adaptive_mode:
+            for entry in tool_defs:
+                function = entry["function"]
+                function["parameters"] = compact_tool_schema(function["parameters"])
 
         use_programmatic = self._should_use_programmatic()
 
@@ -877,8 +886,9 @@ class InternalCodingEngine(CodingEngine):
             )
             if adaptive_write:
                 context_parts.append(
-                    "Pass build prerequisites in setup_argv. Keep the required check after the final change. "
-                    "Use the offered accounting renewal if a repair or required check needs more capacity."
+                    "Select checks from acceptance criteria, the diff and the owning package's test config. If coverage "
+                    "is unclear, look for references to changed symbols in scoped tests, then inspect the assertion. "
+                    "Use the final revision for acceptance checks."
                 )
                 context_parts.append(REPOSITORY_INSPECTION_DESCRIPTION)
             if task.context.get("runtime_capability_change"):
@@ -1060,7 +1070,7 @@ class InternalCodingEngine(CodingEngine):
             if cancel_ev.is_set():
                 raise asyncio.CancelledError()
             if response.get("approval_id"):
-                tool_result = await asyncio.to_thread(session.handle_function_call, {
+                tool_result = await settled_thread(session.handle_function_call, {
                     "call_id": call_id, "name": original.name, "arguments": original.args, "caller": original.caller,
                 }, approval_id=response["approval_id"])
                 output = tool_result["output"]
@@ -1454,11 +1464,30 @@ class InternalCodingEngine(CodingEngine):
                 session.dispatcher.runner.authority.policies[call["name"]].effect != "read_only"
                 for call in tool_calls if call["name"] in session.dispatcher.runner.authority.policies
             )
-            if self.parallel_scheduling_enabled and len(tool_calls) > 1 and not may_request_approval:
+            parallel = self.parallel_scheduling_enabled and len(tool_calls) > 1 and not may_request_approval
+            graph = None
+            if len(tool_calls) > 1 and (adaptive_mode or parallel):
+                try:
+                    graph = DependencyGraph.build(tool_calls, policies=session.dispatcher.runner.authority.policies)
+                    if not parallel and any(graph.nodes[parent].index > node.index
+                                            for node in graph.nodes.values() for parent in node.dependencies):
+                        raise ValueError("Place each prerequisite before its dependent in an approval-capable group.")
+                except (TypeError, ValueError) as exc:
+                    for call in tool_calls:
+                        messages.append(ToolResultMessage(
+                            content=json.dumps({"ok": False, "executed": 0, "error_code": "INVALID_TOOL_DEPENDENCIES",
+                                                "error": safe_text(str(exc))}),
+                            tool_call_id=call["id"], caller=call.get("caller")))
+                    session.state.native_pending_calls = []
+                    if adaptive_mode:
+                        if notice := record_progress(False):
+                            messages.append(UserMessage(notice))
+                        checkpoint()
+                    turn += 1
+                    continue
+            if parallel:
                 if len(tool_calls) > session.state.max_tool_calls - session.state.tool_calls_executed:
                     raise RuntimeError("The requested tool group exceeds the remaining coding tool budget")
-                # Parallel tool execution with dependency-aware scheduling
-                graph = DependencyGraph.build(tool_calls)
 
                 publish_coding_event(AgentEvent(
                     event_type="parallel.group.started",
@@ -1554,6 +1583,8 @@ class InternalCodingEngine(CodingEngine):
                     on_event=_on_parallel_event,
                     cancel_ev=cancel_ev,
                 )
+                if cancel_ev.is_set():
+                    raise asyncio.CancelledError()
 
                 publish_coding_event(AgentEvent(
                     event_type="parallel.group.completed",
@@ -1625,13 +1656,24 @@ class InternalCodingEngine(CodingEngine):
                         break
 
             else:
+                successful = set()
                 for index, tc in enumerate(tool_calls):
                     if cancel_ev.is_set():
                         raise asyncio.CancelledError()
 
                     fn_name = tc.get("name")
-                    args = tc.get("args") or {}
                     call_id = tc["id"]
+                    node = graph.nodes[call_id] if graph else None
+                    args = node.arguments if node else tc.get("args") or {}
+                    if node and (failed := node.success_dependencies - successful):
+                        messages.append(ToolResultMessage(content=json.dumps({
+                            "ok": False, "executed": 0, "error_code": "DEPENDENCY_FAILED",
+                            "error": "A required operation did not succeed.",
+                            "dependencies": sorted(failed),
+                        }), tool_call_id=call_id, caller=tc.get("caller")))
+                        session.state.native_pending_calls = [
+                            identity for identity in session.state.native_pending_calls if identity != call_id]
+                        continue
 
                     if session.state.tool_calls_executed >= session.state.max_tool_calls and fn_name != INVESTIGATE:
                         renewed, renewal_reason = await self._evaluate_progress_and_renew_budget(
@@ -1654,8 +1696,14 @@ class InternalCodingEngine(CodingEngine):
                             break
 
                     call_spec = {"call_id": call_id, "name": fn_name, "arguments": args, "caller": tc.get("caller")}
-                    fn_output = await asyncio.to_thread(session.handle_function_call, call_spec) if adaptive_mode else session.handle_function_call(call_spec)
+                    fn_output = await settled_thread(session.handle_function_call, call_spec) if adaptive_mode else session.handle_function_call(call_spec)
+                    if cancel_ev.is_set():
+                        raise asyncio.CancelledError()
                     output_str = fn_output.get("output", "")
+                    if graph and output_str:
+                        observed = json.loads(output_str)
+                        if isinstance(observed, dict) and observed.get("ok") is True and observed.get("approved", True):
+                            successful.add(call_id)
 
                     messages.append(ToolResultMessage(content=output_str, tool_call_id=call_id, caller=tc.get("caller")))
                     if not adaptive_mode:
@@ -1758,7 +1806,8 @@ class InternalCodingEngine(CodingEngine):
                     receipt_progress |= advances and bool(result.get("mutations") or result.get("verification_progress_digest"))
                     if feedback := recovery_feedback(name, result):
                         category, guidance = feedback
-                        result = {**result, "recovery": {"category": category, "guidance": guidance}}
+                        result = {**result, "recovery": {"category": category, **(result.get("recovery") or {}),
+                                                         "guidance": guidance}}
                     serialized = json.dumps(result, ensure_ascii=False)
                     if result.get("artifact_ref") and len(serialized) > 8_000:
                         from mana_agent.context_cost.compression import engineering_projection

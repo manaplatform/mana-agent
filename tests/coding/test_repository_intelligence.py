@@ -235,3 +235,23 @@ def test_diff_projection_preserves_index_versions_and_later_declarations():
     assert "index 1111111..2222222" in text and "+def replacement():" in text
     assert "b/first.py" in text and "b/second.py" in text
     assert result["stdout_omitted_lines"] and result["returncode"] == 0
+
+
+def test_scoped_package_map_distinguishes_matching_test_calls_from_names(tmp_path):
+    root = tmp_path.resolve()
+    for path, content in {
+        "billing/pyproject.toml": "[tool.pytest.ini_options]\n",
+        "billing/tests/test_total.py": "from billing.service import total\ndef test_total():\n    assert total() == 1\n",
+        "billing/tests/test_name_only.py": "def test_total():\n    assert 2 == 2\n",
+        "other/tests/test_total.py": "def test_total():\n    assert total() == 3\n",
+    }.items():
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content)
+    result = inspect(root, "repository_map", paths=["billing"], test_symbol="total")
+    assert result["package_boundaries"] == ["billing/pyproject.toml"]
+    assert result["test_candidate_basis"] == "naming"
+    assert set(result["test_candidates"]) == {"billing/tests/test_total.py", "billing/tests/test_name_only.py"}
+    assert result["test_coverage"] == "syntax_candidates"
+    assert {row["file"] for row in result["relationships"]} == {"billing/tests/test_total.py"}
+    assert all(row["coverage"] == "syntax_candidate" for row in result["relationships"])

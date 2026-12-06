@@ -202,7 +202,7 @@ def _resolve_target_path(
     return target, rel_posix, None
 
 
-def _atomic_write_bytes(target: Path, data: bytes) -> None:
+def _atomic_write_bytes(target: Path, data: bytes, *, mode: int | None = None) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=str(target.parent))
     try:
@@ -210,6 +210,8 @@ def _atomic_write_bytes(target: Path, data: bytes) -> None:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
+        if mode is not None:
+            os.chmod(tmp_name, mode)
         os.replace(tmp_name, target)
     finally:
         # If something went wrong before replace, cleanup temp file

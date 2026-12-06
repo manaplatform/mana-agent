@@ -207,7 +207,7 @@ def retrieve_coding_context(operation, selection: CodingContextSelection) -> dic
             selected = _slice_source(row, selection)
             if selected is not None:
                 return {"ok": True, **selected, **metadata}
-        if selection.line_start:
+        if content_type == "execution/verification" or selection.line_start:
             return {"ok": False, **metadata, "error_code": "RETAINED_RANGE_NOT_FOUND",
                     "error": "The retained content does not cover that source range."}
     if selection.query:
@@ -237,6 +237,11 @@ def working_context_summary(progress, execution_state) -> str:
         latest = execution_state.verification_results[-1].get("result", {})
         if latest.get("passed") is not None:
             fields.append("Latest recorded check passed." if latest["passed"] else "Latest recorded check failed.")
+        if progress.recovering and latest.get("passed") is False and latest.get("diagnostics"):
+            diagnostic = latest["diagnostics"][0]
+            fields.append(f"Observed diagnostic: {diagnostic.get('message', '')[:160]}.")
+            if latest.get("output_artifact_ref"):
+                fields.append(f"Retained output: {latest['output_artifact_ref']}.")
     if progress.recovering:
         fields.append("A bounded recovery window is active.")
     return " ".join(fields)

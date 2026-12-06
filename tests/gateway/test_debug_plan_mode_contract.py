@@ -857,7 +857,7 @@ def test_adaptive_checkout_build_renews_or_alarms_on_repeat(mode_gateway, monkey
     assert len({key for _, key in builds}) == len(builds)
     if repairs_until_success is None:
         assert result.status == "error"
-        assert len(builds) == 3
+        assert len(builds) == 1  # Repeated failures on the same observed source reuse the diagnostic.
         assert len(alarms) == 1
         assert not renewals
     else:
@@ -4107,3 +4107,93 @@ def test_adaptive_coding_uses_scoped_structural_discovery_and_retained_range(mod
     assert result.status == "success", result.message
     assert "return False" in target.read_text()
     assert observed["ref"]["evidence_id"]
+
+
+def test_adaptive_repair_uses_early_diagnostic_artifact_and_gates_failed_patch(mode_gateway):
+    import getpass
+    import sys
+
+    from mana_agent.coding.facade import UnifiedCodingAgentFacade
+    from mana_agent.coding.internal_engine import InternalCodingEngine
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+    from mana_agent.human_inbox.models import ResponseSubmission
+
+    gateway, workflow = mode_gateway
+    gateway._entry_router.llm = Decisions()
+    (gateway.root / "check.py").write_text(
+        "from pathlib import Path\n"
+        "if Path('app.py').read_text().strip() != 'after':\n"
+        "    print('app.py:1:1: error TS2322: fixture expected after', flush=True)\n"
+        "    print('routine build output\\n' * 1000, end='', flush=True)\n"
+        "    raise SystemExit(1)\n"
+    )
+    argv = [sys.executable, "-B", "check.py"]
+
+    def call(identity, name, **args):
+        return {"id": identity, "name": name, "args": args}
+
+    class Model:
+        turn = 0
+
+        async def generate(self, messages, *, continuation):
+            self.turn += 1
+            results = {msg.tool_call_id: json.loads(msg.content) for msg in messages if msg.role == "tool"}
+            if self.turn == 1:
+                calls = [
+                    call("stale", "apply_patch", patch="*** Begin Patch\n*** Update File: app.py\n@@\n-older\n+after\n*** End Patch\n"),
+                    call("premature", ISOLATED_CHECK_TOOL, argv=argv),
+                ]
+            elif self.turn == 2:
+                assert results["stale"]["recovery"]["applied"] is False
+                assert results["premature"]["error_code"] == "DEPENDENCY_FAILED"
+                calls = [call("reproduce", ISOLATED_CHECK_TOOL, argv=argv, purpose="baseline")]
+            elif self.turn == 3:
+                reproduction = results["reproduce"]
+                assert reproduction["diagnostics"][0]["code"] == "TS2322"
+                assert "fixture expected after" not in reproduction.get("output", "")
+                calls = [call("log", "context_read_artifact", artifact_ref=reproduction["output_artifact_ref"],
+                              query="fixture expected after")]
+            elif self.turn == 4:
+                assert "app.py:1:1: error TS2322" in results["log"]["content"]
+                calls = [call("repair", "write_file", path="app.py", content="after\n"),
+                         call("confirm", ISOLATED_CHECK_TOOL, argv=argv, criterion="app.py produces after")]
+            else:
+                assert results["confirm"]["passed"]
+                assert results["confirm"]["comparison"]["status"] == "passing_after_failure"
+                calls = [call("complete", CODING_RESULT_TOOL, disposition="complete", summary="Verified the repair.")]
+            return ModelResponse(tool_calls=calls)
+
+    model = Model()
+    gateway._coding_agent = UnifiedCodingAgentFacade(repo_root=gateway.root, default_mode="internal",
+        internal_engine=InternalCodingEngine(llm_client=model, programmatic_tool_calling_enabled=False))
+    result = workflow.start("session", "Repair app.py and verify its output", mode="auto", repair=True, workflow=workflow_choice())
+    for _ in range(3):
+        if result.status != "input_required":
+            break
+        task_id, pending = result.data["task_id"], result.data["inbox_id"]
+        item = workflow.inbox.repository.get(pending)
+        workflow.inbox.respond(ResponseSubmission(
+            inbox_item_id=pending, operation=ResponseOperation.APPROVE, actor_id=getpass.getuser(),
+            current_action_digest=item.action_digest, idempotency_key=f"verification:{pending}",
+        ))
+        result = workflow.wait_for_response(task_id, pending, timeout=8)
+    assert result.status == "success", result.message
+    assert result.data["goal_satisfied"] is True
+    assert [check["purpose"] for check in result.data["verification"]] == ["baseline", "acceptance"]
+
+
+def test_acceptance_receipt_is_stale_when_the_test_input_changes(mode_gateway):
+    from hashlib import sha256
+
+    gateway, workflow = mode_gateway
+    test_path = gateway.root / "check.py"
+    test_path.write_text("assert True\n")
+    state = {"verification": [{
+        "argv": ["python", "check.py"], "cwd": ".", "image": "", "expected": "pass",
+        "purpose": "acceptance", "passed": True, "exit_code": 0, "source_versions": {},
+        "input_versions": {"check.py": sha256(test_path.read_bytes()).hexdigest()},
+    }]}
+    workflow._adaptive_checks(state, gateway.root, write=True)
+    test_path.write_text("assert False\n")
+    with pytest.raises(ValueError, match="passing focused verification"):
+        workflow._adaptive_checks(state, gateway.root, write=True)

@@ -13,7 +13,7 @@ from hashlib import sha256
 import json
 import logging
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import sqlite3
@@ -965,34 +965,82 @@ class ModeWorkflow:
 
     def _verify_adaptive(self, task_id, child_id, root, state, command, *, approval_id=""):
         from mana_agent.coding.adaptive import AdaptiveVerificationCommand
+        from mana_agent.coding.verification_evidence import check_identity, compare_check
         from mana_agent.multi_agent.agents.tool_runner_agent import assert_tool_runner, current_operation
+        from mana_agent.transactional_actions.adapters import _redact_argv
 
         assert_tool_runner(ISOLATED_CHECK_TOOL)
         operation = current_operation()
         receipts = self._adaptive_mutations(child_id, root=root)
         versions = {path: self._file_digest(root, path)
                     for path in sorted(receipts.keys() | set(state.get("adaptive_read_drift_paths", ())))}
+        inputs = set(getattr(command, "inputs", ()))
+        for argv in (*getattr(command, "setup_argv", ()), command.argv):
+            for argument in argv[1:]:
+                if not argument or argument.startswith("-"):
+                    continue
+                try:
+                    selector = PurePosixPath(argument.split("::", 1)[0]).as_posix()
+                    name = repository_relative_path((Path(command.cwd) / repository_relative_path(selector)).as_posix())
+                    target = root / name
+                    if target.is_file() and target.resolve() == target:
+                        inputs.add(name)
+                except (OSError, ValueError, RuntimeError):
+                    continue
+        input_versions = {path: self._file_digest(root, path) for path in sorted(inputs)}
+        requested = {"argv": command.argv, "cwd": command.cwd, "image": command.image,
+                     "setup_argv": getattr(command, "setup_argv", ()), "expected": command.expected,
+                     "output_marker": command.output_marker}
+        identity = canonical_digest(check_identity(requested))
+        comparable = [row for row in state.get("verification", ())
+                      if row.get("command_identity", canonical_digest(check_identity(row))) == identity]
+        previous = comparable[-1] if comparable else None
+        if (isinstance(command, AdaptiveVerificationCommand) and previous and previous.get("passed") is False
+                and previous.get("source_versions") == versions and not command.repeat_reason.strip() and not approval_id
+                and previous.get("input_versions", {}) == input_versions
+                and previous.get("diagnostics")):
+            return {"ok": False, "executed": 0, "error_code": "UNCHANGED_FAILED_CHECK",
+                    "error": "This check already failed on the observed source. Inspect the diagnostic, repair the input, "
+                             "or give a concrete repeat_reason for an environmental change or flaky check.",
+                    "diagnostics": previous["diagnostics"][:2],
+                    **({"output_artifact_ref": previous["output_artifact_ref"]} if previous.get("output_artifact_ref") else {})}
         run = run_checkout_verification if isinstance(command, AdaptiveVerificationCommand) else run_isolated_verification
         outcome = asyncio.run(run(root, command, task_id=child_id, **({"approval_id": approval_id} if approval_id else {})))
+        operation.validate_live()
         if outcome.get("permission_required"):
             return outcome
         activity = current_activity_context()
         with activity.publication():
             self._check_live(task_id)
             self._check_live(child_id)
-            if any(self._file_digest(root, path) != digest for path, digest in versions.items()):
+            if any(self._file_digest(root, path) != digest for path, digest in (versions | input_versions).items()):
                 raise PermissionError("Verification inputs changed while the check was running.")
-            receipt = {**outcome, "argv": list(command.argv), "cwd": command.cwd, "expected": command.expected,
+            def public_argv(argv):
+                return [safe_text(part, limit=None, protected=operation.protected) for part in _redact_argv(list(argv))]
+
+            receipt = {**outcome, **requested, "argv": public_argv(command.argv), "command_identity": identity,
+                "output_marker": safe_text(command.output_marker, protected=operation.protected),
+                "setup_argv": [public_argv(argv) for argv in getattr(command, "setup_argv", ())],
+                "purpose": getattr(command, "purpose", "acceptance"),
+                "criterion": safe_text(getattr(command, "criterion", ""), protected=operation.protected),
                 "operation_id": operation.request.operation_id, "attempt_id": activity.attempt_id,
-                "source_versions": versions, "image": command.image,
+                "source_versions": versions, "input_versions": input_versions,
                 "output": safe_text(outcome["output"], protected=activity.protected_text)}
+            if comparison := compare_check(receipt, comparable):
+                receipt["comparison"] = comparison
             receipt["verification_progress_digest"] = canonical_digest([
                 command.argv, command.cwd, command.image, command.expected, command.output_marker,
-                getattr(command, "setup_argv", ()), versions, outcome["passed"], outcome["exit_code"],
+                getattr(command, "setup_argv", ()), versions, input_versions, outcome["passed"], outcome["exit_code"],
                 [setup["exit_code"] for setup in outcome.get("setup_receipts", ())],
             ])
             state.setdefault("verification", []).append(receipt)
             self._persist(task_id, state)
+        operation.emit("tool.verification", metadata={
+            "purpose": receipt["purpose"], "check_identity": identity, "capture_truncated": receipt.get("capture_truncated"),
+            "source_revision": canonical_digest([versions, input_versions]),
+            "diagnostics": [{"id": row["id"], "category": row["category"]} for row in receipt.get("diagnostics", ())],
+            "comparison": (receipt.get("comparison") or {}).get("status"),
+        })
         return {"ok": receipt["passed"], **receipt}
 
     def _adaptive_mutations(self, child_id: str, *, root: Path) -> dict[str, str]:
@@ -1034,17 +1082,21 @@ class ModeWorkflow:
         return changed
 
     def _adaptive_checks(self, state, root, *, write):
+        from mana_agent.coding.verification_evidence import check_identity, qualifies_for_completion
+
         versions = state.get("adaptive_source_versions", state.get("adaptive_file_versions", {}))
         if any(self._file_digest(root, path) != digest for path, digest in versions.items()):
             raise ValueError("Repository files changed. Refresh affected evidence and verify the current versions.")
         checks = {}
         for row in state.get("verification", []):
-            if row["expected"] == "pass":
-                checks[(tuple(row["argv"]), row["cwd"], row["image"])] = (
-                    row["source_versions"] == versions and row["passed"] and row["exit_code"] == 0
-                )
-        if write and (not checks or not all(checks.values())):
-            missing = [f"{shlex.join(argv)} in {cwd}" for (argv, cwd, _), passed in checks.items() if not passed]
+            if row["expected"] == "pass" and row.get("purpose", "acceptance") == "acceptance":
+                key = check_identity(row)
+                identity = row.get("command_identity", canonical_digest(key))
+                current_inputs = all(self._file_digest(root, path) == digest
+                                     for path, digest in row.get("input_versions", {}).items())
+                checks[identity] = (key, row["source_versions"] == versions and current_inputs and qualifies_for_completion(row))
+        if write and (not checks or not all(passed for _, passed in checks.values())):
+            missing = [f"{shlex.join(key[0])} in {key[1]}" for key, passed in checks.values() if not passed]
             raise ValueError("Completion requires passing focused verification against the current changes."
                              + (f" Re-run {', '.join(missing)}." if missing else ""))
 
@@ -3141,6 +3193,7 @@ def validate_step_patch(root: Path, step: PlanStep, patch: str) -> list[tuple[st
 async def run_checkout_verification(root: Path, command: AdaptiveVerificationCommand, *, task_id: str,
                                     approval_id: str = "") -> dict:
     from mana_agent.coding.programmatic import execute_coding_shell_action
+    from mana_agent.coding.verification_diagnostics import command_observation
     from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
     from mana_agent.transactional_actions.adapters import ShellActionAdapter
     from mana_agent.transactional_actions.runtime import default_action_gateway
@@ -3162,24 +3215,44 @@ async def run_checkout_verification(root: Path, command: AdaptiveVerificationCom
     setup_commands = command.setup_argv
     for index, argv in enumerate((*setup_commands, command.argv)):
         operation.validate_live()
+        setup = index < len(setup_commands)
+
+        def observe(result, *, capture_truncated=False):
+            exit_code = result.get("returncode")
+            output = "\n".join(str(result[key]) for key in ("stdout", "stderr", "error") if result.get(key))
+            diagnostic_pass = False
+            if (not setup and command.expected == "fail" and type(exit_code) is int
+                    and exit_code > 0 and exit_code not in {126, 127}):
+                marker = safe_text(command.output_marker, limit=None, protected=operation.protected)
+                safe_output = safe_text(output, limit=None, protected=operation.protected)
+                diagnostic_pass = bool(marker and marker == command.output_marker and marker in safe_output)
+            return {**command_observation(argv, output, passed=exit_code == 0,
+                                         exit_code=exit_code, operation=operation,
+                                         capture_truncated=capture_truncated, setup=setup),
+                    "expected_failure_observed": diagnostic_pass}
+
         adapter = ShellActionAdapter(
             argv=list(argv), cwd=cwd, environment={}, expected_outputs=[],
             parent_task_id=task_id, actor="user", originating_agent="internal_coding",
             policy_context={"tool": ISOLATED_CHECK_TOOL}, allow_command_result_verification=True,
             idempotency_key=f"checkout-verification:{operation.request.operation_attempt_id}:{index}",
-            timeout_seconds=command.timeout,
+            timeout_seconds=command.timeout, observe_result=observe,
         )
         exact_grant = approval_id if approved and approved.idempotency_key == adapter.idempotency_key else ""
         result = execute_coding_shell_action(gateway, adapter, **({"approval_id": exact_grant} if exact_grant else {}))
         if result.get("permission_required"):
             return result
         exit_code = result.get("returncode")
-        output = "\n".join(str(result.get(key) or "") for key in ("stdout", "stderr", "error")).strip()
-        output = safe_text(output, limit=None, protected=operation.protected)
-        command_receipt = {"exit_code": exit_code, "output": output[-2000:], "action_id": result.get("action_id")}
-        if index == len(setup_commands):
+        observed = result.get("command_observation")
+        if observed is None:
+            observed = observe(result)
+        command_receipt = {"exit_code": exit_code, "action_id": result.get("action_id"), **observed}
+        if not setup:
             passed = (exit_code == 0 and result.get("ok") is True if command.expected == "pass"
-                      else type(exit_code) is int and exit_code not in {0, 126, 127} and command.output_marker in output)
+                      else observed["expected_failure_observed"])
+            if passed and command.expected == "pass" and not observed["verification_available"]:
+                return {**command_receipt, "passed": False, "setup_receipts": setup_receipts,
+                        "error_code": "VERIFICATION_UNAVAILABLE", "error": "The check reported no executed tests."}
             return {**command_receipt, "passed": passed, "setup_receipts": setup_receipts}
         setup_receipts.append(command_receipt)
         if exit_code != 0 or result.get("ok") is not True:
@@ -3188,9 +3261,12 @@ async def run_checkout_verification(root: Path, command: AdaptiveVerificationCom
 
 
 async def run_isolated_verification(root: Path, command: VerificationCommand, *, task_id: str) -> dict:
+    from mana_agent.coding.verification_diagnostics import command_observation
     from mana_agent.execution.models import ExecutionRequest, NetworkMode, NetworkPolicy, SandboxSpec
     from mana_agent.execution.providers.local_docker import LocalDockerProvider
+    from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
     from mana_agent.tools.repository import checkout_file_candidates
+    from mana_agent.utils.process_stream import run_streaming_process
 
     setup_argv = getattr(command, "setup_argv", ())
     if command.uses_git_checkout or any(VerificationCommand(argv=argv).uses_git_checkout for argv in setup_argv):
@@ -3205,8 +3281,10 @@ async def run_isolated_verification(root: Path, command: VerificationCommand, *,
     candidates = checkout_file_candidates(root)
     provider = LocalDockerProvider()
     image = command.image or provider.default_image
-    image_lookup = subprocess.run([provider.docker_binary, "image", "inspect", "--format", "{{.Id}}", image],
-                                  capture_output=True, text=True, timeout=30, check=False)
+    operation = current_operation()
+    process = run_streaming_process if operation else subprocess.run
+    image_lookup = process([provider.docker_binary, "image", "inspect", "--format", "{{.Id}}", image],
+                           capture_output=True, text=True, timeout=30, check=False)
     if image_lookup.returncode != 0 or not image_lookup.stdout.strip():
         raise VerificationUnavailable(
             f"Docker could not access the local image {_code_span(image)}. Make the image available in Docker."
@@ -3215,6 +3293,8 @@ async def run_isolated_verification(root: Path, command: VerificationCommand, *,
         snapshot = Path(temporary).resolve()
         (snapshot / command.cwd).mkdir(parents=True, exist_ok=True)
         for name in candidates:
+            if operation:
+                operation.check_active()
             try:
                 path = root / repository_relative_path(name)
             except ValueError:
@@ -3238,12 +3318,16 @@ async def run_isolated_verification(root: Path, command: VerificationCommand, *,
             handle = await provider.start(handle)
             for argv in setup_argv:
                 setup = await provider.execute(handle, ExecutionRequest(argv=list(argv), cwd=command.cwd, environment=environment))
-                output = str(redact_secrets(setup.stdout + "\n" + setup.stderr))[-2000:]
-                setup_receipts.append({"exit_code": setup.exit_code, "output": output,
+                observed = command_observation(argv, setup.stdout + "\n" + setup.stderr,
+                    passed=setup.exit_code == 0 and not setup.timed_out and not setup.cancelled,
+                    exit_code=setup.exit_code, operation=current_operation(),
+                    capture_truncated=setup.capture_truncated, setup=True)
+                setup_receipts.append({"exit_code": setup.exit_code, **observed,
                     "execution_receipt": setup.model_dump(mode="json", exclude={"stdout", "stderr", "resource_usage"})})
                 if setup.exit_code != 0 or setup.timed_out or setup.cancelled:
                     return {"argv": list(command.argv), "cwd": command.cwd, "exit_code": None, "passed": False,
-                            "output": f"Verification setup command {len(setup_receipts)} did not complete successfully.\n{output}",
+                            **observed,
+                            "output": f"Verification setup command {len(setup_receipts)} did not complete successfully.\n{observed['output']}",
                             "setup_receipts": setup_receipts}
             result = await provider.execute(handle, ExecutionRequest(argv=list(command.argv), cwd=command.cwd, environment=environment))
         finally:
@@ -3251,8 +3335,10 @@ async def run_isolated_verification(root: Path, command: VerificationCommand, *,
     output = str(redact_secrets(result.stdout + "\n" + result.stderr))
     passed = (not result.timed_out and not result.cancelled and
               (result.exit_code == 0 if command.expected == "pass" else
-               result.exit_code not in {0, 126, 127} and command.output_marker in output))
+               result.exit_code > 0 and result.exit_code not in {126, 127} and command.output_marker in output))
+    observed = command_observation(command.argv, output, passed=result.exit_code == 0,
+        exit_code=result.exit_code, operation=current_operation(), capture_truncated=result.capture_truncated)
     return {"argv": list(command.argv), "cwd": command.cwd, "exit_code": result.exit_code,
-            "passed": passed, "output": output[-2000:],
+            "passed": passed and observed["verification_available"], **observed,
             "execution_receipt": result.model_dump(mode="json", exclude={"stdout", "stderr", "resource_usage"}),
             **({"setup_receipts": setup_receipts} if setup_receipts else {})}

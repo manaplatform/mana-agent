@@ -579,6 +579,7 @@ def coding_tool_contracts() -> list[ToolContract]:
             input_schema=_schema(
                 {
                     "patches": {"type": "array", "description": "List of patch items with patch text and optional approval ID"},
+                    "action_approval_id": {"type": "string"},
                     "rollback_on_failure": {"type": "boolean", "description": "Roll back touched files if any patch application fails"},
                     "check_only": {"type": "boolean", "description": "Dry-run validate all patches without mutating workspace"},
                 },
@@ -682,12 +683,14 @@ def coding_tool_contracts() -> list[ToolContract]:
         ToolContract(
             name="apply_patch",
             description=(
-                "Apply a Codex-style text patch inside the repository. "
-                "On stale context, re-reads targets, recovers via unique anchors, rebuilds, and retries within a bound."
+                "Apply a Codex-style patch. Use current file or symbol context and optional source hashes. "
+                "Refresh the affected range if the source or hunk is stale."
             ),
             input_schema=_schema(
                 {
                     "patch": {"type": "string"},
+                    "expected_sha256": {"type": "object", "additionalProperties": {"type": "string",
+                                        "pattern": "^(?:[a-f0-9]{64}|missing)$"}},
                     "check_only": {"type": "boolean"},
                     "action_approval_id": {"type": "string"},
                 },
@@ -723,7 +726,8 @@ def coding_tool_contracts() -> list[ToolContract]:
             name="apply_patch_batch",
             description=("Apply related Codex patches. Each patches entry contains a patch string beginning with "
                          "*** Begin Patch and ending with *** End Patch. Use *** Update File, *** Add File, or *** Delete File headers."),
-            input_schema=_schema({"patches": {"type": "array"}}, ["patches"]),
+            input_schema=_schema({"patches": {"type": "array"}, "action_approval_id": {"type": "string"},
+                                  "check_only": {"type": "boolean"}}, ["patches"]),
             output_schema=_schema({"ok": {"type": "boolean"}, "results": {"type": "array"}, "changed_files": {"type": "array"}}),
             error_format=common_error,
             safety_rules=[
@@ -898,7 +902,7 @@ def coding_tool_contracts() -> list[ToolContract]:
         ),
         ToolContract(
             name="find_symbols",
-            description="Find source declarations with qualified names and ranges. " + DISCOVERY_DESCRIPTION,
+            description="Locate declarations by name and kind. Returns qualified names and ranges for read_symbol. " + DISCOVERY_DESCRIPTION,
             input_schema=_schema({**structural_scope, "query": {"type": "string"}, "kind": {"type": "string"}}),
             output_schema=_schema({"symbols": {"type": "array"}, "truncated": {"type": "boolean"}}),
             error_format=common_error,
@@ -929,8 +933,8 @@ def coding_tool_contracts() -> list[ToolContract]:
         ),
         ToolContract(
             name="navigate_symbol",
-            description=("Find scoped declarations, references, imports, related types, implementations, callers, or callees. "
-                         "Structural relationships are syntactic candidates. Select backend text for textual matches."),
+            description=("Follow a symbol to definitions, references or callers within selected files or packages. "
+                         "Use structure for syntax candidates and text for literal matches."),
             input_schema=_schema({**structural_scope, **structural_location, "query": {"type": "string"},
                 "operation": {"type": "string", "enum": ["definition", "references", "implementations", "imports",
                                                           "related_types", "callers", "callees", "hover", "document_symbols",
@@ -943,9 +947,10 @@ def coding_tool_contracts() -> list[ToolContract]:
         ),
         ToolContract(
             name="repository_map",
-            description="Inspect a bounded layout of one package or directory. Optionally include observed import and export relationships.",
+            description="Find package manifests, entry points and candidate tests in one directory. Use test_symbol to locate test imports or calls.",
             input_schema=_schema({"paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 1},
-                                  "limit": structural_scope["limit"], "include_relationships": {"type": "boolean"}}, ["paths"]),
+                                  "limit": structural_scope["limit"], "include_relationships": {"type": "boolean"},
+                                  "test_symbol": {"type": "string", "minLength": 1, "maxLength": 250}}, ["paths"]),
             output_schema=_schema({}), error_format=common_error,
             safety_rules=["Read-only within the assigned checkout and selected paths."],
             examples=[{"input": {"paths": ["src"]}}],

@@ -56,6 +56,19 @@ Source-aware projections retain declarations and line ranges, diagnostic excerpt
 
 Part 3 can consume these existing source stamps, diagnostic projections, and operation receipts for verification and repair. The existing completion and exact approval contracts govern that work.
 
+## Scoped test discovery
+
+Use `repository_map` with one package or directory and an optional
+`test_symbol`. Package manifests identify where to look for test configuration.
+Test names supply discovery candidates. With a symbol, the map also reports
+candidate test calls and imports observed in the selected scope. Read the
+specific test or assertion to establish its relationship to the changed
+behavior. A model can also use `navigate_symbol` for references and callers in
+known files, or `repo_search` for identifier occurrences when no grammar is
+available. Parse limits, missing grammars and partial findings remain visible.
+See [verification and repair](adaptive-coding-runtime.md#verification-diagnostics-and-repair)
+for how current check results establish completion.
+
 ## Verification
 
 ```sh

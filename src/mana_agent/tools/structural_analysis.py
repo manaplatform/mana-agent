@@ -468,6 +468,7 @@ def inspect_structure(root: Path, tool: str, arguments: dict, *, cache: Structur
     limit = max(1, min(int(arguments.get("limit") or 100), 1000))
     path = arguments.get("path")
     query = str(arguments.get("query") or arguments.get("symbol") or "").strip()
+    test_symbol = str(arguments.get("test_symbol") or "").strip()
     action = arguments.get("operation") or "definition"
     glob = str(arguments.get("glob") or "**/*")
     if tool == "navigate_symbol" and action in {"hover", "document_symbols", "workspace_symbols", "diagnostics"}:
@@ -525,7 +526,11 @@ def inspect_structure(root: Path, tool: str, arguments: dict, *, cache: Structur
             "truncated": listing_truncated or any(len(items) > limit for items in categories.values()),
             "resolution": "layout_candidates",
         }
-        if not arguments.get("include_relationships"):
+        if test_symbol:
+            map_result["test_symbol"] = test_symbol
+            map_result["test_candidate_basis"] = "naming"
+            paths = categories["test_candidates"]
+        elif not arguments.get("include_relationships"):
             return map_result
 
     cache = cache or StructuralAnalysis(root, cache_files=0)
@@ -560,7 +565,13 @@ def inspect_structure(root: Path, tool: str, arguments: dict, *, cache: Structur
             return {"ok": False, "stale": True, "path": path, "error_code": "STALE_EVIDENCE",
                     "error": "Source changed since this symbol was observed. Locate its current range."}
         if tool == "repository_map":
-            candidates = [row for row in parsed.edges if row["kind"] in {"import", "export"}]
+            if test_symbol:
+                name = test_symbol.casefold().rsplit(".", 1)[-1]
+                candidates = [{**row, "coverage": "syntax_candidate"} for row in parsed.edges
+                              if row["kind"] in {"call", "import"}
+                              and row["callee"].casefold().rsplit(".", 1)[-1] == name]
+            else:
+                candidates = [row for row in parsed.edges if row["kind"] in {"import", "export"}]
         elif key == "edges":
             if tool == "call_graph":
                 candidates = [row for row in parsed.edges if row["kind"] == "call"
@@ -600,7 +611,8 @@ def inspect_structure(root: Path, tool: str, arguments: dict, *, cache: Structur
                        "limitations": len(limitations), "truncated": truncated, "duration_ms": metadata["duration_ms"]})
     if tool == "repository_map":
         return {**map_result, **metadata, "truncated": map_result["truncated"] or truncated,
-                "relationships": rows[:limit]}
+                "relationships": rows[:limit],
+                **({"test_coverage": "syntax_candidates" if rows else "unknown"} if test_symbol else {})}
     if tool == "read_symbol":
         if len(rows) != 1 or truncated:
             return {"ok": False, "error_code": "AMBIGUOUS_SYMBOL" if rows else "SYMBOL_NOT_FOUND",

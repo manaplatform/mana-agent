@@ -164,7 +164,7 @@ def _protected_text(authority: ToolExecutionAuthority) -> tuple[str, ...]:
     return (*tuple(getattr(authority.activity, "protected_text", ())), *environment)
 
 
-def model_result(result: ToolOperationResult, authority: ToolExecutionAuthority) -> dict[str, Any]:
+def model_result(result: ToolOperationResult, authority: ToolExecutionAuthority, *, compact: bool = False) -> dict[str, Any]:
     """Bound/redact model context; full execution evidence stays in scoped artifacts."""
     from mana_agent.repository_evidence.observations import SOURCE_OUTPUT_BYTES
 
@@ -191,6 +191,22 @@ def model_result(result: ToolOperationResult, authority: ToolExecutionAuthority)
             return [bounded(item, depth + 1) for item in value[:100]]
         return value
     payload = _public_value(result.result, _protected_text(authority))
+    if compact and isinstance(payload.get("execution"), dict):
+        execution = payload["execution"]
+        payload["execution"] = {key: execution[key] for key in (
+            "operation_id", "operation_attempt_id", "status", "duration_ms", "exit_code", "trace_complete"
+        ) if key in execution and execution[key] is not None}
+        if not execution.get("trace_complete", True):
+            payload["execution"]["omitted_bytes"] = execution.get("omitted_bytes", 0)
+    if result.tool_name == "verify_coding_change" and payload.get("diagnostics"):
+        # The persisted receipt keeps the preview. The model gets the observed
+        # diagnostic groups and a direct reference to the full available log.
+        payload["output"] = str(payload.get("output") or "")[-400:]
+        payload["diagnostics"] = payload["diagnostics"][:3]
+        if "setup_receipts" in payload:
+            payload["setup_receipts"] = [{key: row[key] for key in
+                ("exit_code", "action_id", "output_artifact_ref", "capture_truncated") if key in row}
+                for row in payload["setup_receipts"]]
     if source_read:
         # Keep the stamp, but don't duplicate the returned source in model context.
         rows = payload.get("files", [payload])
@@ -277,7 +293,9 @@ class RunningOperation:
             "delegation_path": [self.request.requested_by_agent_id, self.request.agent_id]}, self.protected)
 
     def check_active(self) -> None:
-        if self.authority.cancel():
+        from mana_agent.coding.scheduler import dispatch_stopping
+
+        if self.authority.cancel() or dispatch_stopping():
             raise InterruptedError("Execution cancelled by its owner")
         if self.request.deadline and datetime.now(timezone.utc) >= self.request.deadline:
             raise TimeoutError("Execution deadline expired")
@@ -387,7 +405,7 @@ class RunningOperation:
             self.offsets[channel] = offset + len(retained)
             self.retained_bytes += byte_count
             self.emit(f"tool.{channel}" if channel in {"stdout", "stderr"} else "tool.output",
-                stream_channel=channel, stream_offset=offset, output_preview=retained[:3000],
+                stream_channel=channel, stream_offset=offset, output_preview="" if channel == "verification" else retained[:3000],
                 content_reference=reference or "", content_length=len(retained), content_bytes=byte_count,
                 preview_truncated=len(retained) > 3000)
 
@@ -602,6 +620,8 @@ class ToolRunnerAgent:
         try:
             operation.validate_live()
             raw = implementation(copy.deepcopy(request.arguments))
+            if not observe_mutations:
+                operation.check_active()
             if not isinstance(raw, dict):
                 raw = {"ok": True, "result": raw}
             if raw.get("permission_required") or raw.get("status") in {"awaiting_approval", "waiting_approval"}:
@@ -637,6 +657,19 @@ class ToolRunnerAgent:
                 raw[status] = True
                 raw.setdefault("error", str(exc))
         mutations = _mutations(before, after, partial=status != "success")
+        if (request.tool_name in {"apply_patch", "apply_patch_batch", "batch_apply_patches"}
+                and isinstance(raw.get("files_changed"), list) and isinstance(raw.get("verification"), dict)):
+            applied = set(raw["files_changed"])
+            expected = {row["path"]: "missing" if row["check"] == "deleted" else row["expected"]
+                        for row in raw["verification"].get("checks", ())
+                        if row.get("check") in {"deleted", "content_sha256"} and row.get("path")}
+            for mutation in mutations:
+                if mutation.path not in applied or expected.get(mutation.path) != (mutation.after_sha256 or "missing"):
+                    mutation.status = "unknown"
+            if status == "success" and any(mutation.status == "unknown" for mutation in mutations):
+                status = "interrupted"
+                raw.update(ok=False, error_code="RECOVERY_RECONCILIATION_REQUIRED",
+                           error="Observed checkout changes did not match the patch's applied-file receipt.")
         if not before.complete or not after.complete or any(
             version is None or version.content is None
             for snapshot in (before, after) for version in snapshot.values()

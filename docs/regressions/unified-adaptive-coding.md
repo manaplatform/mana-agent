@@ -725,3 +725,52 @@ npm --prefix apps/desktop run check
 
 The gateway fixtures provide deterministic model actions. Verification
 requires Docker and an appropriate local image in a live session.
+
+## Native verification and tool recovery
+
+Long compiler and assertion failures were difficult to repair when the relevant
+diagnostic preceded the final 2,000 characters of command output. Checkout
+verification reduced the output before retaining it, and equivalent failed
+checks could run again against the same observed source. A successful exit
+could also describe a test process that executed zero tests.
+
+Checkout verification now retains a bounded redacted log through the existing
+context store, records structured diagnostic groups, and returns a compact
+preview. The durable action receipt retains the observation across setup and
+verification approvals. Acceptance receipts include the selected criterion,
+command identity, output and source version references. Baselines can support
+an observed before-and-after comparison. Skipped or empty tests and obvious
+informational commands give no acceptance credit. Explicit test and
+configuration inputs, along with regular files named in the command, must
+remain current.
+
+The previous dependency builder compared file paths by equality and treated
+each ordering edge as a success dependency. It also applied only to the
+parallel route, so a native group with potential approvals could start a check
+after its edit failed. Both dispatch routes now use the same registered
+effects and dependency rules. A directory read conflicts with a mutation of
+its child, and ordered diagnostics may follow a failure. Success prerequisites
+skip dependent checks while independent siblings can still settle. A cancelled
+thread wait requests cooperative stop and waits for the worker before releasing
+ownership. ToolRunner and Supervisor retain responsibility for an uncertain
+mutation.
+
+Native patch recovery previously relied on the legacy context recovery
+strategies. Native assignments now use exact hunks and can bind current source
+hashes. Replacements recheck the previewed versions before writing. A changed
+patch requires a fresh exact preview. A partial write reports remaining
+changes, with rollback limited to files that still contain the operation's
+own output when rollback was selected. Refresh the affected source before a
+new patch. The scheduler and hash checks cover admitted operations and observed
+content. Independent processes can change the checkout outside those controls.
+
+**Do not reintroduce** tail-only command receipts, verification after a failed
+required edit, acceptance from zero executed tests, fuzzy application of
+native patches, or release of a mutation owner based solely on cancellation
+of an awaiting coroutine.
+
+```bash
+venv/bin/python -m pytest -q tests/coding/test_verification_diagnostics.py tests/coding/test_repository_intelligence.py tests/test_parallel_tool_scheduler.py tests/test_apply_patch_context_recovery.py
+venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'early_diagnostic or checkpoint_resumes_verification_commands or receipt_is_stale'
+venv/bin/python -m pytest -q tests/coding/test_tool_runner_execution.py tests/coding/test_language_server.py tests/execution/test_execution_fabric.py
+```

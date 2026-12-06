@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import subprocess
 import threading
 import time
 import uuid
@@ -335,8 +336,10 @@ class ToolExecutionDispatcher:
                 selected_arguments["_mana_call_id"] = cid
             try:
                 return self._execute_builtin_tool(name, selected_arguments)
-            except (InterruptedError, TimeoutError):
+            except (InterruptedError, TimeoutError, subprocess.TimeoutExpired):
                 raise
+            except PermissionError as exc:
+                return {"ok": False, "error": str(exc), "error_code": "PERMISSION_DENIED"}
             except Exception as exc:
                 return {"ok": False, "error": str(exc), "error_code": "TOOL_EXECUTION_ERROR"}
 
@@ -401,7 +404,7 @@ class ToolExecutionDispatcher:
             result = self.runner.execute(request, execute)
             if policy.effect == "mutation" or result.mutations:
                 self.invalidate_searches()
-            return model_result(result, self.runner.authority)
+            return model_result(result, self.runner.authority, compact=getattr(self, "compact_results", False))
         except (ExecutionAuthorityError, ValueError) as exc:
             return {"ok": False, "error_code": "SANDBOX_VIOLATION" if self.workspace.sandbox == "readOnly" else "EXECUTION_AUTHORITY_REJECTED", "error": str(exc)}
 
@@ -412,7 +415,7 @@ class ToolExecutionDispatcher:
     def _execute_builtin_tool(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         from mana_agent.multi_agent.agents.tool_runner_agent import assert_tool_runner
         assert_tool_runner(tool_name)
-        from mana_agent.tools.apply_patch import safe_apply_patch
+        from mana_agent.tools.apply_patch import PatchFormatError, combine_disjoint_patches, safe_apply_patch
         from mana_agent.tools.edit_file import safe_edit_file, safe_multi_edit_file
         from mana_agent.tools.repository import (
             apply_patch_batch,
@@ -478,8 +481,12 @@ class ToolExecutionDispatcher:
                     self._language_server = LanguageServerNavigation(self.language_servers)
             try:
                 return self._language_server.run(current_operation(), args)
+            except TimeoutError as exc:
+                return {"ok": False, "backend": "lsp", "timed_out": True,
+                        "error_code": "LSP_TIMEOUT", "error": str(exc),
+                        "guidance": "Select structural navigation or scoped text search."}
             except (LanguageServerError, UnicodeError) as exc:
-                return {"ok": False, "error_code": "LSP_UNAVAILABLE", "error": str(exc),
+                return {"ok": False, "backend": "lsp", "error_code": "LSP_UNAVAILABLE", "error": str(exc),
                         "guidance": "Select structural navigation or scoped text search."}
 
         elif name in {"find_symbols", "call_graph", "read_symbol", "navigate_symbol", "repository_map"}:
@@ -576,9 +583,21 @@ class ToolExecutionDispatcher:
 
         elif name == "apply_patch":
             patch = str(args.get("patch") or "")
-            res = safe_apply_patch(repo_root=self.repo_root, patch=patch,
+            res = safe_apply_patch(repo_root=self.repo_root, patch=patch, check_only=bool(args.get("check_only")),
+                                   expected_sha256=args.get("expected_sha256"),
+                                   enable_recovery=not getattr(self, "require_exact_patch", False),
                                    action_approval_id=args.get("action_approval_id") or "")
             return res.to_dict() if hasattr(res, "to_dict") else res
+
+        elif name in {"apply_patch_batch", "batch_apply_patches"} and getattr(self, "require_exact_patch", False):
+            try:
+                patch, versions = combine_disjoint_patches(args["patches"])
+            except (PatchFormatError, TypeError, KeyError, ValueError) as exc:
+                return PreExecutionRejection(ok=False, error_code="INVALID_PATCH_FORMAT", error=str(exc))
+            return safe_apply_patch(repo_root=self.repo_root, patch=patch, check_only=bool(args.get("check_only")),
+                                    expected_sha256=versions, enable_recovery=False,
+                                    rollback_on_failure=bool(args.get("rollback_on_failure", True)),
+                                    action_approval_id=args.get("action_approval_id") or "")
 
         elif name == "apply_patch_batch":
             patches = list(args.get("patches") or [])

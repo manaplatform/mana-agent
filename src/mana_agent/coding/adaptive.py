@@ -44,9 +44,27 @@ REPOSITORY_INSPECTION_DESCRIPTION = (
     f"Select {ISOLATED_CHECK_TOOL} separately with direct argv for a build or check."
 )
 VERIFICATION_DESCRIPTION = (
-    "Run a direct build or check in the assigned checkout. Set cwd to '.' or a repository-relative directory. "
-    "Use setup_argv for prerequisites in the same checkout. Use file editing tools for source changes."
+    "Run a focused check for the changed behavior in its owning package. Broaden for shared interfaces, "
+    "integration risk or required checks. Select a baseline or diagnostic when investigating. "
+    "Use literal argv, a relative cwd, and setup_argv for prerequisites."
 )
+
+
+def compact_tool_schema(schema: dict) -> dict:
+    """Remove display annotations from a provider projection, preserving validation."""
+    compact = {}
+    for key, value in schema.items():
+        if key in {"title", "examples", "$comment"}:
+            continue
+        if key in {"properties", "patternProperties", "$defs"}:
+            value = {name: compact_tool_schema(child) if isinstance(child, dict) else child
+                     for name, child in value.items()}
+        elif key in {"items", "additionalProperties", "not", "if", "then", "else"} and isinstance(value, dict):
+            value = compact_tool_schema(value)
+        elif key in {"allOf", "anyOf", "oneOf", "prefixItems"}:
+            value = [compact_tool_schema(child) if isinstance(child, dict) else child for child in value]
+        compact[key] = value
+    return compact
 _PATCH_TOOLS = frozenset({"apply_patch", "apply_patch_batch", "batch_apply_patches"})
 _SOURCE_INSPECTION_PROGRAMS = frozenset({"cat", "find", "grep", "egrep", "fgrep", "head", "ls", "rg", "sed", "tail", "wc"})
 _POSIX_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish"})
@@ -246,11 +264,26 @@ class AdaptiveBudgetRenewal(BaseModel):
 class AdaptiveVerificationCommand(VerificationCommand):
     setup_argv: tuple[tuple[str, ...], ...] = Field(default=(), max_length=4)
     timeout: int = Field(default=120, ge=1, le=3600)
+    purpose: Literal["acceptance", "baseline", "diagnostic"] = "acceptance"
+    criterion: str = Field(default="", max_length=300, description="Behavior or requirement this check covers.")
+    inputs: tuple[str, ...] = Field(default=(), max_length=32, description="Repository-relative test, config or other input files to bind to this receipt.")
+    repeat_reason: str = Field(default="", max_length=300, description="New reason to repeat a failed check on the same observed inputs.")
+    output_marker: str = Field(default="", description="Required literal output when expected is fail.")
+
+    @classmethod
+    def __get_pydantic_json_schema__(cls, schema, handler):
+        # Keep the full command schema once. The inherited validator still
+        # enforces the conditional marker requirement on the host.
+        return handler(schema)
 
     @model_validator(mode="after")
     def validate_direct_commands(self):
+        from mana_agent.agent.mode import repository_relative_path
+
         if self.image:
             raise ValueError("Checkout verification runs locally without an image.")
+        for path in self.inputs:
+            repository_relative_path(path)
         for argv in (*self.setup_argv, self.argv):
             if not argv or not argv[0].strip() or any("\x00" in argument for argument in argv):
                 raise ValueError("Each setup or verification command needs a literal argv array.")
@@ -274,7 +307,10 @@ def validate_adaptive_tool(name: str, arguments: dict[str, Any]) -> tuple[str, s
             return "INVALID_PATCH_FORMAT", f"Select one to {limit} Codex patches, each in a patch field."
         for index, row in enumerate(patches, start=1):
             try:
-                extract_patch_operations(row.get("patch") if isinstance(row, dict) else None)
+                targets = [path.casefold() for path, _ in
+                           extract_patch_operations(row.get("patch") if isinstance(row, dict) else None)]
+                if len(targets) != len(set(targets)):
+                    raise PatchFormatError("Use one file operation per target and combine its hunks.")
             except PatchFormatError as exc:
                 return ("INVALID_PATCH_FORMAT", f"Patch {index}: {exc}. Use *** Begin Patch, a Codex file operation, "
                         "and *** End Patch. Use multi_edit_file for exact replacements in one file.")

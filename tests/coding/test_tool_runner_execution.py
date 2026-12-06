@@ -527,3 +527,29 @@ def test_native_search_activity_reports_command_outcome_and_bounded_preview(tmp_
     assert all(event.payload["display_argv"][-1] == "./types.ts" for event in commands)
     assert any("types.ts:1: export interface StorageAreaUsage {}" in event.output_preview for event in events)
     assert not any(event.event_type == "tool.stdout" for event in events)
+
+
+def test_patch_receipt_does_not_attribute_external_drift_to_the_assignment(tmp_path):
+    from hashlib import sha256
+
+    tmp_path = tmp_path.resolve()
+    applied = tmp_path / "applied.py"
+    external = tmp_path / "external.py"
+    applied.write_bytes(b"before")
+    external.write_bytes(b"before")
+    dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=tmp_path, task_id="patch-attribution")
+    runner = dispatcher.runner
+    request = runner.request("apply_patch", {"patch": "*** Begin Patch\n*** Update File: applied.py\n"
+        "*** Update File: external.py\n*** End Patch\n"}, call_id="patch", decision_id="selected")
+
+    def interrupted_patch(_):
+        applied.write_bytes(b"after")
+        external.write_bytes(b"concurrent user edit")
+        return {"ok": False, "files_changed": ["applied.py"], "verification": {"checks": [{
+            "check": "content_sha256", "path": "applied.py", "expected": sha256(b"after").hexdigest(),
+        }]}}
+
+    receipt = runner.execute(request, interrupted_patch)
+    assert {mutation.path: mutation.status for mutation in receipt.mutations} == {
+        "applied.py": "partial", "external.py": "unknown",
+    }

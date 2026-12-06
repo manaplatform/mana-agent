@@ -57,6 +57,11 @@ def action_identity(name: str, arguments: dict[str, Any]) -> str:
         if isinstance(command, list) and len(command) == 1 and "commands" in normalized:
             command = command[0]
         normalized = {"command": command, "cwd": normalized.get("cwd") or "."}
+    elif name == ISOLATED_CHECK_TOOL:
+        from mana_agent.coding.verification_evidence import check_identity
+
+        if normalized.get("argv"):
+            normalized = check_identity(normalized)
     return canonical_digest([_ALIASES.get(name, name), normalized])
 
 
@@ -66,25 +71,33 @@ def recovery_feedback(name: str, result: dict[str, Any]) -> tuple[str, str] | No
     status = result.get("search_status")
     if result.get("permission_required"):
         return "approval_required", "The exact action is waiting for approval."
-    if code in {"tool_not_authorized", "permissionerror", "search_permission_denied", "invalid_approval",
+    if code in {"tool_not_authorized", "permissionerror", "permission_denied", "search_permission_denied", "invalid_approval",
                 "sandbox_violation", "execution_authority_rejected"} or status == "permission_denied":
         return "permission_denied", "Use the existing approval path where offered or choose an authorized operation."
     if result.get("stale"):
         return "stale_evidence", "Refresh the affected source if it still matters to the task."
     if result.get("cancelled") or (result.get("execution") or {}).get("status") == "interrupted" or code == "recovery_reconciliation_required":
         return "interrupted", "Use the durable operation receipt to reconcile the outcome before any retry."
-    if result.get("timed_out") or status == "timed_out":
+    if code == "lsp_timeout":
+        return "timeout", "The server request stopped. Select scoped structural navigation or text search when useful."
+    if result.get("timed_out") or status == "timed_out" or (result.get("execution") or {}).get("status") == "timed_out":
         return "timeout", "Focus the operation or inspect its prerequisites before retrying."
     if status in {"invalid_pattern", "invalid_selection"} or code == "search_scope_rejected":
         return "invalid_search", "Correct the query, glob, or scoped paths specified in the result."
     if status in {"no_matches", "repeated_search"}:
         return str(status), "Use a different relevant query or scope, or inspect a known file or caller."
-    if code in {"file_not_found", "filenotfounderror", "not_found"}:
+    if code in {"file_not_found", "filenotfounderror", "not_found", "target_missing"}:
         return "file_not_found", "Locate the current path with a targeted search or listing."
     if code in {"patch_context_not_found", "patch_context_ambiguous", "patch_context_mismatch"}:
         return "patch_context_mismatch", "Read the affected range at its current source version before rebuilding the patch."
+    if code in {"stale_patch_source", "patch_write_failed"}:
+        return "stale_patch_source", "Refresh the affected source range and select a new exact patch."
+    if code == "patch_write_incomplete":
+        return "interrupted", "Review the recorded partial mutation before selecting another edit."
     if code in {"search_executable_missing", "missing_dependency", "dependency_missing", "lsp_unavailable"}:
         return "missing_dependency", "Check the prerequisite or choose a compatible authorized operation."
+    if code == "unchanged_failed_check":
+        return "unchanged_failed_check", "Use the retained diagnostic or explain what changed outside the observed source."
     if code in {"unknown_tool", "unsupported_operation", "notimplementederror"}:
         return "unsupported_operation", "Select a compatible registered tool."
     if code in {"invalid_arguments", "validationerror", "invalid_patch_format", "invalid_verification_command"}:
@@ -92,6 +105,9 @@ def recovery_feedback(name: str, result: dict[str, Any]) -> tuple[str, str] | No
     if code == "budget_exceeded":
         return "budget_exhausted", "Reassess remaining work and use the accounting renewal tool if offered."
     if name == ISOLATED_CHECK_TOOL and result.get("passed") is False:
+        observations = result.get("diagnostics") or ()
+        if any(row.get("category") in {"setup", "prerequisite"} for row in observations):
+            return "prerequisite_failed", "Inspect the retained setup or dependency diagnostic before selecting the next check."
         output = str(result.get("output") or "")[:4000]
         if _DEPENDENCY_ERROR.search(output):
             return "missing_dependency", "Inspect the missing prerequisite and run the check in the authorized environment."
@@ -176,9 +192,17 @@ class AdaptiveProgress:
             outcome = (result.get("passed"), result.get("exit_code"),
                        [row.get("exit_code") for row in result.get("setup_receipts") or ()])
             diagnostic = _DIAGNOSTIC_LINE.sub(r"\g<1>#", _DIAGNOSTIC_NOISE.sub("#", output)) if result.get("passed") is False else ""
-            digest = canonical_digest([name, action_identity(name, args), outcome, diagnostic])
+            observed = result.get("diagnostics") or ()
+            identities = sorted({row["id"] for row in observed if "id" in row})
+            if observed and result.get("passed") is False:
+                diagnostic = "\n".join(row.get("message", "") for row in observed[:2])
+            digest = canonical_digest([name, outcome, identities]) if identities and result.get("passed") is False else (
+                canonical_digest([name, action_identity(name, args), outcome, diagnostic]))
+            if result.get("verification_available") is False:
+                return advanced
             self.diagnostic_paths[:] = list(dict.fromkeys([
                 *self.diagnostic_paths, *_SOURCE_LOCATION.findall(output),
+                *(row["path"] for row in observed if row.get("path")),
             ]))[-_HISTORY_LIMIT:]
             if diagnostic:
                 self.diagnostic_topics[:] = list(dict.fromkeys(

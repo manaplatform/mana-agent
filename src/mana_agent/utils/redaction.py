@@ -111,7 +111,7 @@ def redact_json_line(line: str) -> str:
     if stripped and stripped[0] in "{[":
         try:
             parsed = json.loads(stripped)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             parsed = None
         if parsed is not None:
             return json.dumps(redact_secrets(parsed), ensure_ascii=False)

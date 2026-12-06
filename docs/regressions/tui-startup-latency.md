@@ -108,3 +108,24 @@ timer started. The two-second target remains open for a freshly unpacked
 portable archive. A stalled catalog was cancelled in about 0.17 seconds in
 the portable terminal probe, with the draft preserved. Linux and Windows
 timings remain unverified.
+
+### Python 3.15 setup and operation rendering
+
+The feature-branch CI run at `9d137584` reported two TUI test failures in the
+Ubuntu Python 3.15 job. The operation-row test queried the widget after a
+fixed pause even though the panel schedules rendering and mounts the row
+asynchronously. The GitHub setup test attempted to switch tabs while the
+provider field's startup focus could still select its tab.
+
+The fixtures now wait for the mounted operation rows and the corresponding
+rendered status. The setup test settles startup and clicks the GitHub and
+Overview tabs in a viewport that keeps both visible. The original checks
+for row identity, expansion, deferred GitHub status, and worker cancellation
+remain in place.
+
+**Do not reintroduce** a fixed render delay as proof that an operation row is
+mounted, or test tab activation while startup focus is still pending.
+
+```bash
+venv/bin/python -m pytest -q tests/test_execution_trace.py tests/test_tui_startup.py
+```

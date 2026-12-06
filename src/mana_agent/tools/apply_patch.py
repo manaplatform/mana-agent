@@ -832,13 +832,17 @@ def _verify_expected_result(
     return False
 
 
-def _apply_codex_update_exact(content: str, lines: Sequence[str], path: str) -> tuple[bool, str, str]:
+def _apply_codex_update_exact(content: str, lines: Sequence[str], path: str, *,
+                              details: dict[str, Any] | None = None) -> tuple[bool, str, str]:
     """Exact-context application requiring a unique old-block match (no recovery)."""
     file_text = _FileText.from_text(content)
-    for hunk in _split_update_hunks(lines):
+    matched = []
+    for index, hunk in enumerate(_split_update_hunks(lines), 1):
         payload = _hunk_payload(hunk)
         if not payload:
             continue
+        if details is not None:
+            details.update(hunk_index=index, failed_hunk="\n".join(hunk)[:1000])
         old_lines, new_lines, _removed, _added, _context, err = _hunk_signed_parts(payload)
         if err:
             return False, content, f"invalid patch hunk line for {path}: {err.split(': ', 1)[-1]}"
@@ -848,12 +852,34 @@ def _apply_codex_update_exact(content: str, lines: Sequence[str], path: str) -> 
                 file_text.lines.extend(list(new_lines))
             continue
         hits = _find_sequence(file_text.lines, old_lines)
+        if details is not None:
+            details.update(candidate_count=len(hits), candidates=[position + 1 for position in hits[:8]])
         if len(hits) == 0:
             return False, content, "patch_context_not_found"
         if len(hits) > 1:
-            return False, content, "patch_context_not_found"
+            return False, content, "patch_context_ambiguous" if details is not None else "patch_context_not_found"
         start = hits[0]
-        file_text.lines[start : start + len(old_lines)] = list(new_lines)
+        end = start + len(old_lines)
+        if details is None:
+            file_text.lines[start:end] = list(new_lines)
+            continue
+        changed_start, changed_end = start, end
+        for old, new in zip(old_lines, new_lines):
+            if old != new:
+                break
+            changed_start += 1
+        for old, new in zip(reversed(old_lines), reversed(new_lines)):
+            if old != new or changed_end <= changed_start:
+                break
+            changed_end -= 1
+        if any(changed_start < other_end and other_start < changed_end for other_start, other_end in matched):
+            return False, content, "patch_hunks_overlap"
+        matched.append((changed_start, max(changed_start + 1, changed_end)))
+        delta = len(new_lines) - len(old_lines)
+        if delta:
+            matched = [(left + delta, right + delta) if left >= end else (left, right)
+                       for left, right in matched]
+        file_text.lines[start:end] = list(new_lines)
     return True, file_text.to_text(), ""
 
 
@@ -1135,6 +1161,22 @@ def extract_patch_operations(patch: str) -> list[tuple[str, str]]:
     return [(item.path, item.op) for item in parsed]
 
 
+def combine_disjoint_patches(rows: list[dict[str, Any]]) -> tuple[str, dict[str, str]]:
+    """Build one exact patch action for a batch of disjoint file operations."""
+    seen = set()
+    sections = []
+    versions = {}
+    for row in rows:
+        patch = _strip_markdown_fences(row["patch"]).strip()
+        targets = [path.casefold() for path, _ in extract_patch_operations(patch)]
+        if seen.intersection(targets) or len(set(targets)) != len(targets):
+            raise PatchFormatError("Overlapping batch targets. Combine the hunks for each file in one patch.")
+        seen.update(targets)
+        sections.extend(patch.splitlines()[1:-1])
+        versions.update(row.get("expected_sha256") or {})
+    return "\n".join(["*** Begin Patch", *sections, "*** End Patch"]), versions
+
+
 def _safe_apply_patch_direct(
     *,
     repo_root: Path,
@@ -1144,6 +1186,9 @@ def _safe_apply_patch_direct(
     read_files: Sequence[str] | None = None,
     require_read: bool = False,
     enable_recovery: bool = True,
+    expected_sha256: dict[str, str] | None = None,
+    prepared: dict[str, str | None] | None = None,
+    rollback_on_failure: bool = False,
 ) -> dict[str, Any]:
     patch_text = _strip_markdown_fences(str(patch or ""))
     repo_root = repo_root.resolve()
@@ -1187,12 +1232,24 @@ def _safe_apply_patch_direct(
     any_update = False
     recovery_error = ""
     file_results: list[dict[str, Any]] = []
+    current_versions: dict[str, str] = {}
+    original_modes: dict[str, int] = {}
 
     for item in parsed:
         target = (repo_root / Path(item.path)).resolve()
         exists = target.exists()
         # Always re-read from disk for each file (fresh content for recovery).
         before = target.read_bytes().decode("utf-8") if exists else ""
+        if exists and not check_only:
+            original_modes.setdefault(item.path, target.stat().st_mode & 0o777)
+        current_version = hashlib.sha256(before.encode()).hexdigest() if exists else "missing"
+        current_versions.setdefault(item.path, current_version)
+        expected = (expected_sha256 or {}).get(item.path)
+        if expected is not None and expected != current_version:
+            return {"ok": False, "error_code": "stale_patch_source", "error": "Patch source changed.",
+                    "files_changed": [], "recovery": {"path": item.path, "expected_sha256": expected,
+                    "current_sha256": current_version, "applied": False, "reconciliation_required": False,
+                    "suggestion": "Read the current affected range and submit a newly reviewed patch."}}
         before_by_path.setdefault(item.path, before)
         if item.op == "add":
             if exists:
@@ -1242,7 +1299,8 @@ def _safe_apply_patch_direct(
             if enable_recovery:
                 patch_ok, after, patch_err, rec_meta = _apply_codex_update_with_recovery(current, item.lines, item.path)
             else:
-                patch_ok, after, patch_err = _apply_codex_update_exact(current, item.lines, item.path)
+                details = {}
+                patch_ok, after, patch_err = _apply_codex_update_exact(current, item.lines, item.path, details=details)
                 rec_meta = {
                     "strategy": "exact_context" if patch_ok else "",
                     "attempts": [{"attempt": 1, "strategy": "exact_context", "ok": patch_ok, "error": patch_err}],
@@ -1250,6 +1308,7 @@ def _safe_apply_patch_direct(
                     "candidate_count": 0,
                     "already_applied": False,
                     "recovery_error": "" if patch_ok else patch_err,
+                    **(details if not patch_ok else {}),
                 }
             for attempt in rec_meta.get("attempts") or []:
                 attempt_row = dict(attempt)
@@ -1300,6 +1359,14 @@ def _safe_apply_patch_direct(
                 result["anchors_searched"] = list(rec_meta.get("anchors_searched") or [])
                 result["candidates"] = list(rec_meta.get("candidates") or [])
                 result["failed_hunk"] = str(rec_meta.get("failed_hunk") or "")
+                result["recovery"] = {
+                    "path": item.path, "current_sha256": current_version, "expected_sha256": expected,
+                    "patch_failure_category": ("ambiguous_context" if patch_err == "patch_context_ambiguous" else
+                                               "overlapping_hunks" if patch_err == "patch_hunks_overlap" else "stale_context"),
+                    "failed_hunk": result["failed_hunk"], "applied": False, "reconciliation_required": False,
+                    **({"hunk_index": rec_meta["hunk_index"]} if rec_meta.get("hunk_index") else {}),
+                    "suggestion": "Use read_file or read_symbol to refresh the affected lines. Submit a corrected patch.",
+                }
                 _write_patch_history(repo_root=repo_root, patch=patch_text, result=result, touched_files=touched_files, check_only=check_only)
                 return result
             computed[item.path] = after
@@ -1344,28 +1411,69 @@ def _safe_apply_patch_direct(
     ).to_dict()
     result["files_changed"] = [] if check_only or strategy == "already_applied" else changed_files
     result["file_results"] = file_results
+    result["source_versions"] = current_versions
+    if prepared is not None:
+        prepared.update(computed)
     if not check_only and strategy != "already_applied":
+        from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
+        from mana_agent.tools.write_file import _atomic_create_bytes, _atomic_write_bytes
+
+        operation = current_operation()
+        applied_files = []
         for rel, after in computed.items():
             target = repo_root / rel
-            if after is None:
-                target.unlink()
-            else:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                # Preserve newline style detected from the before content when possible.
-                if rel in before_by_path and before_by_path[rel]:
-                    before_ft = _FileText.from_text(before_by_path[rel])
-                    after_ft = _FileText.from_text(after)
-                    # Keep original newline character if after was normalized to \n.
-                    if before_ft.newline != "\n":
-                        normalized = after.replace("\r\n", "\n").replace("\r", "\n")
-                        if after_ft.had_final_newline or normalized.endswith("\n"):
-                            body = before_ft.newline.join(normalized.splitlines())
-                            if after_ft.had_final_newline or normalized.endswith("\n"):
-                                body += before_ft.newline
-                            after = body
-                target.write_text(after, encoding="utf-8", newline="")
+            try:
+                if operation:
+                    operation.validate_live()
+                if target.resolve() != target or _patch_source_hash(target) != current_versions[rel]:
+                    raise OSError("Source changed before writing the patch.")
+                if rel not in changed_files:
+                    continue
+                if after is None:
+                    target.unlink()
+                elif current_versions[rel] == "missing":
+                    _atomic_create_bytes(target, after.encode())
+                else:
+                    _atomic_write_bytes(target, after.encode(), mode=original_modes[rel])
+                applied_files.append(rel)
+            except OSError as exc:
+                if isinstance(exc, (InterruptedError, TimeoutError)):
+                    raise
+                restored = []
+                for touched in reversed(applied_files) if rollback_on_failure else ():
+                    changed = computed[touched]
+                    digest = hashlib.sha256(changed.encode()).hexdigest() if changed is not None else "missing"
+                    destination = repo_root / touched
+                    try:
+                        if destination.resolve() != destination or _patch_source_hash(destination) != digest:
+                            continue
+                        if current_versions[touched] == "missing":
+                            destination.unlink()
+                        elif changed is None:
+                            _atomic_create_bytes(destination, before_by_path[touched].encode())
+                            destination.chmod(original_modes[touched])
+                        else:
+                            _atomic_write_bytes(destination, before_by_path[touched].encode(), mode=original_modes[touched])
+                        restored.append(touched)
+                    except OSError:
+                        continue
+                remaining = [path for path in applied_files if path not in restored]
+                result.update(ok=False, files_changed=remaining, restored_files=restored,
+                              rollback_performed=bool(restored), error=str(exc),
+                              error_code="patch_write_incomplete" if remaining else "patch_write_failed",
+                              recovery={"path": rel, "expected_sha256": current_versions[rel], "applied": bool(remaining),
+                                        "reconciliation_required": bool(remaining),
+                                        "suggestion": "Review mutation receipts and refresh the affected files before any retry."})
+                break
     _write_patch_history(repo_root=repo_root, patch=patch_text, result=result, touched_files=touched_files, check_only=check_only)
     return result
+
+
+def _patch_source_hash(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except FileNotFoundError:
+        return "missing"
 
 
 def safe_apply_patch(
@@ -1379,8 +1487,12 @@ def safe_apply_patch(
     enable_recovery: bool = True,
     action_approval_id: str = "",
     mutation_fence=None,
+    expected_sha256: dict[str, str] | None = None,
+    rollback_on_failure: bool = False,
 ) -> dict[str, Any]:
     """Preview read-only, but gate every patch mutation through ActionGateway."""
+    if expected_sha256:
+        enable_recovery = False
     if check_only:
         return _safe_apply_patch_direct(
             repo_root=repo_root,
@@ -1390,7 +1502,9 @@ def safe_apply_patch(
             read_files=read_files,
             require_read=require_read,
             enable_recovery=enable_recovery,
+            expected_sha256=expected_sha256,
         )
+    expected_content: dict[str, str | None] = {}
     preview_result = _safe_apply_patch_direct(
         repo_root=repo_root,
         patch=patch,
@@ -1399,6 +1513,8 @@ def safe_apply_patch(
         read_files=read_files,
         require_read=require_read,
         enable_recovery=enable_recovery,
+        expected_sha256=expected_sha256,
+        prepared=expected_content,
     )
     if not preview_result.get("ok"):
         from mana_agent.multi_agent.tools.tool_result import PreExecutionRejection
@@ -1423,30 +1539,11 @@ def safe_apply_patch(
     root = repo_root.resolve()
     activity = current_activity_context()
     action_task_id = activity.task_id if activity and activity.defer_action_approval else "patch-tool"
-    before_hashes = {
-        item.path: hashlib.sha256((root / item.path).read_bytes()).hexdigest()
-        if (root / item.path).is_file() else "missing"
-        for item in parsed
-    }
-    expected_content: dict[str, str | None] = {}
-    for item in parsed:
-        if item.op == "add":
-            expected_content[item.path] = _text_from_patch_lines(item.lines, "+")
-        elif item.op == "delete":
-            expected_content[item.path] = None
-        else:
-            current = expected_content.get(item.path)
-            if current is None:
-                current = (root / item.path).read_bytes().decode("utf-8")
-            if enable_recovery:
-                applied, after, _error, _metadata = _apply_codex_update_with_recovery(current, item.lines, item.path)
-            else:
-                applied, after, _error = _apply_codex_update_exact(current, item.lines, item.path)
-            if not applied:
-                return preview_result
-            expected_content[item.path] = after
+    before_hashes = preview_result["source_versions"]
     patch_hash = hashlib.sha256(str(patch).encode("utf-8")).hexdigest()
     binding = {"patch": patch_hash, "root": str(root)}
+    if rollback_on_failure:
+        binding["rollback_on_failure"] = True
     if action_task_id != "patch-tool":
         binding["task_id"] = action_task_id
 
@@ -1460,7 +1557,8 @@ def safe_apply_patch(
                 tool_name="file",
                 operation_name="patch_delete" if includes_delete else "patch",
                 target_resources=[str((root / item.path).resolve()) for item in parsed],
-                normalized_arguments={"patch_sha256": patch_hash},
+                normalized_arguments={"patch_sha256": patch_hash,
+                                      **({"rollback_on_failure": True} if rollback_on_failure else {})},
                 requested_capabilities=sorted({f"file.{item.op}" for item in parsed}),
                 expected_side_effects=[f"{item.op} {item.path}" for item in parsed],
                 data_disclosure=DataDisclosure.NONE,
@@ -1504,6 +1602,8 @@ def safe_apply_patch(
                     read_files=read_files,
                     require_read=require_read,
                     enable_recovery=enable_recovery,
+                    expected_sha256=before_hashes,
+                    rollback_on_failure=rollback_on_failure,
                 )
 
         def verify(self, action: ActionIntent, result: dict[str, Any]) -> VerificationEvidence:

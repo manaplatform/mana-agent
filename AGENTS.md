@@ -144,6 +144,15 @@ startup requires the existing command authorization and isolated source
 snapshot. Context projections must preserve provider-accepted history and
 exact approval and verification receipts.
 
+The native model selects focused checks and can return directly from an observed
+diagnostic to source inspection or repair. Completion requires current,
+qualifying acceptance receipts. Preserve diagnostic observations and their scoped
+output references. Require exact patch context, recheck bound source versions,
+and reconcile partial or unknown mutations before replaying an operation.
+Derive scheduling effects from host policies and distinguish ordering from
+successful prerequisites. The model may select a different authorized tool
+after a capability fails. A denial leaves that operation's authority unchanged.
+
 ### Rule 34 — Never switch coding engines on failure
 If the selected Codex backend is missing, unauthenticated, unavailable, or returns an invalid result, stop with a clear backend error. Likewise, do not fall back from an internal failure to Codex without a fresh authorized selection. Explicit user-initiated reconfiguration is a separate operation.
 

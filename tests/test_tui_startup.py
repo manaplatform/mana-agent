@@ -161,14 +161,15 @@ def test_setup_checks_github_only_when_tab_opens(monkeypatch):
 
         monkeypatch.setattr(ManaConfigurationApp, "_github_cli_status", staticmethod(check))
         app = ManaConfigurationApp()
-        async with app.run_test() as pilot:
+        async with app.run_test(size=(300, 45)) as pilot:
             tabs = app.query_one(TabbedContent)
+            await pilot.pause()
             assert tabs.active in {"overview", "providers"}
             assert not started.is_set()
-            tabs.active = "github"
+            assert await pilot.click(tabs.get_tab("github"))
             await asyncio.wait_for(started.wait(), timeout=3)
             assert str(app.query_one("#github-status", Static).renderable) == "GitHub CLI status pending"
-            tabs.active = "overview"
+            assert await pilot.click(tabs.get_tab("overview"))
             await pilot.pause()
             assert tabs.active == "overview"
         assert cancelled.is_set()

@@ -67,13 +67,16 @@ class LocalDockerProvider(ProviderBase):
         environment.pop("DOCKER_CONFIG")
         return DockerLanguageServerLaunch(prefix, environment, digest, argv)
 
-    async def _run(self, *args: str, timeout: int = 120, input_data: bytes | None = None) -> tuple[int, bytes, bytes]:
+    async def _run(self, *args: str, timeout: int = 120, input_data: bytes | None = None,
+                   capture_status: list[bool] | None = None, cleanup: bool = False) -> tuple[int, bytes, bytes]:
         try:
             from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
-            if current_operation() is not None:
+            if current_operation() is not None and not cleanup:
                 from mana_agent.utils.process_stream import run_streaming_process
                 completed = await asyncio.to_thread(run_streaming_process, [self.docker_binary, *args],
-                    timeout=timeout, input=input_data)
+                    timeout=timeout, input=input_data, stream_output=capture_status is None)
+                if capture_status is not None:
+                    capture_status.append(completed.capture_truncated)
                 return completed.returncode, completed.stdout.encode(), completed.stderr.encode()
             proc = await asyncio.create_subprocess_exec(
                 self.docker_binary, *args,
@@ -84,7 +87,7 @@ class LocalDockerProvider(ProviderBase):
             raise ProviderConfigurationError("Docker CLI is not installed", provider=self.name) from exc
         try:
             out, err = await asyncio.wait_for(proc.communicate(input_data), timeout=timeout)
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, asyncio.CancelledError):
             proc.kill()
             await proc.wait()
             raise
@@ -151,6 +154,11 @@ class LocalDockerProvider(ProviderBase):
         args += [image, "sleep", "infinity"]
         try:
             code, out, err = await self._run(*args, timeout=spec.execution_timeout_seconds)
+        except (InterruptedError, TimeoutError, subprocess.TimeoutExpired, asyncio.CancelledError):
+            # Provision may have created the container before the Docker client
+            # stopped. Cleanup is fenced to the provider's generated name.
+            await self._run("rm", "--force", "--volumes", name, timeout=30, cleanup=True)
+            raise
         finally:
             if env_file:
                 Path(env_file).unlink(missing_ok=True)
@@ -177,10 +185,13 @@ class LocalDockerProvider(ProviderBase):
         for key, value in request.environment.items():
             args += ["--env", f"{key}={value}"]
         args += [handle.external_id, *request.argv]
-        code, out, err = await self._run(*args, timeout=request.timeout_seconds, input_data=request.stdin.encode() if request.stdin is not None else None)
+        capture_status: list[bool] = []
+        code, out, err = await self._run(*args, timeout=request.timeout_seconds,
+            input_data=request.stdin.encode() if request.stdin is not None else None, capture_status=capture_status)
         return ExecutionResult(
             exit_code=code, stdout=out[:request.capture_limit_bytes].decode(errors="replace"),
             stderr=err[:request.capture_limit_bytes].decode(errors="replace"),
+            capture_truncated=any(capture_status) or max(len(out), len(err)) > request.capture_limit_bytes,
             started_at=started, completed_at=utc_now(), provider=self.name, sandbox_id=handle.sandbox_id,
         )
 
@@ -234,7 +245,9 @@ class LocalDockerProvider(ProviderBase):
         await self._run("stop", "--time", "5", handle.external_id, timeout=15)
 
     async def cleanup(self, handle: SandboxHandle) -> None:
-        await self._run("rm", "--force", "--volumes", handle.external_id, timeout=30)
+        code, _, error = await self._run("rm", "--force", "--volumes", handle.external_id, timeout=30, cleanup=True)
+        if code and b"No such container" not in error:
+            raise ExecutionFailedError("Docker sandbox cleanup failed", provider=self.name)
 
     async def healthcheck(self) -> ProviderHealth:
         if shutil.which(self.docker_binary) is None:

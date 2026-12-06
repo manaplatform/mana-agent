@@ -12,14 +12,13 @@ and existing staged tasks keep their staged execution contracts.
 
 `verify_coding_change` runs selected arguments in the assigned checkout for
 realtime write tasks. Read-only verification uses the isolated Docker verifier.
-A failed check returns its exit code and bounded output to Coding, which can
-repair the implementation in the same attempt. Passing checks must match the
-current versions of files associated with the assignment's tool receipts and
-any observed source drift.
-
-Selecting the same command again after a settled checkout check creates a new
-receipt. An unfinished check or one with an uncertain outcome still requires
-supervisor reconciliation before it can run again.
+A failed check returns its exit code, observed diagnostics and retained output
+references to Coding, which can repair the implementation in the same attempt.
+Passing acceptance checks must match the current versions of the changed and
+observed drift paths, along with their recorded check inputs. A failed command
+on the same observed inputs returns the earlier diagnostic unless the model
+supplies a concrete repeat reason. An unfinished check or one with an
+uncertain outcome requires supervisor reconciliation before another execution.
 The native terminal decision can report completion, identify a blocker, or
 ask for material clarification. Production capability changes additionally
 require source-backed runtime reachability and existing integration verification.
@@ -193,6 +192,65 @@ through its existing tools. Source-aware projections keep exact observation
 references, and source changes continue to reconcile through the same native
 checkpoint. Structural tools remain optional on each model turn.
 
+### Verification diagnostics and repair
+
+The model chooses checks from the acceptance criteria, changed behavior, relevant
+tests, runtime entry points, and package configuration. Start with the smallest
+check that exercises the affected behavior. Broaden the selection for required
+checks, shared interfaces, security boundaries, and cross-package behavior.
+Use a known test directly or use [scoped test discovery](repository-intelligence.md#scoped-test-discovery)
+when coverage is unclear. Compilation, linting, type checking, runtime and
+integration tests remain ordinary model-selected commands.
+
+Set `purpose` to `baseline` or `diagnostic` when reproducing a failure or
+investigating the environment. Acceptance is the default for saved and new
+checks. Use `criterion` to record the requirement exercised by the check and
+`inputs` to name repository-relative fixtures, configuration files or other
+known inputs. The host also captures regular files passed directly in command
+arguments. Required acceptance checks must pass against the current checkout.
+Tool version queries, collection-only runs and recognized empty test runs
+cannot establish completion. Production capability changes still require the
+existing source-backed wiring chain and integration verification.
+
+Matching command, setup, and environment identities allow the loop to compare
+baseline and current receipts. Outcomes include a failure after an observed
+pass, a pass after a failure, and different results on the same observed
+inputs. An identical baseline diagnostic supports the statement that the
+failure was already observed. The comparison is limited to recorded inputs
+and does not establish the cause of a regression or prove that a test is flaky.
+
+Checkout checks capture stdout and stderr under the existing ToolRunner
+limits and retain redacted output in the scoped context artifact store. Use
+`context_read_artifact` with `output_artifact_ref` and a text query or page
+offset. The output is an observation of the recorded command invocation.
+The receipt carries capture and preview truncation independently, so the model
+can tell when a display preview was shortened and when the available artifact
+itself is incomplete. Setup output stays associated with its own action receipt
+and survives a subsequent approval pause.
+
+The extractor groups observed Python and pytest exceptions, TypeScript and
+ESLint results, Jest and Vitest failures, Node.js exceptions, Go and Rust
+diagnostics, and common C, C++, Java and PHP compiler or runtime messages.
+It accepts common JSON formats emitted by an already selected command and
+uses a bounded text fallback for other formats. Stable diagnostic identities
+ignore line and timing noise where possible. The model can inspect source, use
+retained context, or choose another authorized operation without leaving the
+current assignment. No diagnostic is recorded as a verified root cause.
+
+### Exact patches and recovery
+
+Realtime native patches use exact context. Supply the source hash from a
+current read when available. On stale or ambiguous context, refresh the
+affected range with `read_file` or `read_symbol` and submit a corrected patch.
+An exact approval remains bound to the reviewed patch and its previewed
+source hashes. A native batch of disjoint patches uses one exact action.
+Files are checked again before replacement. A write failure after an earlier
+replacement reports the affected file and known changes, leaving reconciliation
+to the existing receipts and Supervisor. Independent external writers are
+outside the scheduler's lock and multi-file operations cannot be filesystem
+transactions across arbitrary processes. Staged and external coding retain
+their existing workflows.
+
 ## Unresolved bugs and external evidence in staged workflows
 
 The Main Model can select research at coding turn/yield boundaries after evaluating a typed debugging report, local evidence, attempted fixes and installed versions. Both engines return a report as pending work. Research uses the existing autonomous controller and search providers, then returns an untrusted, sourced recommendation to the same task/backend. A fixed number of failures never triggers a search.
@@ -256,13 +314,12 @@ Mana-Agent's **Internal Coding Engine** provides high-throughput, native softwar
 
 When a model response returns multiple tool calls within a single turn, the engine uses an intelligent, dependency-aware scheduler (`DependencyGraph` and `ParallelToolExecutor`) to analyze and schedule operations:
 
-1. **Independent Reads & Searches**: Executed concurrently under a bounded semaphore (default `max_concurrency=10`).
-2. **Non-Conflicting Writes**: Target paths are inspected; mutations touching completely disjoint files execute concurrently without race conditions.
-3. **Conflicting Writes**: Two or more writes touching the same file path are strictly serialized in turn order.
-4. **Read-after-Write & Write-after-Read**: Dependencies on the same path are preserved to prevent stale reads and out-of-order mutations.
-5. **Verification & Tests**: Test scripts, shell commands, and verification checks (`verify_project`, `run_command`) run sequentially after all preceding write operations finish.
-6. **In-Flight Deduplication & Caching**: Concurrent identical reads are coalesced via single-flight deduplication. Read results are cached with TTL and automatically invalidated when any write touches the corresponding path.
-7. **Partial Failure Isolation**: An error in one independent branch does not cancel successful sibling operations. Only downstream dependent children are marked as skipped.
+1. Independent reads and searches can run concurrently under the configured semaphore.
+2. The scheduler uses registered operation effects and canonical file and directory scopes. Unknown commands and Git changes conservatively claim the checkout. Parent and child paths, patch targets, and both sides of a move conflict.
+3. Ordering edges allow diagnostics after a failed command. Success edges prevent an acceptance check after a failed prerequisite and preserve independent siblings. Explicit dependencies are validated before dispatch. The same prerequisites apply to approval-capable groups, which keep serial dispatch and the existing inbox suspension.
+4. Disjoint writes can be scheduled independently where the host permits it. ToolRunner retains the workspace mutation lock, so dispatch independence can still result in serialized filesystem writes.
+5. Cancellation and the group deadline stop new dispatch, signal compatible workers and subprocesses, and wait for running threads to settle. A timed-out or cancelled wait does not prove the operation stopped without side effects. Uncertain receipts still require reconciliation.
+6. Read reuse stays versioned by the native dispatcher. A broad write invalidates overlapping cached reads, including directory results.
 
 ### Batch Filesystem Layer
 
@@ -300,3 +357,64 @@ All operations stream structured events into a single persistent `CodingActivity
 - Active concurrency meter.
 - Current activity, such as reading, editing, debugging, or verifying.
 - Automatic error signature recording into `GlobalMemory`.
+
+### Part 3 evaluation
+
+The immediate reference is `9d13758481b824329fd378901c0a93eee3ffa310`.
+The paired repository-intelligence runs used the same eight disposable
+fixtures, fixture manifest, model/tool call budgets and default approval
+policy. Scripted runs completed and independently satisfied all eight
+fixture checks in both versions. The live runs used `gpt-6-luna` with the
+same output budget and no automatic approval grants.
+
+| Measurement | Part 2 reference | Part 3 candidate |
+| --- | ---: | ---: |
+| Scripted fixture checks passed | 8 / 8 | 8 / 8 |
+| Scripted runtime completions | 8 / 8 | 8 / 8 |
+| Scripted model and tool calls | 38 / 30 | 38 / 30 |
+| Scripted serialized input bytes | 519,115 | 462,989 |
+| Scripted median assignment duration | 0.201 s | 0.202 s |
+| Live objective fixture edits | 8 / 8 | 8 / 8 |
+| Live runtime completions | 0 / 8 | 0 / 8 |
+| Live runtime waiting / failed | 7 / 1 | 8 / 0 |
+| Live provider input tokens | 610,523 | 525,946 |
+| Live provider output tokens | 6,311 | 6,121 |
+| Live model and tool calls | 59 / 47 | 55 / 46 |
+| Live structural calls | 0 | 0 |
+| Live median time to first relevant evidence | 6.36 s | 10.63 s |
+| Live median time to first edit | 10.84 s | 14.40 s |
+| Live median assignment duration | 19.42 s | 28.20 s |
+
+The initial Part 3 live run used 631,118 provider input tokens. The subsequent
+run with compact tool schemas and receipt projections used 525,946 tokens,
+13.9% below Part 2. The sampled live duration was longer. The live runs
+left approval boundaries unresolved and provide no evidence of a live
+completion gain or model adoption of structural tools. Scripted structural
+calls and the scoped package test-discovery regression exercise the capability.
+
+A separate deterministic replay used identical command outputs with the
+checkout receipt builder. Part 2 dropped the early TypeScript and Python
+assertion diagnostics. Part 3 preserved both and provided an output reference
+for all four samples. Part 2 accepted a zero-executed-test sample, and Part 3
+classified it as unavailable. The scheduler ordered a scoped search before
+the conflicting child edit in the candidate. Independent sibling reads
+completed in both variants. The large TypeScript replay's warm median was
+about 5 ms for Part 2 and 21 ms for Part 3 in the sampled run. Fresh-process
+CLI imports took 6.19 and 3.54 seconds in the scripted runs, and 3.55 and
+3.79 seconds in the live runs. These single startup samples include process
+and filesystem cache differences. The probes use recorded outputs
+and an in-memory artifact sink. The gateway integration regression tests
+actual output retention, exact approval, repair and completion.
+
+```bash
+PYTHONPATH=/path/to/part-2/src venv/bin/python scripts/benchmark_verification_intelligence.py
+PYTHONPATH=src venv/bin/python scripts/benchmark_verification_intelligence.py
+PYTHONPATH=/path/to/part-2/src venv/bin/python scripts/benchmark_repository_intelligence.py --variant candidate --rounds 1 --output /tmp/mana-part3-reference.json
+PYTHONPATH=src venv/bin/python scripts/benchmark_repository_intelligence.py --variant candidate --rounds 1 --output /tmp/mana-part3-candidate.json
+```
+
+For a live comparison, use `--live`, the same configured
+`MANA_PART2_EVAL_KEY`, and the same default approval policy in isolated
+state directories. Keep the original main-branch baseline as well as the
+immediate Part 2 reference for Part 4. The full SWE-bench comparison,
+version changes and release preparation belong to Part 4.
