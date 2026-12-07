@@ -16,7 +16,7 @@ from mana_agent.llm.errors import (
     StructuredOutputError, classify_sdk_http_failure, describe_decision_validation,
 )
 from mana_agent.llm.messages import messages_from_records, validate_conversation
-from mana_agent.llm.registry import metadata_binding, resolve_profile
+from mana_agent.llm.registry import resolve_profile
 from mana_agent.llm.tools import tool_specification
 from mana_agent.llm.types import InferenceRequest, ModelResponse, StreamEvent, ContinuationState
 
@@ -80,6 +80,7 @@ class NativeLLMEngine:
             base_url=connection.base_url, default_headers=connection.headers, model_configuration=model_configuration,
             timeout=self.timeout, max_retries=self.max_attempts - 1)
         updated.context_cost_governor = self.context_cost_governor
+        updated.metadata_discovery = self.metadata_discovery
         self.__dict__.update(updated.__dict__)
 
     def profile(self, parameters: dict[str, Any] | None = None):
@@ -401,23 +402,9 @@ class NativeLLMEngine:
         if self.adapter is not None or all(selected.supports(name) for name in required):
             return selected
         from mana_agent.llm.discovery import ModelDiscoveryService
-        from mana_agent.config.user_config import load_model_cache
-        from datetime import datetime, timedelta, timezone
-        cached = load_model_cache(self.provider, self.base_url)
-        if cached is not None and cached.created_at:
-            try:
-                created = datetime.fromisoformat(cached.created_at)
-                binding = metadata_binding(self.provider, self.base_url, hashlib.sha256(self.api_key.encode()).hexdigest(),
-                    hashlib.sha256(json.dumps(self.headers, sort_keys=True).encode()).hexdigest(),
-                    hashlib.sha256(json.dumps(self.query, sort_keys=True).encode()).hexdigest())
-                if (created.tzinfo and datetime.now(timezone.utc) - created < timedelta(hours=24)
-                    and any(isinstance(record, dict) and record.get("id") == self.model
-                            and record.get("_mana_catalog_binding") == binding for record in cached.models)):
-                    return selected
-            except ValueError:
-                pass
-        discovery = self.metadata_discovery or ModelDiscoveryService()
-        await discovery.refresh_metadata(provider=self.provider, base_url=self.base_url, api_key=self.api_key, model_id=self.model,
+        if self.metadata_discovery is None:
+            self.metadata_discovery = ModelDiscoveryService()
+        await self.metadata_discovery.refresh_metadata(provider=self.provider, base_url=self.base_url, api_key=self.api_key, model_id=self.model,
             default_headers=self.headers, query_params=self.query)
         return self.profile(parameters)
 

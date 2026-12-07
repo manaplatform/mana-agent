@@ -54,6 +54,12 @@ class SessionService:
             self._active_by_frontend[frontend] = record.session_id
             return record
 
+    def create_for_repository(self, repository_id: str, *, frontend: str) -> SessionRecord:
+        with self._lock:
+            record = self.workspaces.create_session_for_repository(repository_id)
+            self._active_by_frontend[frontend] = record.session_id
+            return record
+
     def current(self, frontend: str = "cli") -> SessionRecord | None:
         sid = self._active_by_frontend.get(frontend)
         if not sid:
@@ -94,14 +100,14 @@ class SessionService:
         workspace_id: str | None = None,
         repository_id: str | None = None,
         current_id: str = "",
+        limit: int | None = None,
     ) -> list[SessionSummary]:
-        rows = self.workspaces.store.list_sessions()
-        return [
-            self.summary(row, current_id=current_id)
-            for row in rows
+        rows = [
+            row for row in self.workspaces.store.list_sessions()
             if (not workspace_id or row.workspace_id == workspace_id)
             and (not repository_id or repository_id in row.attached_repository_ids)
         ]
+        return [self.summary(row, current_id=current_id) for row in rows[:limit]]
 
     def summary(self, record: SessionRecord, *, current_id: str = "") -> SessionSummary:
         messages = self.history.list(record.session_id, limit=5000)

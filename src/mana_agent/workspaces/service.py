@@ -418,6 +418,12 @@ class WorkspaceService:
         workspace = self.store.get_workspace(workspace_id) if workspace_id else self.workspace_for_repository(repo.repository_id)
         return self._save_new_session(requested_cwd, repo, workspace, session_id=session_id)
 
+    def create_session_for_repository(self, repository_id: str) -> SessionRecord:
+        """Create session metadata for a registered repository without inspecting Git."""
+        repo = self.store.get_repository(repository_id)
+        workspace = self.workspace_for_repository(repository_id)
+        return self._save_new_session(repo.canonical_path, repo, workspace, session_id=None)
+
     def _save_new_session(
         self, cwd: str | Path, repo: RepositoryRecord, workspace: WorkspaceRecord,
         *, session_id: str | None,

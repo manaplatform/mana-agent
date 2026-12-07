@@ -2,6 +2,23 @@
 
 All notable repository changes should be recorded here.
 
+## 0.18.1 — Desktop responsiveness and model metadata
+
+Prepared on 2026-12-07. Core and standalone TUI use `0.18.1`. Desktop uses
+`0.2.1` and bundles Core `0.18.1`.
+
+- Desktop keeps projects, chats, and Settings available during a run. Results,
+  approvals, and drafts follow the originating chat. Verify with
+  `venv/bin/python -m pytest -q tests/runtime/test_desktop_protocol.py`,
+  `npm --prefix apps/desktop run build`, and
+  `MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- run-responsiveness.spec.ts`.
+  [Desktop run behavior](docs/electron-desktop.md#working-while-a-run-is-active)
+- Entry routing refreshes expired capability evidence even when the model list
+  is recent. Verify with
+  `venv/bin/python -m pytest -q tests/llm/test_engine.py -k luna_entry_route_refreshes`
+  and run `venv/bin/python -m pytest -q tests/test_package_version.py` to check
+  package versions. [Routing regression](docs/regressions/dynamic-capability-discovery-and-autorouter-startup.md#a-refreshed-model-list-with-expired-luna-capabilities)
+
 ## 0.18.0 — Coding Intelligence
 
 Prepared on 2026-12-06. Core and standalone TUI use 0.18.0. Desktop uses 0.2.0 and bundles Core 0.18.0.

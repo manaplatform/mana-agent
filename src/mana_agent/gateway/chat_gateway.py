@@ -12,7 +12,7 @@ building AskService / CodingAgent directly.
 
 from __future__ import annotations
 
-from mana_agent.services.activity_context import activity_turn, run_with_activity_attempt
+from mana_agent.services.activity_context import activity_turn, emit_activity, run_with_activity_attempt
 
 import asyncio
 from contextlib import nullcontext
@@ -6393,6 +6393,8 @@ class AgentChatGateway:
                         })
                         state["conversation_context"] = conversation_context
             except EntryRoutingError as exc:
+                emit_activity("agent.routing", title="Routing failed", status="failed",
+                              operation_id=f"{turn_id}:routing")
                 if callable(sink):
                     sink(
                         "routing_failed",
@@ -6430,7 +6432,6 @@ class AgentChatGateway:
 
 
             else:
-                from mana_agent.services.activity_context import emit_activity
                 emit_activity("agent.routing", title=f"Route selected: {entry_decision.route}", status="success",
                               operation_id=f"{turn_id}:routing")
                 if entry_decision.public_summary:

@@ -10,7 +10,7 @@ import { Runtime } from './runtime'
 import { Updates } from './updates'
 import { TerminalHost } from './terminal'
 import { appIconFiles } from '../branding'
-import type { Project } from '../contracts'
+import type { ExecutionScope, Project } from '../contracts'
 
 if (app.isPackaged && process.platform === 'linux' &&
     (app.commandLine.hasSwitch('no-sandbox') || process.env.ELECTRON_DISABLE_SANDBOX === '1')) {
@@ -33,6 +33,8 @@ const allowed = new Set([
 const idPattern = /^[a-zA-Z0-9_-]{1,100}$/
 let window: BrowserWindow
 let project: Project | undefined
+let activeTurn: (ExecutionScope & { directory: string }) | undefined
+let cancellingTurn = false
 let quitting = false
 const updates = new Updates()
 const terminal = new TerminalHost()
@@ -247,15 +249,33 @@ ipcMain.handle('mana:runtime', async (event, method: unknown, values: unknown) =
     const health = object(await runtime.call(method, params))
     return { ...health, desktopVersion: app.getVersion(), coreVersion: await runtime.version() }
   }
+  if (method === 'execution.cancel') {
+    if (!activeTurn || params.project !== activeTurn.project || params.session !== activeTurn.session ||
+        params.turn !== activeTurn.turn) throw new Error('The selected turn is no longer active.')
+    if (cancellingTurn) throw new Error('Cancellation is already in progress.')
+    cancellingTurn = true
+    try { return await runtime.call(method, params) }
+    finally { cancellingTurn = false }
+  }
   if (!['project.list', 'settings.read', 'settings.models', 'settings.preferences'].includes(method)) verifyProject(params)
-  if (method === 'execution.start' && params.permission === 'full_access') {
-    const result = await dialog.showMessageBox(window, {
-      type: 'question', message: 'Run with full access?',
-      detail: `The existing execution policy will auto-approve supported actions for ${project?.name}.`,
-      buttons: ['Cancel', 'Run with full access'], defaultId: 0, cancelId: 0,
-    })
-    if (result.response !== 1) return { answer: '', error: 'Run cancelled before it started.' }
-    verifyProject(params)
+  if (method === 'execution.start') {
+    const selected = project
+    if (!selected || typeof params.session !== 'string' || !idPattern.test(params.session) ||
+        typeof params.turn !== 'string' || !idPattern.test(params.turn)) throw new Error('Invalid run target.')
+    if (activeTurn || cancellingTurn) throw new Error('Finish the active run before sending another message.')
+    activeTurn = { project: selected.id, session: params.session, turn: params.turn, directory: selected.directory }
+    try {
+      if (params.permission === 'full_access') {
+        const result = await dialog.showMessageBox(window, {
+          type: 'question', message: 'Run with full access?',
+          detail: `The existing execution policy will auto-approve supported actions for ${selected.name}.`,
+          buttons: ['Cancel', 'Run with full access'], defaultId: 0, cancelId: 0,
+        })
+        if (result.response !== 1) return { answer: '', error: 'Run cancelled before it started.' }
+        verifyProject(params)
+      }
+      return await runtime.call(method, params)
+    } finally { activeTurn = undefined }
   }
   if (method === 'execution.respond' && params.operation === 'approve') {
     if (typeof params.digest !== 'string' || !/^[0-9a-f]{64}$/.test(params.digest)) throw new Error('Invalid plan revision.')
@@ -288,6 +308,7 @@ ipcMain.handle('mana:project', async (event, operation: unknown, argument: unkno
   if (terminal.open) throw new Error('Close the project terminal before switching projects.')
   if (operation === 'recent') {
     if (typeof argument !== 'string' || !idPattern.test(argument)) throw new Error('Invalid project.')
+    if (argument === activeTurn?.project) return openDirectory(activeTurn.directory)
     const known = (await runtime.call('project.list') as Project[]).find((item) => item.id === argument)
     if (!known) throw new Error('This project is no longer available.')
     return openDirectory(known.directory)

@@ -1449,16 +1449,25 @@ def test_followup_gmail_reuses_one_session_and_supplies_previous_route(tmp_path:
 
 
 def test_invalid_entry_decision_stops_without_connector_refusal(tmp_path: Path, monkeypatch) -> None:
+    from mana_agent.services.execution_event_hub import get_execution_event_hub
+    from mana_agent.workspaces.paths import repository_id_for_path
+
     monkeypatch.setenv("MANA_HOME", str(tmp_path / "home"))
     model = _RouteModel("not-a-route")
     gateway, chat, ask_agent = _gateway(tmp_path, model)
-    result = gateway.process_turn(gateway.create_session(frontend="test"), "Check Gmail")
+    session = gateway.create_session(frontend="test")
+    result = gateway.process_turn(session, "Check Gmail", turn_id="invalid-entry-turn")
 
     assert result.mode == "route-error"
     assert result.payload["route"] == "unsupported"
     assert "integration" not in result.answer.lower()
     assert not chat.conversation_calls
     assert not ask_agent.calls
+    events = get_execution_event_hub().history(
+        conversation_id=session, repository_id=repository_id_for_path(tmp_path),
+    )
+    routing = [event for event in events if event.get("operation_id") == "invalid-entry-turn:routing"]
+    assert [event["status"] for event in routing] == ["running", "failed"]
 
 
 def test_direct_url_is_a_browser_signal_and_executes_only_browser(tmp_path: Path, monkeypatch) -> None:

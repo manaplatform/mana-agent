@@ -155,13 +155,12 @@ class DesktopRuntime:
 
     def session_list(self, params: p.Workspace) -> list[dict]:
         self._root(params.project)
-        rows = self.sessions.list(repository_id=params.project)
-        return [row.model_dump(mode="json") for row in rows[:100]]
+        rows = self.sessions.list(repository_id=params.project, limit=100)
+        return [row.model_dump(mode="json") for row in rows]
 
     def session_create(self, params: p.Workspace) -> dict:
-        root = self._root(params.project)
-        with workspace_writer(root):
-            row = self.sessions.create(root, frontend="desktop")
+        self._root(params.project)
+        row = self.sessions.create_for_repository(params.project, frontend="desktop")
         return self.sessions.summary(row).model_dump(mode="json")
 
     def session_read(self, params: p.Session) -> dict:
