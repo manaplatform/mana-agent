@@ -153,3 +153,33 @@ The saved catalog reproduced the failure before the fix. After the fix,
 the same cache reported current support and entry routing succeeded with a
 mock inference response on the configured model. Live inference remains
 unverified.
+
+## A refreshed model list with expired Luna capabilities
+
+On 2026-12-07, Desktop's `ping` turn stopped at `entry_route` with
+`openai/gpt-6-luna: output_text=STALE`. The authenticated provider record
+identified the model but supplied no capability fields. The known text and
+token-limit evidence came from an expired public catalog. A public catalog
+request from the affected machine took about four seconds. The foreground
+refresh allowed it at most two seconds after loading the provider list and
+then accepted the recent list as sufficient reason to skip further refreshes.
+
+The native preflight now uses the existing shared refresh whenever required
+evidence is missing or expired. Discovery starts both reads within the same
+ten-second deadline, applies public metadata only to matching provider and
+model records, and retains the original expiry if enrichment fails. When a
+refresh explicitly omits previously observed facts, bootstrap defaults do not
+replace them. Routing closes the progress row as failed if it cannot establish
+current evidence.
+The model, provider, approval policy, and existing cache schema stay in use.
+
+**Do not reintroduce** a freshness shortcut based only on a model's presence in
+the provider list. A timed-out catalog request cannot renew expired evidence.
+
+```sh
+venv/bin/python -m pytest -q tests/llm/test_engine.py -k luna_entry_route_refreshes
+venv/bin/python -m pytest -q tests/gateway/test_entry_routing.py -k invalid_entry_decision
+```
+
+Restart Desktop and replay `ping` on the same configured model to verify the
+live connection.

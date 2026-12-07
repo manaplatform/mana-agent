@@ -225,7 +225,9 @@ def resolve_profile(provider: str, model: str, *, endpoint: str = "", api_versio
             for fact in observations:
                 if fact.source in {"models.dev", "provider"}:
                     profile = GLOBAL_CAPABILITY_REGISTRY.merge(profile, {name: fact.model_copy(update={"scope": scope})})
-    if not profile.is_known:
+    # A refresh can explicitly omit previously known facts. Preserve that
+    # observation instead of repopulating the profile from bootstrap defaults.
+    if not profile.is_known and not any(profile.observations.values()):
         from mana_agent.config.model_catalog import normalize_capabilities, maintained_token_limits, ModelCapability
         caps = normalize_capabilities(provider, model)
         if caps:

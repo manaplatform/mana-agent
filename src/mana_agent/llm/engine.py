@@ -8,15 +8,16 @@ import json
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
+from threading import Event
 from typing import Any
 from pydantic import BaseModel, ValidationError
 from mana_agent.llm.capabilities import ModelProfile
 from mana_agent.llm.errors import (
-    CapabilityError, InvalidResponseError, InferenceTimeoutError, ProviderRequestError,
+    CapabilityError, InvalidResponseError, InferenceCancelledError, InferenceTimeoutError, ProviderRequestError,
     StructuredOutputError, classify_sdk_http_failure, describe_decision_validation,
 )
 from mana_agent.llm.messages import messages_from_records, validate_conversation
-from mana_agent.llm.registry import metadata_binding, resolve_profile
+from mana_agent.llm.registry import resolve_profile
 from mana_agent.llm.tools import tool_specification
 from mana_agent.llm.types import InferenceRequest, ModelResponse, StreamEvent, ContinuationState
 
@@ -80,6 +81,7 @@ class NativeLLMEngine:
             base_url=connection.base_url, default_headers=connection.headers, model_configuration=model_configuration,
             timeout=self.timeout, max_retries=self.max_attempts - 1)
         updated.context_cost_governor = self.context_cost_governor
+        updated.metadata_discovery = self.metadata_discovery
         self.__dict__.update(updated.__dict__)
 
     def profile(self, parameters: dict[str, Any] | None = None):
@@ -401,23 +403,9 @@ class NativeLLMEngine:
         if self.adapter is not None or all(selected.supports(name) for name in required):
             return selected
         from mana_agent.llm.discovery import ModelDiscoveryService
-        from mana_agent.config.user_config import load_model_cache
-        from datetime import datetime, timedelta, timezone
-        cached = load_model_cache(self.provider, self.base_url)
-        if cached is not None and cached.created_at:
-            try:
-                created = datetime.fromisoformat(cached.created_at)
-                binding = metadata_binding(self.provider, self.base_url, hashlib.sha256(self.api_key.encode()).hexdigest(),
-                    hashlib.sha256(json.dumps(self.headers, sort_keys=True).encode()).hexdigest(),
-                    hashlib.sha256(json.dumps(self.query, sort_keys=True).encode()).hexdigest())
-                if (created.tzinfo and datetime.now(timezone.utc) - created < timedelta(hours=24)
-                    and any(isinstance(record, dict) and record.get("id") == self.model
-                            and record.get("_mana_catalog_binding") == binding for record in cached.models)):
-                    return selected
-            except ValueError:
-                pass
-        discovery = self.metadata_discovery or ModelDiscoveryService()
-        await discovery.refresh_metadata(provider=self.provider, base_url=self.base_url, api_key=self.api_key, model_id=self.model,
+        if self.metadata_discovery is None:
+            self.metadata_discovery = ModelDiscoveryService()
+        await self.metadata_discovery.refresh_metadata(provider=self.provider, base_url=self.base_url, api_key=self.api_key, model_id=self.model,
             default_headers=self.headers, query_params=self.query)
         return self.profile(parameters)
 
@@ -599,16 +587,40 @@ class NativeLLMEngine:
             decision_messages.append(UserMessage(correction))
         raise AssertionError("Decision validation attempts were not configured")
 
-    def decide_sync(self, messages: Any, schema: type[BaseModel] | dict[str, Any], **options: Any) -> BaseModel | dict[str, Any]:
+    def decide_sync(
+        self, messages: Any, schema: type[BaseModel] | dict[str, Any], *,
+        decision_timeout: float | None = None, decision_cancel: Event | None = None, **options: Any,
+    ) -> BaseModel | dict[str, Any]:
+        async def run_decision():
+            if decision_timeout is None and decision_cancel is None:
+                return await self.decide(messages, schema, **options)
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + decision_timeout if decision_timeout is not None else float("inf")
+            decision = asyncio.create_task(self.decide(messages, schema, **options))
+            try:
+                while True:
+                    if decision_cancel is not None and decision_cancel.is_set():
+                        raise InferenceCancelledError("Model decision was cancelled")
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        raise InferenceTimeoutError("Model decision deadline expired")
+                    if decision.done():
+                        return decision.result()
+                    await asyncio.wait((decision,), timeout=min(remaining, 0.05) if decision_cancel is not None else remaining)
+            finally:
+                if not decision.done():
+                    decision.cancel()
+                await asyncio.gather(decision, return_exceptions=True)
+
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            return asyncio.run(self.decide(messages, schema, **options))
+            return asyncio.run(run_decision())
         import contextvars
         from concurrent.futures import ThreadPoolExecutor
         context = contextvars.copy_context()
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="mana-inference-decide-sync") as pool:
-            return pool.submit(context.run, lambda: asyncio.run(self.decide(messages, schema, **options))).result()
+            return pool.submit(context.run, lambda: asyncio.run(run_decision())).result()
 
     async def stream(
         self, messages: Any, *, _decision_correction_available: bool = False, **options: Any,

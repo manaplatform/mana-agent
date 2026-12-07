@@ -40,6 +40,34 @@ def test_invalid_native_structured_output_never_retries_as_text(native_profile, 
     assert adapter.calls == 1
 
 
+@pytest.mark.parametrize("operation", ["timeout", "cancel"])
+def test_foreground_entry_deadline_interrupts_provider_without_retry(native_profile, monkeypatch, operation):
+    from mana_agent.gateway.entry_routing import EntryRoutingControl, EntryRoutingError, _invoke_routing_model
+
+    control = EntryRoutingControl(0.5 if operation == "timeout" else 10)
+    calls = []
+    released = []
+
+    class Adapter:
+        async def generate(self, request):
+            calls.append(request)
+            if operation == "cancel":
+                assert control.request_cancel()
+            try:
+                await asyncio.Future()
+            finally:
+                released.append(True)
+
+    model = engine(native_profile, monkeypatch, Adapter())
+    control.begin()
+    with pytest.raises(EntryRoutingError) as failure:
+        _invoke_routing_model(model, [UserMessage("ping")], control=control)
+    assert failure.value.code == ("entry_route_timeout" if operation == "timeout" else "cancelled")
+    assert len(calls) == 1
+    assert released == [True]
+    assert model.timeout == 600
+
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("corrected", [False, True])
 def test_entry_route_reports_schema_rejection_separately_from_request_failure(native_profile, monkeypatch, stream, corrected):
@@ -408,6 +436,79 @@ def test_entry_route_refreshes_capability_evidence(tmp_path, native_profile, mon
         _, decision = _invoke_routing_model(model, [UserMessage("Hello")])
         assert decision["route"] == "conversation"
         assert calls == ["metadata", "inference"]
+
+
+@pytest.mark.parametrize("case", ["renewed", "timeout", "wrong_model"])
+def test_luna_entry_route_refreshes_despite_recent_model_list(native_profile, tmp_path, monkeypatch, case):
+    from datetime import datetime, timedelta, timezone
+
+    from mana_agent.config.user_config import save_model_cache
+    from mana_agent.gateway.entry_routing import _invoke_routing_model
+    from mana_agent.llm.capabilities import ModelProfile, metadata_facts
+    from mana_agent.llm.discovery import ModelDiscoveryService
+    from mana_agent.llm.registry import GLOBAL_CAPABILITY_REGISTRY
+
+    monkeypatch.setenv("MANA_HOME", str(tmp_path))
+    model = NativeLLMEngine(provider="openai", model="gpt-6-luna", api_key="fixture-key",
+                            base_url="https://provider.example/v1", endpoint="responses")
+    discovery = ModelDiscoveryService()
+    model.metadata_discovery = discovery
+    binding = discovery._connection_binding(model.provider, model.base_url, model.api_key, {}, {})
+    bare_record = {"id": model.model, "object": "model", "_mana_catalog_binding": binding}
+    record = {"id": model.model, "modalities": {"input": ["text"], "output": ["text"]},
+              "limit": {"context": 65536, "output": 8192}, "structured_output": True}
+    expired = datetime.now(timezone.utc) - timedelta(days=1)
+    facts = {name: fact.model_copy(update={"observed_at": expired - timedelta(days=1), "expires_at": expired})
+             for name, fact in metadata_facts(record, source="models.dev", scope=binding).items()}
+    GLOBAL_CAPABILITY_REGISTRY.merge(ModelProfile(
+        provider=model.provider, model_id=model.model, configuration_fingerprint=binding,
+    ), facts)
+    save_model_cache(model.provider, model.base_url, [bare_record])
+    assert model.profile().is_stale("output_text")
+
+    catalog_started = asyncio.Event()
+    provider_requests = []
+    inference_requests = []
+
+    async def fetch_records(**connection):
+        provider_requests.append(connection)
+        if case == "renewed":
+            await asyncio.wait_for(catalog_started.wait(), timeout=1)
+        return [bare_record]
+
+    async def public_catalog():
+        catalog_started.set()
+        if case == "timeout":
+            raise asyncio.TimeoutError
+        if case == "renewed":
+            await asyncio.sleep(2.05)
+        name = model.model if case == "renewed" else "another-luna"
+        return {"openai": {"models": {model.model: {**record, "id": name}}}}
+
+    class Adapter:
+        async def generate(self, request):
+            inference_requests.append(request)
+            return ModelResponse(content='{"route":"conversation","confidence":0.95,'
+                                         '"reason":"Answer directly.","required_sources":["none"]}')
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(discovery, "fetch_records", fetch_records)
+    monkeypatch.setattr(discovery, "catalog", public_catalog)
+    monkeypatch.setattr(model, "_adapter", Adapter)
+    if case == "renewed":
+        _, decision = _invoke_routing_model(model, [UserMessage("ping")])
+        assert decision["route"] == "conversation"
+        request, = inference_requests
+        assert (request.provider, request.model) == (model.provider, model.model)
+        assert request.response_schema
+    else:
+        with pytest.raises(CapabilityError, match="output_text=(STALE|UNKNOWN)"):
+            _invoke_routing_model(model, [UserMessage("ping")])
+        assert not inference_requests
+    connection, = provider_requests
+    assert connection["detail_models"] == {model.model}
 
 
 @pytest.mark.parametrize("case", ["newer_bound_cache", "expired_tools", "tools_missing_after_refresh"])

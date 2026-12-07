@@ -58,6 +58,8 @@ svg { flex-shrink: 0; vertical-align: middle; }
 .project-crumb { color: var(--muted); padding-left: 10px; border-left: 1px solid var(--border); }
 .notice { min-height: 34px; background: var(--surface); border-bottom: 1px solid var(--border);
   padding: 4px 14px; display: flex; justify-content: space-between; align-items: center; }
+.run-banner { gap: 12px; flex-wrap: wrap; }
+.run-banner > span, .run-banner > div { display: flex; align-items: center; gap: 8px; }
 .welcome { flex: 1; display: grid; place-items: center; overflow: auto; }
 .welcome-inner { width: min(630px, 90%); padding: 45px 0; }
 .welcome-logo { display: block; width: 174px; height: auto; }
@@ -88,7 +90,7 @@ svg { flex-shrink: 0; vertical-align: middle; }
 .resize-grip { cursor: col-resize; position: absolute; width: 7px; height: 100%; top: 0; touch-action: none; }
 .resize-grip.left { left: 0; }
 .resize-grip.right { right: 0; }
-.inspector-status, .run-status { display: flex; align-items: center; gap: 8px; margin: 8px 4px; }
+.inspector-status { display: flex; align-items: center; gap: 8px; margin: 8px 4px; }
 .inspector-status:not([data-tone]) { color: var(--muted); }
 .execution-summary { margin: 0 4px 10px; overflow-wrap: anywhere; }
 .execution-summary details, .execution-summary ul { margin: 8px 0; }

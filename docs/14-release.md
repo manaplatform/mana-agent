@@ -17,10 +17,9 @@ and SemVer `X.Y.Z-beta.N` for Desktop, and mark the GitHub Release as a
 prerelease. Desktop has its own version number and uses it for upgrade
 selection. Prepare manifest versions and the changelog in a PR that passes CI.
 
-The Coding Intelligence manifests specify Core and standalone TUI `0.18.0`
-and Desktop `0.2.0`. Review the candidate's full CI, native package matrix,
-and paired evaluation before publishing. [Integration report](coding-intelligence-part4.md)
-· [Release notes](coding-intelligence-release-notes.md)
+The current manifests specify Core and standalone TUI `0.18.1` and Desktop
+`0.2.1`. Review the candidate's CI and native package results before publishing.
+[Changelog](../CHANGELOG.md)
 
 ## Publish a release
 

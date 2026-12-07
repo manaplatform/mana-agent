@@ -83,7 +83,12 @@ def test_sidecar_handshake_validation_and_project_access(tmp_path, monkeypatch):
             assert call("terminal.execute")["error"]["code"] == "unknown_method"
             assert call("session.list", project="unselected")["error"]["code"] == "request_failed"
             selected = call("project.open", directory=str(project))["result"]
-            session = call("session.create", project=selected["id"])["result"]
+            with workspace_writer(project):
+                # Creating an empty chat only writes session metadata in Mana home.
+                session = call("session.create", project=selected["id"])["result"]
+                blocked = call("execution.start", project=selected["id"], session=session["session_id"],
+                               turn="blocked", text="Do not admit a second writer")
+                assert blocked["error"]["code"] == "workspace_busy"
             assert call("session.read", project=selected["id"], session=session["session_id"])["result"]["messages"] == []
             assert call("session.events", project=selected["id"], session="../../other")["error"]["code"] == "invalid_parameters"
             assert call("settings.read")["result"]["providers"]

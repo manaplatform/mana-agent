@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import Future
+from datetime import datetime, timedelta, timezone
 import json
 import hashlib
 from threading import Lock
@@ -209,7 +210,6 @@ class ModelDiscoveryService:
 
     async def catalog(self) -> dict[str, Any]:
         """Public catalog fetch never receives provider credentials or prompt data."""
-        from datetime import datetime, timezone, timedelta
         from mana_agent.workspaces.paths import mana_home
         from mana_agent.workspaces.store import atomic_write_json
         path = mana_home() / "cache" / "models-dev.json"
@@ -250,12 +250,31 @@ class ModelDiscoveryService:
             if self.client is None:
                 await client.aclose()
 
+    async def _public_catalog_for_refresh(
+        self, deadline: float | None,
+    ) -> tuple[dict[str, Any] | None, datetime | None]:
+        from mana_agent.evals.recorder import record_current
+
+        async def read_catalog():
+            result = await self.catalog()
+            return result, getattr(self, "catalog_observed_at", None)
+
+        try:
+            if deadline is None:
+                return await read_catalog()
+            # Leave time for cancellation and merging before the outer deadline.
+            remaining = max(0, deadline - monotonic() - 0.25)
+            return await asyncio.wait_for(read_catalog(), timeout=remaining)
+        except (httpx.HTTPError, ValueError, OSError, asyncio.TimeoutError) as exc:
+            # A failed refresh cannot renew previously observed evidence.
+            record_current("model.catalog.failed", {"source": "models.dev", "error_type": type(exc).__name__})
+            return None, None
+
     async def discover(self, *, provider: str, base_url: str, api_key: str, timeout_seconds: float = 15,
                        default_headers: dict | None = None, query_params: dict | None = None,
                        detail_models: frozenset[str] | None = None,
                        refresh_deadline: float | None = None) -> list[ModelProfile]:
         from mana_agent.config.user_config import save_model_cache
-        from mana_agent.evals.recorder import record_current
         from mana_agent.config.inference_provider import resolve_inference_connection
         from mana_agent.config.settings import Settings
         from mana_agent.config.provider_registry import PROVIDERS
@@ -266,8 +285,15 @@ class ModelDiscoveryService:
             query_params = connection.query_params if query_params is None else query_params
         headers, query = default_headers, query_params
         binding = self._connection_binding(provider, base_url, api_key, headers, query)
-        records = await self.fetch_records(provider=provider, base_url=base_url, api_key=api_key, timeout_seconds=timeout_seconds,
-            default_headers=headers, query_params=query, detail_models=detail_models)
+        public_catalog = asyncio.create_task(self._public_catalog_for_refresh(refresh_deadline))
+        try:
+            records = await self.fetch_records(provider=provider, base_url=base_url, api_key=api_key, timeout_seconds=timeout_seconds,
+                default_headers=headers, query_params=query, detail_models=detail_models)
+            catalog, catalog_observed_at = await public_catalog
+        finally:
+            if not public_catalog.done():
+                public_catalog.cancel()
+            await asyncio.gather(public_catalog, return_exceptions=True)
         from mana_agent.utils.redaction import redact_secrets
         records = [{**redact_secrets(record), "id": record["id"]} for record in records]
         selected = [record for record in records if detail_models is None or record["id"] in detail_models]
@@ -276,33 +302,23 @@ class ModelDiscoveryService:
         for record in selected:
             record["_mana_catalog_binding"] = binding
         save_model_cache(provider, base_url, records)
-        try:
-            if refresh_deadline is None:
-                catalog = await self.catalog()
-            else:
-                remaining = max(0, min(2, refresh_deadline - monotonic() - 0.1))
-                catalog = await asyncio.wait_for(self.catalog(), timeout=remaining)
-        except (httpx.HTTPError, ValueError, OSError, asyncio.TimeoutError) as exc:
-            # Previously observed metadata retains its original expiry on transport failure.
-            record_current("model.catalog.failed", {"source": "models.dev", "error_type": type(exc).__name__})
-            catalog = None
         provider_models = ((catalog or {}).get(provider) or {}).get("models") or {}
         profiles = []
         for record in selected:
             profile = self.resolver.resolve(record["id"], provider, record, binding=binding, endpoint=base_url)
             external = provider_models.get(record["id"])
+            if isinstance(external, dict) and external.get("id", record["id"]) != record["id"]:
+                external = None
             if catalog is not None:
-                from datetime import timedelta
                 facts = metadata_facts(external, source="models.dev", scope=binding) if isinstance(external, dict) else {}
                 for name, previous in profile.observations.items():
                     if name not in facts and any(fact.source == "models.dev" for fact in previous):
                         facts[name] = observation(None, source="models.dev", scope=binding, method="omitted_in_refreshed_metadata")
-                if getattr(self, "catalog_observed_at", None):
-                    facts = {name: fact.model_copy(update={"observed_at": self.catalog_observed_at, "expires_at": self.catalog_observed_at + timedelta(days=1)}) for name, fact in facts.items()}
+                if catalog_observed_at is not None:
+                    facts = {name: fact.model_copy(update={"observed_at": catalog_observed_at, "expires_at": catalog_observed_at + timedelta(days=1)}) for name, fact in facts.items()}
                 profile = self.registry.merge(profile, facts)
             profile.endpoint = base_url
             if isinstance(record.get("pricing"), dict):
-                from datetime import datetime, timezone, timedelta
                 now = datetime.now(timezone.utc)
                 pricing_data = record["pricing"]
                 try:
@@ -313,8 +329,7 @@ class ModelDiscoveryService:
                 except (ValueError, TypeError):
                     pass
             elif isinstance(external, dict) and isinstance(external.get("cost"), dict):
-                from datetime import datetime, timezone, timedelta
-                observed = getattr(self, "catalog_observed_at", datetime.now(timezone.utc))
+                observed = catalog_observed_at or datetime.now(timezone.utc)
                 profile.metadata["catalog_pricing"] = external["cost"]
                 profile.metadata["catalog_pricing_expires_at"] = (observed + timedelta(days=1)).isoformat()
             elif catalog is not None:
