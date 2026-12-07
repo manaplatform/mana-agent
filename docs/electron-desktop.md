@@ -24,8 +24,8 @@ Codex CLI is needed when using the existing external Codex engine.
 You can open Settings, create a chat, or switch projects while a chat turn is
 running. Use **Return to run** to reopen its chat, or **Cancel run** to ask the
 runtime to stop it. Draft text and attachments stay in their chats. Start another
-chat turn after the active one settles. A cancellation request can arrive before
-the gateway has admitted cancellable work. Desktop keeps showing the active run
+chat turn after the active one settles. The run banner names the model while
+the current chat is waiting on its response. Desktop keeps showing the run
 until the runtime settles it.
 
 The previous composer used one pending message for the entire window. That
@@ -44,6 +44,28 @@ the held-turn Electron regression and sidecar writer admission.
 venv/bin/python -m pytest -q tests/runtime/test_desktop_protocol.py
 npm --prefix apps/desktop run build
 MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- run-responsiveness.spec.ts
+```
+
+### Waiting for the routing model
+
+On 2026-12-07 a Desktop run took about 30 seconds from the first routing event
+to its reply. Metadata refreshed before the first request, and xAI's `grok-4.7`
+took about 17 seconds to return the entry decision. The journal recorded a
+600-second inference deadline. Since routing takes place before a supervised
+task is created, the previous Cancel handler could not interrupt that request.
+
+Desktop now gives native entry routing one 45-second budget across metadata
+refresh, inference, and decision corrections. **Cancel run** interrupts the
+pending native request during routing. A timeout or accepted cancellation
+settles the turn without dispatching a task. The selected model stays in use,
+and admitted tasks continue to use their existing execution limits.
+
+**Do not reintroduce** the general inference timeout for Desktop entry routing
+or rely on a Task Board task to cancel a model decision that precedes admission.
+
+```sh
+venv/bin/python -m pytest -q tests/llm/test_engine.py -k foreground_entry_deadline
+venv/bin/python -m pytest -q tests/runtime/test_desktop_settings_and_stream.py -k active_desktop_entry_decision
 ```
 
 ### macOS application name

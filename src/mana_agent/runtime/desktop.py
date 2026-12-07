@@ -16,6 +16,7 @@ from mana_agent.config.provider_registry import PROVIDERS, qualify_model_id
 from mana_agent.config.settings import Settings
 from mana_agent.config.user_config import load_effective_settings, resolve_local_user_id
 from mana_agent.gateway import AgentChatGateway, ChatGatewayConfig
+from mana_agent.gateway.entry_routing import EntryRoutingControl
 from mana_agent.multi_agent.taskboard.store import JsonStateStore
 from mana_agent.multi_agent.tools.git_tools import _run_raw_git, execute_tool as dispatch_git_tool
 from mana_agent.runtime import protocol as p
@@ -27,6 +28,8 @@ from mana_agent.sessions.migration import LegacyConversationMigration
 from mana_agent.utils.redaction import redact_secrets
 from mana_agent.utils.tool_results import json_safe_tool_payload
 
+_ENTRY_ROUTING_TIMEOUT_SECONDS = 45
+
 
 class DesktopRuntime:
     def __init__(self) -> None:
@@ -37,6 +40,7 @@ class DesktopRuntime:
         self._gateways: dict[str, AgentChatGateway] = {}
         self._preferences: dict[str, tuple[str, str]] = {}
         self._active: dict[str, str] = {}
+        self._entry_routing: dict[str, EntryRoutingControl] = {}
         self._preview: dict[str, str] = {}
         self._git_previews: dict[str, tuple[str, str, list[str]]] = {}
         self._attachments: dict[str, dict[str, ChatAttachment]] = {}
@@ -267,6 +271,8 @@ class DesktopRuntime:
                     resolve_inference_connection(settings, provider=provider)
                 gateway = self._gateway(params, preferences=(model, params.permission), settings=settings)
                 self._active[params.session] = params.turn
+                routing = EntryRoutingControl(_ENTRY_ROUTING_TIMEOUT_SECONDS)
+                self._entry_routing[params.session] = routing
             try:
                 command = params.text
                 if params.mode == "plan":
@@ -286,7 +292,7 @@ class DesktopRuntime:
                 result = gateway.process_turn(
                     params.session, command, turn_id=params.turn, user_message_id=f"msg_{params.turn}",
                     attachments=attachments, authenticated_user_id=resolve_local_user_id(),
-                    on_answer_delta=on_answer_delta,
+                    on_answer_delta=on_answer_delta, entry_routing_control=routing,
                 )
                 return {
                     "answer": result.answer, "error": result.error, "mode": result.mode,
@@ -298,6 +304,7 @@ class DesktopRuntime:
             finally:
                 with self._lock:
                     self._active.pop(params.session, None)
+                    self._entry_routing.pop(params.session, None)
                     self._preview.pop(params.session, None)
 
     def execution_preview(self, params: p.Execution) -> dict:
@@ -318,7 +325,15 @@ class DesktopRuntime:
                                        execution_id=params.turn)
 
     def execution_cancel(self, params: p.Execution) -> dict:
-        return {"cancelled": self._active_gateway(params).cancel(params.session, source="desktop")}
+        self._session(params)
+        with self._lock:
+            if self._active.get(params.session) != params.turn:
+                raise ValueError("The selected turn is no longer active")
+            routing = self._entry_routing.get(params.session)
+            if routing is not None and routing.request_cancel():
+                return {"cancelled": True}
+            gateway = self._gateways[params.session]
+        return {"cancelled": gateway.cancel(params.session, source="desktop")}
 
     def _task_gateway(self, params: p.Task) -> AgentChatGateway:
         gateway = self._gateway(params)
@@ -556,6 +571,8 @@ class DesktopRuntime:
     def close(self) -> None:
         with self._lock:
             self._closing = True
+            for routing in self._entry_routing.values():
+                routing.request_cancel()
             gateways = tuple(self._gateways.items())
         for session, gateway in gateways:
             gateway.request_shutdown(source="exit", session_id=session, reason="Desktop runtime disconnected")

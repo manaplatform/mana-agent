@@ -52,6 +52,7 @@ from mana_agent.gateway.followup_classifier import (
 from mana_agent.gateway.entry_routing import (
     EntryRouteContext,
     EntryRouteRegistry,
+    EntryRoutingControl,
     EntryRouter,
     EntryRoutingDecision,
     EntryRoutingError,
@@ -5919,6 +5920,7 @@ class AgentChatGateway:
         self._active.add(session_id)
 
         turn_id = str(options.pop("turn_id", "") or f"turn_{uuid.uuid4().hex[:20]}")
+        entry_routing_control: EntryRoutingControl | None = options.pop("entry_routing_control", None)
         user_message_id = str(options.pop("user_message_id", "") or f"msg_{uuid.uuid4().hex[:20]}")
         attachments = list(options.pop("attachments", None) or [])
         from mana_agent.chat.attachments import ChatAttachment
@@ -6357,10 +6359,14 @@ class AgentChatGateway:
                 entry_model_decision.model_configuration,
             )
             try:
+                route_options: dict[str, EntryRoutingControl] = {}
+                if entry_routing_control is not None:
+                    entry_routing_control.begin()
+                    route_options["control"] = entry_routing_control
                 entry_decision = options.get("entry_decision")
                 if entry_decision is None:
                     for retrieval_attempt in range(3):
-                        entry_decision = self._entry_router.route(user_prompt=text, context=route_context)
+                        entry_decision = self._entry_router.route(user_prompt=text, context=route_context, **route_options)
                         if not entry_decision.context_request:
                             break
                         if retrieval_attempt == 2 or conversation_context_tool is None:
@@ -6392,8 +6398,16 @@ class AgentChatGateway:
                             "retrieval_observation": {"empty": observation.get("empty"), "truncated": observation.get("truncated")},
                         })
                         state["conversation_context"] = conversation_context
+                if entry_routing_control is not None:
+                    entry_routing_control.commit_decision()
             except EntryRoutingError as exc:
-                emit_activity("agent.routing", title="Routing failed", status="failed",
+                if entry_routing_control is not None:
+                    entry_routing_control.close()
+                cancelled = exc.code == "cancelled"
+                title = {
+                    "cancelled": "Routing cancelled", "entry_route_timeout": "Routing timed out",
+                }.get(exc.code, "Routing failed")
+                emit_activity("agent.routing", title=title, status="cancelled" if cancelled else "failed",
                               operation_id=f"{turn_id}:routing")
                 if callable(sink):
                     sink(
@@ -6402,7 +6416,7 @@ class AgentChatGateway:
                         metadata={
                             "turn_id": turn_id,
                             "session_id": session_id,
-                            "status": "failed",
+                            "status": "cancelled" if cancelled else "failed",
                             "error": str(exc),
                         },
                     )
@@ -6413,11 +6427,9 @@ class AgentChatGateway:
                     answer=str(exc),
                     error=getattr(exc, "code", "") or str(exc),
                     error_code=getattr(exc, "code", "") or "entry_route_invalid",
-                    mode=(
-                        "route-budget-blocked"
-                        if getattr(exc, "code", "") == "context_budget_blocked"
-                        else "route-error"
-                    ),
+                    mode={
+                        "cancelled": "cancelled", "context_budget_blocked": "route-budget-blocked",
+                    }.get(exc.code, "route-error"),
                     retry_possible=False,
                     resume_available=False,
                     checkpoint_available=False,
@@ -8185,6 +8197,8 @@ class AgentChatGateway:
             )
             raise
         finally:
+            if entry_routing_control is not None:
+                entry_routing_control.close()
             self._active.discard(session_id)
 
     def _finalize_turn_result(

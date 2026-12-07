@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import asdict, dataclass, field
+from threading import Event, Lock
 from typing import Annotated, Any, Callable, Literal, Mapping, Sequence, get_args
 
 from mana_agent.llm.messages import UserMessage, SystemMessage
@@ -339,7 +340,7 @@ class EntryRoutingError(RuntimeError):
         *,
         code: str = "",
         phase: str = "entry_route",
-        provider_call_executed: bool = False,
+        provider_call_executed: bool | None = False,
         details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
@@ -348,6 +349,55 @@ class EntryRoutingError(RuntimeError):
         self.provider_call_executed = provider_call_executed
         self.details = details or {}
 
+
+class EntryRoutingControl:
+    """Bound a foreground turn's entry decision before a supervisor task exists."""
+
+    def __init__(self, timeout: float) -> None:
+        self.timeout = timeout
+        self.cancelled = Event()
+        self._deadline = 0.0
+        self._lock = Lock()
+        self._closed = False
+
+    def request_cancel(self) -> bool:
+        with self._lock:
+            if self._closed or not self._deadline:
+                return False
+            self.cancelled.set()
+            return True
+
+    def begin(self) -> None:
+        with self._lock:
+            self._deadline = time.monotonic() + self.timeout
+
+    def remaining(self) -> float:
+        if self.cancelled.is_set():
+            raise self.cancellation_error()
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise self.timeout_error()
+        return remaining
+
+    def timeout_error(self) -> EntryRoutingError:
+        return EntryRoutingError(
+            f"Routing did not finish within {self.timeout:g} seconds. Try again or check the selected routing model.",
+            code="entry_route_timeout", provider_call_executed=None,
+        )
+
+    @staticmethod
+    def cancellation_error() -> EntryRoutingError:
+        return EntryRoutingError("Run cancelled while routing the request.", code="cancelled",
+                                 provider_call_executed=None)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+
+    def commit_decision(self) -> None:
+        with self._lock:
+            self._closed = True
+            self.remaining()
 
 
 class EntryRouteRegistry:
@@ -812,7 +862,10 @@ class EntryRouter:
         user_prompt: str,
         context: EntryRouteContext,
         envelope: Any | None = None,
+        control: EntryRoutingControl | None = None,
     ) -> EntryRoutingDecision:
+        if control is not None:
+            control.remaining()
         if self.llm is None or not any(
             callable(getattr(self.llm, name, None))
             for name in ("generate_sync", "invoke", "decide_sync", "ainvoke")
@@ -999,6 +1052,7 @@ class EntryRouter:
             response, decision_payload = _invoke_routing_model(
                 self.llm,
                 messages,
+                control=control,
             )
             decision_payload = _coerce_routing_output(response)
             try:
@@ -1029,6 +1083,7 @@ class EntryRouter:
                 response, decision_payload = _invoke_routing_model(
                     self.llm,
                     repair_messages,
+                    control=control,
                 )
                 decision_payload = _coerce_routing_output(response)
                 if ("coding workflow" in str(validation_error)
@@ -1529,20 +1584,38 @@ def _extract_json(text: str) -> dict[str, Any]:
     return payload
 
 
-def _invoke_routing_model(llm: Any, messages: list[Any]) -> tuple[Any, dict[str, Any]]:
+def _invoke_routing_model(
+    llm: Any, messages: list[Any], *, control: EntryRoutingControl | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    from copy import copy
     from mana_agent.llm.engine import NativeLLMEngine
+    from mana_agent.llm.errors import InferenceCancelledError, InferenceTimeoutError
 
     if isinstance(llm, NativeLLMEngine):
-        response = llm.decide_sync(
-            messages, EntryRoutingOutput, complex_schema=True, repair_decision=True,
-            correction_hint=(
-                f"{_REQUIRED_SOURCES_CORRECTION} "
-                "For a coding route, explicitly set runtime_capability_change at the top level beside "
-                "coding_workflow. Use true for changes to production capabilities and false otherwise. "
-                "Set media_request to null unless route=media. Image and video generation require prompt, "
-                "voice generation requires text, and generation status or cancellation requires generation_id."
-            ),
-        )
+        options = {}
+        if control is not None:
+            remaining = control.remaining()
+            options = {"decision_timeout": remaining, "decision_cancel": control.cancelled}
+            llm = copy(llm)
+            llm.timeout = min(llm.timeout, remaining)
+        try:
+            response = llm.decide_sync(
+                messages, EntryRoutingOutput, complex_schema=True, repair_decision=True,
+                correction_hint=(
+                    f"{_REQUIRED_SOURCES_CORRECTION} "
+                    "For a coding route, explicitly set runtime_capability_change at the top level beside "
+                    "coding_workflow. Use true for changes to production capabilities and false otherwise. "
+                    "Set media_request to null unless route=media. Image and video generation require prompt, "
+                    "voice generation requires text, and generation status or cancellation requires generation_id."
+                ),
+                **options,
+            )
+        except InferenceCancelledError as exc:
+            raise EntryRoutingControl.cancellation_error() from exc
+        except InferenceTimeoutError as exc:
+            if control is None:
+                raise
+            raise control.timeout_error() from exc
         return response, response.model_dump()
     if callable(getattr(llm, "decide_sync", None)) and not type(llm).__name__.endswith("Mock"):
         try:

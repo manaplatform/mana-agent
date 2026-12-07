@@ -159,7 +159,9 @@ def activity_turn(method):
                 emit_activity("turn.failed", title="Gateway execution failed", status="failed",
                               operation_id=f"{turn_id}:response")
                 raise
-            emit_activity("turn.response_ready", title="Gateway response returned", status="failed" if getattr(result, "error", None) else "success",
+            error = getattr(result, "error", None)
+            status = "cancelled" if error == "cancelled" else "failed" if error else "success"
+            emit_activity("turn.response_ready", title="Gateway response returned", status=status,
                           operation_id=f"{turn_id}:response", metadata={"evidence_status": "observed"})
             return result
     return wrapped

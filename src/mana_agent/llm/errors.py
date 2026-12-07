@@ -75,6 +75,9 @@ def describe_decision_validation(error: ValidationError, schema: dict[str, Any])
 class InferenceTimeoutError(InferenceError):
     pass
 
+class InferenceCancelledError(InferenceError):
+    pass
+
 class ProviderRequestError(InferenceError):
     def __init__(self, message: str, *, provider: str, status_code: int | None = None,
                  retryable: bool = False, capability_rejection: bool = False,

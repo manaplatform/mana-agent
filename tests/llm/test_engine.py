@@ -40,6 +40,34 @@ def test_invalid_native_structured_output_never_retries_as_text(native_profile, 
     assert adapter.calls == 1
 
 
+@pytest.mark.parametrize("operation", ["timeout", "cancel"])
+def test_foreground_entry_deadline_interrupts_provider_without_retry(native_profile, monkeypatch, operation):
+    from mana_agent.gateway.entry_routing import EntryRoutingControl, EntryRoutingError, _invoke_routing_model
+
+    control = EntryRoutingControl(0.5 if operation == "timeout" else 10)
+    calls = []
+    released = []
+
+    class Adapter:
+        async def generate(self, request):
+            calls.append(request)
+            if operation == "cancel":
+                assert control.request_cancel()
+            try:
+                await asyncio.Future()
+            finally:
+                released.append(True)
+
+    model = engine(native_profile, monkeypatch, Adapter())
+    control.begin()
+    with pytest.raises(EntryRoutingError) as failure:
+        _invoke_routing_model(model, [UserMessage("ping")], control=control)
+    assert failure.value.code == ("entry_route_timeout" if operation == "timeout" else "cancelled")
+    assert len(calls) == 1
+    assert released == [True]
+    assert model.timeout == 600
+
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("corrected", [False, True])
 def test_entry_route_reports_schema_rejection_separately_from_request_failure(native_profile, monkeypatch, stream, corrected):

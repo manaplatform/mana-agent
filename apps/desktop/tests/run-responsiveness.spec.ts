@@ -78,6 +78,9 @@ for session, title in (("session_existing", "Existing chat"), ("session_origin",
           if (method === 'session.events') return requested.after ? [] : [{
             event_id: 'fixture_event', execution_id: fixture.scope.turn, sequence: 1,
             type: 'agent.routing', title: 'Routing the held turn', status: 'running',
+          }, {
+            event_id: 'fixture_model', execution_id: fixture.scope.turn, sequence: 2,
+            type: 'model.started', title: 'Waiting for model', status: 'running', metadata: { model: 'fixture-model' },
           }]
         }
         return original.call(this, method, params)
@@ -94,6 +97,7 @@ for session, title in (("session_existing", "Existing chat"), ("session_origin",
     await expect.poll(() => application!.evaluate(() =>
       (globalThis as typeof globalThis & { heldRun: HeldRun }).heldRun.historyWaiting), sidecarWait).toBe(true)
     await expect(page.getByText('Routing the held turn')).toBeVisible(sidecarWait)
+    await expect(page.getByText('Waiting for fixture-model', { exact: true })).toBeVisible(sidecarWait)
 
     await page.getByRole('button', { name: 'Settings', exact: true }).click()
     await expect(page.getByRole('button', { name: 'Back to workspace' })).toBeVisible()

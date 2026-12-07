@@ -8,11 +8,12 @@ import json
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
+from threading import Event
 from typing import Any
 from pydantic import BaseModel, ValidationError
 from mana_agent.llm.capabilities import ModelProfile
 from mana_agent.llm.errors import (
-    CapabilityError, InvalidResponseError, InferenceTimeoutError, ProviderRequestError,
+    CapabilityError, InvalidResponseError, InferenceCancelledError, InferenceTimeoutError, ProviderRequestError,
     StructuredOutputError, classify_sdk_http_failure, describe_decision_validation,
 )
 from mana_agent.llm.messages import messages_from_records, validate_conversation
@@ -586,16 +587,40 @@ class NativeLLMEngine:
             decision_messages.append(UserMessage(correction))
         raise AssertionError("Decision validation attempts were not configured")
 
-    def decide_sync(self, messages: Any, schema: type[BaseModel] | dict[str, Any], **options: Any) -> BaseModel | dict[str, Any]:
+    def decide_sync(
+        self, messages: Any, schema: type[BaseModel] | dict[str, Any], *,
+        decision_timeout: float | None = None, decision_cancel: Event | None = None, **options: Any,
+    ) -> BaseModel | dict[str, Any]:
+        async def run_decision():
+            if decision_timeout is None and decision_cancel is None:
+                return await self.decide(messages, schema, **options)
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + decision_timeout if decision_timeout is not None else float("inf")
+            decision = asyncio.create_task(self.decide(messages, schema, **options))
+            try:
+                while True:
+                    if decision_cancel is not None and decision_cancel.is_set():
+                        raise InferenceCancelledError("Model decision was cancelled")
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        raise InferenceTimeoutError("Model decision deadline expired")
+                    if decision.done():
+                        return decision.result()
+                    await asyncio.wait((decision,), timeout=min(remaining, 0.05) if decision_cancel is not None else remaining)
+            finally:
+                if not decision.done():
+                    decision.cancel()
+                await asyncio.gather(decision, return_exceptions=True)
+
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            return asyncio.run(self.decide(messages, schema, **options))
+            return asyncio.run(run_decision())
         import contextvars
         from concurrent.futures import ThreadPoolExecutor
         context = contextvars.copy_context()
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="mana-inference-decide-sync") as pool:
-            return pool.submit(context.run, lambda: asyncio.run(self.decide(messages, schema, **options))).result()
+            return pool.submit(context.run, lambda: asyncio.run(run_decision())).result()
 
     async def stream(
         self, messages: Any, *, _decision_correction_available: bool = False, **options: Any,

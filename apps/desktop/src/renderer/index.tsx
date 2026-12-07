@@ -877,9 +877,14 @@ function App() {
   const localMessages = running && activeRun ? [...chat.replies, activeRun.message] : chat.replies
   const transcript = localMessages.length ? mergeTurnMessages(messages, localMessages) : messages
   const hasReply = running && messages.some((message) => message.role === 'assistant' && message.turn_id === running)
+  const modelActivity = running ? events.filter((item) =>
+    item.execution_id === running && item.type.startsWith('model.')).at(-1) : undefined
+  const waitingModel = modelActivity?.type === 'model.started' ? modelActivity.metadata?.model : undefined
   return <div className="app">
     {activeRun && <div className="notice run-banner" aria-label="Active run">
-      <span role="status" data-tone="progress"><ActivityIcon size={15} />Run in progress · {activeRun.project.name}</span>
+      <span role="status" data-tone="progress"><ActivityIcon size={15} />Run in progress · {activeRun.project.name}
+        {typeof waitingModel === 'string' && waitingModel && <span>Waiting for {waitingModel}</span>}
+      </span>
       {cancelError && <span role="alert">{cancelError}</span>}
       <div>
         <Button disabled={navigating} onClick={() => returnToRun(activeRun)}>Return to run</Button>

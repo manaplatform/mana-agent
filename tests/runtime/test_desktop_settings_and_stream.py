@@ -149,6 +149,39 @@ def test_answer_preview_excludes_private_segments_and_secret_fragments():
     assert "unfinished" not in desktop._public_answer_prefix("public " * 40 + "<think>unfinished", protected)
 
 
+def test_cancel_scopes_to_the_active_desktop_entry_decision(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "home"))
+    runtime = desktop.DesktopRuntime()
+    entered = Event()
+
+    class Gateway:
+        settings = SimpleNamespace()
+
+        def process_turn(self, *_args, entry_routing_control, **_kwargs):
+            entry_routing_control.begin()
+            entered.set()
+            assert entry_routing_control.cancelled.wait(5)
+            return SimpleNamespace(answer="Run cancelled", error="cancelled", mode="cancelled", changed_files=[],
+                                   warnings=[], execution_id=None, checkpoint_available=False, payload={})
+
+    monkeypatch.setattr(runtime, "_root", lambda _project: tmp_path)
+    monkeypatch.setattr(runtime, "_session", lambda _params: None)
+    monkeypatch.setattr(runtime, "_gateway", lambda *args, **kwargs: Gateway())
+    target = {"project": "project", "session": "session_example", "turn": "turn"}
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        run = executor.submit(runtime.execution_start, p.Start(**target, text="ping"))
+        assert entered.wait(5)
+        with pytest.raises(ValueError, match="no longer active"):
+            runtime.execution_cancel(p.Execution(**(target | {"turn": "wrong-turn"})))
+        assert runtime.execution_cancel(p.Execution(**target)) == {"cancelled": True}
+        assert run.result(timeout=5)["error"] == "cancelled"
+    with pytest.raises(ValueError, match="no longer active"):
+        runtime.execution_cancel(p.Execution(**target))
+
+
 def test_conversation_publishes_provider_assistant_deltas_and_keeps_final_response(monkeypatch):
     chain = QnAChain(api_key="fixture", model="fixture", provider="openai")
 

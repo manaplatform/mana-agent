@@ -18,6 +18,11 @@ Prepared on 2026-12-07. Core and standalone TUI use `0.18.1`. Desktop uses
   `venv/bin/python -m pytest -q tests/llm/test_engine.py -k luna_entry_route_refreshes`
   and run `venv/bin/python -m pytest -q tests/test_package_version.py` to check
   package versions. [Routing regression](docs/regressions/dynamic-capability-discovery-and-autorouter-startup.md#a-refreshed-model-list-with-expired-luna-capabilities)
+- Desktop names the waiting model and supports cancellation during entry
+  routing. One 45-second deadline covers the native decision and corrections.
+  Verify with `venv/bin/python -m pytest -q tests/llm/test_engine.py -k foreground_entry_deadline`
+  and `venv/bin/python -m pytest -q tests/runtime/test_desktop_settings_and_stream.py -k active_desktop_entry_decision`.
+  [Routing wait regression](docs/electron-desktop.md#waiting-for-the-routing-model)
 
 ## 0.18.0 — Coding Intelligence
 
