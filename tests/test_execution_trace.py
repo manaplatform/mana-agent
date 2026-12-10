@@ -30,8 +30,8 @@ from mana_agent.chat.events import (
 )
 from mana_agent.chat.history import ChatHistory
 from mana_agent.tui.app import ManaChatApp
-from mana_agent.tui.widgets.execution_panel import ExecutionPanel
 from mana_agent.tui.widgets.chat_log import ChatLog
+from mana_agent.tui.widgets.execution_panel import ExecutionPanel
 
 
 def test_classify_runtime_phase_known_and_generic_fallback() -> None:
@@ -296,6 +296,45 @@ def test_execution_stream_exposes_live_state_and_terminal_outcome() -> None:
     assert panel.live_label() == ""
     assert panel._terminal
     assert panel._status(panel.events[0]) == "unverified"
+
+
+def test_tui_renders_native_search_and_read_receipts_in_one_panel(tmp_path, monkeypatch):
+    from textual.app import App, ComposeResult
+
+    import mana_agent.coding.live_events as live
+    from mana_agent.coding.programmatic import ToolExecutionDispatcher
+    from mana_agent.tui.widgets.operation_row import OperationRow
+
+    (tmp_path / "app.py").write_text("def handler():\n    return 1\n")
+    events = []
+    monkeypatch.setattr(live, "publish_coding_event", events.append)
+    dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=tmp_path, task_id="receipt-labels")
+    dispatcher.dispatch("repo_search", {"query": "handler", "paths": ["app.py"]}, call_id="find")
+    dispatcher.dispatch("read_file", {"path": "app.py", "start_line": 2, "end_line": 2}, call_id="read")
+    panel = ExecutionPanel(turn_id="turn-evidence")
+
+    class Host(App):
+        def compose(self) -> ComposeResult:
+            yield panel
+
+    async def render():
+        async with Host().run_test() as pilot:
+            started = next(event for event in events if event.event_type == "tool.started")
+            live_panel = ExecutionPanel(turn_id="turn-live-search")
+            live_panel.update_event(started.model_dump(mode="json"))
+            live_panel.update_event({"type": "command.started", "command": "rg handler app.py",
+                                     "operation_id": "search-process", "parent_execution_id": started.operation_id})
+            assert live_panel.live_label() == "Searching for handler"
+            for event in events:
+                if event.event_type in {"tool.started", "tool.completed"}:
+                    panel.update_event(event.model_dump(mode="json"))
+            await pilot.pause(0.1)
+            titles = [row.title for row in panel.query(OperationRow)]
+            assert titles == ["Returned 1 matching line for handler", "Read app.py, line 2"]
+            assert not list(panel.query(".operation-group"))
+            assert "Evidence gathered" not in " ".join(titles)
+
+    asyncio.run(render())
 
 
 def test_chat_log_places_panel_under_user_message_and_clears_on_new() -> None:

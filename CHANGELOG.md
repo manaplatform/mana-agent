@@ -2,6 +2,19 @@
 
 All notable repository changes should be recorded here.
 
+## 0.18.2 — Native coding evidence and activity
+
+Prepared on 2026-12-11. Core and standalone TUI use `0.18.2`. Desktop uses
+`0.2.2` and bundles Core `0.18.2`.
+
+- Clarify how native Coding interleaves repository inspection with edits and checks.
+  Restore the registered Git history tool through the shared read-only Git adapter.
+- Show observed search results, returned file ranges, truncation, and reuse in
+  Coding Activity. Gateway evidence summaries use counts from observed work.
+
+Run the [user verification commands](docs/regressions/unified-adaptive-coding.md#interleaved-source-inspection-and-public-progress),
+including the regression suites, Desktop smoke test, and release manifest checks.
+
 ## 0.18.1 — Desktop responsiveness and model metadata
 
 Prepared on 2026-12-07. Core and standalone TUI use `0.18.1`. Desktop uses

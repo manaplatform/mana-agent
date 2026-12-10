@@ -527,6 +527,59 @@ def test_native_search_activity_reports_command_outcome_and_bounded_preview(tmp_
     assert all(event.payload["display_argv"][-1] == "./types.ts" for event in commands)
     assert any("types.ts:1: export interface StorageAreaUsage {}" in event.output_preview for event in events)
     assert not any(event.event_type == "tool.stdout" for event in events)
+    started = [event.title for event in events if event.event_type == "tool.started"]
+    assert started == ["Searching repository text", "Searching for UnavailableType"]
+    completed = [event.summary for event in events if event.event_type == "tool.completed"]
+    assert completed == ["Returned 1 matching line", "No matching lines found for UnavailableType"]
+
+
+def test_evidence_activity_uses_returned_ranges_and_omits_private_text(tmp_path, monkeypatch):
+    from mana_agent.chat.activity import project_activity
+    import mana_agent.coding.live_events as live
+
+    (tmp_path / "app.py").write_text("first\nfixture-private-source\n")
+    events = []
+    monkeypatch.setattr(live, "publish_coding_event", events.append)
+    monkeypatch.setenv("FIXTURE_API_KEY", "fixtureSecretToken")
+    dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=tmp_path, task_id="private-activity")
+    dispatcher.source_output_bytes = 6
+    selection = {"path": "app.py", "start_line": 1, "end_line": 2}
+    for call_id in ("read", "cached"):
+        assert dispatcher.dispatch("read_file", selection, call_id=call_id)["ok"]
+
+    for call_id, query, regex in (("protected", "fixtureSecretToken", False),
+                                   ("regex", r"private.*pattern", True)):
+        request = dispatcher.runner.request("repo_search", {"query": query, "regex": regex, "paths": ["app.py"]},
+                                            call_id=call_id, decision_id=call_id)
+        dispatcher.runner.execute(request, lambda _: {
+            "ok": False, "error": "private raw error", "reasoning_content": "private reasoning",
+            "prompt": "private prompt", "raw_provider_payload": "private payload",
+        })
+
+    lifecycle = [project_activity(event) for event in events if event.event_type in {"tool.completed", "tool.failed"}]
+    assert [row["title"] for row in lifecycle] == [
+        "Read app.py, line 1 (truncated)", "Reused cached read of app.py, line 1 (truncated)",
+        "Searching repository text · failed", "Searching repository text · failed",
+    ]
+    summaries = json.dumps([{key: event[key] for key in ("title", "summary", "detail")} for event in lifecycle])
+    for private in ("fixtureSecretToken", "fixture-private-source", "private.*pattern", "private raw error",
+                    "private reasoning", "private prompt", "private payload", "Evidence gathered"):
+        assert private not in summaries
+
+
+def test_codex_hosted_reads_keep_their_activity_contract(tmp_path, monkeypatch):
+    import mana_agent.coding.live_events as live
+
+    (tmp_path / "app.py").write_text("value = 1\n")
+    events = []
+    monkeypatch.setattr(live, "publish_coding_event", events.append)
+    dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=tmp_path, task_id="codex-read")
+    with live.coding_execution_context(task_id="codex-read", backend="codex"):
+        result = dispatcher.dispatch("read_file", {"path": "app.py"}, call_id="codex-call")
+    assert result["content"] == "value = 1\n"
+    completed, = (event for event in events if event.event_type == "tool.completed")
+    assert completed.backend == "codex" and completed.title == "app.py"
+    assert "public_summary" not in completed.payload
 
 
 def test_patch_receipt_does_not_attribute_external_drift_to_the_assignment(tmp_path):

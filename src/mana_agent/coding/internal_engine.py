@@ -769,7 +769,7 @@ class InternalCodingEngine(CodingEngine):
                                                  "description": EVIDENCE_NEED_DESCRIPTION}
                     if function["name"] == "repo_search":
                         function["description"] = ("Find literal text, identifier occurrences or patterns. Supply relevant files or directories in paths, "
-                                                   "or a targeted filename glob in glob. Use ls if the top-level location is unknown.")
+                                                   "or a targeted filename glob in glob. Use ls when the top-level layout is relevant.")
                         properties.pop("repository_reason", None)
                     elif function["name"] == "ls":
                         function["description"] = "List top-level repository entries."

@@ -13,8 +13,7 @@ from mana_agent.chat.activity import (
     project_activity, visible_activity,
 )
 from mana_agent.chat.operations import merge_operation
-from mana_agent.tui.presentation import glyph
-from mana_agent.tui.widgets.operation_row import OperationRow, observed_changes
+from mana_agent.tui.widgets.operation_row import OperationRow, observed_changes, operation_title
 
 
 ROOT_END = {
@@ -31,7 +30,6 @@ class ExecutionPanel(Vertical):
     ExecutionPanel { height: auto; padding: 0 1; }
     ExecutionPanel > Static { height: auto; }
     ExecutionPanel > .changed-files { color: $text-muted; }
-    ExecutionPanel > .operation-group { color: $text-muted; }
     ExecutionPanel > Button { height: 1; min-width: 1; border: none; padding: 0 1; }
     """
     PAGE_SIZE = 20
@@ -45,7 +43,6 @@ class ExecutionPanel(Vertical):
         self._legacy_keys: dict[str, str] = {}
         self._runtime_keys: dict[str, str | None] = {}
         self._rows: dict[str, OperationRow] = {}
-        self._groups: dict[str, Static] = {}
         self._render_pending = False
         self._mounted = False
         self._evicted = 0
@@ -188,7 +185,13 @@ class ExecutionPanel(Vertical):
         if self._terminal:
             return ""
         live = ""
-        for event in reversed(self.events):
+        events = self.events
+        described_operations = {
+            event.get("operation_id") for event in events
+            if (meta := event.get("metadata") or {}).get("provenance") == "native_tool_runner"
+            and meta.get("public_summary")
+        }
+        for event in reversed(events):
             status = self._status(event)
             kind = event["type"]
             if status in WAITING and ("approval" in kind or status in {"waiting_approval", "pending_approval", "waiting_permission"}):
@@ -197,8 +200,14 @@ class ExecutionPanel(Vertical):
                 if kind == "steering.delivered" and not live:
                     live = "Applying steering instruction"
                 continue
-            command = event.get("command") or (event.get("metadata") or {}).get("command")
-            if kind.startswith(("test.", "verification.")):
+            meta = event.get("metadata") or {}
+            parent = event.get("parent_execution_id") or meta.get("parent_execution_id")
+            if parent and parent in described_operations and kind.startswith("command."):
+                continue
+            command = event.get("command") or meta.get("command")
+            if meta.get("provenance") == "native_tool_runner" and meta.get("public_summary"):
+                live = operation_title(event)
+            elif kind.startswith(("test.", "verification.")):
                 live = "Running tests" if kind.startswith("test.") else "Verifying"
             elif kind.startswith(("search.", "discovery.")):
                 live = "Searching repository"
@@ -230,12 +239,6 @@ class ExecutionPanel(Vertical):
                 return False
         return visible_activity(event, visibility)
 
-    @staticmethod
-    def _is_exploration(event: dict[str, Any]) -> bool:
-        return event["type"].startswith(("search.", "file.read", "discovery.")) or event.get("tool_name") in {
-            "repo_search", "grep_search", "find_by_name", "read_file", "repo_batch_read",
-        }
-
     def _render_operations(self) -> None:
         self._render_pending = False
         log = self.parent
@@ -262,24 +265,9 @@ class ExecutionPanel(Vertical):
                 self.mount(self._rows[key], before=self.summary)
             else:
                 self._rows[key].update_operation(row_event)
-        keys = list(ordered)
-        groups = set()
-        for index, key in enumerate(keys[:-1]):
-            previous_is_exploration = index > 0 and self._is_exploration(ordered[keys[index - 1]])
-            if not previous_is_exploration and self._is_exploration(ordered[key]) and self._is_exploration(ordered[keys[index + 1]]):
-                groups.add(key)
-        for key in self._groups.keys() - groups:
-            self._groups.pop(key).remove()
-        children = []
-        for key in keys:
-            if key in groups:
-                if key not in self._groups:
-                    self._groups[key] = Static(f"{glyph('•', '*')} Explored", classes="operation-group", markup=False)
-                    self.mount(self._groups[key], before=self.summary)
-                children.append(self._groups[key])
-            children.append(self._rows[key])
         previous = self.newer
-        for child in children:
+        for key in ordered:
+            child = self._rows[key]
             if child in self.children and previous in self.children and self.children.index(child) != self.children.index(previous) + 1:
                 self.move_child(child, after=previous)
             previous = child

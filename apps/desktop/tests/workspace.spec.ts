@@ -36,6 +36,7 @@ import sys
 from mana_agent.canvas import CanvasService
 from mana_agent.canvas.config import CanvasConfig
 from mana_agent.canvas.models import OwnerRef
+from mana_agent.coding.evidence_activity import evidence_activity_summary
 from mana_agent.config.settings import mana_home
 from mana_agent.execution_supervisor.models import ExecutionState, TaskRecord, VerificationStatus
 from mana_agent.execution_supervisor.store import LocalExecutionStore
@@ -58,7 +59,12 @@ hub = ExecutionEventHub()
 scope = dict(conversation_id=session, repository_id=record.primary_repository_id)
 hub.emit("agent.started", title="First routing", execution_id="first-turn", **scope)
 hub.emit("agent.started", title="Second routing", execution_id="second-turn", **scope)
-hub.emit("file.read", title="First file read", execution_id="first-turn", status="success", **scope)
+read_label = evidence_activity_summary("read_file", {"path": "smoke.txt"}, "success",
+    {"path": "smoke.txt", "start_line": 1, "end_line": 1})
+hub.publish({**scope, "type": "tool.completed", "backend": "internal", "tool_name": "read_file",
+    "title": read_label, "summary": read_label, "execution_id": "first-turn", "status": "success",
+    "metadata": {"provenance": "native_tool_runner", "public_summary": read_label,
+        "prompt": "fixture private reading prompt", "arguments": {"private": "fixture private argument"}}})
 hub.emit("warning", title="Workspace diagnostic", **scope)
 canvas = CanvasService(config=CanvasConfig(enabled=True), repository_id=record.primary_repository_id)
 canvas.create_surface(session_id=session, conversation_id=session, surface_id="portable",
@@ -134,12 +140,13 @@ LocalExecutionStore(mana_home() / "execution").create_task(TaskRecord(
     const coding = timeline.getByRole('region', { name: 'Coding activity', exact: true })
     const transcript = timeline.locator('.message > div').or(general.or(coding).locator('summary'))
     await expect(transcript).toHaveText([
-      'First request', /First routing/, /First file read/, 'First reply',
+      'First request', /First routing/, /Read smoke\.txt, line 1/, 'First reply',
       'Second request', /Second routing/, 'Second reply',
     ])
     const firstActivity = general.filter({ hasText: 'First routing' })
     await expect(general).toHaveCount(2)
-    await expect(coding.getByText('First file read', { exact: true })).toBeVisible()
+    await expect(coding.getByText('Read smoke.txt, line 1', { exact: true })).toBeVisible()
+    await expect(coding).not.toContainText(/Evidence gathered|fixture private/)
     const sessionActivity = timeline.getByRole('region', { name: 'Session activity', exact: true })
     await expect(sessionActivity.getByText('Workspace diagnostic', { exact: true })).toBeVisible()
     await firstActivity.getByText('First routing', { exact: true }).click()
@@ -153,7 +160,7 @@ ExecutionEventHub().emit("agent.completed", title="First routing completed", sta
     conversation_id=record.session_id, repository_id=record.primary_repository_id, execution_id="first-turn")
 `)
     await expect(transcript).toHaveText([
-      'First request', /^First routing\s*running$/, /First routing completed/, /First file read/, 'First reply',
+      'First request', /^First routing\s*running$/, /First routing completed/, /Read smoke\.txt, line 1/, 'First reply',
       'Second request', /Second routing/, 'Second reply',
     ])
     await expect(general).toHaveCount(2)

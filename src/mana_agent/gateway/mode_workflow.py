@@ -1383,7 +1383,8 @@ class ModeWorkflow:
                     if record.get("freshness") == "current" and record.get("validation") == "supported"}
             state["evidence_query"] = query
             self._record_evidence_progress(task_id, state, new=len(refs - before), reused=len(refs & before),
-                                           title="Searched saved repository evidence", reason=decision.reason,
+                                           title="Searched saved repository evidence",
+                                           summary=f"Found {len(refs)} current repository records.",
                                            duration_ms=round((time.monotonic() - started) * 1000))
             return None
         if decision.action == "use_evidence":
@@ -1413,8 +1414,8 @@ class ModeWorkflow:
             self.board.update_task(task_id, evidence_refs=[*refs, *additions])
             state["evidence_query"] = {"task_id": task_id}
             self._record_evidence_progress(task_id, state, new=len(additions) + int(newly_bound),
-                                           reused=len(decision.evidence), title="Reusing saved repository evidence",
-                                           reason=decision.reason)
+                                           reused=len(decision.evidence), title="Reused saved repository evidence",
+                                           summary=f"Used {len(decision.evidence)} current repository records.")
             return None
         if decision.action == "inspect":
             if not can_inspect:
@@ -1463,7 +1464,7 @@ class ModeWorkflow:
             state.pop("runtime_wiring", None)
         return self._draft(task_id, state, decision.draft, service)
 
-    def _record_evidence_progress(self, task_id, state, *, new, reused, title, reason, duration_ms=None, status="success",
+    def _record_evidence_progress(self, task_id, state, *, new, reused, title, summary, duration_ms=None, status="success",
                                   deduplicated=0):
         discovery = state.setdefault("evidence_discovery", {})
         boundary = list(self._investigation_boundary(state))
@@ -1475,9 +1476,8 @@ class ModeWorkflow:
         if duration_ms is not None:
             accounting["evidence_elapsed_ms"] = accounting.get("evidence_elapsed_ms", 0) + duration_ms
         self._persist(task_id, state)
-        activity = current_activity_context()
         emit_activity("coding.progress", task_id=task_id, title=title, status=status,
-                      summary=safe_text(reason, protected=activity.protected_text),
+                      summary=summary,
                       operation_id=f"{task_id}:evidence:{state['decision_count']}",
                       duration_ms=duration_ms, metadata={"new_evidence": new, "reused_evidence": reused,
                           "deduplicated_requests": deduplicated,
@@ -1632,7 +1632,8 @@ class ModeWorkflow:
                         inspection["stop"] = "Repeated read batches exceeded the remaining shared tool budget."
                     self._persist(task_id, state)
                     return
-                summary = "Reading evidence for the next coding decision" if selected else "Reusing saved repository observations"
+                operation_count = f"{len(selected)} repository operation{'s' if len(selected) != 1 else ''}"
+                summary = f"Selected {operation_count}." if selected else "Reusing current repository observations."
                 self._transition(task_id, state, Phase.ACTIVE, summary)
 
             fingerprints = {observation_fingerprint(row) for row in evidence} if selected else set()
@@ -1660,10 +1661,14 @@ class ModeWorkflow:
                 inspection["no_progress"] = 0 if new_evidence else inspection["no_progress"] + 1
                 if inspection["no_progress"] >= self.gateway._autonomous_controller.config.max_no_progress_cycles:
                     inspection["stop"] = "Repository reads stopped yielding new evidence."
-                summary = "Repository observations saved" if selected else "Saved repository observations reused"
+                reused = len(reused_evidence_ids)
+                title = f"Returned {operation_count}" if selected else "Reused repository observations"
+                new_count = f"{new_evidence} new observation{'s' if new_evidence != 1 else ''}"
+                reused_count = f"{reused} saved observation{'s' if reused != 1 else ''}"
+                summary = f"Recorded {new_count} and reused {reused_count}."
                 self._transition(task_id, state, Phase.ACTIVE, summary)
-                self._record_evidence_progress(task_id, state, new=new_evidence, reused=len(reused_evidence_ids),
-                                               title=summary, reason=decision.reason,
+                self._record_evidence_progress(task_id, state, new=new_evidence, reused=reused,
+                                               title=title, summary=summary,
                                                deduplicated=inspection["deduplicated_requests"],
                                                duration_ms=round((time.monotonic() - started) * 1000))
 
@@ -1704,7 +1709,7 @@ class ModeWorkflow:
                 }}
                 state["evidence_query"] = {"task_id": task_id}
                 self._record_evidence_progress(task_id, state, new=0, reused=len(refs),
-                    title="Saved investigation evidence imported", reason=decision.objective)
+                    title="Reused saved investigation evidence", summary=f"Linked {len(refs)} current repository records.")
             return
 
         paths = scoped_paths(root, decision.paths)

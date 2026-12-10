@@ -1,5 +1,48 @@
 # Unified adaptive coding
 
+## Interleaved source inspection and public progress
+
+An admitted native `git_log` call failed before reaching Git. The registered
+tool dispatched to an import of `repository.git_log`, which had no definition.
+The native dispatcher now uses the shared read-only Git adapter for that tool,
+including its existing `limit`, `oneline`, and workspace checks. The scripted
+AUTO and DEBUG regression runs the real adapter against a checkout with a
+commit, then pairs the Git observation with shell, search, read, edit, and check
+receipts from one Coding assignment. A failed check sends the same assignment
+back to source inspection before repair.
+
+Repository tool events previously used a bare tool name or path for the
+collapsed row. Gateway evidence progress could put a model decision's reason
+into the public summary. Redaction removed recognized secrets from that text,
+while leaving the rest of the unverified free-form reason intact. Native
+ToolRunner lifecycle labels now use bounded redacted fields and the returned
+counts, line ranges, and outcomes. The TUI and Desktop show those labels through
+their existing activity views. Gateway summaries use counts from the operation
+and Evidence Board. Full completion and approval evidence still follow their
+existing contracts.
+
+**Do not reintroduce** a required search-first sequence, an investigation child
+for ordinary inspection, a separate Git implementation for native history, or
+model decision reasons in observable evidence summaries. Evidence Board reuse
+and invalidation support the assignment's observations. The model selects the
+next tool and ToolRunner validates and executes it.
+
+User verification from the checkout root. The scripted fixtures exercise model
+tool selections and host receipts. Live provider behavior and packaged release
+results require separate evidence.
+
+```sh
+venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py \
+  tests/gateway/test_evidence_driven_orchestration.py tests/coding/test_tool_runner_execution.py \
+  tests/coding/test_approval_binding_regressions.py tests/coding/test_investigation_engines.py \
+  tests/coding/test_scoped_evidence_tools.py \
+  tests/evidence/test_repository_evidence_board.py tests/test_activity_stream.py \
+  tests/test_execution_trace.py tests/test_codex_coding_visibility.py tests/test_programmatic_tool_calling.py
+npm --prefix apps/desktop run build
+MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- workspace.spec.ts
+venv/bin/python -m pytest -q tests/test_package_version.py tests/test_publish_pypi_workflow.py
+```
+
 ## Activity novelty, correction identity, and transactional waits
 
 In the realtime Internal AUTO and DEBUG path, distinct observation hashes
