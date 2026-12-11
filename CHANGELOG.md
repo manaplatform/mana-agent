@@ -2,6 +2,16 @@
 
 All notable repository changes should be recorded here.
 
+## Unreleased — 2026-12-11
+
+- Core CI. Assert the structured shell rejection and exercise exact-budget
+  evidence reads with LF and CRLF. Give the subprocess timeout fixture a longer
+  startup window. See the [focused pytest command](docs/regressions/unified-adaptive-coding.md#core-ci-fixtures-for-shell-recovery-and-source-reads).
+- Desktop dependency maintenance. Update locked `cross-spawn`, the two affected
+  modern `minimatch` consumers, and the DOMPurify module used by Monaco. See the
+  [Desktop verification commands and remaining upstream constraints](docs/electron-desktop.md#desktop-dependency-updates).
+- Scheduled evaluations. Document [credential recovery and live verification](docs/regressions/unified-adaptive-coding.md#scheduled-live-evaluation-credential).
+
 ## 0.18.2 — Native coding evidence and activity
 
 Prepared on 2026-12-11. Core and standalone TUI use `0.18.2`. Desktop uses

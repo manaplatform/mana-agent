@@ -43,6 +43,38 @@ MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2
 venv/bin/python -m pytest -q tests/test_package_version.py tests/test_publish_pypi_workflow.py
 ```
 
+## Core CI fixtures for shell recovery and source reads
+
+In [CI run 48659699797](https://github.com/manaplatform/mana-agent/actions/runs/48659699797),
+all eight Core jobs failed the scripted shell recovery test after the recovery
+message changed from `call ls` to `Use ls`. The test stopped before exercising
+provider retry, the source read, and the isolated build check. It now checks
+the `USE_REPOSITORY_TOOL` receipt, confirms no bundled operation ran, and
+looks for the suggested tool names independently of the surrounding wording.
+
+The Windows job also failed the evidence activity test. Its first line used
+seven bytes with CRLF, while the fixture budget allowed six. The source reader
+preserves the original bytes and rejects the read if no complete line fits.
+The activity test now writes both newline variants explicitly and budgets for
+one complete line in each case. It checks byte counts, truncation, cache reuse,
+and the existing privacy assertions. The shared gateway fixture also writes
+explicit LF bytes for exact source-content comparisons.
+
+On an earlier [macOS job](https://github.com/manaplatform/mana-agent/actions/runs/47665687903/job/146132997111),
+the subprocess timeout test returned empty stdout. The test gave Python and
+the output reader 100 ms before termination. That deadline could expire before
+the child printed its marker. The test now allows three seconds for a child
+that sleeps for ten seconds after printing. This still exercises the real
+timeout and checks that captured output survives it.
+
+**Do not reintroduce** verbatim prose checks for structured tool rejections,
+platform-dependent fixture bytes in exact-byte assertions, or subsecond child
+startup assumptions in partial output tests.
+
+```sh
+python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py::test_adaptive_coding_recovers_from_shell_inspection_and_checks_build tests/coding/test_tool_runner_execution.py::test_evidence_activity_uses_returned_ranges_and_omits_private_text tests/coding/test_tool_runner_execution.py::test_timeout_and_cancellation_keep_partial_output
+```
+
 ## Activity novelty, correction identity, and transactional waits
 
 In the realtime Internal AUTO and DEBUG path, distinct observation hashes
@@ -110,6 +142,26 @@ actionlint .github/workflows/eval-regression.yml
 python -m pytest -q tests/coding/test_repository_intelligence.py tests/coding/test_adaptive_progress.py tests/evals
 python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k scoped_structural
 ```
+
+### Scheduled live evaluation credential
+
+The deterministic contracts passed in
+[scheduled run 48618166385](https://github.com/manaplatform/mana-agent/actions/runs/48618166385).
+`Require configured provider` failed because the runner had no
+`OPENAI_API_KEY`. This step deliberately blocks required live evaluations
+until the provider credential is available. A maintainer can configure a
+dedicated evaluation key as a [repository Actions secret](https://github.com/manaplatform/mana-agent/settings/secrets/actions)
+or grant this repository access to the corresponding organization secret.
+After configuring it, dispatch the live gate from `main` and inspect the run
+for both the live suite and the baseline comparison.
+
+```sh
+gh workflow run eval-regression.yml --repo manaplatform/mana-agent --ref main -f require_live_provider=true -f full_suite=true
+```
+
+**Do not reintroduce** a successful scheduled live result when the provider
+credential is absent. The deterministic suite and live suite produce separate
+evidence.
 
 ## Brace globs returned false empty search results
 

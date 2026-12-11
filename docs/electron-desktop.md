@@ -274,6 +274,41 @@ On Intel macOS and Windows ARM64, build the locked dependencies with
 using the native compiler. Pass the output directory to the bundler with
 `--native-crypto DIRECTORY` for either Desktop or TUI.
 
+### Desktop dependency updates
+
+[Dependabot run 47916001330](https://github.com/manaplatform/mana-agent/actions/runs/47916001330)
+could not resolve its grouped Desktop update. Monaco `0.58.0` pins DOMPurify
+`3.4.17` and imports an internal copy from its published ESM files. Desktop now
+resolves that import to its patched DOMPurify dependency and aligns Monaco's npm
+dependency with it. The lock also resolves `cross-spawn` to `7.1.2` within the
+declared ranges and moves the Electron packaging tools' affected `minimatch`
+9 and 10 ranges to version 11. The range selectors preserve the older
+`minimatch` API used by the other packaging dependencies.
+
+The grouped update still has two packaging constraints. `node-gyp` pipes the
+headers download through a Node stream returned by `tar.extract()`. The
+patched major removed that stream interface. Legacy `glob` callers in
+`@electron/asar` and `rimraf` use callbacks, while the patched `glob` major is
+promise-based. Those dependency edges need compatible upstream releases or a
+packaging migration before the grouped job can be considered resolved.
+[tar 8 release notes](https://github.com/isaacs/node-tar/releases/tag/v8.0.0)
+
+**Do not reintroduce** a lockfile-only DOMPurify upgrade while Monaco still
+imports a vulnerable bundled copy. Keep dependency overrides scoped to the
+calling APIs that support the target versions.
+
+Verify the Desktop changes with Node 24 and the installed Python sidecar.
+The workspace smoke test opens Monaco's diff editor. The installer smoke
+commands above also exercise the Electron packaging dependencies.
+
+```sh
+npm --prefix apps/desktop ci
+npm --prefix apps/desktop ls dompurify cross-spawn minimatch glob tar
+npm --prefix apps/desktop run check
+npm --prefix apps/desktop run build
+npm --prefix apps/desktop run test:e2e -- workspace.spec.ts
+```
+
 ## Runtime boundaries
 
 The interactive shell holds the workspace writer lock through the Python

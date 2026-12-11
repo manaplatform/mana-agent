@@ -283,7 +283,7 @@ def test_timeout_and_cancellation_keep_partial_output(tmp_path):
     script.write_text("import time\nprint('partial',flush=True)\ntime.sleep(10)\n")
     runner = make_runner(tmp_path, effect="command")
     result = invoke(runner, {}, lambda args: {"ok": True, "stdout": run_streaming_process(
-        [sys.executable, str(script)], cwd=tmp_path, timeout=.1).stdout})
+        [sys.executable, str(script)], cwd=tmp_path, timeout=3).stdout})
     assert result.status == "timed_out"
     assert "partial" in result.result["stdout"]
     cancelled = make_runner(tmp_path, cancel=lambda: True)
@@ -533,19 +533,24 @@ def test_native_search_activity_reports_command_outcome_and_bounded_preview(tmp_
     assert completed == ["Returned 1 matching line", "No matching lines found for UnavailableType"]
 
 
-def test_evidence_activity_uses_returned_ranges_and_omits_private_text(tmp_path, monkeypatch):
+@pytest.mark.parametrize("line_ending", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_evidence_activity_uses_returned_ranges_and_omits_private_text(tmp_path, monkeypatch, line_ending):
     from mana_agent.chat.activity import project_activity
     import mana_agent.coding.live_events as live
 
-    (tmp_path / "app.py").write_text("first\nfixture-private-source\n")
+    first_line = b"first" + line_ending
+    (tmp_path / "app.py").write_bytes(first_line + b"fixture-private-source" + line_ending)
     events = []
     monkeypatch.setattr(live, "publish_coding_event", events.append)
     monkeypatch.setenv("FIXTURE_API_KEY", "fixtureSecretToken")
     dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=tmp_path, task_id="private-activity")
-    dispatcher.source_output_bytes = 6
+    dispatcher.source_output_bytes = len(first_line)
     selection = {"path": "app.py", "start_line": 1, "end_line": 2}
     for call_id in ("read", "cached"):
-        assert dispatcher.dispatch("read_file", selection, call_id=call_id)["ok"]
+        read = dispatcher.dispatch("read_file", selection, call_id=call_id)
+        assert read["ok"], read
+        assert read["content"].encode() == first_line
+        assert read["bytes_read"] == len(first_line) and read["truncated"]
 
     for call_id, query, regex in (("protected", "fixtureSecretToken", False),
                                    ("regex", r"private.*pattern", True)):

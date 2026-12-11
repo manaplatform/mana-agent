@@ -608,7 +608,7 @@ def test_adaptive_coding_corrects_shell_and_search_scope_separately(mode_gateway
 
 
 def test_adaptive_coding_recovers_from_shell_inspection_and_checks_build(mode_gateway, monkeypatch):
-    from mana_agent.coding.adaptive import SHELL_TOOL_NAMES
+    from mana_agent.coding.adaptive import SHELL_TOOL_NAMES, USE_REPOSITORY_TOOL
     from mana_agent.coding.facade import UnifiedCodingAgentFacade
     from mana_agent.coding.internal_engine import InternalCodingEngine
     from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
@@ -654,7 +654,10 @@ def test_adaptive_coding_recovers_from_shell_inspection_and_checks_build(mode_ga
                 assert set(self.offered["ls"]["parameters"]["properties"]) == {"evidence_need"}
             if turn == 1:
                 assert outputs["0-1"]["executed"] == 0 and outputs["0-1"]["rejected_call_id"] == "0-0"
-                assert "call ls" in outputs["0-0"]["error"]
+                rejection = outputs["0-0"]
+                assert rejection["error_code"] == USE_REPOSITORY_TOOL and rejection["executed"] == 0
+                assert "ls" in rejection["error"].split()
+                assert "git_status" in rejection["error"].split()
                 raise InvalidResponseError("Unexpected ls argument", reason_code="tool_arguments_invalid",
                     public_detail="Provider tool arguments violate the registered schema for ls")
             if turn == 2:
@@ -663,7 +666,7 @@ def test_adaptive_coding_recovers_from_shell_inspection_and_checks_build(mode_ga
                 assert outputs["2-0"]["ok"] and outputs["2-1"]["ok"]
             if turn == 5:
                 assert outputs["3-0"]["content"] == "before\n"
-                assert outputs["4-0"]["error_code"] == "USE_REPOSITORY_TOOL"
+                assert outputs["4-0"]["error_code"] == USE_REPOSITORY_TOOL
                 assert f"Select {ISOLATED_CHECK_TOOL} separately" in outputs["4-0"]["error"]
                 assert outputs["4-1"]["executed"] == 0
             selected = selections[turn]
@@ -1276,7 +1279,7 @@ def test_adaptive_coding_corrects_evidence_reference_and_reuses_the_read(mode_ga
 def mode_gateway(tmp_path):
     root = tmp_path / "project"
     root.mkdir()
-    (root / "app.py").write_text("before\n")
+    (root / "app.py").write_bytes(b"before\n")
     lane = LaneCoordinator(root)
     repository = lane.taskboard.store
     session = SimpleNamespace(workspace_id=repository.workspace_id, primary_repository_id=repository.repository_id)
