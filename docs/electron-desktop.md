@@ -262,6 +262,17 @@ Verify with `venv/bin/python -m pytest -q tests/runtime/test_desktop_integration
 Run the Desktop integration smoke with
 `MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- integrations.spec.ts settings.spec.ts`.
 
+The macOS Desktop CI run reached MCP Servers while the Python sidecar read
+was still pending. Playwright captured `Loading MCP servers` after its default
+five-second assertion window. The integration smoke now allows up to 20 seconds
+for the empty server list and the API Tokens metadata. It sets
+`MANA_MCP_CONFIG_PATH` to a temporary file so the runner's configuration cannot
+affect the empty-state or import checks. [macOS CI job](https://github.com/manaplatform/mana-agent/actions/runs/48786682121/job/149988750324)
+
+**Do not reintroduce** the default assertion deadline for the first MCP list
+load or allow the smoke to import into an inherited MCP config path. After
+building Desktop, verify with `npm --prefix apps/desktop run test:e2e -- integrations.spec.ts`.
+
 The packaged MCP smoke fixture launches the bundled interpreter with
 `-I -B`. Without `-B`, the fixture rewrites Python bytecode inside the
 signed macOS bundle and the post-launch signature check fails. **Do not

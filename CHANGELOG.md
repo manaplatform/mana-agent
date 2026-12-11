@@ -9,6 +9,9 @@ All notable repository changes should be recorded here.
   the OS credential store, and verify GitHub accounts and API token changes.
   Core and standalone TUI remain at 0.18.2. Desktop bundles Core 0.18.2.
   See the [integration and verification guide](docs/electron-desktop.md#integrations).
+- Desktop CI. Wait for MCP Servers and API Tokens data in the integration smoke
+  and isolate the fixture's MCP config path. See the
+  [focused Playwright command](docs/electron-desktop.md#integrations).
 - Core CI. Assert the structured shell rejection and exercise exact-budget
   evidence reads with LF and CRLF. Give the subprocess timeout fixture a longer
   startup window. See the [focused pytest command](docs/regressions/unified-adaptive-coding.md#core-ci-fixtures-for-shell-recovery-and-source-reads).

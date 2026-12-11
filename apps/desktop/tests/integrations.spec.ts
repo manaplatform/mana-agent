@@ -5,7 +5,8 @@ import { join } from 'node:path'
 import { desktopEnvironment } from './release-environment'
 
 test('Integration settings validate launch changes and protect drafts', async () => {
-  test.setTimeout(65_000)
+  test.setTimeout(90_000)
+  const sidecarWait = { timeout: 20_000 }
   const root = await mkdtemp(join(tmpdir(), 'mana-integrations-'))
   const config = join(root, 'mcp.json')
   const server = join(root, 'fixture.py')
@@ -27,7 +28,10 @@ test('Integration settings validate launch changes and protect drafts', async ()
       executablePath: packaged,
       chromiumSandbox: Boolean(process.env.MANA_DESKTOP_E2E_PATH),
       args: [...(packaged ? [] : ['.']), `--user-data-dir=${join(root, 'electron')}`],
-      env: desktopEnvironment({ MANA_HOME: join(root, 'mana-home') }),
+      env: desktopEnvironment({
+        MANA_HOME: join(root, 'mana-home'),
+        MANA_MCP_CONFIG_PATH: join(root, 'mcp.toml'),
+      }),
     })
     await application.evaluate(({ dialog }, filePath) => {
       dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [filePath] })
@@ -36,7 +40,7 @@ test('Integration settings validate launch changes and protect drafts', async ()
     const page = await application.firstWindow()
     await page.getByRole('button', { name: 'Settings', exact: true }).click()
     await page.getByRole('link', { name: 'MCP Servers' }).click()
-    await expect(page.getByText('No MCP servers configured.')).toBeVisible()
+    await expect(page.getByText('No MCP servers configured.', { exact: true })).toBeVisible(sidecarWait)
     await page.getByRole('button', { name: 'Add server', exact: true }).click()
     await page.getByLabel('Server name').fill('draft-server')
     await page.getByRole('link', { name: 'API Tokens' }).click()
@@ -46,7 +50,7 @@ test('Integration settings validate launch changes and protect drafts', async ()
     await expect(page.getByLabel('Server name')).toHaveValue('draft-server')
     await page.getByRole('link', { name: 'API Tokens' }).click()
     await discard.getByRole('button', { name: 'Discard changes' }).click()
-    await expect(page.getByRole('heading', { name: 'Mana-Agent API' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Mana-Agent API' })).toBeVisible(sidecarWait)
     await expect(page.getByRole('heading', { name: 'AI providers' })).toBeVisible()
     await page.getByRole('link', { name: 'GitHub' }).click()
     await page.getByRole('button', { name: 'Connect GitHub', exact: true }).click()
