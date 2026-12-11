@@ -50,6 +50,7 @@ const api: DesktopAPI = {
   preferences: () => remote('settings.preferences'),
   configureRuntime: (values) => ipcRenderer.invoke('mana:settings:configure', values),
   saveCredential: (provider, key) => ipcRenderer.invoke('mana:credential', provider, key),
+  integration: (method, params) => ipcRenderer.invoke('mana:integrations', method, params),
   menuEvent(listener) {
     const receive = (_event: Electron.IpcRendererEvent, action: unknown) => {
       if (typeof action === 'string') listener(action)

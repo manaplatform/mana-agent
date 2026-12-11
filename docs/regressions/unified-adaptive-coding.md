@@ -55,9 +55,12 @@ looks for the suggested tool names independently of the surrounding wording.
 The Windows job also failed the evidence activity test. Its first line used
 seven bytes with CRLF, while the fixture budget allowed six. The source reader
 preserves the original bytes and rejects the read if no complete line fits.
-The activity test now writes both newline variants explicitly and budgets for
-one complete line in each case. It checks byte counts, truncation, cache reuse,
-and the existing privacy assertions. The shared gateway fixture also writes
+The model-facing projection strips carriage returns with the other control
+characters, while the observation retains the original byte count and source
+stamp. The activity test asserts original bytes at the reader and LF in the
+projected tool response for both line endings. It also checks truncation, cache
+reuse, and public activity privacy. **Do not reintroduce** byte comparisons
+against the sanitized projection. The shared gateway fixture also writes
 explicit LF bytes for exact source-content comparisons.
 
 On an earlier [macOS job](https://github.com/manaplatform/mana-agent/actions/runs/47665687903/job/146132997111),

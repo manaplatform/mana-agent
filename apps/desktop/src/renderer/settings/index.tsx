@@ -3,6 +3,7 @@ import { ArrowLeft, ChevronDown, Search, X } from 'lucide-react'
 import type { SessionScope, Settings, Theme } from '../../contracts'
 import { Button } from '../components/ui/button'
 import { EditActions } from './controls'
+import { IntegrationSettings } from './integrations'
 import { groups, sections, settingsHash, type SectionId } from './navigation'
 import { About, Appearance, ComputerControls, KeyboardShortcuts, Updates } from './panels'
 import { RuntimeFields, runtimeSections, useRuntimeSettings } from './runtime'
@@ -137,21 +138,22 @@ function SettingsNavigation({ active, navigate, leave, backLabel, icon }: {
 
 export function SettingsPage({ section, navigate, leave, onDirty, settings, providerError, refreshProviders,
   theme, setTheme, scope, hasProject, icon }: {
-  section: SectionId; navigate: (section: SectionId) => void; leave: () => void; onDirty: (value: boolean) => void
+  section: SectionId; navigate: (section: SectionId) => void; leave: () => void; onDirty: (value: boolean, integration?: boolean) => void
   settings?: Settings; providerError?: string; refreshProviders: () => Promise<void>
   theme: Theme; setTheme: (value: Theme) => void; scope?: SessionScope; hasProject: boolean; icon: string
 }) {
   const [computerDirty, setComputerDirty] = useState(false)
   const [credentialDirty, setCredentialDirty] = useState(false)
+  const [integrationDirty, setIntegrationDirty] = useState(false)
   const heading = useRef<HTMLHeadingElement>(null)
   const scroll = useRef<HTMLDivElement>(null)
   const editor = useRuntimeSettings(section, refreshProviders)
   const currentSection = sections[section]
-  const dirty = editor.dirty || computerDirty || credentialDirty
+  const dirty = editor.dirty || computerDirty || credentialDirty || integrationDirty
   useLayoutEffect(() => {
-    onDirty(dirty)
+    onDirty(dirty, integrationDirty)
     return () => onDirty(false)
-  }, [dirty, onDirty])
+  }, [dirty, integrationDirty, onDirty])
 
   useLayoutEffect(() => {
     if (scroll.current) scroll.current.scrollTop = 0
@@ -173,6 +175,8 @@ export function SettingsPage({ section, navigate, leave, onDirty, settings, prov
             retryProviders={refreshProviders} onCredentialDirty={setCredentialDirty} />
           {section === 'general' && <KeyboardShortcuts />}
           {section === 'appearance' && <Appearance theme={theme} setTheme={setTheme} />}
+          <IntegrationSettings key={section} section={section} onDirty={setIntegrationDirty}
+            refreshProviders={refreshProviders} />
           {scope && <ComputerControls key={scope.project + ':' + scope.session} active={section === 'tools-and-permissions'}
             scope={scope} onDirty={setComputerDirty} />}
           <Updates active={section === 'updates'} />

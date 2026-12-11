@@ -1714,6 +1714,9 @@ class AgentChatGateway:
         expected_tool = str(action.normalized_arguments.get("tool_name") or "").strip()
         if provider_id != expected_provider or tool_name != expected_tool:
             raise PermissionError("stored MCP action no longer matches its protected binding")
+        revision = str(action.normalized_arguments.get("server_revision") or "")
+        if not revision or context.get("server_revision") != revision:
+            raise PermissionError("MCP approval is missing its server revision. Review the action again.")
         tools, warnings = discovered_mcp_tools(server_ids=[provider_id])
         if warnings:
             raise RuntimeError("; ".join(str(item) for item in warnings))
@@ -1732,6 +1735,8 @@ class AgentChatGateway:
             raise LookupError(
                 "the approved MCP provider tool is no longer registered; no substitute was executed"
             )
+        if selected.metadata.get("mcp_server_revision") != revision:
+            raise PermissionError("MCP provider settings changed. Review the action again.")
         adapter = McpActionAdapter(
             provider_id=provider_id,
             tool_name=tool_name,
@@ -1740,6 +1745,7 @@ class AgentChatGateway:
             parent_task_id=action.parent_task_id,
             actor=action.actor,
             originating_agent=action.originating_agent,
+            server_revision=revision,
         )
         if adapter.idempotency_key != action.idempotency_key:
             raise PermissionError("stored MCP arguments no longer match the approved action")
@@ -1942,7 +1948,7 @@ class AgentChatGateway:
         from mana_agent.mcp.config import McpConfigError, load_mcp_servers
 
         try:
-            providers = load_mcp_servers()
+            providers = load_mcp_servers(enabled_only=True)
         except McpConfigError as exc:
             return RouteAvailability(
                 available=False,

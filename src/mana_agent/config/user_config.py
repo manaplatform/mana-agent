@@ -6,11 +6,12 @@ import os
 import stat
 import tempfile
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timezone
 from pathlib import Path
 from typing import Any
 
 from mana_agent.compat import tomllib
+from mana_agent.config.file_lock import config_lock
 from mana_agent.workspaces.paths import mana_home
 
 
@@ -876,20 +877,22 @@ def _toml_scalar(value: Any) -> str:
         return str(value)
     if isinstance(value, float):
         return str(value)
+    if isinstance(value, (date, time)):
+        return value.isoformat()
     if isinstance(value, list):
         return "[" + ", ".join(_toml_scalar(item) for item in value) + "]"
     if isinstance(value, dict):
         return "{ " + ", ".join(f"{_toml_key(str(key))} = {_toml_scalar(item)}"
             for key, item in value.items() if item is not None) + " }"
     text = str(value)
-    return json.dumps(text)
+    return json.dumps(text, ensure_ascii=False)
 
 
 def _toml_key(value: str) -> str:
     """Quote dotted/special keys so permission scopes remain literal TOML keys."""
     import re
 
-    return value if re.fullmatch(r"[A-Za-z0-9_-]+", value) else json.dumps(value)
+    return value if re.fullmatch(r"[A-Za-z0-9_-]+", value) else json.dumps(value, ensure_ascii=False)
 
 
 def _write_toml(path: Path, values: dict[str, Any], *, mode: int = 0o600) -> None:
@@ -897,7 +900,7 @@ def _write_toml(path: Path, values: dict[str, Any], *, mode: int = 0o600) -> Non
     ordered_keys = [key for key in CONFIG_WRITE_ORDER if key in values]
     ordered_keys.extend(sorted(key for key in values if key not in set(ordered_keys)))
     lines = [
-        f"{key} = {_toml_scalar(values[key])}"
+        f"{_toml_key(key)} = {_toml_scalar(values[key])}"
         for key in ordered_keys
         if values[key] is not None and not isinstance(values[key], dict)
     ]
@@ -918,12 +921,12 @@ def _write_toml(path: Path, values: dict[str, Any], *, mode: int = 0o600) -> Non
             )
         for key, value in table.items():
             if isinstance(value, dict):
-                append_tables(f"{prefix}.{key}", value)
+                append_tables(f"{prefix}.{_toml_key(key)}", value)
 
     for key in ordered_keys:
         value = values[key]
         if isinstance(value, dict):
-            append_tables(key, value)
+            append_tables(_toml_key(key), value)
     payload = "\n".join(lines).rstrip() + "\n"
     temp_path: Path | None = None
     try:
@@ -949,39 +952,62 @@ def _write_toml(path: Path, values: dict[str, Any], *, mode: int = 0o600) -> Non
         pass
 
 
-def save_user_config(values: dict[str, Any], *, merge: bool = True) -> None:
+def _save_user_config_locked(values: dict[str, Any], *, merge: bool) -> None:
     current = load_user_config() if merge else {}
     current.update(
-        {
-            key: value
-            for key, value in values.items()
-            if key not in SECRET_KEYS and key not in NON_PERSISTED_SECRET_KEYS
-        }
+        {key: value for key, value in values.items()
+         if key not in SECRET_KEYS and key not in NON_PERSISTED_SECRET_KEYS}
     )
     _write_toml(config_file(), current, mode=0o600)
 
 
+def save_user_config(values: dict[str, Any], *, merge: bool = True) -> None:
+    with config_lock(config_file()):
+        _save_user_config_locked(values, merge=merge)
+
+
 def save_user_secrets(values: dict[str, Any], *, merge: bool = True) -> None:
+    with config_lock(secrets_file()):
+        _save_user_secrets_locked(values, merge=merge)
+
+
+def _save_user_secrets_locked(values: dict[str, Any], *, merge: bool) -> None:
     from mana_agent.config.provider_credentials import managed_key_names, read_keys, remove_key, set_key
 
     managed = managed_key_names()
     supplied = {key: values[key] for key in managed if key in values}
-    if supplied:
-        stored = read_keys()
-        for name, value in supplied.items():
-            if not value:
-                remove_key(name)
-            elif str(value) != stored.get(name):
-                set_key(name, str(value))
     existing = load_user_secrets()
-    current = existing if merge else {
-        key: value for key, value in existing.items() if key in MANAGED_SECRET_KEYS
-    }
+    current = existing if merge else {key: value for key, value in existing.items() if key in MANAGED_SECRET_KEYS}
+    stored = read_keys() if supplied else {}
     for name, value in supplied.items():
-        if not value:
-            current.pop(name, None)
+        if value and str(value) != stored.get(name):
+            set_key(name, str(value))
+        current.pop(name, None)
     current.update({key: value for key, value in values.items() if key in SECRET_KEYS and key not in managed})
     _write_toml(secrets_file(), current, mode=0o600)
+    for name, value in supplied.items():
+        if not value:
+            remove_key(name)
+
+
+def change_integration_secret(name: str, value: str | None) -> None:
+    """Migrate or remove a first-party key without reviving an old file value."""
+    from mana_agent.config.provider_credentials import KEY_NAMES, set_key, remove_key
+
+    if name not in KEY_NAMES | {"MANA_GITHUB_TOKEN", "MANA_WEB_SEARCH_API_KEY"}:
+        raise ValueError("Unknown integration credential.")
+    path = secrets_file()
+    with config_lock(path):
+        # Unlike the deprecated discovery reader, a broken secret file must
+        # stop an edit so a partial or malformed file is never overwritten.
+        current = _read_toml(path)
+        if value is not None:
+            set_key(name, value)
+        if name in current:
+            del current[name]
+            _write_toml(path, current)
+        if value is None:
+            remove_key(name)
 
 
 def save_managed_user_secret(name: str, value: str) -> None:
@@ -991,18 +1017,20 @@ def save_managed_user_secret(name: str, value: str) -> None:
     clean_value = str(value).strip()
     if not clean_value:
         raise UserConfigError(f"Secret {name!r} cannot be empty.")
-    current = load_user_secrets()
-    current[name] = clean_value
-    _write_toml(secrets_file(), current, mode=0o600)
+    with config_lock(secrets_file()):
+        current = load_user_secrets()
+        current[name] = clean_value
+        _write_toml(secrets_file(), current, mode=0o600)
 
 
 def delete_managed_user_secret(name: str) -> None:
     """Remove one allowlisted managed secret without affecting other credentials."""
     if name not in MANAGED_SECRET_KEYS:
         raise UserConfigError(f"Secret {name!r} is not an allowlisted managed secret.")
-    current = load_user_secrets()
-    current.pop(name, None)
-    _write_toml(secrets_file(), current, mode=0o600)
+    with config_lock(secrets_file()):
+        current = load_user_secrets()
+        current.pop(name, None)
+        _write_toml(secrets_file(), current, mode=0o600)
 
 
 def save_ssh_password(name: str, password: str) -> str:
@@ -1012,14 +1040,15 @@ def save_ssh_password(name: str, password: str) -> str:
         raise UserConfigError("SSH profile name cannot be empty.")
     if not password:
         raise UserConfigError("SSH password cannot be empty.")
-    current = load_user_secrets()
-    ssh_passwords = current.get("ssh_passwords", {})
-    if not isinstance(ssh_passwords, dict):
-        ssh_passwords = {}
-    ssh_passwords[clean_name] = password
-    current["ssh_passwords"] = ssh_passwords
-    _write_toml(secrets_file(), current, mode=0o600)
-    return f"secret://ssh/{clean_name}"
+    with config_lock(secrets_file()):
+        current = load_user_secrets()
+        ssh_passwords = current.get("ssh_passwords", {})
+        if not isinstance(ssh_passwords, dict):
+            ssh_passwords = {}
+        ssh_passwords[clean_name] = password
+        current["ssh_passwords"] = ssh_passwords
+        _write_toml(secrets_file(), current, mode=0o600)
+        return f"secret://ssh/{clean_name}"
 
 
 def get_ssh_password(ref: str | None = None, *, profile_name: str | None = None) -> str | None:
@@ -1080,17 +1109,25 @@ def delete_ssh_password(name: str) -> None:
     clean_name = str(name).strip()
     if not clean_name:
         return
-    current = load_user_secrets()
-    passwords = current.get("ssh_passwords", {})
-    if isinstance(passwords, dict) and clean_name in passwords:
-        del passwords[clean_name]
-        current["ssh_passwords"] = passwords
-        _write_toml(secrets_file(), current, mode=0o600)
+    with config_lock(secrets_file()):
+        current = load_user_secrets()
+        passwords = current.get("ssh_passwords", {})
+        if isinstance(passwords, dict) and clean_name in passwords:
+            del passwords[clean_name]
+            current["ssh_passwords"] = passwords
+            _write_toml(secrets_file(), current, mode=0o600)
 
 
-def save_effective_user_config(values: dict[str, Any], *, merge: bool = True) -> None:
-    save_user_config(values, merge=merge)
-    save_user_secrets(values, merge=merge)
+def save_effective_user_config(
+    values: dict[str, Any], *, merge: bool = True, expected: dict[str, Any] | None = None
+) -> None:
+    with config_lock(config_file()), config_lock(secrets_file()):
+        if expected is not None:
+            current = load_effective_settings()
+            if any(current.get(name) != previous for name, previous in expected.items()):
+                raise UserConfigError("Shared settings changed. Reload configuration before saving.")
+        _save_user_secrets_locked(values, merge=merge)
+        _save_user_config_locked(values, merge=merge)
 
 
 def has_user_config() -> bool:

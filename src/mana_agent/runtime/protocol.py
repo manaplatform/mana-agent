@@ -7,6 +7,7 @@ import struct
 from typing import Annotated, BinaryIO, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+from mana_agent.mcp.management import ImportFormat, ServerDefinition
 
 PROTOCOL_VERSION = 1
 MAX_FRAME_BYTES = 8 * 1024 * 1024
@@ -49,6 +50,54 @@ class RuntimePreferences(Parameters):
 class Credential(Parameters):
     provider: Identifier
     key: str = Field(min_length=1, max_length=4096, repr=False)
+
+
+Revision = Annotated[str, Field(pattern=r"^(?:[a-f0-9]{64})?$")]
+CredentialKind = Literal["provider", "web", "external", "mcp"]
+GitHubSource = Literal["token", "gh_cli", "environment", "reference"]
+
+
+class McpSave(Parameters):
+    definition: ServerDefinition
+    version: Revision
+
+
+class McpTarget(Parameters):
+    server: Identifier
+    version: Revision
+
+
+class McpState(McpTarget):
+    action: Literal["enable", "disable", "remove"]
+
+
+class McpImport(Parameters):
+    source: ImportFormat
+    text: str = Field(min_length=1, max_length=262_144, repr=False)
+
+
+class IntegrationJob(Parameters):
+    job: Identifier
+
+
+class CredentialTarget(Parameters):
+    kind: CredentialKind
+    id: Identifier
+
+
+class CredentialChange(CredentialTarget):
+    value: str | None = Field(default=None, max_length=4096, repr=False)
+
+
+class ApiCredential(Parameters):
+    action: Literal["generate", "rotate", "revoke"]
+    value: str = Field(default="", pattern=r"^(?:[A-Za-z0-9_-]{43})?$", repr=False)
+
+
+class GitHubConnect(Parameters):
+    source: GitHubSource
+    reference: str = Field(default="", max_length=128)
+    value: str = Field(default="", max_length=4096, repr=False)
 
 
 class ModelCatalogRequest(Parameters):
@@ -231,6 +280,23 @@ METHODS = {
     "settings.credential": Credential,
     "settings.preferences": Parameters,
     "settings.configure": RuntimePreferences,
+    "mcp.read": Parameters,
+    "mcp.save": McpSave,
+    "mcp.state": McpState,
+    "mcp.probe": McpTarget,
+    "mcp.import": McpImport,
+    "mcp.importcommit": IntegrationJob,
+    "mcp.export": Parameters,
+    "credentials.read": Parameters,
+    "credentials.change": CredentialChange,
+    "credentials.probe": CredentialTarget,
+    "credentials.api": ApiCredential,
+    "github.read": Parameters,
+    "github.probe": Parameters,
+    "github.connect": GitHubConnect,
+    "github.disconnect": Parameters,
+    "integrations.job": IntegrationJob,
+    "integrations.cancel": IntegrationJob,
 }
 
 

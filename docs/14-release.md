@@ -18,7 +18,8 @@ prerelease. Desktop has its own version number and uses it for upgrade
 selection. Prepare manifest versions and the changelog in a PR that passes CI.
 
 The current manifests specify Core and standalone TUI `0.18.2` and Desktop
-`0.2.2`. Review the candidate's CI and native package results before publishing.
+`0.3.0`. Desktop bundles the same Core `0.18.2` wheel as the standalone TUI.
+Review the candidate's CI and native package results before publishing.
 [Changelog](../CHANGELOG.md)
 
 ## Publish a release
@@ -191,6 +192,14 @@ date tag on `main` that includes the fix. GitHub reruns use the original ref
 and commit. [GitHub workflow reruns](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
 
 ### Native packaging failures
+
+A local macOS bundle attempt could not resolve the pinned
+`anthropic==0.125.0`. The wheel was present on public PyPI with the checksum
+already in the runtime lock. For a local retry, use
+`PIP_INDEX_URL=https://pypi.org/simple` and provide the exact wheel through a
+local `PIP_FIND_LINKS` directory if needed. The bundler still checks the pinned
+hash. **Do not reintroduce** an unpinned dependency or disable hash checks to
+work around a local index lookup failure.
 
 In the December 1 release, both Linux Desktop builds logged a missing project
 homepage from Electron Builder and went on to staging with just an AppImage.

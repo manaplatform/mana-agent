@@ -234,6 +234,39 @@ Use a fresh Desktop install and run `npm --prefix apps/desktop run test:e2e -- t
 after building on macOS and Windows. These checks are pending on the modified
 source.
 
+## Integrations
+
+Open **Settings → Integrations** to manage [MCP servers](09-mcp.md), API tokens,
+and [GitHub authentication](github-app.md#github-account-authentication-in-desktop).
+Desktop uses the same per-user configuration and credential resolvers as Core,
+TUI, and CLI. Provider credentials also appear in Models & Providers.
+
+Save integration edits after any active Desktop run ends. Connection checks
+can run in the background while you navigate Settings. Secret reads return only
+configuration status and source. New Desktop credentials require the OS
+credential store. If the backend is locked or unavailable, unlock it or
+configure a supported backend before retrying. On Linux, this requires an
+available Secret Service or KWallet session.
+
+In **API Tokens**, the **Mana-Agent API** token authenticates clients of the
+separately started API server. Generate or rotate a managed token to copy its
+new value to the clipboard once. A server running under the same user and
+`MANA_HOME` can use the managed token on its existing authenticated routes.
+Send it as an `Authorization: Bearer` header. Rotation replaces the old token
+immediately, and revocation closes those routes to clients using the managed
+token. A server process with `MANA_API_TOKEN` set uses that value first. Keep
+deployment-owned tokens in the deployment's secret manager.
+
+Verify with `venv/bin/python -m pytest -q tests/runtime/test_desktop_integrations.py tests/test_mcp.py tests/test_github_provider.py`,
+`npm --prefix apps/desktop run check`, and `npm --prefix apps/desktop run build`.
+Run the Desktop integration smoke with
+`MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- integrations.spec.ts settings.spec.ts`.
+
+The packaged MCP smoke fixture launches the bundled interpreter with
+`-I -B`. Without `-B`, the fixture rewrites Python bytecode inside the
+signed macOS bundle and the post-launch signature check fails. **Do not
+reintroduce** writable bytecode caches for a fixture using packaged Python.
+
 ## Build local standalone artifacts
 
 Build a Core wheel, then stage the appropriate private CPython runtime on the
@@ -252,8 +285,8 @@ To exercise the packaged Desktop installers on the current machine, use the
 Desktop version in `package.json`.
 
 ```sh
-python scripts/release/desktop_release.py --version 0.2.2 --stage apps/desktop/artifacts --output dist/desktop
-python scripts/release/smoke_desktop.py --version 0.2.2 --artifacts dist/desktop
+python scripts/release/desktop_release.py --version 0.3.0 --stage apps/desktop/artifacts --output dist/desktop
+python scripts/release/smoke_desktop.py --version 0.3.0 --artifacts dist/desktop
 ```
 
 The TUI archive includes its native launcher and interpreter. Keep the runtime
@@ -266,7 +299,10 @@ The packaging command uses the native Node.js architecture. It creates
 ad-hoc-signed macOS bundles and unsigned Windows installers by default.
 Use an unused output path when staging a fresh runtime. Set
 `MANA_DESKTOP_PACKAGE_RUNTIME` and `MANA_DESKTOP_PACKAGE_OUTPUT` to use
-dedicated local packaging directories. Hosted releases use the immutable
+dedicated local packaging directories. When staging those installers, pass
+the same runtime's `mana-runtime.json` to `desktop_release.py --runtime`.
+Otherwise staging would read the checkout's default runtime manifest, and
+the packaged smoke test would reject the mismatch. Hosted releases use the immutable
 Core artifact described in the [release runbook](14-release.md).
 
 On Intel macOS and Windows ARM64, build the locked dependencies with

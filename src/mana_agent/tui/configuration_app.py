@@ -62,26 +62,18 @@ def validate_search_connection(values: dict[str, Any]) -> None:
 
 
 def validate_github_connection(values: dict[str, Any]) -> str:
+    from mana_agent.search.config import github_credential
     from mana_agent.search.github_provider import GitHubSearchProvider
 
     source = str(values.get("MANA_GITHUB_CREDENTIAL_SOURCE") or "disabled")
     if source == "disabled":
         raise ValueError("Select a GitHub credential source first.")
-    if source == "gh_cli":
-        client = GitHubSearchProvider(credential_source="gh_cli")
-    else:
-        token = str(values.get("MANA_GITHUB_TOKEN") or "")
-        if source == "environment":
-            reference = str(values.get("MANA_GITHUB_SECRET_REF") or "")
-            token = str(os.getenv(reference) or "") if reference else ""
-        if not token:
-            raise ValueError("GitHub authentication is not configured.")
-        client = GitHubSearchProvider(token=token, credential_source="token")
-    payload = client._get_json("https://api.github.com/user")
-    username = str(payload.get("login") or "").strip()
-    if not username:
-        raise ValueError("GitHub authentication succeeded without an account name.")
-    return username
+    token = github_credential(
+        source,
+        str(values.get("MANA_GITHUB_SECRET_REF") or ""),
+        str(values.get("MANA_GITHUB_TOKEN") or ""),
+    )
+    return GitHubSearchProvider(token=token, credential_source=source).verify_account()["username"]
 
 
 class DiscardChangesScreen(ModalScreen[bool]):
@@ -355,13 +347,13 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
                 yield Switch(value=bool(values.get("MANA_GITHUB_METADATA_ENABLED", False)), id="github-metadata-enabled")
                 yield Label("Enable repository metadata access", classes="hint")
                 yield Select(
-                    [("Disabled", "disabled"), ("GitHub CLI authentication", "gh_cli"), ("Manual token", "token"), ("Environment secret reference", "environment")],
+                    [("Disabled", "disabled"), ("GitHub CLI authentication", "gh_cli"), ("Manual token", "token"), ("Environment secret reference", "environment"), ("Stored credential reference", "reference")],
                     value=github_source,
                     id="github-source",
                     allow_blank=False,
                 )
                 yield Input(password=True, placeholder=self._secret_placeholder("MANA_GITHUB_TOKEN"), id="github-token")
-                yield Input(value=str(values.get("MANA_GITHUB_SECRET_REF") or ""), placeholder="Environment variable name", id="github-secret-ref")
+                yield Input(value=str(values.get("MANA_GITHUB_SECRET_REF") or ""), placeholder="Environment variable name or stored credential reference", id="github-secret-ref")
                 with Horizontal(classes="actions-inline"):
                     yield Button("Test", id="test-github", variant="primary")
                     yield Button("Remove credential", id="remove-github-secret", variant="warning")

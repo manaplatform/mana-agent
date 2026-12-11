@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
-  Activity, Bot, Brain, Cpu, Info, Monitor, Settings2, ShieldCheck, Download,
+  Activity, Bot, Brain, Cpu, Info, Monitor, Settings2, ShieldCheck, Download, GitBranch, KeyRound, Plug,
 } from 'lucide-react'
 
 export const sections = {
@@ -10,6 +10,9 @@ export const sections = {
   'agent-and-execution': { title: 'Agent & Execution', description: 'Set model routing, worker concurrency, and the coding backend.', icon: Bot },
   'tools-and-permissions': { title: 'Tools & Permissions', description: 'Set tool limits and review the policies that govern agent actions.', icon: ShieldCheck },
   'memory-and-context': { title: 'Memory & Context', description: 'Set the time available for memory requests.', icon: Brain },
+  'mcp-servers': { title: 'MCP Servers', description: 'Connect MCP servers and review the tools they provide.', icon: Plug },
+  'api-tokens': { title: 'API Tokens', description: 'Manage credentials for providers, integrations, and the Mana-Agent API.', icon: KeyRound },
+  github: { title: 'GitHub', description: 'Choose how Mana-Agent authenticates GitHub requests.', icon: GitBranch },
   'logs-and-diagnostics': { title: 'Logs & Diagnostics', description: 'Configure how long context cost logs are retained.', icon: Activity },
   updates: { title: 'Updates', description: 'Choose a release channel and check for verified installers.', icon: Download },
   about: { title: 'About', description: 'View the installed Desktop and Core versions.', icon: Info },
@@ -21,6 +24,7 @@ export const defaultSection: SectionId = 'general'
 export const groups: { title: string; items: SectionId[] }[] = [
   { title: 'Preferences', items: ['general', 'appearance', 'models-and-providers'] },
   { title: 'Agent configuration', items: ['agent-and-execution', 'tools-and-permissions', 'memory-and-context'] },
+  { title: 'Integrations', items: ['mcp-servers', 'api-tokens', 'github'] },
   { title: 'System', items: ['logs-and-diagnostics', 'updates', 'about'] },
 ]
 
@@ -51,9 +55,13 @@ export function useSettingsRoute() {
   const [route, setRoute] = useState(readRoute)
   const accepted = useRef(route)
   const dirty = useRef(false)
+  const guardSection = useRef(false)
   const pendingHistory = useRef(false)
   const [confirmation, setConfirmation] = useState<ExitConfirmation>()
-  const setDirty = useCallback((value: boolean) => { dirty.current = value }, [])
+  const setDirty = useCallback((value: boolean, integration = false) => {
+    dirty.current = value
+    guardSection.current = integration
+  }, [])
 
   const accept = useCallback((next: Route) => {
     if (next.hash !== location.hash) writeRoute(next, 'replaceState')
@@ -66,7 +74,7 @@ export function useSettingsRoute() {
     function onPopState() {
       const next = readRoute()
       const previous = accepted.current
-      if (!previous.section || next.section || !dirty.current) {
+      if (!previous.section || !dirty.current || (next.section && (!guardSection.current || next.section === previous.section))) {
         pendingHistory.current = false
         setConfirmation(undefined)
         accept(next)
@@ -98,8 +106,15 @@ export function useSettingsRoute() {
     const current = accepted.current
     if (current.section === section || pendingHistory.current) return
     const next = { section, index: current.index + 1, hash: section ? settingsHash(section) : '' }
-    writeRoute(next, 'pushState')
-    accept(next)
+    const apply = () => {
+      writeRoute(next, 'pushState')
+      accept(next)
+    }
+    if (current.section && guardSection.current && dirty.current) {
+      setConfirmation({ discard: () => { dirty.current = false; apply() } })
+    } else {
+      apply()
+    }
   }, [accept])
 
   const exit = useCallback((after?: () => void) => {

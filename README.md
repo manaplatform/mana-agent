@@ -74,6 +74,9 @@ mana-agent
 
 Configure your preferred provider, credentials, model preferences, and supported capabilities when prompted. Run `mana-agent` from the directory of the project you want to work on.
 
+In Desktop, use **Settings → Integrations** to manage MCP servers, API tokens,
+and GitHub authentication. [Desktop integrations guide](docs/electron-desktop.md#integrations)
+
 <details>
 <summary><b>Install Core from GitHub with pipx</b></summary>
 

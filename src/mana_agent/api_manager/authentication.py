@@ -8,6 +8,7 @@ from typing import Protocol
 
 from mana_agent.api_manager.errors import MissingCredentialError, RequestValidationError
 from mana_agent.api_manager.models import AuthenticationConfig, AuthenticationType
+from mana_agent.config.provider_credentials import CredentialStoreUnavailable, read_key
 from mana_agent.config.user_config import load_user_secrets
 
 
@@ -27,7 +28,14 @@ class EnvironmentCredentialResolver:
             value = os.environ.get(credential_id)
         elif normalized.startswith("mana-secret://"):
             credential_id = normalized.removeprefix("mana-secret://")
-            raw = load_user_secrets().get(credential_id)
+            if credential_id.startswith("external."):
+                try:
+                    raw = read_key(credential_id)
+                except (CredentialStoreUnavailable, ValueError):
+                    raw = None
+                raw = raw or None
+            else:
+                raw = load_user_secrets().get(credential_id)
             value = str(raw) if raw is not None else None
         else:
             raise MissingCredentialError(

@@ -74,6 +74,56 @@ export type CanvasSurface = {
 }
 export type UpdateChannel = 'stable' | 'prerelease'
 export type Update = { id: string; version: string; files: { name: string; sha256: string }[] }
+export type McpTransport = 'stdio' | 'streamable_http' | 'sse'
+export type McpImportSource = 'mana' | 'codex' | 'claude' | 'cursor'
+export type ConnectionStatus = 'connected' | 'connecting' | 'disconnected' | 'disabled' |
+  'authentication_required' | 'failed' | 'timeout' | 'rate_limited' | 'cancelled'
+export type GitHubAccount = {
+  username: string; name: string; avatar: string; scopes: string[] | null
+  remaining?: number | null; reset_at?: number | null; retry_after?: number | null; verified_at: string
+}
+export type IntegrationConnection = {
+  status: ConnectionStatus; job?: string; message?: string; tools?: { name: string; description: string }[]; total?: number
+  account?: GitHubAccount; verified_at?: string; remaining?: number | null; retry_after?: number | null; reset_at?: number | null
+}
+export type McpDefinition = {
+  id: string; transport: McpTransport; command?: string; args?: string[]; url?: string; timeout_seconds?: number
+  token_env?: string; env_refs?: Record<string, string>; header_refs?: Record<string, string>
+  env?: Record<string, string>; headers?: Record<string, string>
+}
+export type McpServer = McpDefinition & {
+  version: string; enabled: boolean; source?: string | null; has_credential: boolean
+  hidden: { arguments: boolean; destination: boolean; references: boolean; legacy_environment: string[]; legacy_headers: string[] }
+  connection?: IntegrationConnection
+}
+export type CredentialTarget = { kind: 'provider' | 'web' | 'external' | 'mcp'; id: string }
+export type CredentialRow = CredentialTarget & {
+  label: string; status: 'configured' | 'unconfigured' | 'unavailable'; source: string; testable: boolean; editable?: boolean
+}
+export type ApiCredentialState = 'active' | 'absent' | 'revoked' | 'unavailable'
+export type GitHubSource = 'token' | 'gh_cli' | 'environment' | 'reference'
+type Saved = { saved?: boolean; copied?: boolean; connection?: IntegrationConnection }
+type Job = { job: string }
+export type IntegrationMethods = {
+  mcpRead: [undefined, McpServer[]]
+  mcpSave: [{ version: string; definition: McpDefinition }, Saved]
+  mcpState: [{ server: string; version: string; action: 'enable' | 'disable' | 'remove' }, Saved]
+  mcpProbe: [{ server: string; version: string }, Job]
+  mcpImport: [{ source: McpImportSource }, { job: string; servers: McpServer[] } | null]
+  mcpImportCommit: [Job, Saved]
+  mcpExport: [undefined, Saved]
+  credentialsRead: [undefined, { rows: CredentialRow[]; api: { state: ApiCredentialState; environment: boolean } }]
+  credentialChange: [CredentialTarget & { value?: string | null }, Saved]
+  credentialProbe: [CredentialTarget, Job]
+  apiCredential: [{ action: 'generate' | 'rotate' | 'revoke' }, Saved]
+  githubRead: [undefined, { source: GitHubSource | 'disabled'; reference: string; connection: IntegrationConnection }]
+  githubProbe: [undefined, Job]
+  githubConnect: [{ source: GitHubSource; reference: string; value: string }, Saved]
+  githubDisconnect: [undefined, Saved]
+  githubTokenHelp: [undefined, void]
+  integrationJob: [Job, IntegrationConnection]
+  integrationCancel: [Job, Saved]
+}
 export type DesktopAPI = {
   setTheme: (theme: Theme) => Promise<void>
   setSettingsVisible: (visible: boolean) => Promise<void>
@@ -129,5 +179,6 @@ export type DesktopAPI = {
   preferences(): Promise<RuntimePreferences>
   configureRuntime(values: RuntimePreferences): Promise<{ saved?: boolean }>
   saveCredential(provider: string, key: string): Promise<{ saved?: boolean }>
+  integration<K extends keyof IntegrationMethods>(method: K, params: IntegrationMethods[K][0]): Promise<IntegrationMethods[K][1]>
   menuEvent(listener: (action: string) => void): () => void
 }

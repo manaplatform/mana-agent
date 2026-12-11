@@ -7,6 +7,7 @@ import { join, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { Runtime } from './runtime'
+import { registerIntegrations } from './integrations'
 import { Updates } from './updates'
 import { TerminalHost } from './terminal'
 import { appIconFiles } from '../branding'
@@ -75,6 +76,8 @@ function object(value: unknown): Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid Desktop arguments.')
   return value as Record<string, unknown>
 }
+
+registerIntegrations(runtime, () => window, verifySender)
 
 function verifyProject(params: Record<string, unknown>) {
   if (!project || params.project !== project.id) throw new Error('Select the current project first.')
@@ -423,7 +426,7 @@ app.whenReady().then(async () => {
     const response = await net.fetch(pathToFileURL(path).href)
     const headers = new Headers(response.headers)
     headers.set('Content-Security-Policy',
-      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; img-src 'self' data: https://avatars.githubusercontent.com https://avatars0.githubusercontent.com; connect-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'")
     return new Response(response.body, { status: response.status, headers })
   })
   session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))

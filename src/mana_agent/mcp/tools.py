@@ -5,7 +5,6 @@ import os
 from typing import Any
 
 from mana_agent.llm.tools import ToolBinding
-from pydantic import create_model
 
 from .client import McpClient
 from .config import McpConfigError, load_mcp_servers
@@ -29,7 +28,7 @@ def discovered_mcp_tools(
             if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
                 raise McpConfigError("MANA_MCP_SERVER_OVERRIDES must be a JSON list of server definitions")
             selected_overrides = raw
-        servers = load_mcp_servers(overrides=selected_overrides)
+        servers = load_mcp_servers(overrides=selected_overrides, enabled_only=True)
         selected_server_ids = {str(server_id).strip() for server_id in (server_ids or []) if str(server_id).strip()}
         if selected_server_ids:
             available_server_ids = {server.id for server in servers}
@@ -41,26 +40,30 @@ def discovered_mcp_tools(
             servers = [server for server in servers if server.id in selected_server_ids]
         client = McpClient(servers)
         discovery = client.discover()
-    except (McpConfigError, RuntimeError, ValueError) as exc:
-        return [], [f"MCP discovery failed; no MCP tools were registered: {exc}"]
+    except (McpConfigError, RuntimeError, ValueError):
+        return [], ["MCP discovery failed. Check the configured MCP providers."]
+    by_id = {server.id: server for server in servers}
     tools: list[Any] = []
     for descriptor in discovery.get("tools", []):
         qualified = str(descriptor["qualified_name"])
         model_name = mcp_model_tool_name(str(descriptor["server_id"]), str(descriptor["name"]))
         schema = descriptor.get("input_schema") if isinstance(descriptor.get("input_schema"), dict) else {}
-        properties = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
-        required = set(schema.get("required") or [])
-        fields = {str(name): (Any, ... if str(name) in required else None) for name in properties}
         input_model = schema
 
-        def bind_call(registered_name: str):
+        def bind_call(registered_name: str, server_id: str, fingerprint: str):
             def call(**kwargs: Any) -> str:
+                current = next((server for server in load_mcp_servers(
+                    overrides=selected_overrides, enabled_only=True
+                ) if server.id == server_id), None)
+                if current is None or current.fingerprint != fingerprint:
+                    raise PermissionError("MCP provider settings changed. Re-discover and review the action.")
                 return json.dumps(client.call_tool(registered_name, {key: value for key, value in kwargs.items() if value is not None}), ensure_ascii=False, default=str)
             return call
 
+        server = by_id[str(descriptor["server_id"])]
         tools.append(
             ToolBinding.from_callable(
-                func=bind_call(qualified),
+                func=bind_call(qualified, server.id, server.fingerprint),
                 name=model_name,
                 description=str(descriptor.get("description") or f"MCP tool {qualified}"),
                 input_model=input_model,
@@ -68,10 +71,13 @@ def discovered_mcp_tools(
                     "transactional_adapter": "mcp",
                     "mcp_provider_id": str(descriptor["server_id"]),
                     "mcp_tool_name": str(descriptor["name"]),
+                    "mcp_server_revision": server.fingerprint,
                 },
             )
         )
-    return tools, []
+    warnings = [f"MCP provider {identifier} could not be discovered ({status})."
+                for identifier, status in discovery.get("failures", {}).items()]
+    return tools, warnings
 
 
 def discovered_mcp_tool_names(*, server_ids: list[str] | None = None) -> list[str]:

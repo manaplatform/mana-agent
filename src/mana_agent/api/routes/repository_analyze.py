@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Header
 from pydantic import BaseModel, Field
 
+from mana_agent.api.auth import require_mutation_token as _require_mutation_token
 from mana_agent.api.exceptions import ManaApiError
 from mana_agent.api.services.job_service import ApiJobStore
 from mana_agent.services.execution_event_hub import get_execution_event_hub
@@ -23,12 +23,6 @@ from mana_agent.workspaces.paths import repository_analysis_dir, repository_id_f
 from mana_agent.workspaces.service import WorkspaceService
 
 router = APIRouter(prefix="/api/v1", tags=["analyze"])
-
-
-def _require_mutation_token(authorization: str | None) -> None:
-    expected = str(os.getenv("MANA_API_TOKEN") or "").strip()
-    if expected and authorization != f"Bearer {expected}":
-        raise ManaApiError(401, "A valid API bearer token is required.")
 
 
 class RepositoryAnalyzeRequest(BaseModel):

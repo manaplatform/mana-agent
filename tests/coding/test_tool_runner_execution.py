@@ -536,6 +536,7 @@ def test_native_search_activity_reports_command_outcome_and_bounded_preview(tmp_
 @pytest.mark.parametrize("line_ending", [b"\n", b"\r\n"], ids=["lf", "crlf"])
 def test_evidence_activity_uses_returned_ranges_and_omits_private_text(tmp_path, monkeypatch, line_ending):
     from mana_agent.chat.activity import project_activity
+    from mana_agent.repository_evidence.observations import read_source
     import mana_agent.coding.live_events as live
 
     first_line = b"first" + line_ending
@@ -546,10 +547,13 @@ def test_evidence_activity_uses_returned_ranges_and_omits_private_text(tmp_path,
     dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=tmp_path, task_id="private-activity")
     dispatcher.source_output_bytes = len(first_line)
     selection = {"path": "app.py", "start_line": 1, "end_line": 2}
+    source = read_source(tmp_path, **selection, max_chars=len(first_line))
+    assert source["content"].encode() == first_line
+    assert source["bytes_read"] == len(first_line) and source["truncated"]
     for call_id in ("read", "cached"):
         read = dispatcher.dispatch("read_file", selection, call_id=call_id)
         assert read["ok"], read
-        assert read["content"].encode() == first_line
+        assert read["content"] == "first\n"
         assert read["bytes_read"] == len(first_line) and read["truncated"]
 
     for call_id, query, regex in (("protected", "fixtureSecretToken", False),

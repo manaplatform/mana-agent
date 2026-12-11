@@ -196,6 +196,7 @@ def test_approved_mcp_action_rehydrates_only_its_exact_provider_tool(monkeypatch
         parent_task_id="task-kaggle",
         actor="model_tool",
         originating_agent="ask_agent",
+        server_revision="test-revision",
     )
     action = adapter.build_intent()
     calls = []
@@ -204,6 +205,7 @@ def test_approved_mcp_action_rehydrates_only_its_exact_provider_tool(monkeypatch
         metadata = {
             "mcp_provider_id": "kaggle",
             "mcp_tool_name": "authorize",
+            "mcp_server_revision": "test-revision",
         }
 
         def call(self, arguments):
@@ -223,6 +225,15 @@ def test_approved_mcp_action_rehydrates_only_its_exact_provider_tool(monkeypatch
     assert resumed.idempotency_key == action.idempotency_key
     assert resumed.execute(action)["ok"] is True
     assert calls == [{"request": "authorize this session"}]
+
+    _RegisteredTool.metadata["mcp_server_revision"] = "changed"
+    with pytest.raises(PermissionError, match="settings changed"):
+        AgentChatGateway._mcp_adapter_for_stored_action(action, protected_context=adapter.protected_action_context())
+
+    legacy = adapter.protected_action_context()
+    del legacy["server_revision"]
+    with pytest.raises(PermissionError, match="missing its server revision"):
+        AgentChatGateway._mcp_adapter_for_stored_action(action, protected_context=legacy)
 
 
 def test_explicit_mcp_discovery_uses_only_the_requested_configured_provider(monkeypatch, tmp_path):
@@ -276,7 +287,27 @@ def test_mcp_http_requires_bearer_token(tmp_path):
     assert client.post("/mcp", headers={"Authorization": "Bearer secret"}, json={}).status_code != 401
 
 
-def test_mcp_token_is_stored_outside_server_config(monkeypatch, tmp_path):
+
+@pytest.fixture
+def secure_mcp_store(monkeypatch):
+    from mana_agent.config import provider_credentials
+
+    values = {}
+
+    class Backend:
+        def get_password(self, service, name):
+            return values.get((service, name))
+
+        def set_password(self, service, name, value):
+            values[service, name] = value
+
+        def delete_password(self, service, name):
+            del values[service, name]
+
+    monkeypatch.setattr(provider_credentials, "_backend", Backend)
+
+
+def test_mcp_token_is_stored_outside_server_config(monkeypatch, tmp_path, secure_mcp_store):
     monkeypatch.setenv("MANA_HOME", str(tmp_path))
     save_mcp_token("remote", "secret-value")
     config = McpServerConfig(id="remote", transport="streamable_http", url="https://example.test/mcp")
@@ -284,7 +315,7 @@ def test_mcp_token_is_stored_outside_server_config(monkeypatch, tmp_path):
     assert "secret-value" not in config.model_dump_json()
 
 
-def test_mcp_stored_token_replaces_case_variant_authorization_header(monkeypatch, tmp_path):
+def test_mcp_stored_token_replaces_case_variant_authorization_header(monkeypatch, tmp_path, secure_mcp_store):
     monkeypatch.setenv("MANA_HOME", str(tmp_path))
     save_mcp_token("kaggle", "stored-token")
     config = McpServerConfig(
@@ -299,7 +330,7 @@ def test_mcp_stored_token_replaces_case_variant_authorization_header(monkeypatch
     assert headers == {"Authorization": "Bearer stored-token"}
 
 
-def test_context7_stdio_receives_its_stored_token(monkeypatch, tmp_path):
+def test_context7_stdio_receives_its_stored_token(monkeypatch, tmp_path, secure_mcp_store):
     monkeypatch.setenv("MANA_HOME", str(tmp_path))
     save_mcp_token("context7", "ctx7-token")
     config = McpServerConfig(id="context7", transport="stdio", command="npx")
@@ -325,7 +356,7 @@ def test_mcp_server_registration_can_replace_a_provider(monkeypatch, tmp_path):
     assert servers[0].transport == "streamable_http"
 
 
-def test_mcp_token_set_interactively_selects_configured_server(monkeypatch, tmp_path):
+def test_mcp_token_set_interactively_selects_configured_server(monkeypatch, tmp_path, secure_mcp_store):
     monkeypatch.setenv("MANA_HOME", str(tmp_path))
     save_mcp_server(McpServerConfig(id="first", transport="stdio", command="python"))
     save_mcp_server(McpServerConfig(id="second", transport="stdio", command="python"))

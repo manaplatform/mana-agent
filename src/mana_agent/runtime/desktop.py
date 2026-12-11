@@ -46,10 +46,15 @@ class DesktopRuntime:
         self._attachments: dict[str, dict[str, ChatAttachment]] = {}
         self._lock = threading.RLock()
         self._closing = False
+        from mana_agent.runtime.integrations import DesktopIntegrations
+
+        self.integrations = DesktopIntegrations(self)
 
     def dispatch(self, method: str, params: p.Parameters):
         if self._closing:
             raise RuntimeError("Desktop runtime is shutting down")
+        if method.split(".", 1)[0] in {"mcp", "credentials", "github", "integrations"}:
+            return self.integrations.dispatch(method, params)
         return getattr(self, method.replace(".", "_"))(params)
 
     def runtime_health(self, params: p.Parameters) -> dict:
@@ -512,14 +517,15 @@ class DesktopRuntime:
         self._preferences.clear()
 
     def settings_credential(self, params: p.Credential) -> dict:
-        from mana_agent.config.provider_credentials import CredentialStoreUnavailable, set_key
+        from mana_agent.config.provider_credentials import CredentialStoreUnavailable
+        from mana_agent.config.user_config import change_integration_secret
 
         with self._lock:
             if self._active:
                 raise WorkspaceBusyError("Finish the current run before changing provider credentials.")
             provider = PROVIDERS.get(params.provider)
             try:
-                set_key(provider.api_key_env, params.key.strip())
+                change_integration_secret(provider.api_key_env, params.key.strip())
             except CredentialStoreUnavailable as exc:
                 raise ValueError(str(exc)) from None
             self._drop_idle_gateways()
@@ -574,6 +580,7 @@ class DesktopRuntime:
             for routing in self._entry_routing.values():
                 routing.request_cancel()
             gateways = tuple(self._gateways.items())
+        self.integrations.close()
         for session, gateway in gateways:
             gateway.request_shutdown(source="exit", session_id=session, reason="Desktop runtime disconnected")
 

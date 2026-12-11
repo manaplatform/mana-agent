@@ -134,14 +134,16 @@ class ConfigurationDraft:
         values.pop("MANA_EMBEDDING_MODEL", None)
         values.pop("OPENAI_EMBED_MODEL", None)
         cleaned = validate_config_values(values)
-        save_effective_user_config(cleaned, merge=False)
+        changed = {key: value for key, value in cleaned.items() if value != self.original.get(key)}
+        if changed:
+            save_effective_user_config(changed, expected={key: self.original.get(key) for key in changed})
         from mana_agent.config.model_capabilities import clear_capability_cache
         clear_capability_cache()
         new_identity = provider_identity(cleaned)
         if new_identity != old_identity:
             invalidate_model_cache()
-        self.original = dict(cleaned)
-        self.values = dict(cleaned)
+        self.original = load_effective_settings(include_env=False)
+        self.values = dict(self.original)
         self.removed_secrets.clear()
 
 

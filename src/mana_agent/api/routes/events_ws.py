@@ -7,13 +7,12 @@ introduce a second event model. Disconnects cleanly and never block producers.
 from __future__ import annotations
 
 import asyncio
-import hmac
 import logging
-import os
 from typing import Any
 
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
 
+from mana_agent.api.auth import api_token_authorized
 from mana_agent.services.conversation_service import ConversationService
 from mana_agent.services.execution_event_hub import get_execution_event_hub
 from mana_agent.services.local_conversations import find_mana_root
@@ -35,8 +34,7 @@ async def conversation_events_ws(
     after_sequence: int = Query(default=0, ge=0),
     token: str | None = Query(default=None),
 ) -> None:
-    expected_token = str(os.getenv("MANA_API_TOKEN") or "").strip()
-    if expected_token and not hmac.compare_digest(str(token or ""), expected_token):
+    if not api_token_authorized(websocket.headers.get("authorization"), legacy_query=token):
         await websocket.close(code=4401, reason="Authentication required.")
         return
     await websocket.accept()

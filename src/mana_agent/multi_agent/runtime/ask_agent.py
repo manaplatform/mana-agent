@@ -3207,6 +3207,7 @@ class AskAgent:
                                 ),
                                 actor="model_tool",
                                 originating_agent="ask_agent",
+                                server_revision=str(tool_metadata.get("mcp_server_revision") or ""),
                             )
                             try:
                                 outcome = default_action_gateway(self.project_root).execute(
