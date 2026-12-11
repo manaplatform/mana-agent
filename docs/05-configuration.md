@@ -398,6 +398,23 @@ degraded follow-up memory: provider failures are included in turn warnings while
 the transcript remains usable, and no internal semantic AI-memory fallback write
 occurs.
 
+### Memory credentials in Core CI
+
+After draft saves began passing the original values as `expected` to detect
+conflicting edits, both memory credential tests failed with `TypeError` before
+reaching their persistence assertions. Their config writer mocks still accepted
+the older signature. The regression now runs `ConfigurationDraft.save()` with
+the real configuration writer under a temporary `MANA_HOME` and stubs the OS
+keyring. It checks that Mem0 and Supermemory save a provider-specific keyring
+reference and leave the API key out of both TOML files. [CI job](https://github.com/manaplatform/mana-agent/actions/runs/48782966524/job/149975918099)
+
+**Do not reintroduce** a mock for the configuration writer in this regression.
+Exercise the same guarded save and file serialization as the Memory tab.
+
+```sh
+python -m pytest -q tests/test_memory_architecture.py::test_memory_key_becomes_keyring_reference_not_plain_config
+```
+
 ## Core configuration keys
 
 Set these through the Settings menu; Mana-Agent writes them to `~/.mana`.
