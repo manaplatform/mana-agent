@@ -26,11 +26,13 @@ require source-backed runtime reachability and existing integration verification
 Realtime Internal coding can choose scoped reads, batch reads, text or
 symbol searches, top-level listings, Git observations, edits, and diagnostics
 from the assignment's registered tools. `evidence_need` is optional context.
-Use literal repository-relative paths or targeted globs for discovery. An edit
-can be the first action when the available evidence supports it. DEBUG uses
-failed builds and tests to guide the next action and can return directly to
-repair. AUTO investigates when the result could affect implementation or
-verification.
+Read a known file or line range directly. When the location is unknown, search
+by filename, symbol, or text using literal repository-relative paths or targeted
+globs. The model can choose any currently offered action after a result. A Git
+history lookup, authorized shell command, edit, or check can lead back to search
+and read in the same assignment. An edit can also be the first action when the
+available evidence supports it. Explicit investigation and understanding remain
+available through their assigned task paths.
 
 `repo_search` and `list_files` use `rg` and `rg --files` through the
 existing command runtime. Without ripgrep, a case-sensitive literal query
@@ -39,8 +41,11 @@ selections use a portable fallback, including regular expressions that
 need Python syntax. Search runs in the assigned checkout, with protected
 paths, skipped directories, and symbolic links excluded. It covers
 eligible untracked files and preserves the structured tools' search
-coverage across ignore rules. Native tool activity shows the executed
-arguments, exit code, duration, and a bounded result preview.
+coverage across ignore rules. Coding Activity summaries show the selected search
+or read, returned match counts, actual line ranges, truncated results, and cached
+reads where available. Native operation details retain redacted command
+arguments, exit code, duration, and a bounded result preview. Each next action
+appears as it starts. [Interleaving regression and verification](regressions/unified-adaptive-coding.md#interleaved-source-inspection-and-public-progress)
 
 Supply `glob` or alternative `globs`, including `**/*.{ts,tsx}`, and
 optional literal `exclude_dirs`. Slashless exclusions apply at any depth.

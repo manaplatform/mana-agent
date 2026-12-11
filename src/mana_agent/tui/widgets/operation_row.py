@@ -59,6 +59,9 @@ def _change_label(path: str, change: dict[str, Any]) -> str:
 
 def operation_title(event: dict[str, Any]) -> str:
     meta = event.get("metadata") or {}
+    if meta.get("provenance") == "native_tool_runner" and meta.get("public_summary"):
+        label = safe_text(meta["public_summary"], 170).replace("\n", " ")
+        return f"{label} [unverified]" if event.get("status") == "unverified" else label
     kind = str(event.get("type") or "")
     status = str(event.get("status") or "running")
     command = event.get("command") or meta.get("command")

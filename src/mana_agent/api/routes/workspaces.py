@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, Header
 from pydantic import BaseModel, Field
 
+from mana_agent.api.auth import require_mutation_token as _require_mutation_token
 from mana_agent.api.exceptions import ManaApiError
 from mana_agent.api.services.job_service import ApiJobStore
 from mana_agent.utils.path_safety import env_allowed_roots, resolve_within_allowed_roots
@@ -71,12 +71,6 @@ def _authorize_path(raw: str) -> Path:
         raise ManaApiError(403, "Path is outside MANA_WORKSPACE_ALLOWED_ROOTS.") from exc
     except ValueError as exc:
         raise ManaApiError(400, "Invalid path.") from exc
-
-
-def _require_mutation_token(authorization: str | None) -> None:
-    expected = str(os.getenv("MANA_API_TOKEN") or "").strip()
-    if expected and authorization != f"Bearer {expected}":
-        raise ManaApiError(401, "A valid API bearer token is required.")
 
 
 @router.get("/workspaces")

@@ -527,7 +527,7 @@ def _add_mcp_entries(
 
     selected_overrides = _resolve_mcp_overrides(mcp_overrides)
     try:
-        servers = load_mcp_servers(overrides=selected_overrides)
+        servers = load_mcp_servers(overrides=selected_overrides, enabled_only=True)
     except (McpConfigError, ValueError, OSError) as exc:
         warnings.append(f"MCP config not loaded: {exc}")
         return warnings

@@ -757,8 +757,13 @@ def mcp_token_set_command(
     selected_token = str(token or "").strip()
     if not selected_token:
         selected_token = typer.prompt(f"Bearer token for {selected_id}", hide_input=True, confirmation_prompt=True)
-    save_mcp_token(selected_id, selected_token)
-    console.print(f"[green]Stored token for MCP server '{selected_id}' in ~/.mana/mcp_secrets.toml.[/green]")
+    from mana_agent.config.provider_credentials import CredentialStoreUnavailable
+
+    try:
+        save_mcp_token(selected_id, selected_token)
+    except (CredentialStoreUnavailable, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from None
+    console.print(f"[green]Stored token for MCP server '{selected_id}' in the OS credential store.[/green]")
 
 
 @mcp_app.command("add")

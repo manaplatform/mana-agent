@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
-import os
 from typing import Any
 
 from fastapi import APIRouter, Header, Query, Request, WebSocket
 from pydantic import BaseModel, Field
 
+from mana_agent.api.auth import api_token_authorized
 from mana_agent.api.exceptions import ManaApiError
 from mana_agent.execution_supervisor.errors import ExecutionSupervisorError
 from mana_agent.execution_supervisor.models import ExecutionState, RecoveryDecision
@@ -30,8 +29,8 @@ class RecoveryRequest(BaseModel):
 
 
 def _authorized(authorization: str | None) -> None:
-    from mana_agent.api.routes.workspaces import _require_mutation_token
-    _require_mutation_token(authorization)
+    from mana_agent.api.auth import require_mutation_token
+    require_mutation_token(authorization)
 
 
 def _supervisor(request: Request):
@@ -181,11 +180,7 @@ def recover_tasks(request: Request, authorization: str | None = Header(None)) ->
 
 @router.websocket("/ws/events")
 async def task_events(websocket: WebSocket, token: str | None = Query(default=None)) -> None:
-    expected = str(os.getenv("MANA_API_TOKEN") or "").strip()
-    authorization = str(websocket.headers.get("authorization") or "")
-    bearer = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
-    supplied = str(token or bearer)
-    if expected and not hmac.compare_digest(supplied, expected):
+    if not api_token_authorized(websocket.headers.get("authorization"), legacy_query=token):
         await websocket.close(code=4401, reason="Authentication required.")
         return
     await websocket.accept()

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any, Literal
 
@@ -10,6 +9,7 @@ from fastapi import APIRouter, File, Header, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from mana_agent.api.auth import require_mutation_token as _require_mutation_token
 from mana_agent.api.exceptions import ManaApiError
 from mana_agent.services.conversation_service import ConversationService
 from mana_agent.services.execution_event_hub import get_execution_event_hub
@@ -22,12 +22,6 @@ from mana_agent.workspaces.paths import repository_id_for_path
 from mana_agent.workspaces.service import WorkspaceService
 
 router = APIRouter(prefix="/api/v1", tags=["conversations"])
-
-
-def _require_mutation_token(authorization: str | None) -> None:
-    expected = str(os.getenv("MANA_API_TOKEN") or "").strip()
-    if expected and authorization != f"Bearer {expected}":
-        raise ManaApiError(401, "A valid API bearer token is required.")
 
 
 def _local_default_roots() -> list[Path]:

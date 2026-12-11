@@ -552,11 +552,13 @@ class McpActionAdapter(ActionAdapter):
         parent_task_id: str,
         actor: str,
         originating_agent: str,
+        server_revision: str = "",
     ) -> None:
         self.provider_id = str(provider_id).strip()
         self.tool_name = str(tool_name).strip()
         if not self.provider_id or not self.tool_name:
             raise ValueError("MCP action requires a provider and tool name")
+        self.server_revision = server_revision
         self.arguments = dict(arguments)
         self.invoke = invoke
         self.parent_task_id = str(parent_task_id).strip()
@@ -576,6 +578,7 @@ class McpActionAdapter(ActionAdapter):
         self.idempotency_key = (
             f"mcp:{parent_task_sha256}:{self.provider_id}:"
             f"{self.tool_name}:{self.arguments_sha256}"
+            + (f":{self.server_revision}" if self.server_revision else "")
         )
 
     def build_intent(self) -> ActionIntent:
@@ -591,6 +594,7 @@ class McpActionAdapter(ActionAdapter):
                 "provider_id": self.provider_id,
                 "tool_name": self.tool_name,
                 "arguments_sha256": self.arguments_sha256,
+                "server_revision": self.server_revision,
                 "arguments": redact_secrets(self.arguments),
             },
             requested_capabilities=["mcp.execute", "external.account.mutate"],
@@ -626,6 +630,7 @@ class McpActionAdapter(ActionAdapter):
             "provider_id": self.provider_id,
             "tool_name": self.tool_name,
             "arguments": self.arguments,
+            "server_revision": self.server_revision,
         }
 
     def execute(self, action: ActionIntent) -> dict[str, Any]:

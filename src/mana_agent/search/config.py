@@ -43,6 +43,23 @@ def _int_config(
     return max(min_value, min(max_value, value))
 
 
+def github_credential(source: str, reference: str = "", token: str = "") -> str:
+    """Resolve the selected GitHub source without substituting another identity."""
+    if source == "token":
+        return token
+    if source == "environment":
+        return str(os.getenv(reference) or "") if reference else ""
+    if source == "reference" and reference.startswith("mana-secret://external."):
+        from mana_agent.api_manager.authentication import EnvironmentCredentialResolver
+        from mana_agent.api_manager.errors import MissingCredentialError
+
+        try:
+            return EnvironmentCredentialResolver().resolve(reference)
+        except MissingCredentialError:
+            return ""
+    return ""
+
+
 @dataclass(frozen=True, slots=True)
 class SearchConfig:
     github_token: str = ""
@@ -107,9 +124,7 @@ class SearchConfig:
         settings = settings if settings is not None else _settings()
         github_source = _str_config(settings, "mana_github_credential_source", "disabled")
         github_ref = _str_config(settings, "mana_github_secret_ref")
-        github_token = _str_config(settings, "mana_github_token")
-        if github_source == "environment" and github_ref:
-            github_token = str(os.getenv(github_ref) or "")
+        github_token = github_credential(github_source, github_ref, _str_config(settings, "mana_github_token"))
         return cls(
             github_token=github_token,
             github_credential_source=github_source,

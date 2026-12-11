@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-import json
+import logging
+import os
 import time
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
@@ -11,9 +14,26 @@ try:
 except ImportError:  # Python 3.10
     from exceptiongroup import BaseExceptionGroup, ExceptionGroup
 
+from mana_agent.config.provider_credentials import CredentialStoreUnavailable
 from mana_agent.utils.redaction import redact_secrets
 
-from .config import McpServerConfig
+from .config import McpConfigError, McpServerConfig
+
+_PRIVATE_TRANSPORT = ContextVar("mana_mcp_transport", default=False)
+
+
+class _TransportLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not _PRIVATE_TRANSPORT.get()
+
+
+# The SDK can print unsanitized payloads and exception inputs. Mana reports
+# transport failures from sanitized connection and execution receipts instead.
+_TRANSPORT_LOG_FILTER = _TransportLogFilter()
+for _logger in ("mcp.client.stdio", "mcp.client.sse", "mcp.client.streamable_http",
+                "mcp.client.session", "mcp.shared.session", "httpx",
+                "httpcore.http11", "httpcore.http2", "httpcore.connection", "httpcore.proxy"):
+    logging.getLogger(_logger).addFilter(_TRANSPORT_LOG_FILTER)
 
 
 @dataclass(frozen=True)
@@ -41,19 +61,19 @@ class McpClient:
     """Short-lived MCP sessions, safe for sync worker processes and queues."""
 
     def __init__(self, servers: list[McpServerConfig]) -> None:
-        self.servers = {server.id: server for server in servers}
+        self.servers = {server.id: server for server in servers if server.enabled}
 
     def discover(self) -> dict[str, Any]:
         return self._run(self._discover())
 
     def call_tool(self, qualified_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         server_id, name = self._parse_tool_name(qualified_name)
-        return self._run(self._call_tool(server_id, name, arguments))
+        return self._run(self._safe_call(self._call_tool(server_id, name, arguments)))
 
     def read_resource(self, server_id: str, uri: str) -> dict[str, Any]:
         if server_id not in self.servers:
             raise ValueError(f"unknown MCP server: {server_id}")
-        return self._run(self._read_resource(server_id, uri))
+        return self._run(self._safe_call(self._read_resource(server_id, uri)))
 
     @staticmethod
     def _run(coro: Any) -> dict[str, Any]:
@@ -76,42 +96,97 @@ class McpClient:
             raise ValueError(f"unknown MCP server: {bits[1]}")
         return bits[1], bits[2]
 
+    @staticmethod
+    async def _safe_call(operation):
+        try:
+            return await operation
+        except Exception as exc:
+            raise RuntimeError(f"MCP operation failed ({_probe_error(exc)}).") from None
+
     async def _discover(self) -> dict[str, Any]:
-        tools: list[dict[str, Any]] = []
-        resources: list[dict[str, Any]] = []
-        for server in self.servers.values():
-            async with self._session(server) as session:
-                listed_tools = await asyncio.wait_for(session.list_tools(), timeout=server.timeout_seconds)
-                listed_resources = await asyncio.wait_for(session.list_resources(), timeout=server.timeout_seconds)
-                for tool in listed_tools.tools:
-                    tools.append({"server_id": server.id, "name": tool.name, "qualified_name": f"mcp.{server.id}.{tool.name}", "description": tool.description or "", "input_schema": dict(tool.inputSchema or {})})
-                for resource in listed_resources.resources:
-                    resources.append({"server_id": server.id, "uri": str(resource.uri), "name": resource.name, "description": resource.description or "", "mime_type": resource.mimeType or ""})
-        names = [item["qualified_name"] for item in tools]
+        slots = asyncio.Semaphore(4)
+
+        async def discover(server):
+            async with slots:
+                return await self.probe(server)
+
+        results = await asyncio.gather(*(discover(server) for server in self.servers.values()))
+        tools = sorted(
+            (tool for result in results for tool in result["tools"]),
+            key=lambda tool: tool["qualified_name"],
+        )
+        resources = sorted(
+            (row for result in results for row in result["resources"]),
+            key=lambda row: (row["server_id"], row["uri"]),
+        )
+        failures = {
+            server_id: result["status"] for server_id, result in zip(self.servers, results)
+            if result["status"] != "connected"
+        }
+        return {"ok": not failures, "tools": tools, "resources": resources, "failures": failures}
+
+    async def probe(self, server: McpServerConfig) -> dict[str, Any]:
+        if not server.enabled:
+            return {"status": "disabled", "tools": [], "resources": []}
+        try:
+            return await asyncio.wait_for(self._probe(server), timeout=server.timeout_seconds)
+        except Exception as exc:
+            return {"status": _probe_error(exc), "tools": [], "resources": []}
+
+    async def _probe(self, server: McpServerConfig) -> dict[str, Any]:
+        tools = []
+        resources = []
+        async with self._session(server) as (session, capabilities, protected):
+            if capabilities.tools is not None:
+                for tool in await _mcp_pages(session.list_tools, "tools"):
+                    tools.append({
+                        "server_id": server.id, "name": tool.name,
+                        "qualified_name": f"mcp.{server.id}.{tool.name}",
+                        "description": _redact_values(tool.description or "", protected),
+                        "input_schema": _redact_values(dict(tool.inputSchema or {}), protected),
+                    })
+            if capabilities.resources is not None:
+                for resource in await _mcp_pages(session.list_resources, "resources"):
+                    resources.append({
+                        "server_id": server.id, "uri": str(resource.uri), "name": resource.name,
+                        "description": resource.description or "", "mime_type": resource.mimeType or "",
+                    })
+        names = [tool["name"] for tool in tools]
         if len(names) != len(set(names)):
             raise ValueError("MCP discovery returned duplicate qualified tool names")
-        return {"ok": True, "tools": sorted(tools, key=lambda item: item["qualified_name"]), "resources": sorted(resources, key=lambda item: (item["server_id"], item["uri"]))}
+        # A server may echo a credential in an advertised identifier.
+        tools = [
+            tool for tool in tools if _redact_values(tool["name"], protected) == tool["name"]
+        ]
+        return {"status": "connected", "tools": tools, "resources": _redact_values(resources, protected)}
 
     async def _call_tool(self, server_id: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         server = self.servers[server_id]
         started = time.perf_counter()
-        async with self._session(server) as session:
+        async with self._session(server) as (session, _, protected):
             result = await asyncio.wait_for(session.call_tool(name, arguments=arguments), timeout=server.timeout_seconds)
         content = [item.model_dump(mode="json") if hasattr(item, "model_dump") else str(item) for item in result.content]
-        return {"ok": not bool(getattr(result, "isError", False)), "server_id": server_id, "tool_name": name, "transport": server.transport, "content": content, "structured_content": getattr(result, "structuredContent", None), "is_error": bool(getattr(result, "isError", False)), "duration_ms": round((time.perf_counter() - started) * 1000, 2)}
+        return {"ok": not bool(getattr(result, "isError", False)), "server_id": server_id, "tool_name": name, "transport": server.transport, "content": _redact_values(content, protected), "structured_content": _redact_values(getattr(result, "structuredContent", None), protected), "is_error": bool(getattr(result, "isError", False)), "duration_ms": round((time.perf_counter() - started) * 1000, 2)}
 
     async def _read_resource(self, server_id: str, uri: str) -> dict[str, Any]:
         server = self.servers[server_id]
         started = time.perf_counter()
-        async with self._session(server) as session:
+        async with self._session(server) as (session, _, protected):
             result = await asyncio.wait_for(session.read_resource(uri), timeout=server.timeout_seconds)
         content = [item.model_dump(mode="json") if hasattr(item, "model_dump") else str(item) for item in result.contents]
-        return {"ok": True, "server_id": server_id, "uri": uri, "transport": server.transport, "content": content, "duration_ms": round((time.perf_counter() - started) * 1000, 2)}
-
-    from contextlib import asynccontextmanager
+        return {"ok": True, "server_id": server_id, "uri": uri, "transport": server.transport, "content": _redact_values(content, protected), "duration_ms": round((time.perf_counter() - started) * 1000, 2)}
 
     @asynccontextmanager
     async def _session(self, server: McpServerConfig):
+        scope = _PRIVATE_TRANSPORT.set(True)
+        try:
+            async with self._transport_session(server) as connection:
+                yield connection
+        finally:
+            _PRIVATE_TRANSPORT.reset(scope)
+
+    @asynccontextmanager
+    async def _transport_session(self, server: McpServerConfig):
         try:
             from mcp import ClientSession, StdioServerParameters
             from mcp.client.stdio import stdio_client
@@ -120,34 +195,92 @@ class McpClient:
         except ImportError as exc:
             raise RuntimeError("MCP support requires the 'mcp' package; reinstall mana-agent") from exc
         if server.transport == "stdio":
-            params = StdioServerParameters(command=server.command, args=server.args, env=server.resolved_env())
-            async with stdio_client(params) as (read, write):
-                async with ClientSession(read, write) as session:
-                    await asyncio.wait_for(session.initialize(), timeout=server.timeout_seconds)
-                    yield session
-            return
-        if server.transport == "streamable_http":
-            import httpx
-
-            async with httpx.AsyncClient(
-                headers=server.resolved_headers() or None,
-                timeout=server.timeout_seconds,
-            ) as http_client:
-                async with streamable_http_client(server.url, http_client=http_client) as streams:
-                    read, write = streams[0], streams[1]
+            env = server.resolved_env()
+            protected = set((env or {}).values()) - {""}
+            params = StdioServerParameters(command=server.command, args=server.args, env=env)
+            with open(os.devnull, "w", encoding="utf-8") as stderr:
+                async with stdio_client(params, errlog=stderr) as (read, write):
                     async with ClientSession(read, write) as session:
-                        await asyncio.wait_for(session.initialize(), timeout=server.timeout_seconds)
-                        yield session
+                        initialized = await asyncio.wait_for(session.initialize(), timeout=server.timeout_seconds)
+                        yield session, initialized.capabilities, protected
             return
-        async with sse_client(
-            server.url,
-            headers=server.resolved_headers() or None,
-            timeout=server.timeout_seconds,
-        ) as streams:
-            read, write = streams[0], streams[1]
+
+        from urllib.parse import urlsplit
+        import httpx
+
+        headers = server.resolved_headers()
+        protected = set(headers.values()) - {""}
+        protected.update(value[7:] for value in headers.values() if value.lower().startswith("bearer "))
+
+        def origin(url):
+            parsed = urlsplit(str(url))
+            return parsed.scheme, parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80)
+
+        async def check_origin(request):
+            if origin(request.url) != origin(server.url):
+                raise McpConfigError("MCP endpoint changed origin.")
+
+        def http_client_factory(**kwargs):
+            return httpx.AsyncClient(**{
+                **kwargs, "follow_redirects": False, "event_hooks": {"request": [check_origin]},
+            })
+
+        if server.transport == "streamable_http":
+            async with http_client_factory(headers=headers, timeout=server.timeout_seconds) as http_client:
+                async with streamable_http_client(server.url, http_client=http_client) as (read, write, _):
+                    async with ClientSession(read, write) as session:
+                        initialized = await asyncio.wait_for(session.initialize(), timeout=server.timeout_seconds)
+                        yield session, initialized.capabilities, protected
+            return
+        async with sse_client(server.url, headers=headers, timeout=server.timeout_seconds,
+                              httpx_client_factory=http_client_factory) as (read, write):
             async with ClientSession(read, write) as session:
-                await asyncio.wait_for(session.initialize(), timeout=server.timeout_seconds)
-                yield session
+                initialized = await asyncio.wait_for(session.initialize(), timeout=server.timeout_seconds)
+                yield session, initialized.capabilities, protected
+
+
+async def _mcp_pages(list_page, collection: str) -> list:
+    cursor = None
+    seen = set()
+    items = []
+    for _ in range(20):
+        page = await (list_page(cursor=cursor) if cursor else list_page())
+        items.extend(getattr(page, collection))
+        if len(items) > 2_000:
+            raise McpConfigError("MCP discovery exceeded its item limit.")
+        cursor = page.nextCursor
+        if not cursor:
+            return items
+        if cursor in seen:
+            raise McpConfigError("MCP discovery returned a repeated page cursor.")
+        seen.add(cursor)
+    raise McpConfigError("MCP discovery exceeded its page limit.")
+
+
+def _redact_values(payload: Any, protected: set[str]) -> Any:
+    if isinstance(payload, str):
+        for value in sorted(protected, key=len, reverse=True):
+            if len(value) >= 4 or value == payload:
+                payload = payload.replace(value, "[redacted]")
+    elif isinstance(payload, list):
+        return [_redact_values(item, protected) for item in payload]
+    elif isinstance(payload, dict):
+        return {_redact_values(key, protected): _redact_values(value, protected) for key, value in payload.items()}
+    return payload
+
+
+def _probe_error(error: BaseException) -> str:
+    if isinstance(error, BaseExceptionGroup):
+        return next((status for item in error.exceptions if (status := _probe_error(item)) != "failed"), "failed")
+    if isinstance(error, CredentialStoreUnavailable) or (
+        isinstance(error, McpConfigError) and "credential" in str(error)
+    ):
+        return "authentication_required"
+    if getattr(getattr(error, "response", None), "status_code", 0) in (401, 403):
+        return "authentication_required"
+    if isinstance(error, (TimeoutError, asyncio.TimeoutError)):
+        return "timeout"
+    return "failed"
 
 
 def _exception_group_detail(error: ExceptionGroup) -> str:

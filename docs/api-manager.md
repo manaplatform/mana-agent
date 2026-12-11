@@ -102,7 +102,11 @@ Supported authentication metadata:
 - OAuth 2 flow/scopes and bearer credential references
 
 Integration records contain only a `credential_reference`. The resolver accepts explicit
-`env://<name>` or `mana-secret://<id>` references. For example, configure an integration's bearer
+`env://<name>` or `mana-secret://<id>` references. In Desktop, create a managed
+reference under **Settings → Integrations → API Tokens → Add named credential**,
+then use `mana-secret://external.<name>` in the operation's authentication settings.
+Mana resolves that reference from the OS credential store at execution time.
+For example, configure an integration's bearer
 scheme with credential reference `env://ACME_CRM_TOKEN`, then provide that secret to the Mana process without
 placing it in prompts or integration JSON:
 

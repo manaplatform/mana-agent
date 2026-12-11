@@ -234,6 +234,50 @@ Use a fresh Desktop install and run `npm --prefix apps/desktop run test:e2e -- t
 after building on macOS and Windows. These checks are pending on the modified
 source.
 
+## Integrations
+
+Open **Settings → Integrations** to manage [MCP servers](09-mcp.md), API tokens,
+and [GitHub authentication](github-app.md#github-account-authentication-in-desktop).
+Desktop uses the same per-user configuration and credential resolvers as Core,
+TUI, and CLI. Provider credentials also appear in Models & Providers.
+
+Save integration edits after any active Desktop run ends. Connection checks
+can run in the background while you navigate Settings. Secret reads return only
+configuration status and source. New Desktop credentials require the OS
+credential store. If the backend is locked or unavailable, unlock it or
+configure a supported backend before retrying. On Linux, this requires an
+available Secret Service or KWallet session.
+
+In **API Tokens**, the **Mana-Agent API** token authenticates clients of the
+separately started API server. Generate or rotate a managed token to copy its
+new value to the clipboard once. A server running under the same user and
+`MANA_HOME` can use the managed token on its existing authenticated routes.
+Send it as an `Authorization: Bearer` header. Rotation replaces the old token
+immediately, and revocation closes those routes to clients using the managed
+token. A server process with `MANA_API_TOKEN` set uses that value first. Keep
+deployment-owned tokens in the deployment's secret manager.
+
+Verify with `venv/bin/python -m pytest -q tests/runtime/test_desktop_integrations.py tests/test_mcp.py tests/test_github_provider.py`,
+`npm --prefix apps/desktop run check`, and `npm --prefix apps/desktop run build`.
+Run the Desktop integration smoke with
+`MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- integrations.spec.ts settings.spec.ts`.
+
+The macOS Desktop CI run reached MCP Servers while the Python sidecar read
+was still pending. Playwright captured `Loading MCP servers` after its default
+five-second assertion window. The integration smoke now allows up to 20 seconds
+for the empty server list and the API Tokens metadata. It sets
+`MANA_MCP_CONFIG_PATH` to a temporary file so the runner's configuration cannot
+affect the empty-state or import checks. [macOS CI job](https://github.com/manaplatform/mana-agent/actions/runs/48786682121/job/149988750324)
+
+**Do not reintroduce** the default assertion deadline for the first MCP list
+load or allow the smoke to import into an inherited MCP config path. After
+building Desktop, verify with `npm --prefix apps/desktop run test:e2e -- integrations.spec.ts`.
+
+The packaged MCP smoke fixture launches the bundled interpreter with
+`-I -B`. Without `-B`, the fixture rewrites Python bytecode inside the
+signed macOS bundle and the post-launch signature check fails. **Do not
+reintroduce** writable bytecode caches for a fixture using packaged Python.
+
 ## Build local standalone artifacts
 
 Build a Core wheel, then stage the appropriate private CPython runtime on the
@@ -243,17 +287,17 @@ version.
 
 ```sh
 python -m pip wheel --no-deps --wheel-dir dist .
-python scripts/release/bundle.py desktop --wheel dist/mana_agent-0.18.1-py3-none-any.whl --output apps/desktop/runtime-bundle
+python scripts/release/bundle.py desktop --wheel dist/mana_agent-0.18.2-py3-none-any.whl --output apps/desktop/runtime-bundle
 npm --prefix apps/desktop run package
-python scripts/release/bundle.py tui --wheel dist/mana_agent-0.18.1-py3-none-any.whl --output dist/tui
+python scripts/release/bundle.py tui --wheel dist/mana_agent-0.18.2-py3-none-any.whl --output dist/tui
 ```
 
 To exercise the packaged Desktop installers on the current machine, use the
 Desktop version in `package.json`.
 
 ```sh
-python scripts/release/desktop_release.py --version 0.2.1 --stage apps/desktop/artifacts --output dist/desktop
-python scripts/release/smoke_desktop.py --version 0.2.1 --artifacts dist/desktop
+python scripts/release/desktop_release.py --version 0.3.0 --stage apps/desktop/artifacts --output dist/desktop
+python scripts/release/smoke_desktop.py --version 0.3.0 --artifacts dist/desktop
 ```
 
 The TUI archive includes its native launcher and interpreter. Keep the runtime
@@ -266,13 +310,51 @@ The packaging command uses the native Node.js architecture. It creates
 ad-hoc-signed macOS bundles and unsigned Windows installers by default.
 Use an unused output path when staging a fresh runtime. Set
 `MANA_DESKTOP_PACKAGE_RUNTIME` and `MANA_DESKTOP_PACKAGE_OUTPUT` to use
-dedicated local packaging directories. Hosted releases use the immutable
+dedicated local packaging directories. When staging those installers, pass
+the same runtime's `mana-runtime.json` to `desktop_release.py --runtime`.
+Otherwise staging would read the checkout's default runtime manifest, and
+the packaged smoke test would reject the mismatch. Hosted releases use the immutable
 Core artifact described in the [release runbook](14-release.md).
 
 On Intel macOS and Windows ARM64, build the locked dependencies with
 `python scripts/release/native_cryptography.py --target TARGET --commit SHA --output DIRECTORY`
 using the native compiler. Pass the output directory to the bundler with
 `--native-crypto DIRECTORY` for either Desktop or TUI.
+
+### Desktop dependency updates
+
+[Dependabot run 47916001330](https://github.com/manaplatform/mana-agent/actions/runs/47916001330)
+could not resolve its grouped Desktop update. Monaco `0.58.0` pins DOMPurify
+`3.4.17` and imports an internal copy from its published ESM files. Desktop now
+resolves that import to its patched DOMPurify dependency and aligns Monaco's npm
+dependency with it. The lock also resolves `cross-spawn` to `7.1.2` within the
+declared ranges and moves the Electron packaging tools' affected `minimatch`
+9 and 10 ranges to version 11. The range selectors preserve the older
+`minimatch` API used by the other packaging dependencies.
+
+The grouped update still has two packaging constraints. `node-gyp` pipes the
+headers download through a Node stream returned by `tar.extract()`. The
+patched major removed that stream interface. Legacy `glob` callers in
+`@electron/asar` and `rimraf` use callbacks, while the patched `glob` major is
+promise-based. Those dependency edges need compatible upstream releases or a
+packaging migration before the grouped job can be considered resolved.
+[tar 8 release notes](https://github.com/isaacs/node-tar/releases/tag/v8.0.0)
+
+**Do not reintroduce** a lockfile-only DOMPurify upgrade while Monaco still
+imports a vulnerable bundled copy. Keep dependency overrides scoped to the
+calling APIs that support the target versions.
+
+Verify the Desktop changes with Node 24 and the installed Python sidecar.
+The workspace smoke test opens Monaco's diff editor. The installer smoke
+commands above also exercise the Electron packaging dependencies.
+
+```sh
+npm --prefix apps/desktop ci
+npm --prefix apps/desktop ls dompurify cross-spawn minimatch glob tar
+npm --prefix apps/desktop run check
+npm --prefix apps/desktop run build
+npm --prefix apps/desktop run test:e2e -- workspace.spec.ts
+```
 
 ## Runtime boundaries
 

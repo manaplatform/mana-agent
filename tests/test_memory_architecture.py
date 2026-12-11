@@ -9,6 +9,7 @@ from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -649,40 +650,36 @@ def test_mem0_health_normalizes_failures_without_secret(
     asyncio.run(run())
 
 
-def test_mem0_key_becomes_keyring_reference_not_plain_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    saved: dict[str, object] = {}
-    monkeypatch.setattr(
-        "mana_agent.memory.config.MemorySecretStore.set",
-        lambda _self, key, reference="", provider="mem0": "mem0:ref" if key == "secret-value" and provider == "mem0" else "",
-    )
-    monkeypatch.setattr("mana_agent.config.session.save_effective_user_config", lambda values, merge=False: saved.update(values))
-    monkeypatch.setattr("mana_agent.config.session.invalidate_model_cache", lambda: None)
-    draft = ConfigurationDraft(
-        original={},
-        values={"MANA_MEMORY_MODE": "external", "MANA_MEMORY_PROVIDER": "mem0", "MEM0_API_KEY": "secret-value"},
+@pytest.mark.parametrize(
+    ("provider", "key_name"),
+    [("mem0", "MEM0_API_KEY"), ("supermemory", "SUPERMEMORY_API_KEY")],
+    ids=["mem0", "supermemory"],
+)
+def test_memory_key_becomes_keyring_reference_not_plain_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, key_name: str,
+) -> None:
+    from mana_agent.config import user_config
+    from mana_agent.memory.config import KEYRING_SERVICE, MemorySecretStore
+
+    monkeypatch.setenv("MANA_HOME", str(tmp_path))
+    keyring = Mock(spec=["set_password"])
+    monkeypatch.setattr(MemorySecretStore, "_recommended_keyring", staticmethod(lambda: keyring))
+    draft = ConfigurationDraft.load()
+    draft.values.update(
+        {"MANA_MEMORY_MODE": "external", "MANA_MEMORY_PROVIDER": provider, key_name: "secret-value"}
     )
     draft.save()
-    assert saved["MANA_MEMORY_SECRET_REF"] == "mem0:ref"
-    assert "MEM0_API_KEY" not in saved
-    assert "secret-value" not in repr(saved)
 
-
-def test_supermemory_key_becomes_keyring_reference_not_plain_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    saved: dict[str, object] = {}
-    monkeypatch.setattr(
-        "mana_agent.memory.config.MemorySecretStore.set",
-        lambda _self, key, reference="", provider="mem0": "supermemory:ref" if key == "secret-value" and provider == "supermemory" else "",
-    )
-    monkeypatch.setattr("mana_agent.config.session.save_effective_user_config", lambda values, merge=False: saved.update(values))
-    monkeypatch.setattr("mana_agent.config.session.invalidate_model_cache", lambda: None)
-    draft = ConfigurationDraft(
-        original={},
-        values={"MANA_MEMORY_MODE": "external", "MANA_MEMORY_PROVIDER": "supermemory", "SUPERMEMORY_API_KEY": "secret-value"},
-    )
-    draft.save()
-    assert saved["MANA_MEMORY_SECRET_REF"] == "supermemory:ref"
-    assert "SUPERMEMORY_API_KEY" not in saved
-    assert "secret-value" not in repr(saved)
+    saved = user_config.load_user_config()
+    assert saved["MANA_MEMORY_MODE"] == "external"
+    assert saved["MANA_MEMORY_PROVIDER"] == provider
+    reference = saved["MANA_MEMORY_SECRET_REF"]
+    assert reference.startswith(f"{provider}:")
+    keyring.set_password.assert_called_once_with(KEYRING_SERVICE, reference, "secret-value")
+    for path in (user_config.config_file(), user_config.secrets_file()):
+        persisted = path.read_text(encoding="utf-8")
+        assert key_name not in persisted
+        assert "secret-value" not in persisted
 
 
 def test_low_level_config_writer_never_persists_mem0_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

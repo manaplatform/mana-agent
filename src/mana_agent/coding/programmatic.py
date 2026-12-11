@@ -805,12 +805,6 @@ class ToolExecutionDispatcher:
             res = git_diff(self.repo_root, path=path)
             return json.loads(res) if isinstance(res, str) else res
 
-        elif name == "git_log":
-            from mana_agent.tools.repository import git_log
-            limit = int(args.get("limit") or 10)
-            res = git_log(self.repo_root, limit=limit)
-            return json.loads(res) if isinstance(res, str) else res
-
         elif name.startswith("git_") or tool_name.startswith("git."):
             from mana_agent.multi_agent.tools.git_tools import execute_tool as execute_git_tool
             requested_root = args.get("repo_path")

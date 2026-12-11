@@ -1,5 +1,22 @@
 # Mana-Agent GitHub App
 
+## GitHub account authentication in Desktop
+
+Open **Settings → Integrations → GitHub** to verify a fine-grained or classic
+personal access token, use the logged-in GitHub CLI, or select an environment
+variable or a named credential reference from API Tokens. When available,
+GitHub reports account details, scopes, and rate-limit metadata. The reported
+scopes describe the token response and may cover only part of its permissions.
+
+Desktop, CLI, and TUI share the selected source. This credential serves
+GitHub API search and retrieval, including code, repositories, and the
+issue and pull request results available through GitHub search. Git transport
+authentication continues to use the configured Git client. Disconnect removes
+the local selection and the Mana-managed PAT, and leaves credentials held by
+`gh`, the environment, and reusable named references with their owners.
+
+## GitHub App Autopilot
+
 Fleet verification from GitHub remains subject to the same webhook delivery
 persistence, actor authorization, repository allowlist, and draft-only repair
 policy as other Autopilot actions. Untrusted issue, review, workflow, and log

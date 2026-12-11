@@ -70,7 +70,7 @@ class AskService:
         """
         text = str(question or "")
         try:
-            server_ids = [server.id for server in load_mcp_servers()]
+            server_ids = [server.id for server in load_mcp_servers(enabled_only=True)]
         except Exception:
             return None
         matches = [

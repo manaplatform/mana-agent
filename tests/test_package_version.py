@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -36,6 +37,17 @@ def test_get_version_matches_pyproject() -> None:
 def test_fastapi_app_version_matches_package() -> None:
     app = create_app(telegram_config=type("Cfg", (), {"enabled": False, "effective_transport": "polling"})())
     assert app.version == __version__
+
+
+def test_native_release_manifests_agree() -> None:
+    def read_manifest(path: str) -> dict:
+        return json.loads((_REPO_ROOT / path).read_text(encoding="utf-8"))
+
+    tui = read_manifest("apps/tui/release.json")
+    desktop = read_manifest("apps/desktop/package.json")
+    desktop_lock = read_manifest("apps/desktop/package-lock.json")
+    assert tui["version"] == _pyproject_version()
+    assert desktop["version"] == desktop_lock["version"] == desktop_lock["packages"][""]["version"]
 
 
 def test_native_dependencies_are_direct_and_forbidden_families_absent() -> None:

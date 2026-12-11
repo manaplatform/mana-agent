@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 from threading import Event
 from types import SimpleNamespace
 
@@ -607,7 +608,7 @@ def test_adaptive_coding_corrects_shell_and_search_scope_separately(mode_gateway
 
 
 def test_adaptive_coding_recovers_from_shell_inspection_and_checks_build(mode_gateway, monkeypatch):
-    from mana_agent.coding.adaptive import SHELL_TOOL_NAMES
+    from mana_agent.coding.adaptive import SHELL_TOOL_NAMES, USE_REPOSITORY_TOOL
     from mana_agent.coding.facade import UnifiedCodingAgentFacade
     from mana_agent.coding.internal_engine import InternalCodingEngine
     from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
@@ -653,7 +654,10 @@ def test_adaptive_coding_recovers_from_shell_inspection_and_checks_build(mode_ga
                 assert set(self.offered["ls"]["parameters"]["properties"]) == {"evidence_need"}
             if turn == 1:
                 assert outputs["0-1"]["executed"] == 0 and outputs["0-1"]["rejected_call_id"] == "0-0"
-                assert "call ls" in outputs["0-0"]["error"]
+                rejection = outputs["0-0"]
+                assert rejection["error_code"] == USE_REPOSITORY_TOOL and rejection["executed"] == 0
+                assert "ls" in rejection["error"].split()
+                assert "git_status" in rejection["error"].split()
                 raise InvalidResponseError("Unexpected ls argument", reason_code="tool_arguments_invalid",
                     public_detail="Provider tool arguments violate the registered schema for ls")
             if turn == 2:
@@ -662,7 +666,7 @@ def test_adaptive_coding_recovers_from_shell_inspection_and_checks_build(mode_ga
                 assert outputs["2-0"]["ok"] and outputs["2-1"]["ok"]
             if turn == 5:
                 assert outputs["3-0"]["content"] == "before\n"
-                assert outputs["4-0"]["error_code"] == "USE_REPOSITORY_TOOL"
+                assert outputs["4-0"]["error_code"] == USE_REPOSITORY_TOOL
                 assert f"Select {ISOLATED_CHECK_TOOL} separately" in outputs["4-0"]["error"]
                 assert outputs["4-1"]["executed"] == 0
             selected = selections[turn]
@@ -683,6 +687,125 @@ def test_adaptive_coding_recovers_from_shell_inspection_and_checks_build(mode_ga
     assert checks == ["after\n"]
     parent = workflow.board.get_task(result.data["task_id"])
     assert parent.mode_workflow["tool_operations"] == 5
+
+
+@pytest.mark.parametrize("mode", ["auto", "debug"])
+def test_interleaved_evidence_uses_one_supervised_coding_assignment(mode_gateway, monkeypatch, mode):
+    from mana_agent.approval.models import ApprovalMode
+    from mana_agent.approval.policy import resolve_effective_approval_mode, set_approval_mode
+    from mana_agent.coding.facade import UnifiedCodingAgentFacade
+    from mana_agent.coding.internal_engine import InternalCodingEngine
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+    from mana_agent.multi_agent.agents.tool_runner_agent import ToolRunnerAgent
+    from mana_agent.repository_evidence.models import EvidenceRef
+    from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+    gateway, workflow = mode_gateway
+    root = gateway.root
+    (root / "app.py").write_text("value = 'before'\n")
+    (root / "helper.py").write_text("def helper():\n    return 1\n")
+    subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
+    subprocess.run(["git", "add", "--", "app.py", "helper.py"], cwd=root, check=True)
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+                    "commit", "--no-gpg-sign", "-qm", "Initial fixture"], cwd=root, check=True)
+
+    set_approval_mode(ApprovalMode.FULL_ACCESS)
+    gateway._entry_router.llm = Decisions()
+    gateway._autonomous_controller.config = AutonomousExecutionConfig(max_no_progress_cycles=16)
+    read = ("read_file", {"path": "app.py", "start_line": 1, "end_line": 1})
+    search = ("repo_search", {"query": "before", "paths": ["app.py"]})
+    git = [("git_status", {}), ("git_log", {"limit": 1, "oneline": False})]
+    check = (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]})
+    selections = ([search, read] if mode == "auto" else [read, *git, search]) + [
+        ("run_command", {"argv": [sys.executable, "-V"]}),
+        ("repo_search", {"query": "helper", "paths": ["helper.py"]}),
+        ("read_file", {"path": "helper.py", "start_line": 1, "end_line": 1}),
+        *([*git, read] if mode == "auto" else []),
+        ("write_file", {"path": "app.py", "content": "value = 'first_attempt'\n"}),
+        check,
+        ("repo_search", {"query": "first_attempt", "paths": ["app.py"]}),
+        read,
+        ("apply_patch", {"patch": "*** Begin Patch\n*** Update File: app.py\n@@\n-value = 'first_attempt'\n+value = 'fixed'\n*** End Patch"}),
+        check,
+        (CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Fixed and checked app.py."}),
+    ]
+
+    bindings = []
+    execute = ToolRunnerAgent.execute
+
+    def capture(runner, request, implementation):
+        bindings.append((request, runner.authority, resolve_effective_approval_mode()))
+        return execute(runner, request, implementation)
+
+    monkeypatch.setattr(ToolRunnerAgent, "execute", capture)
+    checks = []
+
+    async def verify(checkout, command, *, task_id):
+        current = (checkout / "app.py").read_text()
+        checks.append((task_id, current))
+        passed = current == "value = 'fixed'\n"
+        return {"passed": passed, "exit_code": int(not passed),
+                "output": "passed" if passed else "app.py:1: AssertionError: unexpected first_attempt"}
+
+    monkeypatch.setattr("mana_agent.gateway.mode_workflow.run_checkout_verification", verify)
+
+    class Model:
+        turn = 0
+
+        def with_tools(self, tools):
+            self.offered = {entry["function"]["name"] for entry in tools}
+            return self
+
+        async def generate(self, messages, *, continuation):
+            if self.turn:
+                previous = next(message for message in reversed(messages) if message.role == "tool")
+                assert previous.tool_call_id == f"interleaved-{self.turn - 1}"
+                observation = json.loads(previous.content)
+                tool, args = selections[self.turn - 1]
+                if tool == ISOLATED_CHECK_TOOL:
+                    assert observation["passed"] is (len(checks) == 2)
+                else:
+                    assert observation["ok"], observation
+                if tool == "git_log":
+                    assert "Initial fixture" in observation["stdout"]
+                    assert observation["command"] == ["git", "log", "-1"]
+                if tool == "repo_search":
+                    assert args["query"] in observation["matches"][0]["text"]
+                if tool == "read_file" and len(checks) == 1:
+                    assert observation["content"] == "value = 'first_attempt'\n"
+            tool, args = selections[self.turn]
+            assert tool in self.offered
+            call = {"id": f"interleaved-{self.turn}", "name": tool, "args": args}
+            self.turn += 1
+            return ModelResponse(tool_calls=[call])
+
+    model = Model()
+    gateway._coding_agent = UnifiedCodingAgentFacade(repo_root=root, default_mode="internal",
+        internal_engine=InternalCodingEngine(llm_client=model, programmatic_tool_calling_enabled=False))
+    result = workflow.start("session", "Fix the value in app.py and check helper.py", mode=mode,
+                            repair=True, workflow=workflow_choice(mode=mode))
+
+    assert result.status == "success", result.message
+    assert model.turn == len(selections)
+    child, = workflow.board.list_tasks(parent_task_id=result.data["task_id"])
+    assert child.task_kind not in {"investigation", "understanding"}
+    assert not workflow.board.list_tasks(parent_task_id=child.task_id)
+    supervised = workflow.lane.execution_supervisor.get_task(child.task_id)
+    assert not supervised.child_task_ids
+    receipts = ToolQueueStore(workflow.board.store.db).operation_receipts(child.task_id)
+    assert [receipt["tool_name"] for receipt in receipts] == [tool for tool, _ in selections[:-1]]
+    assert {receipt["attempt_id"] for receipt in receipts} == {supervised.attempt_id}
+    assert [request.tool_call_id for request, _, _ in bindings] == [receipt["tool_call_id"] for receipt in receipts]
+    assert {request.task_id for request, _, _ in bindings} == {child.task_id}
+    assert all(authority is bindings[0][1] and approval == ApprovalMode.FULL_ACCESS
+               for _, authority, approval in bindings)
+    assert checks == [(child.task_id, "value = 'first_attempt'\n"), (child.task_id, "value = 'fixed'\n")]
+    board = workflow.board.evidence_board(root=root)
+    observations = [board.get(EvidenceRef.model_validate(ref)) for ref in child.evidence_refs]
+    assert any(row.freshness == "current" and any(source.path == "helper.py" for source in row.sources)
+               for row in observations)
+    assert any(row.freshness in {"stale", "invalidated"} and any(source.path == "app.py" for source in row.sources)
+               for row in observations)
 
 
 @pytest.mark.parametrize("authorized", [True, False])
@@ -1156,7 +1279,7 @@ def test_adaptive_coding_corrects_evidence_reference_and_reuses_the_read(mode_ga
 def mode_gateway(tmp_path):
     root = tmp_path / "project"
     root.mkdir()
-    (root / "app.py").write_text("before\n")
+    (root / "app.py").write_bytes(b"before\n")
     lane = LaneCoordinator(root)
     repository = lane.taskboard.store
     session = SimpleNamespace(workspace_id=repository.workspace_id, primary_repository_id=repository.repository_id)
@@ -2113,7 +2236,7 @@ def test_debug_mode_activity_keeps_the_frontend_turn(mode_gateway):
             return super().decide_sync(messages, schema)
 
     model = ObservedDecisions(
-        inspection("app.py"),
+        {**inspection("app.py"), "reason": "fixture-private-evidence-decision"},
         {"action": "diagnose", "reason": "The file contains the old value", "root_cause": "Old handler value",
          "cause_evidence": ["evidence-1"]},
     )
@@ -2132,6 +2255,11 @@ def test_debug_mode_activity_keeps_the_frontend_turn(mode_gateway):
         assert by_type[kind]["execution_id"] == context.execution_id
     assert by_type["tool.started"]["tool_name"] == "read_file"
     assert "fixture-protected-text" not in by_type["model.started"]["summary"]
+    progress = [row for row in events if row.get("operation_id", "").startswith(f"{task_id}:evidence:")]
+    recorded, = progress
+    assert recorded["title"] == "Returned 1 repository operation"
+    assert "1 new observation" in recorded["summary"]
+    assert "fixture-private-evidence-decision" not in json.dumps(events)
 
 
 @pytest.mark.parametrize(("tool", "arguments"), [

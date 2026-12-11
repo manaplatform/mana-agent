@@ -2,6 +2,42 @@
 
 All notable repository changes should be recorded here.
 
+## Unreleased — 2026-12-11
+
+- Desktop 0.3.0 adds MCP Servers, API Tokens, and GitHub to Settings. Manage
+  MCP transports and import disabled servers, store integration credentials in
+  the OS credential store, and verify GitHub accounts and API token changes.
+  Core and standalone TUI remain at 0.18.2. Desktop bundles Core 0.18.2.
+  See the [integration and verification guide](docs/electron-desktop.md#integrations).
+- Desktop CI. Wait for MCP Servers and API Tokens data in the integration smoke
+  and isolate the fixture's MCP config path. See the
+  [focused Playwright command](docs/electron-desktop.md#integrations).
+- Core CI. Assert the structured shell rejection and exercise exact-budget
+  evidence reads with LF and CRLF. Give the subprocess timeout fixture a longer
+  startup window. See the [focused pytest command](docs/regressions/unified-adaptive-coding.md#core-ci-fixtures-for-shell-recovery-and-source-reads).
+- Core CI. Exercise the guarded configuration save for Mem0 and Supermemory in
+  temporary files with a stubbed keyring. See the
+  [focused pytest command](docs/05-configuration.md#memory-credentials-in-core-ci).
+- Desktop dependency maintenance. Update locked `cross-spawn`, the two affected
+  modern `minimatch` consumers, and the DOMPurify module used by Monaco. See the
+  [Desktop verification commands and remaining upstream constraints](docs/electron-desktop.md#desktop-dependency-updates).
+- Scheduled evaluations. Document [credential recovery and live verification](docs/regressions/unified-adaptive-coding.md#scheduled-live-evaluation-credential).
+
+## 0.18.2 — Native coding evidence and activity
+
+Prepared on 2026-12-11. Core and standalone TUI use `0.18.2`. The unified
+candidate pairs them with Desktop `0.3.0`, which bundles Core `0.18.2`.
+
+- Clarify how native Coding interleaves repository inspection with edits and checks.
+  Restore the registered Git history tool through the shared read-only Git adapter.
+- Show observed search results, returned file ranges, truncation, and reuse in
+  Coding Activity. Gateway evidence summaries use counts from observed work.
+- Verify CRLF bytes and byte counts at the source boundary and sanitized line
+  endings in model-facing tool results.
+
+Run the [user verification commands](docs/regressions/unified-adaptive-coding.md#interleaved-source-inspection-and-public-progress),
+including the regression suites, Desktop smoke test, and release manifest checks.
+
 ## 0.18.1 — Desktop responsiveness and model metadata
 
 Prepared on 2026-12-07. Core and standalone TUI use `0.18.1`. Desktop uses

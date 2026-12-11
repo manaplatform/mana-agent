@@ -26,6 +26,7 @@ from types import MappingProxyType
 import uuid
 
 from mana_agent.chat.activity import safe_text
+from mana_agent.coding.evidence_activity import evidence_activity_summary
 from mana_agent.coding.models import AgentEvent, ISOLATED_CHECK_TOOL, WorkspaceContext
 from mana_agent.multi_agent.core.types import AgentRole, AgentState
 from mana_agent.multi_agent.queue.locks import LockTable
@@ -332,11 +333,22 @@ class RunningOperation:
         finally:
             _ACTIVE.reset(token)
 
-    def emit(self, event_type: str, *, status: str = "running", **details: Any) -> None:
+    def emit(self, event_type: str, *, status: str = "running",
+             evidence_result: dict[str, Any] | None = None, **details: Any) -> None:
         from mana_agent.coding.live_events import current_coding_execution, publish_coding_event
         details = _public_value(details, self.protected)
         coding = current_coding_execution() or {}
         backend = str(coding.get("backend") or "internal") if coding.get("task_id") == self.request.task_id else "internal"
+        summary = ""
+        if backend == "internal" and event_type in {
+            "tool.requested", "tool.started", "tool.completed", "tool.waiting", "tool.cancelled", "tool.failed", "tool.interrupted",
+        }:
+            summary = evidence_activity_summary(self.request.tool_name,
+                _public_value(self.public["display_arguments"], self.protected), status, evidence_result or {})
+        if summary:
+            details["public_summary"] = summary
+            if "result_summary" in details:
+                details["result_summary"] = summary
         with self.lock:
             self.sequence += 1
             metadata = {**self.public, **details, "parent_execution_id": self.request.parent_execution_id,
@@ -352,7 +364,8 @@ class RunningOperation:
                 root_task_id=self.request.root_task_id, parent_task_id=self.request.parent_task_id,
                 attempt_id=self.request.attempt_id, attempt_generation=self.request.attempt_generation,
                 producer_sequence=self.sequence, status=status,
-                title=str(self.public.get("command") or self.public.get("path") or self.request.tool_name),
+                title=summary or str(self.public.get("command") or self.public.get("path") or self.request.tool_name),
+                summary=summary,
                 tool_name=self.request.tool_name, command=str(self.public.get("command") or ""),
                 path=str(self.public.get("path") or ""), output_preview=str(details.get("output_preview") or ""),
                 duration_ms=int((time.monotonic() - self.started) * 1000),
@@ -747,7 +760,7 @@ class ToolRunnerAgent:
         operation.emit("tool.completed" if status == "success" else "tool.waiting" if status == "waiting_approval" else "tool.cancelled" if status == "cancelled" else "tool.failed",
             status=status, exit_code=result.exit_code, termination_reason=result.termination_reason,
             result_summary=str(public_result.get("summary") or public_result.get("error") or status),
-            output_preview=output_preview,
+            output_preview=output_preview, evidence_result=public_result,
             changed_files=[m.path for m in mutations if m.status != "unknown"], output_references=operation.references, **activity_update)
         result.trace_complete = operation.trace_complete
         result.result["execution"] = result.model_dump(mode="json", exclude={"result", "mutations"})

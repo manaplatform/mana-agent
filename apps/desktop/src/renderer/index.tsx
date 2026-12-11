@@ -129,9 +129,11 @@ function ActivityPanel({ title, events, approve }: {
     <h3><ActivityIcon size={16} />{title}</h3>
     {events.slice(-35).map((event) => {
       const pending = approvalKind(event)
+      const detail = event.summary || event.message
+      const repeatsTitle = event.metadata?.provenance === 'native_tool_runner' && detail === event.title
       return <details key={event.event_id}>
         <summary><span>{event.title || event.type}</span><small data-tone={statusTone(event.status)}>{event.status ?? ''}</small></summary>
-        {event.summary || event.message ? <p>{event.summary || event.message}</p> : null}
+        {detail && !repeatsTitle ? <p>{detail}</p> : null}
         {pending && <div className="approval-actions">
           <Button onClick={() => approve(event, false)}>Deny</Button>
           <Button className="primary" onClick={() => approve(event, true)}>Approve</Button>

@@ -319,3 +319,110 @@ button.settings-provider-action { grid-area: action; min-height: 30px; padding: 
   .settings-row-control :is(select, textarea, input:not([type="checkbox"])), .settings-buttons button { min-height: 44px; }
   .settings-credential .settings-buttons { justify-content: flex-start; }
 }
+
+.integration-list { display: grid; gap: 10px; }
+.integration-toolbar, .integration-card-row, .integration-card-top {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+.integration-toolbar { margin: 12px 0; }
+.integration-card-top { flex-wrap: nowrap; }
+.integration-card {
+  display: grid;
+  min-width: 0;
+  gap: 9px;
+  padding: 13px 15px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.integration-card h3 { margin: 0; font-size: 14px; font-weight: 650; overflow-wrap: anywhere; }
+.integration-card-title { min-width: 0; flex: 1; }
+.integration-card-title p, .integration-note, .integration-field, .integration-tools, .integration-select {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.integration-icon {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  flex: none;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--muted);
+}
+.integration-state { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; }
+.integration-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex: none; }
+.integration-dot[data-state="connected"] { background: var(--success); }
+.integration-dot[data-state="authentication_required"], .integration-dot[data-state="rate_limited"],
+.integration-dot[data-state="connecting"] { background: var(--warning); }
+.integration-dot[data-state="failed"], .integration-dot[data-state="timeout"] { background: var(--error); }
+.integration-switch input { width: 17px; height: 17px; accent-color: var(--brand); }
+.integration-menu { position: relative; }
+.integration-menu summary { display: grid; place-items: center; width: 31px; height: 31px; cursor: pointer; }
+.integration-menu summary::-webkit-details-marker { display: none; }
+.integration-menu > div {
+  position: absolute;
+  inset-inline-end: 0;
+  z-index: 1;
+  display: grid;
+  min-width: 115px;
+  padding: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+}
+.integration-tools summary { cursor: pointer; color: var(--text); }
+.integration-tools li, .integration-review li { margin-block: 7px; overflow-wrap: anywhere; }
+.integration-tools p { margin: 0; }
+.integration-select { display: flex; align-items: center; gap: 5px; }
+.integration-select select { width: auto; min-height: 32px; }
+.integration-editor {
+  display: grid;
+  gap: 11px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  border-radius: 8px;
+}
+.integration-editor .integration-toolbar { margin: 0; }
+.integration-editor textarea {
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+  background: var(--input);
+  color: var(--text);
+  resize: vertical;
+}
+.integration-field { display: grid; gap: 5px; }
+.integration-code { font-family: monospace; font-size: 12px; }
+.integration-secret-fields legend { margin-bottom: 7px; font-size: 13px; }
+.integration-secret-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+  gap: 7px;
+  margin-bottom: 7px;
+}
+.integration-secret-row input { width: 100%; min-width: 0; }
+.integration-empty {
+  padding: 28px;
+  text-align: center;
+  color: var(--muted);
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+}
+.integration-empty svg { margin-inline: auto; }
+.integration-avatar { width: 40px; height: 40px; border-radius: 50%; }
+.integration-credential .integration-card-row:empty,
+.integration-card .settings-facts:empty { display: none; }
+@media (max-width: 520px) {
+  .integration-secret-row { grid-template-columns: minmax(0, 1fr); }
+  .integration-card-top .integration-state { flex: 0 0 auto; }
+}
+.settings-screen button.integration-small-button { min-height: 29px; padding: 4px 8px; font-size: 12px; }

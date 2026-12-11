@@ -54,8 +54,8 @@ class DeleteRequest(BaseModel):
 
 
 def _authorized(authorization: str | None) -> None:
-    from mana_agent.api.routes.workspaces import _require_mutation_token
-    _require_mutation_token(authorization)
+    from mana_agent.api.auth import require_mutation_token
+    require_mutation_token(authorization)
 
 
 def _bound(request: Request):

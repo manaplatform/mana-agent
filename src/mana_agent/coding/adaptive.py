@@ -41,7 +41,7 @@ REPOSITORY_INSPECTION_DESCRIPTION = (
     "definition, use find_symbols with the owning package and declaration kind. For a known method in "
     "a large file, read_symbol with its qualified name. Use navigate_symbol for references or callers. "
     "For advanced rg or grep, select run_command with literal argv, using -e for the pattern and -- before explicit source files. "
-    "For the top-level layout, call ls. Use git_status or git_diff for checkout state. "
+    "Use ls for the top-level layout, git_status or git_diff for checkout state, and git_log for history. "
     f"Select {ISOLATED_CHECK_TOOL} separately with direct argv for a build or check."
 )
 VERIFICATION_DESCRIPTION = (

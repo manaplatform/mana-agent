@@ -77,7 +77,9 @@ def test_transactional_action_approval_command_mcp_action_executes(tmp_path: Pat
         return json.dumps({"ok": True, "output": "mcp_call_success"})
 
     mock_tool = MagicMock()
-    mock_tool.metadata = {"mcp_provider_id": "test_server", "mcp_tool_name": "scan_port"}
+    mock_tool.metadata = {
+        "mcp_provider_id": "test_server", "mcp_tool_name": "scan_port", "mcp_server_revision": "fixture-revision",
+    }
     mock_tool.call = MagicMock(side_effect=fake_mcp_call)
 
     import mana_agent.mcp.tools as mcp_tools_mod
@@ -91,6 +93,7 @@ def test_transactional_action_approval_command_mcp_action_executes(tmp_path: Pat
         parent_task_id="ask-mcp",
         actor="user",
         originating_agent="ask_agent",
+        server_revision="fixture-revision",
     )
     action_intent = gw._transactional_runtime.gateway.propose(adapter)
     inbox_item_id = action_intent.inbox_item_id
