@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -127,6 +129,19 @@ class ToolRegistration:
         }
 
 
+def benchmark_tool_available(item: ToolRegistration) -> bool:
+    """Narrow the existing registry only inside the offline benchmark guest."""
+    if os.environ.get("MANA_BENCH_RESTRICT_TOOLS") != "1":
+        return True
+    if item.trust != "first_party" or item.effect == "external":
+        return False
+    if item.provider == "search":
+        return item.repository and item.name not in {"github_search", "web_search"}
+    if item.provider == "git":
+        return item.effect == "read_only" and item.name != "git.remote"
+    return item.provider in {"repository", "edit", "verify", "context", "coding", "taskboard", "routing", "inbox"}
+
+
 @dataclass(frozen=True)
 class ToolSnapshot:
     generation: int
@@ -150,7 +165,8 @@ class ToolSnapshot:
         return cls(generation, MappingProxyType(names), MappingProxyType(identities))
 
     def resolve(self, name: str) -> ToolRegistration | None:
-        return self._names.get(tool_key(name))
+        item = self._names.get(tool_key(name))
+        return item if item is not None and benchmark_tool_available(item) else None
 
     def describe(self, name: str) -> dict[str, Any] | None:
         definition = self.resolve(name)
@@ -158,7 +174,8 @@ class ToolSnapshot:
 
     def list(self, *, surface: str = "", provider: str = "") -> tuple[ToolRegistration, ...]:
         return tuple(item for item in self._definitions.values()
-                     if (not surface or surface in item.surfaces) and (not provider or provider == item.provider))
+                     if (not surface or surface in item.surfaces) and (not provider or provider == item.provider)
+                     and benchmark_tool_available(item))
 
     def search(self, query: str) -> tuple[ToolRegistration, ...]:
         terms = query.casefold().split()

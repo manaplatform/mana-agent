@@ -2,7 +2,7 @@
 
 > **Scope:** Entire `manaplatform/mana-agent` repository, including CLI, TUI, Desktop, API, model routing, memory, tools, coding engines, workers, and documentation.
 >
-> **Version:** 2026-12-15 · **Rules:** 81 · **Status:** Proposed replacement, for repository review.
+> **Version:** 2026-12-15 · **Rules:** 88 · **Status:** Proposed replacement, for repository review.
 >
 > **Authority:** This file defines repository-local operating rules for AI agents. It never overrides higher-priority system instructions, explicit access controls, provider contracts, platform policies, or a user's required approval. If requirements conflict, stop the affected action and explain the conflict rather than silently bypassing it.
 
@@ -332,6 +332,29 @@ Compatibility adapters must delegate to the canonical runtime. Preserve explicit
 
 ### Rule 81 — Govern architecture replacements
 A competing registration or admission system is an architectural regression. Extend the current runtime to meet new requirements. A replacement requires an explicitly authorized decision, a documented migration, and comprehensive verification.
+
+## X. Evaluation and observability
+
+### Rule 82 — Establish measurable acceptance
+Define tasks, independent acceptance checks, metrics, and comparison criteria before changing an algorithm. Pair trials against a qualified baseline and preserve verified correctness when improving efficiency.
+
+### Rule 83 — Emit shared telemetry
+Use the shared versioned observability contract from existing execution owners. Keep tool measurements at centralized admission and execution boundaries, with adapters for external engines. Preserve correlation and bounded, content-minimizing capture.
+
+### Rule 84 — Isolate benchmark inputs
+Keep reference solutions, hidden graders, solution-bearing hints, future repository objects, and previous attempts out of every agent-visible benchmark environment. Enforce isolation at runtime and retain the evidence that proves it.
+
+### Rule 85 — Preserve evaluation provenance
+Record pinned code, datasets, tasks, runtime, effective configuration, isolation, and grader output in validated manifests. Treat missing provenance as unverified. Retain the original historical artifacts and exclude invalid or unverified results from official baselines.
+
+### Rule 86 — Report observed measurements
+Distinguish provider-reported usage and cost from estimates. Publish denominators and missing-data coverage. Record infrastructure failures and variability. Never fabricate missing measurements or infer a verified success from a tool receipt.
+
+### Rule 87 — Protect correctness during comparison
+Use matched tasks, trials, isolation, and grader contracts. Report correctness regressions independently of cost, latency, or tool-count reductions. A scripted fixture check cannot establish a live benchmark baseline.
+
+### Rule 88 — Extend existing runtime authority
+Use the existing supervisor, TaskBoard, continuation, tool admission, evaluation storage, and observability components. Keep benchmark policies scoped to benchmark execution. Instrument current recovery behavior before changing it.
 
 ## Minimal agent execution contract
 

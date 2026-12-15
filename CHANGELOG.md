@@ -4,6 +4,20 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
+### Evaluation & Observability Foundation — P0-E0
+
+- 2026-12-15 — Add versioned evaluation manifests, digest-checked artifacts,
+  pinned replay, and trial-level comparison with independent acceptance.
+- Isolate SWE-bench inputs and Git objects. Keep grading data and provider
+  credentials on the trusted side. Preserve historical results with explicit
+  validity. Score clean predictions with the pinned official harness.
+- Add a shared metadata-only event contract for the native and Codex
+  boundaries, tool execution, verification, adaptive progress, and recovery.
+  Report incomplete telemetry and unsupported usage or billing explicitly.
+- Add a representative fixture suite and a paired telemetry overhead check.
+  The live performance baseline remains pending.
+  [Evaluation workflow and verification commands](docs/evals/p0-e0.md)
+
 ### Unified Tool Runtime
 
 - 2026-12-15 — Core and TUI 0.19.0, Desktop 0.5.0. Derive model

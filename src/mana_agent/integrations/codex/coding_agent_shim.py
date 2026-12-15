@@ -40,6 +40,7 @@ from mana_agent.integrations.codex.terminal_summary import (
 )
 from mana_agent.multi_agent.worktrees import WorkspaceManager, WorkspaceStatus
 from mana_agent.evals.recorder import record_current
+from mana_agent.observability.events import emit
 from mana_agent.model_routing.models import (
     Complexity,
     LatencyClass,
@@ -1138,9 +1139,17 @@ class CodexCodingAgentShim:
         is determined by event_type / semantic_kind, not text content.
         """
         _ = requires_repository_write  # reserved for phase-aware policies
-        full = event.model_dump(mode="json")
-        # Internal observability always keeps full fidelity (including drafts).
-        record_current(event.event_type, full)
+        event_type = {"turn.started": "model.requested", "turn.completed": "model.completed",
+                      "turn.cancelled": "model.failed", "error": "model.failed"}.get(
+                          event.event_type, event.event_type,
+                      )
+        emit(event_type, event_id=event.event_id, task_id=event.task_id,
+             engine="external", operation_id=(event.operation_id or event.operation_attempt_id
+                           or event.payload.get("operation_attempt_id") or event.turn_id),
+             session_id=event.thread_id, model=event.model, status=event.status,
+             tool_name=event.tool_name, duration_ms=event.duration_ms, usage=event.token_usage)
+        if is_user_publishable(str(event.visibility or EventVisibility.INTERNAL.value)):
+            record_current(event.event_type, progress_event_payload(event))
 
         visibility = str(event.visibility or EventVisibility.INTERNAL.value)
         if not is_user_publishable(visibility):

@@ -99,6 +99,9 @@ def activity_scope(context: ActivityContext) -> Iterator[ActivityContext]:
 
 def emit_activity(event_type: str, *, title: str, summary: str = "", **fields: Any) -> dict[str, Any]:
     from mana_agent.services.execution_event_hub import get_execution_event_hub
+    if event_type in {"context.compacted", "context.updated", "plan.revised"}:
+        from mana_agent.observability.events import emit
+        emit(event_type, **fields)
     try:
         return get_execution_event_hub().publish({"type": event_type, "title": title, "summary": summary, **fields})
     except Exception:

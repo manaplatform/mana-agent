@@ -511,8 +511,7 @@ Set `MANA_MANAGED_WORKTREES_ENABLED=false` to preserve the legacy in-checkout co
 policy `require_approval` outcomes to `allow` so shell, local git mutations, and
 destructive-but-policy-gated file actions do not wait on a human inbox grant.
 `deny` outcomes still fail closed (workspace escapes, secrets, destructive
-shell/git, unclassified tools). The SWE-bench runner enables this automatically
-in each isolated instance `MANA_HOME`. Do not enable it for normal interactive
+shell/git, unclassified tools). The isolated SWE-bench runner retains the default transactional approval policy. Do not enable it for normal interactive
 operator sessions unless you intentionally want unattended execution.
 
 All LLM credentials, base URLs, chat/planner/tool-worker models, role mappings,

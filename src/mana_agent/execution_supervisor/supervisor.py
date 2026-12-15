@@ -343,6 +343,22 @@ class ExecutionSupervisor:
             details=event_details,
         )
         self.store.append_event(event)
+        from mana_agent.observability.events import emit
+        telemetry_kind = {
+            "task_started": "task.started", "task_completed": "task.completed",
+            "task_failed": "task.failed", "task_cancelled": "task.cancelled",
+            "verification_started": "verification.started", "reverification_started": "verification.started",
+            "verification_failed": "verification.completed", "lease_expired": "recovery.started",
+            "retry_started": "recovery.completed", "task_recovered": "recovery.completed",
+            "replan_completed": "plan.revised", "budget_overrun_finalized": "budget.exhausted",
+        }.get(event_type)
+        if telemetry_kind:
+            emit(telemetry_kind, repository_id=task.repository_id, task_id=task.task_id,
+                 parent_task_id=task.parent_task_id, attempt_id=task.attempt_id,
+                 session_id=task.session_id, model=task.assigned_model, provider=task.runtime_provider,
+                 status="failed" if event_type == "verification_failed" else task.state.value,
+                 operation_id=task.attempt_id or task.task_id, recovery_attempt=task.retry_count or None,
+                 recovery_strategy=details.get("action"), recovery_outcome=task.state.value)
         if event_type == "heartbeat":
             previous = self._last_live_heartbeat.get(task.task_id)
             if previous is not None and (event.created_at - previous).total_seconds() < 60:

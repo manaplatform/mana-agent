@@ -4,9 +4,9 @@
 # are dropped and the runner silently uses the 600s built-in default.
 #
 # Usage:
-#   bash scripts/swe_bench/run_unlimited.sh
-#   bash scripts/swe_bench/run_unlimited.sh --instance-ids astropy__astropy-12907
-#   bash scripts/swe_bench/run_unlimited.sh --limit 3 -v
+#   bash scripts/swe_bench/run_unlimited.sh --docker-image mana-agent-p0-e0:local \
+#     --dataset-revision c104f840cc67f8b6eec6f759ebc8b2693d585d4a \
+#     --provider "$MANA_EVAL_PROVIDER" --model "$MANA_EVAL_MODEL"
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"

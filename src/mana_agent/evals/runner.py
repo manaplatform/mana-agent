@@ -13,6 +13,9 @@ from typing import Any, Callable
 
 from mana_agent.gateway.chat_gateway import AgentChatGateway
 from mana_agent.gateway.config import ChatGatewayConfig
+from mana_agent.observability.events import emit
+from .lab_manifest import lab_inputs, lab_manifest, read_telemetry
+from .manifest import EvaluationManifest, input_differences, source_identity
 
 from .config import EvalSuite
 from .environment import capture_environment
@@ -59,8 +62,11 @@ class EvalRunner:
         gateway_factory: GatewayFactory | None = None,
         progress_sink: ProgressSink | None = None,
         retain_workspaces: bool = False,
+        sandbox_runtime: dict | None = None,
     ) -> None:
         self.storage = storage
+        self.sandbox_runtime = sandbox_runtime
+        self.scripted = gateway_factory is not None and not sandbox_runtime
         self.gateway_factory = gateway_factory or self._default_gateway
         self.progress_sink = progress_sink
         self.retain_workspaces = retain_workspaces
@@ -84,12 +90,14 @@ class EvalRunner:
             ),
         )
 
-    def run(self, *, suite: EvalSuite, task: EvalTask, variant: EvalVariant, trial_number: int, experiment_id: str, replayed_from_run_id: str | None = None, force_execute: bool = False) -> EvalRun:
+    def run(self, *, suite: EvalSuite, task: EvalTask, variant: EvalVariant, trial_number: int, experiment_id: str, replayed_from_run_id: str | None = None, force_execute: bool = False, expected_manifest: EvaluationManifest | None = None) -> EvalRun:
         variant = variant.model_copy(update={"trial_number": trial_number})
-        fingerprint = stable_hash(
-            {"suite": suite.fingerprint, "task": task.fingerprint, "variant": variant.fingerprint, "trial": trial_number}
-        )
-        cached = None if force_execute else self.storage.successful_fingerprint(fingerprint)
+        build = source_identity()
+        fingerprint = stable_hash({
+            "suite": suite.fingerprint, "task": task.fingerprint, "variant": variant.fingerprint,
+            "trial": trial_number, "build": build,
+        })
+        cached = None if force_execute or self.sandbox_runtime else self.storage.successful_fingerprint(fingerprint)
         if cached is not None:
             self._progress("run.cached", cached.run_id, task.task_id, variant.variant_id)
             return cached
@@ -114,6 +122,7 @@ class EvalRunner:
         run_dir: Path | None = None
         recorder: ArtifactEvalRecorder | None = None
         started = time.monotonic()
+        inputs = None
         try:
             source_status = subprocess.run(
                 ["git", "status", "--porcelain"],
@@ -131,6 +140,14 @@ class EvalRunner:
                 deterministic_task=bool(task.description and task.repository_commit),
                 has_test_command=bool(task.test_commands) or task.expected.no_repository_mutation,
             )
+            inputs = lab_inputs(suite, task, variant, environment, build, scripted=self.scripted,
+                                sandbox_runtime=self.sandbox_runtime)
+            if expected_manifest is not None:
+                pinned = expected_manifest.inputs
+                if inputs.engine == "unobserved":
+                    pinned = pinned.model_copy(update={"engine": "unobserved"})
+                if differences := input_differences(pinned, inputs):
+                    raise EvalExecutionError(f"Manifest input drift: {', '.join(differences)}")
             run = run.model_copy(update={
                 "status": RunStatus.RUNNING,
                 "repository_commit": environment.repository_commit,
@@ -152,7 +169,9 @@ class EvalRunner:
             context = EvalExecutionContext(run_id, task.task_id, variant.variant_id, recorder)
             recorder.record_run_started({"workspace": str(workspace.path), "fingerprint": fingerprint})
             self._progress("run.started", run_id, task.task_id, variant.variant_id)
+            independent = None
             with use_eval_context(context):
+                emit("task.started", status="running")
                 setup_records, setup_success = self._commands(task.setup_commands, workspace.path, task.timeout_seconds, recorder, event="setup")
                 if not setup_success:
                     raise EvalExecutionError("evaluation setup command failed")
@@ -187,9 +206,21 @@ class EvalRunner:
                     route = route.model_copy(update={"retry_attempts": max(0, attempt - 1)})
                 if route:
                     recorder.record_route_decision(route.model_dump(mode="json"))
-                tests, _ = self._tests(task.test_commands, workspace.path, task.timeout_seconds, recorder)
+                if task.independent_verifier:
+                    from .fixtures import check_fixture
+                    emit("verification.started", operation_id="independent-acceptance", status="running")
+                    acceptance_started = time.monotonic()
+                    independent = check_fixture(task.independent_verifier, workspace.path, result)
+                    tests = [TestResult(command="independent fixture verifier", passed=independent,
+                                        duration_seconds=time.monotonic() - acceptance_started,
+                                        exit_code=0 if independent else 1)]
+                    emit("verification.completed", operation_id="independent-acceptance", passed=independent,
+                         status="success" if independent else "failed")
+                else:
+                    tests, _ = self._tests(task.test_commands, workspace.path, task.timeout_seconds, recorder)
             patch = self._capture_patch(workspace.path, run_dir, recorder)
             tool_calls = self._tool_records(result)
+            recorder.events()
             event_data = self._event_records(run_dir, suite)
             calculated_cost = (
                 sum(item.calculated_cost for item in event_data["usage"] if item.calculated_cost is not None)
@@ -243,21 +274,43 @@ class EvalRunner:
             run = run.model_copy(update={"outcome": outcome, "status": terminal, "completed_at": datetime.now(timezone.utc)})
             artifacts = self._final_artifacts(run, route, tests, patch, result)
             recorder.record_run_finished({"status": terminal.value, "score": outcome.normalized_score})
-            self.storage.finalize_run(run, artifacts)
+            with use_eval_context(context):
+                emit("task.completed" if outcome.task_success else "task.failed", status=terminal.value)
+            health = recorder.finish()
+            guest_health = getattr(result, "telemetry_health", None)
+            if guest_health is not None:
+                health["guest"] = guest_health
+            artifacts["telemetry-health.json"] = health
+            manifest = lab_manifest(run, inputs, read_telemetry(recorder.telemetry_path), health,
+                                    independently_verified=independent)
+            self.storage.finalize_run(run, artifacts, manifest=manifest)
             self.storage.index_run(run, suite_name=suite.name, suite_version=suite.version)
             self._progress("run.finished", run_id, task.task_id, variant.variant_id, status=terminal.value)
             return run
-        except BaseException as exc:
+        except (Exception, KeyboardInterrupt) as exc:
+            cancelled = isinstance(exc, KeyboardInterrupt)
+            if expected_manifest is not None and run_dir is None:
+                raise EvalExecutionError(redact_text(str(exc))) from exc
             if run_dir is not None and not (run_dir / ".complete").exists():
                 if recorder is not None:
                     recorder.record_run_failed({"error_type": type(exc).__name__, "error": str(exc)})
                 failed = run.model_copy(update={
-                    "status": RunStatus.FAILED,
+                    "status": RunStatus.CANCELLED if cancelled else RunStatus.FAILED,
                     "completed_at": datetime.now(timezone.utc),
                     "latency_seconds": time.monotonic() - started,
                     "errors": [redact_text(str(exc))],
                 })
-                self.storage.finalize_run(failed, {"outcome.json": {"failure_category": "execution", "error": str(exc)}})
+                health = {}
+                observed = []
+                if recorder is not None:
+                    with use_eval_context(context):
+                        emit("task.cancelled" if cancelled else "task.failed", status=failed.status.value)
+                    health = recorder.finish()
+                    observed = read_telemetry(recorder.telemetry_path)
+                manifest = lab_manifest(failed, inputs, observed, health, independently_verified=None) if inputs else None
+                self.storage.finalize_run(failed, {
+                    "outcome.json": {"failure_category": "execution", "error": str(exc)}, "telemetry-health.json": health,
+                }, manifest=manifest)
                 self.storage.index_run(failed, suite_name=suite.name, suite_version=suite.version)
                 run = failed
             self._progress("run.failed", run_id, task.task_id, variant.variant_id, error=str(exc))
@@ -296,7 +349,10 @@ class EvalRunner:
     def _tests(self, commands: list[str], cwd: Path, timeout: int, recorder: ArtifactEvalRecorder) -> tuple[list[TestResult], bool]:
         if not commands:
             return [], True
+        emit("verification.started", operation_id="suite-verification", status="running")
         records, success = self._commands(commands, cwd, timeout, recorder, event="test")
+        emit("verification.completed", operation_id="suite-verification", passed=success,
+             status="success" if success else "failed")
         tests = [TestResult(
             command=item.command, passed=item.exit_code == 0 and not item.timed_out,
             exit_code=item.exit_code, duration_seconds=item.duration_seconds,

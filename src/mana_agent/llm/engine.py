@@ -12,6 +12,7 @@ from threading import Event
 from typing import Any
 from pydantic import BaseModel, ValidationError
 from mana_agent.llm.capabilities import ModelProfile
+from mana_agent.observability.events import emit
 from mana_agent.llm.errors import (
     CapabilityError, InvalidResponseError, InferenceCancelledError, InferenceTimeoutError, ProviderRequestError,
     StructuredOutputError, classify_sdk_http_failure, describe_decision_validation,
@@ -32,6 +33,9 @@ def _emit_inference_activity(event_type: str, **fields: Any) -> None:
     context = current_activity_context()
     if context is not None and context.execution_lane == "coding":
         fields["backend"] = "internal"
+    metrics = fields.pop("telemetry", {})
+    if event_type in {"model.started", "model.completed", "model.failed"}:
+        emit(event_type, **fields, **metrics)
     emit_activity(event_type, **fields)
 
 
@@ -337,6 +341,16 @@ class NativeLLMEngine:
             "model": request.model, "task_id": request.task_id, "request_id": request.request_id,
             "usage": response.usage.model_dump(), "latency_seconds": time.perf_counter() - started})
         _emit_inference_activity("model.completed", title="Model responded", status="success", operation_id=request.request_id,
+                      telemetry={
+                          "usage": response.usage.model_dump(exclude_unset=True),
+                          "task_id": request.task_id,
+                          "prompt_fingerprint": _conversation_fingerprint([
+                              message for message in request.messages if message.role in {"system", "developer"}
+                          ]),
+                          "tools_fingerprint": hashlib.sha256(json.dumps(
+                              request.tools, sort_keys=True, default=str,
+                          ).encode()).hexdigest(),
+                      },
                       duration_ms=int((time.perf_counter() - started) * 1000),
                       metadata={"provider": request.provider, "model": request.model,
                                 "duration_ms": int((time.perf_counter() - started) * 1000)})

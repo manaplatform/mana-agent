@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from functools import lru_cache
 from typing import Any
 from urllib.request import Request, urlopen
 
@@ -102,12 +103,12 @@ def _epoch_ns(value: str | None) -> int:
 class ObservabilityStore:
     """Canonical per-repository trace store and Desktop query surface."""
 
-    def __init__(self, root: Path | str, config: ObservabilityConfig | None = None) -> None:
+    def __init__(self, root: Path | str, config: ObservabilityConfig | None = None, *, repository_id: str | None = None) -> None:
         self.root = Path(root).resolve()
         self.config = config or ObservabilityConfig.from_environment()
         # Scope telemetry per repository so multi-repo sessions and tests do not
         # share or pollute a single global SQLite database.
-        self.directory = repository_dir(repository_id_for_path(self.root)) / "observability"
+        self.directory = repository_dir(repository_id or repository_id_for_path(self.root)) / "observability"
         self.path = self.directory / "telemetry.sqlite"
         self.directory.mkdir(parents=True, exist_ok=True)
         self._initialize()
@@ -137,6 +138,13 @@ class ObservabilityStore:
                 );
                 CREATE INDEX IF NOT EXISTS spans_trace_idx ON spans(trace_id, started_at);
                 CREATE INDEX IF NOT EXISTS spans_filter_idx ON spans(started_at, status, kind);
+                CREATE TABLE IF NOT EXISTS telemetry_events (
+                    event_type TEXT NOT NULL, span_id TEXT NOT NULL, timestamp TEXT NOT NULL,
+                    trace_id TEXT NOT NULL, envelope TEXT NOT NULL,
+                    PRIMARY KEY(span_id, event_type)
+                );
+                CREATE INDEX IF NOT EXISTS telemetry_trace_idx ON telemetry_events(trace_id, timestamp);
+                CREATE INDEX IF NOT EXISTS telemetry_time_idx ON telemetry_events(timestamp);
                 CREATE TABLE IF NOT EXISTS health (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
                 """
             )
@@ -183,13 +191,41 @@ class ObservabilityStore:
         self.prune()
         self._export_otlp(row)
 
+    def record_telemetry(self, event) -> None:
+        with self._connect() as db:
+            db.execute("INSERT OR IGNORE INTO telemetry_events VALUES (?, ?, ?, ?, ?)", (
+                event.event_type.value, event.span_id, event.timestamp.isoformat(),
+                event.trace_id, event.model_dump_json(),
+            ))
+        if time.monotonic() - getattr(self, "_last_telemetry_prune", 0) > 60:
+            self._last_telemetry_prune = time.monotonic()
+            self.prune()
+
+    def telemetry(self, *, trace_id: str, limit: int = 500) -> list[dict[str, Any]]:
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT envelope FROM telemetry_events WHERE trace_id=? ORDER BY timestamp LIMIT ?",
+                (trace_id, max(1, min(limit, 5000))),
+            )
+            return [json.loads(row[0]) for row in rows]
+
     def prune(self) -> None:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=self.config.retention_days)).isoformat()
         pruned = False
         with self._connect() as db:
+            db.execute("DELETE FROM telemetry_events WHERE timestamp < ?", (cutoff,))
             pruned = bool(db.execute("DELETE FROM spans WHERE ended_at IS NOT NULL AND ended_at < ?", (cutoff,)).rowcount)
-            while self.path.exists() and self.path.stat().st_size > self.config.max_storage_mb * 1024 * 1024:
+            page_size = db.execute("PRAGMA page_size").fetchone()[0]
+            page_limit = self.config.max_storage_mb * 1024 * 1024 // page_size
+            while db.execute("PRAGMA page_count").fetchone()[0] - db.execute(
+                "PRAGMA freelist_count"
+            ).fetchone()[0] > page_limit:
                 deleted = db.execute("DELETE FROM spans WHERE span_id IN (SELECT span_id FROM spans WHERE ended_at IS NOT NULL ORDER BY ended_at LIMIT 100)").rowcount
+                if not deleted:
+                    deleted = db.execute(
+                        "DELETE FROM telemetry_events WHERE rowid IN "
+                        "(SELECT rowid FROM telemetry_events ORDER BY timestamp LIMIT 100)"
+                    ).rowcount
                 if not deleted:
                     break
                 pruned = True
@@ -308,3 +344,23 @@ class ObservabilityStore:
         with self._connect() as db:
             rows = db.execute("SELECT key, value, updated_at FROM health").fetchall()
         return {row["key"]: {**json.loads(row["value"]), "updated_at": row["updated_at"]} for row in rows}
+
+
+@lru_cache(maxsize=16)
+def _telemetry_store(repository_id: str) -> ObservabilityStore:
+    return ObservabilityStore(repository_dir(repository_id), repository_id=repository_id)
+
+
+def _persist_telemetry(item) -> None:
+    repository_id, event = item
+    _telemetry_store(repository_id).record_telemetry(event)
+
+
+from .events import BufferedTelemetry
+
+_telemetry_queue = BufferedTelemetry(_persist_telemetry)
+
+
+def queue_telemetry(repository_id: str, event) -> None:
+    if re.fullmatch(r"[a-zA-Z0-9_-]{1,160}", repository_id):
+        _telemetry_queue.submit((repository_id, event))

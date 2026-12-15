@@ -17,6 +17,7 @@ import copy
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 import threading
@@ -364,6 +365,19 @@ class RunningOperation:
                 "operation_sequence": self.sequence, "tool_call_id": self.request.tool_call_id,
                 "trace_complete": self.trace_complete, "retained_bytes": self.retained_bytes,
                 "omitted_bytes": self.omitted_bytes}
+            if evidence_result is not None and event_type in {"tool.completed", "tool.failed"}:
+                try:
+                    from mana_agent.coding.adaptive_progress import action_identity
+                    from mana_agent.human_inbox.models import canonical_digest
+                    witnesses = {key: evidence_result[key] for key in (
+                        "source_versions", "source_stamps", "observations", "matches", "search_status",
+                        "content", "output", "exit_code", "mutations", "verification_progress_digest",
+                    ) if key in evidence_result}
+                    if witnesses:
+                        metadata.update(action_fingerprint=action_identity(self.request.tool_name, self.request.arguments),
+                                        evidence_fingerprint=canonical_digest(witnesses))
+                except (ValueError, TypeError):
+                    pass
             event = AgentEvent(event_type=event_type, task_id=self.request.task_id,
                 backend=backend if self.authority.actor_role == AgentRole.CODING else "tools",
                 operation_id=self.request.operation_id, operation_attempt_id=self.request.operation_attempt_id,
@@ -471,6 +485,10 @@ class ToolRunnerAgent:
         a = self.authority
         policy = a.policies.get(request.tool_name)
         registration = a.registrations.get(request.tool_name)
+        if os.environ.get("MANA_BENCH_RESTRICT_TOOLS") == "1":
+            from mana_agent.tool_runtime.registry import benchmark_tool_available
+            if registration is None or not benchmark_tool_available(registration):
+                raise ExecutionAuthorityError("Tool is outside the offline benchmark scope")
         if (request.authorization_scope != a.scope_id or request.task_id != a.task_id
                 or request.requested_by_agent_id != a.actor_id or request.agent_id != a.worker_id
                 or request.workspace_root != str(a.workspace.worktree_path.resolve())

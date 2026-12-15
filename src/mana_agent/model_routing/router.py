@@ -18,6 +18,7 @@ from mana_agent.context_cost.models import ContextBudgetExceeded
 from mana_agent.context_cost.profiles import ModelIdentity, ModelTokenProfileResolver, UnknownModelProfileError
 
 from mana_agent.evals.recorder import record_current
+from mana_agent.observability.events import emit
 from mana_agent.llm.errors import InferenceError
 from mana_agent.model_routing.history import InMemoryRoutingHistory, RoutingHistory
 from mana_agent.model_routing.models import (
@@ -517,6 +518,7 @@ class ModelRouter:
                 "capability_source": winner_desc.capability_source if winner_desc is not None else "unknown",
             },
         )
+        emit("route.decision", status="success", provider=winner.profile.provider, model=winner.profile.model_id)
         verifier, independent = self._select_verifier(request, author=winner.profile, candidates=scored)
         competition, competition_reasons = self._competition_allowed(
             request,

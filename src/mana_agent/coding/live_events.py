@@ -10,6 +10,7 @@ import uuid
 from collections.abc import Callable
 
 from mana_agent.coding.models import AgentEvent
+from mana_agent.observability.events import emit
 
 logger = logging.getLogger(__name__)
 CodingEventSubscriber = Callable[[AgentEvent], None]
@@ -26,6 +27,11 @@ def publish_coding_event(event: AgentEvent) -> bool:
     from mana_agent.services.activity_context import current_activity_context
     from mana_agent.services.execution_event_hub import get_execution_event_hub
     context = current_activity_context()
+    if event.backend != "codex" and event.backend != "external":
+        emit(event.event_type, task_id=event.task_id, operation_id=event.operation_id,
+             event_id=event.event_id, parent_task_id=event.parent_task_id, attempt_id=event.attempt_id,
+             backend=event.backend, status=event.status, tool_name=event.tool_name,
+             duration_ms=event.duration_ms, metadata=event.payload)
     persisted = True
     if context is not None:
         try:

@@ -732,6 +732,7 @@ class InternalCodingEngine(CodingEngine):
             compact_tool_schema, renewal_tool, result_tool,
             validate_adaptive_group,
         )
+        from mana_agent.observability.events import emit as emit_telemetry
         from mana_agent.coding.adaptive_progress import AdaptiveProgress, recovery_feedback
         from mana_agent.coding.verification_evidence import verification_evidence
         from mana_agent.context_cost.estimator import estimate_value_tokens
@@ -993,9 +994,19 @@ class InternalCodingEngine(CodingEngine):
                 continuation = None
             return True
 
+        recovery_observation: tuple[str, float] | None = None
+
         def record_progress(meaningful: bool):
-            nonlocal no_progress_result_required
+            nonlocal no_progress_result_required, recovery_observation
             decision = progress.advance(meaningful, max_evidence_misses)
+            if recovery_observation and (meaningful or decision == "exhausted"):
+                recovery_id, recovery_started = recovery_observation
+                emit_telemetry("recovery.completed", task_id=task.task_id, operation_id=recovery_id,
+                               duration_seconds=time.monotonic() - recovery_started,
+                               reason_code="recovery_exhausted" if not meaningful else None,
+                               recovery_outcome="recovered" if meaningful else "exhausted",
+                               completion_impact="continuing" if meaningful else "terminal_decision_required")
+                recovery_observation = None
             if decision == "exhausted":
                 no_progress_result_required = True
                 return (
@@ -1003,6 +1014,10 @@ class InternalCodingEngine(CodingEngine):
                     "blocker, relevant failed checks, and completed work, or finish if the required evidence exists."
                 )
             elif decision == "replan":
+                recovery_id = f"coding-recovery-{turn}"
+                recovery_observation = (recovery_id, time.monotonic())
+                emit_telemetry("recovery.started", task_id=task.task_id, operation_id=recovery_id,
+                               recovery_strategy="native_replan", recovery_attempt=1, reason_code="no_progress")
                 last = progress.last_action or "the last selection"
                 detail = (f"Recent work stopped advancing the goal. Review the result of {last} and use retained "
                           "observations to choose a different scoped query, caller, diagnostic, or repair.")
@@ -1784,6 +1799,12 @@ class InternalCodingEngine(CodingEngine):
                                   "summary": "Identical observation already present in this assignment. Use the earlier result."}
                     advances = progress.observe(name, call.get("args") or {}, result,
                                                  goal=progress_goal, targets=progress_targets)
+                    if advances:
+                        emit_telemetry("progress.detected", task_id=task.task_id, operation_id=message.tool_call_id,
+                                       tool_name=name, engine="internal")
+                    if is_evidence and fingerprint is not None and fingerprint not in seen_evidence:
+                        emit_telemetry("evidence.discovered", task_id=task.task_id, operation_id=message.tool_call_id,
+                                       tool_name=name, engine="internal")
                     meaningful |= advances
                     receipt_progress |= advances and bool(result.get("mutations") or result.get("verification_progress_digest"))
                     if feedback := recovery_feedback(name, result):
@@ -1813,6 +1834,8 @@ class InternalCodingEngine(CodingEngine):
                         renewal_available = True
                         progress.renewal_waiting = False
                     if notice := record_progress(meaningful):
+                        emit_telemetry("progress.stalled", task_id=task.task_id,
+                                       operation_id=f"pass-{turn}", reason_code="no_progress", engine="internal")
                         last = messages[-1]
                         if isinstance(last, ToolResultMessage):
                             result = json.loads(last.content)
@@ -1846,6 +1869,7 @@ class InternalCodingEngine(CodingEngine):
                     max_turns += self.renew_model_turns
 
         if not final_summary:
+            emit_telemetry("budget.exhausted", task_id=task.task_id, reason_code="budget_exhausted", engine="internal")
             raise RuntimeError("Internal model loop exhausted its budget without a completion decision")
 
         return final_summary

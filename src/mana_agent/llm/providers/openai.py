@@ -29,11 +29,24 @@ def plain(value: Any) -> Any:
 
 def usage(value: Any) -> Usage:
     raw = plain(value) or {}
-    prompt = raw.get("input_tokens", raw.get("prompt_tokens", 0)) or 0
-    output = raw.get("output_tokens", raw.get("completion_tokens", 0)) or 0
-    return Usage(input_tokens=prompt, output_tokens=output, total_tokens=raw.get("total_tokens") or prompt + output,
+    if not raw:
+        return Usage()
+    cost = raw.get("cost")
+    if not isinstance(cost, (int, float)) or isinstance(cost, bool) or not 0 <= cost < float("inf"):
+        cost = None
+    prompt = raw.get("input_tokens", raw.get("prompt_tokens"))
+    output = raw.get("output_tokens", raw.get("completion_tokens"))
+    total = raw.get("total_tokens")
+    counts = {
+        "input_tokens": prompt, "output_tokens": output,
+        "total_tokens": total if total is not None else prompt + output if prompt is not None and output is not None else None,
+    }
+    return Usage(
+        **{key: count for key, count in counts.items() if count is not None},
+        billed_cost_usd=cost,
         cached_input_tokens=(raw.get("input_tokens_details") or raw.get("prompt_tokens_details") or {}).get("cached_tokens", 0) or 0,
-        reasoning_tokens=(raw.get("output_tokens_details") or raw.get("completion_tokens_details") or {}).get("reasoning_tokens", 0) or 0)
+        reasoning_tokens=(raw.get("output_tokens_details") or raw.get("completion_tokens_details") or {}).get("reasoning_tokens", 0) or 0,
+    )
 
 
 def strict_schema(schema: dict[str, Any], *, claude_compatible: bool = False) -> dict[str, Any]:
