@@ -4,6 +4,10 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
+- 2026-12-15 — Desktop. Warm the public model catalog before the first prompt
+  and show active capability refreshes in the run banner. Foreground discovery
+  shares the public read and still requires current evidence for the selected
+  model. See the [incident and user verification commands](docs/electron-desktop.md#cold-model-catalog-refresh-during-a-run).
 - Desktop 0.3.0 adds MCP Servers, API Tokens, and GitHub to Settings. Manage
   MCP transports and import disabled servers, store integration credentials in
   the OS credential store, and verify GitHub accounts and API token changes.

@@ -6,7 +6,8 @@ from concurrent.futures import Future
 from datetime import datetime, timedelta, timezone
 import json
 import hashlib
-from threading import Lock
+from pathlib import Path
+from threading import Lock, Thread
 from time import monotonic
 from typing import Any
 from urllib.parse import quote
@@ -14,9 +15,12 @@ import httpx
 from mana_agent.llm.capabilities import ModelProfile, metadata_facts, observation
 from mana_agent.llm.registry import GLOBAL_CAPABILITY_REGISTRY, ModelCapabilityRegistry, metadata_binding
 from mana_agent.startup_timing import mark_startup, runtime_startup_cancellation
+from mana_agent.workspaces.paths import mana_home
 
 
 _REFRESH_DEADLINE_SECONDS = 10
+_public_warmups: dict[Path, Future[tuple[dict[str, Any], datetime]]] = {}
+_public_warmups_lock = Lock()
 
 
 class ModelMetadataResolver:
@@ -208,15 +212,59 @@ class ModelDiscoveryService:
             if self.client is None:
                 await client.aclose()
 
+    def warm_public_catalog(self) -> None:
+        """Start a bounded read that foreground discovery can join."""
+        path = mana_home() / "cache" / "models-dev.json"
+        with _public_warmups_lock:
+            if path in _public_warmups:
+                return
+            result: Future[tuple[dict[str, Any], datetime]] = Future()
+            result.set_running_or_notify_cancel()
+            _public_warmups[path] = result
+
+        async def read() -> tuple[dict[str, Any], datetime]:
+            return await asyncio.wait_for(self._read_public_catalog(path), timeout=_REFRESH_DEADLINE_SECONDS - 0.25)
+
+        def warm() -> None:
+            try:
+                result.set_result(asyncio.run(read()))
+            except Exception as exc:
+                # Deliver the error to any foreground waiter. The next refresh
+                # can retry, and the persisted evidence keeps its original age.
+                result.set_exception(exc)
+            finally:
+                with _public_warmups_lock:
+                    del _public_warmups[path]
+
+        thread = Thread(target=warm, name="mana-public-model-catalog", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:
+            with _public_warmups_lock:
+                del _public_warmups[path]
+            result.set_exception(OSError("The public catalog warmup could not start"))
+
     async def catalog(self) -> dict[str, Any]:
         """Public catalog fetch never receives provider credentials or prompt data."""
-        from mana_agent.workspaces.paths import mana_home
-        from mana_agent.workspaces.store import atomic_write_json
         path = mana_home() / "cache" / "models-dev.json"
+        with _public_warmups_lock:
+            warmup = _public_warmups.get(path) if self.client is None else None
+        if warmup is None:
+            catalog, observed_at = await self._read_public_catalog(path)
+        else:
+            # A cancelled wrapper cannot cancel the worker's running future.
+            catalog, observed_at = await asyncio.wrap_future(warmup)
+        self.catalog_observed_at = observed_at
+        return catalog
+
+    async def _read_public_catalog(self, path: Path) -> tuple[dict[str, Any], datetime]:
+        from mana_agent.workspaces.store import atomic_write_json
+
         saved = json.loads(path.read_text()) if path.exists() else None
-        if saved and datetime.fromisoformat(saved["fetched_at"]) + timedelta(days=1) > datetime.now(timezone.utc):
-            self.catalog_observed_at = datetime.fromisoformat(saved["fetched_at"])
-            return saved["catalog"]
+        if saved:
+            observed_at = datetime.fromisoformat(saved["fetched_at"])
+            if observed_at + timedelta(days=1) > datetime.now(timezone.utc):
+                return saved["catalog"], observed_at
         # Reuse an injected transport for tests, but construct the public request
         # independently of its defaults, including auth, cookies and headers.
         client = self.client or httpx.AsyncClient(timeout=15, follow_redirects=False)
@@ -227,10 +275,10 @@ class ModelDiscoveryService:
             response = await client.send(request, stream=True, auth=None, follow_redirects=False)
             try:
                 if response.status_code == 304 and saved:
-                    saved["fetched_at"] = datetime.now(timezone.utc).isoformat()
+                    observed_at = datetime.now(timezone.utc)
+                    saved["fetched_at"] = observed_at.isoformat()
                     atomic_write_json(path, saved)
-                    self.catalog_observed_at = datetime.fromisoformat(saved["fetched_at"])
-                    return saved["catalog"]
+                    return saved["catalog"], observed_at
                 response.raise_for_status()
                 pieces, size = [], 0
                 async for piece in response.aiter_bytes():
@@ -241,9 +289,9 @@ class ModelDiscoveryService:
                 catalog = json.loads(b"".join(pieces))
                 if not isinstance(catalog, dict):
                     raise ValueError("Invalid models.dev catalog")
-                self.catalog_observed_at = datetime.now(timezone.utc)
-                atomic_write_json(path, {"fetched_at": self.catalog_observed_at.isoformat(), "etag": response.headers.get("etag"), "catalog": catalog})
-                return catalog
+                observed_at = datetime.now(timezone.utc)
+                atomic_write_json(path, {"fetched_at": observed_at.isoformat(), "etag": response.headers.get("etag"), "catalog": catalog})
+                return catalog, observed_at
             finally:
                 await response.aclose()
         finally:

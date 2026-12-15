@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import type { DesktopAPI, ExecutionScope } from '../src/contracts'
+import type { Activity, DesktopAPI, ExecutionScope } from '../src/contracts'
 import { desktopEnvironment } from './release-environment'
 
 type HeldRun = {
@@ -12,6 +12,7 @@ type HeldRun = {
   historyWaiting: boolean
   releaseReads?: () => void
   cancelled: boolean
+  modelReady: boolean
 }
 
 test('a held run allows navigation and settles in its originating chat', async () => {
@@ -50,7 +51,7 @@ for session, title in (("session_existing", "Existing chat"), ("session_origin",
       const load = process.getBuiltinModule('module')!.createRequire(`${app.getAppPath()}/package.json`)
       const runtime = (load('./dist/main/runtime.js') as typeof import('../src/main/runtime')).Runtime.prototype
       const original = runtime.call
-      const fixture: HeldRun = { historyWaiting: false, cancelled: false }
+      const fixture: HeldRun = { historyWaiting: false, cancelled: false, modelReady: false }
       const heldReads = new Promise<void>((release) => { fixture.releaseReads = release })
       const globals = globalThis as typeof globalThis & { heldRun: HeldRun }
       globals.heldRun = fixture
@@ -75,13 +76,20 @@ for session, title in (("session_existing", "Existing chat"), ("session_origin",
             fixture.historyWaiting = true
             await heldReads
           }
-          if (method === 'session.events') return requested.after ? [] : [{
-            event_id: 'fixture_event', execution_id: fixture.scope.turn, sequence: 1,
-            type: 'agent.routing', title: 'Routing the held turn', status: 'running',
-          }, {
-            event_id: 'fixture_model', execution_id: fixture.scope.turn, sequence: 2,
-            type: 'model.started', title: 'Waiting for model', status: 'running', metadata: { model: 'fixture-model' },
-          }]
+          if (method === 'session.events') {
+            const metadata = { execution_id: fixture.scope.turn, type: 'model.metadata',
+              operation_id: 'fixture_metadata', title: 'Checking model capabilities' }
+            const rows: Activity[] = [{
+              event_id: 'fixture_event', execution_id: fixture.scope.turn, sequence: 1,
+              type: 'agent.routing', title: 'Routing the held turn', status: 'running',
+            }, { ...metadata, event_id: 'fixture_metadata_started', sequence: 2, status: 'running' }]
+            if (fixture.modelReady) rows.push(
+              { ...metadata, event_id: 'fixture_metadata_completed', sequence: 3, status: 'success' },
+              { event_id: 'fixture_model', execution_id: fixture.scope.turn, sequence: 4,
+                type: 'model.started', title: 'Waiting for model', status: 'running', metadata: { model: 'fixture-model' } },
+            )
+            return rows.filter((row) => (row.sequence ?? 0) > (requested.after ?? 0))
+          }
         }
         return original.call(this, method, params)
       }
@@ -97,6 +105,10 @@ for session, title in (("session_existing", "Existing chat"), ("session_origin",
     await expect.poll(() => application!.evaluate(() =>
       (globalThis as typeof globalThis & { heldRun: HeldRun }).heldRun.historyWaiting), sidecarWait).toBe(true)
     await expect(page.getByText('Routing the held turn')).toBeVisible(sidecarWait)
+    await expect(page.locator('.run-banner').getByText('Checking model capabilities')).toBeVisible(sidecarWait)
+    await application.evaluate(() => {
+      (globalThis as typeof globalThis & { heldRun: HeldRun }).heldRun.modelReady = true
+    })
     await expect(page.getByText('Waiting for fixture-model', { exact: true })).toBeVisible(sidecarWait)
 
     await page.getByRole('button', { name: 'Settings', exact: true }).click()

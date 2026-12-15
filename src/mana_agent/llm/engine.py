@@ -405,9 +405,27 @@ class NativeLLMEngine:
         from mana_agent.llm.discovery import ModelDiscoveryService
         if self.metadata_discovery is None:
             self.metadata_discovery = ModelDiscoveryService()
-        await self.metadata_discovery.refresh_metadata(provider=self.provider, base_url=self.base_url, api_key=self.api_key, model_id=self.model,
-            default_headers=self.headers, query_params=self.query)
-        return self.profile(parameters)
+        operation_id = uuid.uuid4().hex
+        metadata = {"provider": self.provider, "model": self.model}
+        title = "Checking model capabilities"
+        started = time.perf_counter()
+        _emit_inference_activity("model.metadata", title=title, status="running",
+                                 operation_id=operation_id, metadata=metadata)
+        status = "failed"
+        try:
+            await self.metadata_discovery.refresh_metadata(
+                provider=self.provider, base_url=self.base_url, api_key=self.api_key, model_id=self.model,
+                default_headers=self.headers, query_params=self.query,
+            )
+            selected = self.profile(parameters)
+            status = "success" if all(selected.supports(name) for name in required) else "failed"
+            return selected
+        except asyncio.CancelledError:
+            status = "cancelled"
+            raise
+        finally:
+            _emit_inference_activity("model.metadata", title=title, status=status, operation_id=operation_id,
+                                     duration_ms=int((time.perf_counter() - started) * 1000), metadata=metadata)
 
     async def generate(
         self, messages: Any, *, schema: Any = None, continuation: Any = None,

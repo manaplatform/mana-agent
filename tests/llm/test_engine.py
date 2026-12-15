@@ -469,6 +469,7 @@ def test_luna_entry_route_refreshes_despite_recent_model_list(native_profile, tm
     catalog_started = asyncio.Event()
     provider_requests = []
     inference_requests = []
+    activity = []
 
     async def fetch_records(**connection):
         provider_requests.append(connection)
@@ -497,6 +498,8 @@ def test_luna_entry_route_refreshes_despite_recent_model_list(native_profile, tm
     monkeypatch.setattr(discovery, "fetch_records", fetch_records)
     monkeypatch.setattr(discovery, "catalog", public_catalog)
     monkeypatch.setattr(model, "_adapter", Adapter)
+    monkeypatch.setattr("mana_agent.llm.engine._emit_inference_activity",
+                        lambda event, **fields: activity.append((event, fields)))
     if case == "renewed":
         _, decision = _invoke_routing_model(model, [UserMessage("ping")])
         assert decision["route"] == "conversation"
@@ -509,6 +512,11 @@ def test_luna_entry_route_refreshes_despite_recent_model_list(native_profile, tm
         assert not inference_requests
     connection, = provider_requests
     assert connection["detail_models"] == {model.model}
+    initial, settled = [fields for event, fields in activity if event == "model.metadata"]
+    assert initial["status"] == "running"
+    assert settled["status"] == ("success" if case == "renewed" else "failed")
+    assert initial["operation_id"] == settled["operation_id"]
+    assert settled["metadata"]["model"] == model.model
 
 
 @pytest.mark.parametrize("case", ["newer_bound_cache", "expired_tools", "tools_missing_after_refresh"])

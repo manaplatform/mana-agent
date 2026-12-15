@@ -52,11 +52,15 @@ def test_desktop_catalog_reuses_the_selected_providers_configure_credentials(tmp
         ]
 
     monkeypatch.setattr("mana_agent.tui.model_picker.fetch_provider_models", fetch)
+    warmups = []
+    monkeypatch.setattr(desktop.ModelDiscoveryService, "warm_public_catalog", lambda _service: warmups.append(True))
     runtime = desktop.DesktopRuntime()
     settings = runtime.settings_read(p.Parameters())
     assert settings["provider"] == "nvidia"
     assert next(item for item in settings["providers"] if item["id"] == "nvidia")["configured"]
     assert key not in repr(settings)
+    assert runtime.settings_read(p.Parameters()) == settings
+    assert warmups == [True]
     catalog = runtime.settings_models(p.ModelCatalogRequest(provider="nvidia"))
     assert catalog["provider"] == "nvidia"
     assert [item["id"] for item in catalog["models"]] == ["nvidia/main"]

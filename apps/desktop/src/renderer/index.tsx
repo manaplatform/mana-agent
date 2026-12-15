@@ -517,8 +517,8 @@ type ChatState = {
 type ActiveRun = { scope: ExecutionScope; project: Project; session: Session; message: Message }
 const emptyChat: ChatState = { text: '', files: [], replies: [] }
 const chatKey = (scope: SessionScope) => `${scope.project}:${scope.session}`
-const activityKey = (row: Activity) => row.type === 'agent.routing' && row.operation_id
-  ? `routing:${row.operation_id}` : row.event_id
+const activityKey = (row: Activity) => row.operation_id && (row.type === 'agent.routing' || row.type === 'model.metadata')
+  ? `${row.type}:${row.operation_id}` : row.event_id
 
 function mergeTurnMessages(saved: Message[], local: Message[]) {
   const messages = [...saved]
@@ -881,11 +881,15 @@ function App() {
   const hasReply = running && messages.some((message) => message.role === 'assistant' && message.turn_id === running)
   const modelActivity = running ? events.filter((item) =>
     item.execution_id === running && item.type.startsWith('model.')).at(-1) : undefined
-  const waitingModel = modelActivity?.type === 'model.started' ? modelActivity.metadata?.model : undefined
+  const activeModel = modelActivity?.metadata?.model
+  const modelStatus = modelActivity?.type === 'model.metadata' && modelActivity.status === 'running'
+    ? 'Checking model capabilities'
+    : modelActivity?.type === 'model.started' && typeof activeModel === 'string' && activeModel
+      ? `Waiting for ${activeModel}` : undefined
   return <div className="app">
     {activeRun && <div className="notice run-banner" aria-label="Active run">
       <span role="status" data-tone="progress"><ActivityIcon size={15} />Run in progress · {activeRun.project.name}
-        {typeof waitingModel === 'string' && waitingModel && <span>Waiting for {waitingModel}</span>}
+        {modelStatus && <span>{modelStatus}</span>}
       </span>
       {cancelError && <span role="alert">{cancelError}</span>}
       <div>

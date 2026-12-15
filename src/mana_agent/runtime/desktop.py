@@ -17,6 +17,7 @@ from mana_agent.config.settings import Settings
 from mana_agent.config.user_config import load_effective_settings, resolve_local_user_id
 from mana_agent.gateway import AgentChatGateway, ChatGatewayConfig
 from mana_agent.gateway.entry_routing import EntryRoutingControl
+from mana_agent.llm.discovery import ModelDiscoveryService
 from mana_agent.multi_agent.taskboard.store import JsonStateStore
 from mana_agent.multi_agent.tools.git_tools import _run_raw_git, execute_tool as dispatch_git_tool
 from mana_agent.runtime import protocol as p
@@ -46,6 +47,7 @@ class DesktopRuntime:
         self._attachments: dict[str, dict[str, ChatAttachment]] = {}
         self._lock = threading.RLock()
         self._closing = False
+        self._catalog_warmup_started = False
         from mana_agent.runtime.integrations import DesktopIntegrations
 
         self.integrations = DesktopIntegrations(self)
@@ -533,9 +535,15 @@ class DesktopRuntime:
 
     def settings_read(self, params: p.Parameters) -> dict:
         settings = load_effective_settings()
-        return {"providers": [{"id": item.id, "label": item.display_name,
-                                "configured": bool(str(settings.get(item.api_key_env) or "").strip())}
-                              for item in PROVIDERS.all()],
+        providers = [{"id": item.id, "label": item.display_name,
+                      "configured": bool(str(settings.get(item.api_key_env) or "").strip())}
+                     for item in PROVIDERS.all()]
+        if not self._catalog_warmup_started and any(item["configured"] for item in providers):
+            with self._lock:
+                if not self._catalog_warmup_started and not self._closing:
+                    self._catalog_warmup_started = True
+                    ModelDiscoveryService().warm_public_catalog()
+        return {"providers": providers,
                 "provider": PROVIDERS.get(settings.get("MANA_AI_PROVIDER") or "openai").id,
                 "model": settings.get("LLM_MODEL") or settings.get("OPENAI_CHAT_MODEL") or "",
                 "approval": settings.get("MANA_AGENT_APPROVAL_MODE"),

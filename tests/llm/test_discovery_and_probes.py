@@ -169,3 +169,56 @@ def test_public_catalog_never_inherits_provider_auth_or_headers(monkeypatch, tmp
                 headers={"Authorization": "Bearer provider-key", "X-API-Key": "provider-key"}) as client:
             assert await ModelDiscoveryService(client=client).catalog() == {}
     asyncio.run(execute())
+
+
+@pytest.mark.parametrize("warmup_fails", [False, True])
+def test_public_catalog_warmup_is_shared_with_foreground_and_survives_waiter_cancellation(
+    tmp_path, monkeypatch, warmup_fails,
+):
+    from datetime import datetime, timezone
+    from threading import Event
+
+    monkeypatch.setenv("MANA_HOME", str(tmp_path))
+    started = Event()
+    release = Event()
+    reads = []
+    observed_at = datetime.now(timezone.utc)
+
+    async def read(_service, path):
+        reads.append(path)
+        started.set()
+        while not release.is_set():
+            await asyncio.sleep(0.01)
+        if warmup_fails:
+            raise httpx.ReadTimeout("fixture catalog timeout")
+        return {"openai": {}}, observed_at
+
+    monkeypatch.setattr(ModelDiscoveryService, "_read_public_catalog", read)
+    ModelDiscoveryService().warm_public_catalog()
+
+    async def execute():
+        foreground = ModelDiscoveryService()
+        abandoned = asyncio.create_task(foreground.catalog())
+        await asyncio.sleep(0)
+        abandoned.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await abandoned
+
+        waiting = asyncio.create_task(foreground.catalog())
+        await asyncio.sleep(0)
+        release.set()
+        if warmup_fails:
+            with pytest.raises(httpx.ReadTimeout):
+                await waiting
+            assert not hasattr(foreground, "catalog_observed_at")
+        else:
+            assert await waiting == {"openai": {}}
+            assert foreground.catalog_observed_at == observed_at
+
+    try:
+        assert started.wait(2)
+        ModelDiscoveryService().warm_public_catalog()
+        asyncio.run(execute())
+        assert reads == [tmp_path / "cache" / "models-dev.json"]
+    finally:
+        release.set()

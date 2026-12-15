@@ -68,6 +68,37 @@ venv/bin/python -m pytest -q tests/llm/test_engine.py -k foreground_entry_deadli
 venv/bin/python -m pytest -q tests/runtime/test_desktop_settings_and_stream.py -k active_desktop_entry_decision
 ```
 
+### Cold model catalog refresh during a run
+
+On 2026-12-15 in the `mana-agent-test` workspace, the first `ping` turn
+returned in 21.3 seconds from the routing event. Desktop logged the start of
+the entry decision request 13.4 seconds after that event. The public model catalog
+and the authenticated provider list were refreshed during that interval.
+The decision itself took 6.2 seconds and the answer took 1.5 seconds.
+A second turn in the same session returned in 9.1 seconds with the warm cache.
+
+Previously the first prompt could wait for the public catalog to refresh
+before the selected model had current capability evidence. Desktop now starts
+that public read in the background when it first loads configured provider
+settings. If a turn needs it before it finishes, discovery joins the same
+bounded read. The authenticated provider check and capability expiry rules
+still apply. If foreground inference needs a refresh, the banner shows
+**Checking model capabilities** before it shows which model is responding.
+The Activity row records the refresh outcome and its duration.
+
+**Do not reintroduce** a serial first-prompt public catalog read when Desktop
+can start it ahead of the run, or use a failed refresh to renew expired facts.
+To check the live timing, start Desktop with expired model catalog evidence,
+open the workspace, and send `ping` with the same configured model. Compare
+the session journal timestamps for `agent.routing`, `model.metadata`,
+`model.started`, and `turn.response_ready`.
+
+```sh
+venv/bin/python -m pytest -q tests/llm/test_discovery_and_probes.py tests/llm/test_engine.py tests/runtime/test_desktop_settings_and_stream.py -k 'public_catalog or luna_entry_route_refreshes or desktop_catalog_reuses'
+npm --prefix apps/desktop run build
+MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- run-responsiveness.spec.ts
+```
+
 ### macOS application name
 
 The old checkout launcher started the stock Electron bundle, whose display
