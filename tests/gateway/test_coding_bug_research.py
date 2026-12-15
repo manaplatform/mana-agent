@@ -112,9 +112,15 @@ def test_research_activity_is_public_and_stays_in_coding_box():
 
 
 def test_inspection_uses_only_observed_sources_and_no_mutation_tools(coding_research_case):
+    from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
+
     c = coding_research_case
     inspected = []
     def inspect(url):
+        request = current_operation().request
+        assert request.tool_identity == "browser:browser_inspect"
+        assert request.task_id == c.item.task_id
+        assert request.arguments == {"url": url}
         inspected.append(url)
         return {"ok": True, "url": url, "text": "Version 2 migration guide"}
     inspect_plan = {"objective": "Inspect version applicability", "inspect_urls": ["https://docs.example.org/migration"]}

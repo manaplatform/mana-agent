@@ -15,95 +15,16 @@ from __future__ import annotations
 
 from typing import Iterable
 
-# High-level aliases → concrete registered tool names.
-TOOL_GROUPS: dict[str, list[str]] = {
-    "file_system": ["ls", "list_files", "read_file", "repo_batch_read", "repo_search", "repo_batch_search"],
-    "inspect": ["ls", "list_files", "read_file", "repo_batch_read", "repo_search", "repo_batch_search", "find_symbols", "call_graph"],
-    "search": ["repo_search", "repo_batch_search", "list_files", "find_symbols", "call_graph"],
-    "edit": [
-        "edit_file",
-        "multi_edit_file",
-        "apply_patch",
-        "apply_patch_batch",
-        "write_file",
-        "create_file",
-        "delete_file",
-        "document_create",
-        "document_update",
-        "document_delete",
-        "git_diff",
-    ],
-    "verify": ["verify_project", "run_command", "run_script_once"],
-    "batch": [
-        "batch_create_job",
-        "batch_get_status",
-        "batch_list_jobs",
-        "batch_cancel_job",
-        "batch_download_results",
-        "batch_submit_requests",
-        "batch_check_status",
-        "batch_retrieve_results",
-    ],
-}
+from mana_agent.tool_runtime.providers import builtin_tools
+from mana_agent.tool_runtime.registry import tool_key
 
-# The full set of real tool names the AskAgent worker registers. Kept here so
-# policy validation does not need to instantiate an agent. Must stay in sync
-# with AskAgent._build_tools / the externally-registered tools.
-REGISTERED_TOOLS: frozenset[str] = frozenset(
-    {
-                "read_file",
-        "run_command",
-        "chunk_file",
-        "list_tools",
-        "ls",
-        "repo_search",
-        "repo_batch_read",
-        "repo_batch_search",
-        "list_files",
-        "find_symbols",
-        "call_graph",
-        "run_script_once",
-        "git_status",
-        "git_diff",
-        "verify_project",
-        "tool_contracts",
-        "document_detect",
-        "document_read",
-        "document_analyze",
-        "document_query",
-        "document_create",
-        "document_update",
-        "document_delete",
-        "read_skill",
-        "edit_file",
-        "multi_edit_file",
-        "apply_patch",
-        "apply_patch_batch",
-        "write_file",
-        "create_file",
-        "delete_file",
-        "github_search",
-        "api_workflow_decide",
-        "api_docs_inspect",
-        "api_docs_import",
-        "api_docs_import_semantic",
-        "api_integrations_list",
-        "api_integration_get",
-        "api_integration_update",
-        "api_integration_delete",
-        "api_operations_search",
-        "api_request_preview",
-        "api_request_execute",
-        "batch_create_job",
-        "batch_get_status",
-        "batch_list_jobs",
-        "batch_cancel_job",
-        "batch_download_results",
-        "batch_submit_requests",
-        "batch_check_status",
-        "batch_retrieve_results",
-    }
-)
+
+def _policy_groups() -> dict[str, set[str]]:
+    groups: dict[str, set[str]] = {}
+    for item in builtin_tools().list():
+        for group in item.groups:
+            groups.setdefault(group, set()).add(tool_key(item.name))
+    return groups
 
 
 class InvalidToolPolicyError(ValueError):
@@ -115,7 +36,7 @@ class InvalidToolPolicyError(ValueError):
             "invalid tool policy: unknown tool(s) "
             + ", ".join(self.unknown)
             + ". Use real tool names or known aliases: "
-            + ", ".join(sorted(TOOL_GROUPS))
+            + ", ".join(sorted(_policy_groups()))
         )
 
     def to_error_payload(self) -> dict[str, object]:
@@ -139,19 +60,27 @@ def expand_tool_aliases(
     known alias nor a registered tool. Names already valid pass through
     unchanged, so this is safe to call on policies that never used aliases.
     """
-    registered_set = frozenset(registered) if registered is not None else REGISTERED_TOOLS
+    snapshot = builtin_tools()
+    groups = _policy_groups()
+    registered_set = frozenset(registered) if registered is not None else None
     expanded: set[str] = set()
     unknown: list[str] = []
     for raw in names:
         name = str(raw or "").strip()
         if not name:
             continue
-        if name in TOOL_GROUPS:
-            expanded.update(TOOL_GROUPS[name])
+        if name in groups:
+            expanded.update(groups[name] if registered_set is None else groups[name] & registered_set)
             continue
-        if name in registered_set:
+        if registered_set is not None and name in registered_set:
             expanded.add(name)
             continue
+        item = snapshot.resolve(name)
+        if item is not None:
+            normalized = tool_key(item.name)
+            if registered_set is None or normalized in registered_set:
+                expanded.add(normalized)
+                continue
         unknown.append(name)
     return sorted(expanded), unknown
 

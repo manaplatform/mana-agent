@@ -3,6 +3,18 @@
 from dataclasses import dataclass
 
 from mana_agent.repository_evidence.models import EvidenceDetailQuery, EvidenceQuery
+from mana_agent.tool_runtime.registry import ToolRegistration
+
+
+def evidence_context_registrations():
+    return (
+        ToolRegistration("repository_evidence_query", "Query scoped repository evidence; results and context are bounded.",
+                         "coding", "repository", "repository_read", "read_only", EvidenceQuery,
+                         lane_capabilities=("repository_read",)),
+        ToolRegistration("repository_evidence_get", "Read a bounded page of a cited evidence revision and provenance.",
+                         "coding", "repository", "repository_read", "read_only", EvidenceDetailQuery,
+                         lane_capabilities=("repository_read",)),
+    )
 
 
 @dataclass(frozen=True)
@@ -27,7 +39,6 @@ def context_tools(board):
                               "or use the original tool observation if it is still current.")}
 
     return [
-        EvidenceContextTool("repository_evidence_query", "Query scoped repository evidence; results and context are bounded.", EvidenceQuery, board.query),
-        EvidenceContextTool("repository_evidence_get", "Read a bounded page of a cited evidence revision and provenance.",
-                            EvidenceDetailQuery, detail),
+        EvidenceContextTool(item.name, item.description, item.schema, handler)
+        for item, handler in zip(evidence_context_registrations(), (board.query, detail), strict=True)
     ]

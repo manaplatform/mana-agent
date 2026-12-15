@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
@@ -36,6 +37,13 @@ from .models import (
 )
 from .policy import ActionPolicy
 from .store import ActionStore
+
+
+_admitted_action: ContextVar[ActionIntent | None] = ContextVar("admitted_action", default=None)
+
+
+def current_admitted_action() -> ActionIntent | None:
+    return _admitted_action.get()
 
 
 class ApprovalRequired(PermissionError):
@@ -362,7 +370,11 @@ class ActionGateway:
         action = self.store.claim_execution(action.action_id)
         self._emit("action.execution.started", action)
         try:
-            result = adapter.execute(action)
+            token = _admitted_action.set(action)
+            try:
+                result = adapter.execute(action)
+            finally:
+                _admitted_action.reset(token)
             action.execution_result = adapter.persistable_result(result)
             action.transition(ActionState.VERIFYING)
             self.store.save_action(action)

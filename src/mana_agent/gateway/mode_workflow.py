@@ -625,9 +625,9 @@ class ModeWorkflow:
         self.lane.start(reservation)
 
     def _run_adaptive_model(self, task_id, child_id, state, root, write, configured, *, action_response=None):
-        from mana_agent.coding.adaptive import AdaptiveVerificationCommand, VERIFICATION_DESCRIPTION
+        from mana_agent.coding.adaptive import verification_registration
         from mana_agent.execution.steering import SteeringCoordinator
-        from mana_agent.gateway.lanes import TOOL_CAPABILITIES
+        from mana_agent.gateway.lanes import registered_lane_capabilities
         from mana_agent.repository_evidence.tasks import assignment_for
         from mana_agent.tools.contracts import ToolContract
 
@@ -734,12 +734,9 @@ class ModeWorkflow:
             return self._verify_adaptive(task_id, child_id, root, state, verifier.model_validate(arguments),
                                          approval_id=approval_id)
 
-        verifier = AdaptiveVerificationCommand if write else VerificationCommand
-        verify.input_model = verifier
-        verify.tool_contract = ToolContract(name=ISOLATED_CHECK_TOOL,
-            description=VERIFICATION_DESCRIPTION if write else "Run a focused verification argv in a network-disabled source snapshot.",
-            input_schema=verifier.model_json_schema(), output_schema={}, error_format={}, required_capability="test_execution",
-            effect="command" if write else "read_only", repository_operation=True)
+        verify.tool_registration = verification_registration(read_only=not write)
+        verifier = verify.input_model = verify.tool_registration.schema
+        verify.tool_contract = verify.tool_registration.contract()
         controller = self.gateway._autonomous_controller
         renewal = controller.config.auto_renew
         accounting_runtime = {}
@@ -755,7 +752,7 @@ class ModeWorkflow:
                 renewal_turn_headroom=controller.config.soft_limit_turns_headroom,
             )
         caps = set(self.lane.inspect_task(child_id).capabilities)
-        allowed = frozenset(name for name, required in TOOL_CAPABILITIES.items()
+        allowed = frozenset(name for name, required in registered_lane_capabilities().items()
                             if (required <= caps and name != "verify_project") or name == "context_read_artifact")
         worker = configured.for_assignment(root=root, task_id=child_id)
         try:
@@ -1492,10 +1489,10 @@ class ModeWorkflow:
     def _repository_reader(self, task_id: str, service: PlanService, *, record_inspections: bool = False):
         from mana_agent.coding.models import WorkspaceContext
         from mana_agent.gateway.lanes import validate_tool_permission
-        from mana_agent.multi_agent.agents.tool_runner_agent import ToolRunnerAgent, bind_tool_authority
+        from mana_agent.tool_runtime.gateway import bind_runner
+        from mana_agent.tool_runtime.providers import builtin_tools
         from mana_agent.multi_agent.core.types import AgentRole
         from mana_agent.multi_agent.registry.agent_registry import AgentRegistry
-        from mana_agent.multi_agent.tools.operation_policy import builtin_policy
 
         activity = current_activity_context()
         execution = self.lane.inspect_task(task_id)
@@ -1510,8 +1507,8 @@ class ModeWorkflow:
         }
         if not schemas:
             raise PermissionError("The task is not authorized to use repository investigation tools.")
-        policies = {name: builtin_policy(name) for name in schemas}
-        if any(policy is None or policy.effect != "read_only" or not policy.repository for policy in policies.values()):
+        registrations = {name: builtin_tools().resolve(name) for name in schemas}
+        if any(item is None or item.effect != "read_only" or not item.repository for item in registrations.values()):
             raise PermissionError("An investigation tool has no registered repository read policy.")
 
         def authorize(name):
@@ -1527,14 +1524,13 @@ class ModeWorkflow:
             if actor.agent_id not in task.assigned_agent_ids:
                 self.board.assign(task_id, actor.agent_id)
         with activity_scope(replace(activity, agent_id=actor.agent_id, parent_agent_id=actor.parent_agent_id or "")):
-            authority = bind_tool_authority(
+            yield bind_runner(
                 registry=registry, actor_id=actor.agent_id, task_id=task_id,
                 workspace=WorkspaceContext(repository_path=self.gateway.root, worktree_path=service.repo_root,
                                            sandbox="readOnly"),
-                policies=policies, schemas=schemas, taskboard=self.board, authorize=authorize,
+                registrations=registrations, schemas=schemas, taskboard=self.board, authorize=authorize,
                 record_taskboard_evidence=record_inspections or task.task_kind in {"investigation", "understanding"},
             )
-            yield ToolRunnerAgent(authority)
 
     def execute_investigation_task(self, task_id):
         """Execute a TaskBoard-selected child using the existing lane and engine."""

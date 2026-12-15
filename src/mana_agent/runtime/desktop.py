@@ -80,7 +80,7 @@ class DesktopRuntime:
     def dispatch(self, method: str, params: p.Parameters):
         if self._closing:
             raise RuntimeError("Desktop runtime is shutting down")
-        if method.split(".", 1)[0] in {"mcp", "credentials", "github", "integrations"}:
+        if method.split(".", 1)[0] in {"mcp", "credentials", "github", "integrations", "tools"}:
             return self.integrations.dispatch(method, params)
         return getattr(self, method.replace(".", "_"))(params)
 

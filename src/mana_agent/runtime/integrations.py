@@ -118,6 +118,11 @@ class DesktopIntegrations:
             job.cancel.set()
         return {"saved": True}
 
+    def tools_catalog(self, _):
+        from mana_agent.tool_runtime.providers import public_tool_rows
+
+        return public_tool_rows()
+
     def mcp_read(self, _):
         result = []
         for server in load_mcp_servers():

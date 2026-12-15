@@ -373,78 +373,12 @@ def _render_context(sources: list[SearchHit]) -> str:
 
 
 def available_tool_names(*, required_mcp_server: str | None = None) -> list[str]:
+    from mana_agent.tool_runtime.providers import described_tools
+
     names = [
-        "command_inventory",
-        "repo_search",
-        "repo_read",
-        "web_search",
-        "github_search",
-        "git_status",
-        "git_diff",
-        "git_help",
-        "git_generic",
-        "git_log",
-        "git_branch",
-        "git_remote",
-        "git_fetch",
-        "git_switch",
-        "git_checkout",
-        "git_create_branch",
-        "git_add",
-        "git_commit",
-        "git_push",
-        "git_pull",
-        "git_merge",
-        "git_rebase",
-        "git_reset",
-        "git_restore",
-        "git_revert",
-        "git_tag",
-        "git.status",
-        "git.diff",
-        "git.help",
-        "git.generic",
-        "git.log",
-        "git.branch",
-        "git.remote",
-        "git.fetch",
-        "git.switch",
-        "git.checkout",
-        "git.create_branch",
-        "git.add",
-        "git.commit",
-        "git.push",
-        "git.pull",
-        "git.merge",
-        "git.rebase",
-        "git.reset",
-        "git.restore",
-        "git.revert",
-        "git.tag",
-        "structure_analysis",
-        "code_edit",
-        "test_verification",
-        "email_accounts_list",
-        "email_search",
-        "email_read",
-        "email_thread_read",
-        "batch_create_job",
-        "batch_get_status",
-        "batch_list_jobs",
-        "batch_cancel_job",
-        "batch_download_results",
-        "batch_submit_requests",
-        "batch_check_status",
-        "batch_retrieve_results",
+        name for item, available, _reason in described_tools(surface="route") if available
+        for name in (item.name, *item.aliases)
     ]
-    from mana_agent.config.user_config import get_setting
-    if bool(get_setting("MANA_BROWSER_ENABLED", True)):
-        from mana_agent.connectors.browser.contracts import browser_tool_contracts
-        names.extend(contract.name for contract in browser_tool_contracts())
-    # Do not start configured MCP providers while merely collecting router
-    # context. An explicitly selected provider is the exception: the router
-    # needs its actual model-visible tool names to make a valid constrained
-    # decision, and AskAgent will rediscover that same provider for execution.
     if required_mcp_server:
         names.extend(discovered_mcp_tool_names(server_ids=[required_mcp_server]))
     return sorted(set(names))

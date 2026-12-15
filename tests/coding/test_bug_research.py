@@ -19,8 +19,20 @@ from mana_agent.integrations.codex.result_parser import parse_codex_result
 from mana_agent.search.github_provider import GitHubSearchProvider
 
 
-def test_unfamiliar_error_can_research_without_failed_fix_count(coding_research_case):
+def test_unfamiliar_error_can_research_without_failed_fix_count(coding_research_case, monkeypatch):
+    from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
+
     c = coding_research_case
+    run = c.router.run
+
+    def admitted_search(**kwargs):
+        request = current_operation().request
+        assert request.tool_identity == "search:web_search"
+        assert request.task_id == c.item.task_id
+        assert request.arguments["query"] == kwargs["user_query"]
+        return run(**kwargs)
+
+    monkeypatch.setattr(c.router, "run", admitted_search)
     c.model.responses = [c.decision(research_plan=c.plan), c.decision(research_recommendation={
         "summary": "Investigate the version 2 initializer signature", "source_urls": ["https://docs.example.org/migration"],
         "applicability": "uncertain", "limitations": ["Search excerpt only; inspect the installed signature before editing"],

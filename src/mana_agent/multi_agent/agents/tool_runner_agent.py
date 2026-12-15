@@ -67,7 +67,9 @@ class ToolExecutionAuthority:
     worker_id: str
     workspace: WorkspaceContext
     policies: Mapping[str, OperationPolicy]
-    schemas: Mapping[str, dict[str, Any]]
+    schemas: Mapping[str, dict[str, Any] | Callable[[], dict[str, Any]]]
+    registrations: Mapping[str, Any] = field(default_factory=dict, repr=False)
+    invocation_mode: str = "direct"
     activity: Any = field(default=None, repr=False)
     cancel: Callable[[], bool] = field(default=lambda: False, repr=False)
     authorize: Callable[[str], Any] | None = field(default=None, repr=False)
@@ -81,7 +83,9 @@ class ToolExecutionAuthority:
 
 
 def bind_tool_authority(*, registry, actor_id: str, task_id: str, workspace: WorkspaceContext,
-                        policies: Mapping[str, OperationPolicy], schemas: Mapping[str, dict[str, Any]],
+                        policies: Mapping[str, OperationPolicy],
+                        schemas: Mapping[str, dict[str, Any] | Callable[[], dict[str, Any]]],
+                        registrations: Mapping[str, Any] | None = None, invocation_mode: str = "direct",
                         cancel: Callable[[], bool] = lambda: False,
                         authorize: Callable[[str], Any] | None = None, taskboard=None,
                         worker_id: str = "", externally_locked: bool = False,
@@ -132,6 +136,7 @@ def bind_tool_authority(*, registry, actor_id: str, task_id: str, workspace: Wor
         raise ExecutionAuthorityError("Tool task does not match the admitted execution")
     return ToolExecutionAuthority(task_id=task_id, actor_id=actor_id, actor_role=node.role, worker_id=worker.agent_id,
         workspace=workspace, policies=MappingProxyType(dict(policies)), schemas=MappingProxyType(dict(schemas)),
+        registrations=MappingProxyType(dict(registrations or {})), invocation_mode=invocation_mode,
         activity=context, cancel=cancel, authorize=authorize, taskboard=taskboard, registry=registry,
         coding_assignment=dict(getattr(assigned, "coding_assignment", None) or {}) if taskboard is not None else {},
         externally_locked=externally_locked, record_taskboard_evidence=record_taskboard_evidence, seal=_SEAL)
@@ -352,6 +357,8 @@ class RunningOperation:
         with self.lock:
             self.sequence += 1
             metadata = {**self.public, **details, "parent_execution_id": self.request.parent_execution_id,
+                "tool_identity": self.request.tool_identity, "registration_revision": self.request.registration_revision,
+                "decision_id": self.request.decision_id, "invocation_mode": self.request.invocation_mode,
                 "workspace_id": self.runner.workspace_id,
                 "execution_level": 3, "agent_role": "tool_worker", "operation_attempt_id": self.request.operation_attempt_id,
                 "operation_sequence": self.sequence, "tool_call_id": self.request.tool_call_id,
@@ -438,10 +445,11 @@ class ToolRunnerAgent:
         self.results: OrderedDict[str, tuple[str, ToolOperationResult]] = OrderedDict()
 
     def request(self, name: str, arguments: dict[str, Any], *, call_id: str, decision_id: str,
-                timeout_seconds: float = 120) -> ToolOperationRequest:
+                timeout_seconds: float = 120, invocation_mode: str | None = None) -> ToolOperationRequest:
         policy = self.authority.policies.get(name)
         if policy is None:
             raise ExecutionAuthorityError(f"Unregistered execution capability: {name}")
+        registration = self.authority.registrations.get(name)
         context = self.authority.activity
         execution_id = str(getattr(context, "execution_id", "") or self.authority.task_id)
         return ToolOperationRequest(task_id=self.authority.task_id,
@@ -452,6 +460,9 @@ class ToolRunnerAgent:
             operation_id=call_id, operation_attempt_id=call_id,
             attempt_id=str(getattr(context, "attempt_id", "") or ""),
             attempt_generation=int(getattr(context, "attempt_generation", 0)), tool_name=name, arguments=copy.deepcopy(arguments),
+            tool_identity=registration.identity if registration else "",
+            registration_revision=registration.revision if registration else "",
+            invocation_mode=invocation_mode or self.authority.invocation_mode,
             required_capability=policy.capability, authorization_scope=self.authority.scope_id,
             workspace_root=str(self.authority.workspace.worktree_path.resolve()), timeout_seconds=timeout_seconds,
             deadline=datetime.now(timezone.utc) + timedelta(seconds=timeout_seconds), cancellation_id=execution_id)
@@ -459,11 +470,16 @@ class ToolRunnerAgent:
     def execute(self, request: ToolOperationRequest, implementation: Callable[[dict[str, Any]], dict[str, Any]]) -> ToolOperationResult:
         a = self.authority
         policy = a.policies.get(request.tool_name)
+        registration = a.registrations.get(request.tool_name)
         if (request.authorization_scope != a.scope_id or request.task_id != a.task_id
                 or request.requested_by_agent_id != a.actor_id or request.agent_id != a.worker_id
                 or request.workspace_root != str(a.workspace.worktree_path.resolve())
                 or policy is None or request.required_capability != policy.capability):
             raise ExecutionAuthorityError("Tool request differs from its bound execution authority")
+        if registration is not None and (request.tool_identity != registration.identity
+                or request.registration_revision != registration.revision
+                or request.invocation_mode not in registration.modes):
+            raise ExecutionAuthorityError("Tool request differs from the admitted registration")
         context = a.activity
         execution_id = str(getattr(context, "execution_id", "") or a.task_id)
         if (request.execution_id != execution_id or request.parent_execution_id != execution_id
@@ -482,7 +498,8 @@ class ToolRunnerAgent:
             raise ExecutionAuthorityError("Tool is outside the registered actor capability scope")
         if request.attempt_id != str(getattr(context, "attempt_id", "") or "") or request.attempt_generation != int(getattr(context, "attempt_generation", 0)):
             raise ExecutionAuthorityError("Tool request belongs to another execution attempt")
-        validate_arguments(request.arguments, a.schemas.get(request.tool_name, {"type": "object"}))
+        schema = a.schemas[request.tool_name]
+        validate_arguments(request.arguments, schema() if callable(schema) else schema, redact_keys=True)
         if a.authorize is not None:
             try:
                 a.authorize(request.tool_name)
@@ -548,7 +565,9 @@ class ToolRunnerAgent:
                     for item in value:
                         validate_paths(item)
             validate_paths(request.arguments)
-        fingerprint = hashlib.sha256(json.dumps({"tool": request.tool_name, "arguments": request.arguments}, sort_keys=True, default=str).encode()).hexdigest()
+        fingerprint = hashlib.sha256(json.dumps(
+            {"tool": request.tool_name, "arguments": request.arguments}, sort_keys=True, default=str,
+        ).encode()).hexdigest()
         # Duplicate delivery is serialized with execution, including read calls.
         with _LOCKS.lock_for(f"request:{a.scope_id}:{request.tool_call_id}"):
             if request.tool_call_id in self.results:
@@ -569,7 +588,9 @@ class ToolRunnerAgent:
                         running.emit("tool.interrupted", status="interrupted", error=safe_text(str(exc), protected=running.protected),
                             termination_reason="Execution stopped; reconcile any durable action receipt before retry")
                         raise
-            if result.status == "success":
+            if (result.status == "success" or policy.effect != "read_only"
+                    and (result.status in {"interrupted", "timed_out", "cancelled"}
+                         or result.status == "failed" and result.mutations)):
                 self.results[request.tool_call_id] = (fingerprint, result)
             return result
 

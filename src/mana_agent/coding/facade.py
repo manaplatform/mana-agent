@@ -279,11 +279,13 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
         for tool in [*runtime.get("context_tools", []), *evidence_tools]:
             def invoke_context(_tool=tool, **arguments):
                 return _tool.call(arguments)
+            from mana_agent.tool_runtime.gateway import registration_for_binding
+
+            registration = registration_for_binding(tool)
+            if registration is None:
+                raise ValueError(f"Coding context tool {tool.name!r} has no registration")
+            invoke_context.tool_registration = registration
             invoke_context.input_model = tool.input_model
-            from mana_agent.tools.contracts import ToolContract
-            invoke_context.tool_contract = ToolContract(name=tool.name, description=tool.description,
-                input_schema=tool.input_model.model_json_schema(), output_schema={}, error_format={},
-                required_capability="context", effect="read_only", repository_operation=False)
             engine.extra_tools[tool.name] = invoke_context
         policy = TaskExecutionPolicy.model_validate(kwargs.get("execution_policy") or {})
         allowed_files: list[str] = list(kwargs.get("coding_mode_files") or [])

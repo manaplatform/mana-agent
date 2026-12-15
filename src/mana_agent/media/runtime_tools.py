@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from mana_agent.llm.tools import ToolBinding
+from mana_agent.tool_runtime.registry import ToolRegistration
 from pydantic import BaseModel, ConfigDict, Field
 
 from mana_agent.media.errors import MediaError
@@ -94,15 +95,9 @@ def build_media_tools(
 ) -> list[Any]:
     workspace_root = Path(root).resolve()
     media = service or MediaService(workspace_root=workspace_root)
-    common = (
-        "Use only after a validated model decision selects the media route. "
-        "Returns compact metadata and managed artifact references, never binary data."
-    )
     return [
-        ToolBinding.from_callable(
-            name="generate_image",
-            description=f"Generate an image with the configured image model. {common}",
-            input_model=_Image,
+        ToolBinding.registered(
+            name='generate_image',
             func=lambda source_decision_id, session_id, **kwargs: _json(
                 lambda: media.generate_image(
                     ImageGenerationRequest(**kwargs),
@@ -111,10 +106,8 @@ def build_media_tools(
                 )
             ),
         ),
-        ToolBinding.from_callable(
-            name="generate_voice",
-            description=f"Generate speech audio with the configured voice model. {common}",
-            input_model=_Voice,
+        ToolBinding.registered(
+            name='generate_voice',
             func=lambda source_decision_id, session_id, **kwargs: _json(
                 lambda: media.generate_speech(
                     VoiceGenerationRequest(**kwargs),
@@ -123,10 +116,8 @@ def build_media_tools(
                 )
             ),
         ),
-        ToolBinding.from_callable(
-            name="generate_video",
-            description=f"Create or queue video generation with the configured video model. {common}",
-            input_model=_Video,
+        ToolBinding.registered(
+            name='generate_video',
             func=lambda source_decision_id, session_id, **kwargs: _json(
                 lambda: media.generate_video(
                     VideoGenerationRequest(**kwargs),
@@ -135,10 +126,8 @@ def build_media_tools(
                 )
             ),
         ),
-        ToolBinding.from_callable(
-            name="get_media_generation_status",
-            description="Get durable status and artifact metadata for one media generation.",
-            input_model=_Generation,
+        ToolBinding.registered(
+            name='get_media_generation_status',
             func=lambda source_decision_id, session_id, generation_id: _json(
                 lambda: media.get_generation_status(
                     generation_id,
@@ -147,10 +136,8 @@ def build_media_tools(
                 )
             ),
         ),
-        ToolBinding.from_callable(
-            name="cancel_media_generation",
-            description="Cancel the exact pending media generation when its provider supports cancellation.",
-            input_model=_Generation,
+        ToolBinding.registered(
+            name='cancel_media_generation',
             func=lambda source_decision_id, session_id, generation_id: _json(
                 lambda: media.cancel_generation(
                     generation_id,
@@ -162,10 +149,51 @@ def build_media_tools(
     ]
 
 
-MEDIA_TOOL_NAMES = (
-    "generate_image",
-    "generate_voice",
-    "generate_video",
-    "get_media_generation_status",
-    "cancel_media_generation",
+
+
+
+_GUIDANCE = (
+    "Use only after a validated model decision selects the media route. "
+    "Returns compact metadata and managed artifact references, never binary data."
 )
+
+TOOL_REGISTRATIONS = (
+    ToolRegistration(
+        name='generate_image',
+        lane_capabilities=('media.artifact.write', 'media.image.generate'),
+        description=f'Generate an image with the configured image model. {_GUIDANCE}',
+        provider='media', category='media', capability='media', effect='external',
+        schema=_Image, surfaces=frozenset(('chat_catalog',)),
+    ),
+    ToolRegistration(
+        name='generate_voice',
+        lane_capabilities=('media.artifact.write', 'media.voice.generate'),
+        description=f'Generate speech audio with the configured voice model. {_GUIDANCE}',
+        provider='media', category='media', capability='media', effect='external',
+        schema=_Voice, surfaces=frozenset(('chat_catalog',)),
+    ),
+    ToolRegistration(
+        name='generate_video',
+        lane_capabilities=('media.artifact.write', 'media.video.generate'),
+        description=f'Create or queue video generation with the configured video model. {_GUIDANCE}',
+        provider='media', category='media', capability='media', effect='external',
+        schema=_Video, surfaces=frozenset(('chat_catalog',)),
+    ),
+    ToolRegistration(
+        name='get_media_generation_status',
+        lane_capabilities=('media.status.read',),
+        description='Get durable status and artifact metadata for one media generation.',
+        provider='media', category='media', capability='media', effect='read_only',
+        schema=_Generation, surfaces=frozenset(('chat_catalog',)),
+    ),
+    ToolRegistration(
+        name='cancel_media_generation',
+        lane_capabilities=('media.generation.cancel',),
+        description='Cancel the exact pending media generation when its provider supports cancellation.',
+        provider='media', category='media', capability='media', effect='external',
+        schema=_Generation, surfaces=frozenset(('chat_catalog',)),
+    ),
+)
+
+
+MEDIA_TOOL_NAMES = tuple(tool.name for tool in TOOL_REGISTRATIONS)

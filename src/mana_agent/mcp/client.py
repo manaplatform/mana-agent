@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from hashlib import sha256
+import json
 import logging
 import os
 import time
@@ -20,6 +22,11 @@ from mana_agent.utils.redaction import redact_secrets
 from .config import McpConfigError, McpServerConfig
 
 _PRIVATE_TRANSPORT = ContextVar("mana_mcp_transport", default=False)
+
+
+def tool_schema_revision(name: str, schema: dict[str, Any], description: str) -> str:
+    encoded = json.dumps([name, schema, description], ensure_ascii=False, sort_keys=True).encode()
+    return sha256(encoded).hexdigest()
 
 
 class _TransportLogFilter(logging.Filter):
@@ -70,6 +77,13 @@ class McpClient:
         server_id, name = self._parse_tool_name(qualified_name)
         return self._run(self._safe_call(self._call_tool(server_id, name, arguments)))
 
+    def call_registered_tool(self, qualified_name: str, arguments: dict[str, Any], *,
+                             expected_revision: str) -> dict[str, Any]:
+        server_id, name = self._parse_tool_name(qualified_name)
+        if not expected_revision:
+            raise ValueError("MCP execution requires a registration revision")
+        return self._run(self._safe_call(self._call_tool(server_id, name, arguments, expected_revision)))
+
     def read_resource(self, server_id: str, uri: str) -> dict[str, Any]:
         if server_id not in self.servers:
             raise ValueError(f"unknown MCP server: {server_id}")
@@ -100,6 +114,8 @@ class McpClient:
     async def _safe_call(operation):
         try:
             return await operation
+        except PermissionError:
+            raise
         except Exception as exc:
             raise RuntimeError(f"MCP operation failed ({_probe_error(exc)}).") from None
 
@@ -160,10 +176,30 @@ class McpClient:
         ]
         return {"status": "connected", "tools": tools, "resources": _redact_values(resources, protected)}
 
-    async def _call_tool(self, server_id: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    async def _call_tool(self, server_id: str, name: str, arguments: dict[str, Any],
+                         expected_revision: str = "") -> dict[str, Any]:
+        from mana_agent.multi_agent.tools.operation_policy import validate_arguments
+
         server = self.servers[server_id]
         started = time.perf_counter()
-        async with self._session(server) as (session, _, protected):
+        async with self._session(server) as (session, capabilities, protected):
+            if expected_revision:
+                from .tools import invalidate_mcp_provider
+
+                advertised = await asyncio.wait_for(
+                    _mcp_pages(session.list_tools, "tools"), timeout=server.timeout_seconds,
+                ) if capabilities.tools is not None else []
+                matches = [tool for tool in advertised if tool.name == name]
+                if len(matches) != 1:
+                    invalidate_mcp_provider(server_id)
+                    raise PermissionError("The MCP tool was removed or duplicated. Discover the provider again.")
+                tool = matches[0]
+                schema = _redact_values(dict(tool.inputSchema or {}), protected)
+                description = _redact_values(tool.description or "", protected)
+                if expected_revision != tool_schema_revision(name, schema, description):
+                    invalidate_mcp_provider(server_id)
+                    raise PermissionError("MCP tool schema changed. Re-discover and review the action.")
+                validate_arguments(arguments, schema, redact_keys=True)
             result = await asyncio.wait_for(session.call_tool(name, arguments=arguments), timeout=server.timeout_seconds)
         content = [item.model_dump(mode="json") if hasattr(item, "model_dump") else str(item) for item in result.content]
         return {"ok": not bool(getattr(result, "isError", False)), "server_id": server_id, "tool_name": name, "transport": server.transport, "content": _redact_values(content, protected), "structured_content": _redact_values(getattr(result, "structuredContent", None), protected), "is_error": bool(getattr(result, "isError", False)), "duration_ms": round((time.perf_counter() - started) * 1000, 2)}

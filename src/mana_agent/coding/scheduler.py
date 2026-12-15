@@ -42,62 +42,15 @@ class OperationKind(str, Enum):
     OTHER = "other"
 
 
-READ_TOOL_NAMES = frozenset({
-    "read_file",
-    "repo_search",
-    "repo_batch_read",
-    "repo_batch_search",
-    "batch_read_files",
-    "batch_search_files",
-    "list_files",
-    "batch_list_files",
-    "find_symbols",
-    "read_symbol",
-    "call_graph",
-    "navigate_symbol",
-    "repository_map",
-    "context_read_artifact",
-    "git_status",
-    "git_diff",
-    "git_log",
-    "read_skill",
-        "conversation_context_read",
-    "memory_read",
-    "ls",
-})
-
-WRITE_TOOL_NAMES = frozenset({
-    "write_file",
-    "create_file",
-    "delete_file",
-    "edit_file",
-    "multi_edit_file",
-    "apply_patch",
-    "apply_patch_batch",
-    "batch_write_files",
-    "batch_apply_patches",
-    "batch_move_files",
-    "batch_delete_files",
-})
-
-EXECUTE_TOOL_NAMES = frozenset({
-    "run_command",
-    "run_script_once",
-    "shell",
-    "verify_project",
-    "verify_coding_change",
-})
-
-
 def classify_tool_operation(tool_name: str) -> OperationKind:
-    normalized = re.sub(r"[^a-zA-Z0-9_-]", "_", str(tool_name or "").strip())
-    if normalized in READ_TOOL_NAMES:
-        return OperationKind.READ
-    if normalized in WRITE_TOOL_NAMES:
-        return OperationKind.WRITE
-    if normalized in EXECUTE_TOOL_NAMES:
-        return OperationKind.EXECUTE
-    return OperationKind.OTHER
+    from mana_agent.multi_agent.tools.operation_policy import builtin_policy
+
+    policy = builtin_policy(tool_name)
+    return {
+        "read_only": OperationKind.READ,
+        "mutation": OperationKind.WRITE,
+        "command": OperationKind.EXECUTE,
+    }.get(policy.effect if policy else "", OperationKind.OTHER)
 
 
 def _normalize_path_key(path: str) -> str:
@@ -183,7 +136,7 @@ def extract_target_paths(tool_name: str, arguments: dict[str, Any]) -> set[str]:
             paths.add(_normalize_path_key(location))
 
     # Globs conservatively claim their literal directory prefix.
-    if normalized in READ_TOOL_NAMES and not paths:
+    if classify_tool_operation(normalized) is OperationKind.READ and not paths:
         for pattern in (arguments.get("glob"), *(arguments.get("globs") or ())):
             if isinstance(pattern, str):
                 paths.add(pattern if "/" in pattern else ".")

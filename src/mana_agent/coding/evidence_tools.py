@@ -11,7 +11,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from mana_agent.repository_evidence.models import EvidenceQuery, EvidenceRef, relative_source
-from mana_agent.tools.contracts import ToolContract
+from mana_agent.tool_runtime.registry import ToolRegistration
 from mana_agent.utils.redaction import redact_secrets
 
 
@@ -78,16 +78,19 @@ class CodingEvidenceTools:
         self.lock = threading.RLock()
 
     @classmethod
-    def contract(cls, name):
+    def registration(cls, name):
         model, description = cls.definitions[name]
-        return ToolContract(name=name, description=description, input_schema=model.model_json_schema(),
-            output_schema={}, error_format={}, required_capability="repository_read", effect="read_only",
-            repository_operation=True)
+        return ToolRegistration(name, description, "coding", "repository", "repository_read",
+                                "read_only", model, repository=True, lane_capabilities=("repository_read",))
+
+    @classmethod
+    def contract(cls, name):
+        return cls.registration(name).contract()
 
     @classmethod
     def codex_specs(cls):
-        return [{"name": name, "description": description, "inputSchema": model.model_json_schema(),
-                 "deferLoading": False} for name, (model, description) in cls.definitions.items()]
+        return [{"name": item.name, "description": item.description, "inputSchema": item.input_schema(),
+                 "deferLoading": False} for item in (cls.registration(name) for name in cls.definitions)]
 
     def invoke(self, name, arguments, *, call_id):
         from mana_agent.chat.activity import safe_text

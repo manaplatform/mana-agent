@@ -6,6 +6,7 @@ Model selects every search; the supervisor fences state and TaskBoard exposes it
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 import hashlib
 import ipaddress
 import json
@@ -218,6 +219,36 @@ class CodingResearchRuntime:
         if task.monetary_budget is not None and task.actual_cost >= task.monetary_budget:
             raise CodingResearchError("Parent task spending budget exhausted")
 
+    def _invoke(self, tool: str, arguments: dict, implementation, *, call_id: str,
+                decision_id: str, surface: str = "") -> dict:
+        from mana_agent.coding.models import WorkspaceContext
+        from mana_agent.multi_agent.core.types import AgentRole
+        from mana_agent.multi_agent.registry.agent_registry import AgentRegistry
+        from mana_agent.services.activity_context import ActivityContext, activity_scope, current_activity_context
+        from mana_agent.tool_runtime.gateway import bind_runner, invoke_admitted
+        from mana_agent.tool_runtime.providers import builtin_tools
+
+        self._authority()
+        context = current_activity_context() or ActivityContext(conversation_id="", execution_id=self.task_id)
+        if context.task_id and context.task_id != self.task_id:
+            raise CodingResearchError("Research tool does not belong to the admitted activity task")
+        context = replace(context, task_id=self.task_id, attempt_id=self.attempt_id, attempt_generation=self._generation,
+                          supervisor=self.supervisor, lease_token=self.lease_token)
+        registry = context.execution_registry or AgentRegistry()
+        actor = registry.find_by_role(AgentRole.TOOL)
+        self.taskboard.assign(self.task_id, actor.agent_id)
+        registration = builtin_tools().resolve(tool)
+        with activity_scope(context):
+            runner = bind_runner(
+                registry=registry, actor_id=actor.agent_id, task_id=self.task_id, taskboard=self.taskboard,
+                workspace=WorkspaceContext(repository_path=self.root, worktree_path=self.root, sandbox="readOnly"),
+                registrations={tool: registration}, schemas={tool: lambda: registration.input_schema(surface)},
+                authorize=self._permission, cancel=lambda: self.supervisor.cancellation_requested(self.task_id),
+            )
+            result = invoke_admitted(runner, tool, arguments, implementation, call_id=call_id, decision_id=decision_id)
+        self._authority()
+        return result.result
+
     def context(self, result: dict[str, Any]) -> dict[str, Any]:
         # Keep query history for semantic deduplication, but inject only a compact
         # window of evidence rather than replaying every cached body each turn.
@@ -422,17 +453,25 @@ class CodingResearchRuntime:
             self.state["searches_used"] += 1
             self._save("coding_research_search_reserved", tool_call=True)
             self._event("search", "Searching for version-compatible debugging evidence", operation_id=fingerprint, tool_name=tool)
-            forced = SearchDecision(needs_search=True, targets=[query.target], reason="Validated Main Model coding research",
-                                    confidence=1.0, queries=[query], reuse_memory_first=False,
-                                    max_results=self.config.max_results, mode=query.target)
             router = self.router or SearchRouter(root=str(self.root), config=self.config)
+
+            def search(arguments):
+                admitted = SearchQuery(**arguments)
+                forced = SearchDecision(needs_search=True, targets=[admitted.target], reason="Validated Main Model coding research",
+                                        confidence=1.0, queries=[admitted], reuse_memory_first=False,
+                                        max_results=self.config.max_results, mode=admitted.target)
+                found = router.run(user_query=admitted.query, task_id=self.task_id, decision_override=forced,
+                                   use_memory=False, redact_errors=True)
+                return {"ok": True, "partial": bool(found.warnings),
+                        "sources": [safe for item in found.results if (safe := self._safe_result(item)) is not None]}
+
             started = time.perf_counter()
             try:
-                found = router.run(user_query=query.query, task_id=self.task_id, decision_override=forced, use_memory=False, redact_errors=True)
-                self._authority()
-                row["status"] = "failed" if found.warnings else "succeeded"
-                row["results"] = [safe for item in found.results if (safe := self._safe_result(item)) is not None]
-                if found.warnings:
+                found = self._invoke(tool, query.to_dict(), search, call_id=f"research:{fingerprint}",
+                                     decision_id=decision_id, surface="research")
+                row["status"] = "succeeded" if found.get("ok") and not found.get("partial") else "failed"
+                row["results"] = found.get("sources", [])
+                if row["status"] == "failed":
                     row["limitation"] = "Search provider failed or returned incomplete results"
             except (CodingResearchError, PermissionError):
                 raise
@@ -445,7 +484,7 @@ class CodingResearchRuntime:
             self._event("searched", "Search outcome recorded", operation_id=fingerprint, status="success" if row["status"] == "succeeded" else "failed",
                         tool_name=tool, duration_ms=row["duration_ms"], summary=f"{len(row['results'])} source(s); excerpts are unverified")
         for url in plan.inspect_urls:
-            self._inspect(url, scope=scope)
+            self._inspect(url, scope=scope, decision_id=decision_id)
 
     def _safe_result(self, item: Any) -> dict[str, Any] | None:
         from mana_agent.chat.activity import safe_text
@@ -461,7 +500,7 @@ class CodingResearchRuntime:
                 "issue_body": safe_text(data.get("metadata", {}).get("issue_body", ""), 6000),
                 "evidence_kind": "search_excerpt", "trust": "untrusted_reference"})
 
-    def _inspect(self, url: str, *, scope: str) -> None:
+    def _inspect(self, url: str, *, scope: str, decision_id: str) -> None:
         url = public_source_url(url)
         if url not in {row["url"] for row in self._results()}:
             raise CodingResearchError("Source inspection must reference an observed search result")
@@ -481,17 +520,23 @@ class CodingResearchRuntime:
         started = time.perf_counter()
         try:
             if self.inspector is not None:
-                result = self.inspector(url)
+                result = self._invoke("browser_inspect", {"url": url}, lambda args: self.inspector(args["url"]),
+                                      call_id=f"research:inspect:{key}", decision_id=decision_id, surface="research")
             else:
                 from mana_agent.connectors.browser.runtime_tools import build_browser_tools
+                from mana_agent.tool_runtime.gateway import normalize_result
+
                 tools = {tool.name: tool for tool in build_browser_tools()}
                 session_id = f"coding-research-{_hash(self.task_id)}"
-                opened = json.loads(tools["browser_open"].call({"session_id": session_id, "url": url}))
+                opened = self._invoke("browser_open", {"session_id": session_id, "url": url},
+                                      lambda args: normalize_result(tools["browser_open"].call(args)),
+                                      call_id=f"research:open:{key}", decision_id=decision_id)
                 if not opened.get("ok"):
                     raise CodingResearchError("Source could not be opened")
-                self._authority()
                 self._save("coding_research_before_inspect", tool_call=True)
-                result = json.loads(tools["browser_inspect"].call({"session_id": session_id, "tab_id": opened["tab_id"]}))
+                result = self._invoke("browser_inspect", {"session_id": session_id, "tab_id": opened["tab_id"]},
+                                      lambda args: normalize_result(tools["browser_inspect"].call(args)),
+                                      call_id=f"research:inspect:{key}", decision_id=decision_id)
             self._authority()
             if not result.get("ok", True):
                 raise CodingResearchError("Source could not be inspected")

@@ -27,6 +27,9 @@ class ToolOperationRequest(BaseModel):
     tool_name: str = Field(min_length=1)
     arguments: dict[str, Any] = Field(default_factory=dict, repr=False)
     required_capability: str = Field(min_length=1)
+    tool_identity: str = ""
+    registration_revision: str = ""
+    invocation_mode: str = "direct"
     authorization_scope: str = Field(min_length=1)
     workspace_root: str = Field(min_length=1)
     timeout_seconds: float = Field(default=120, gt=0)

@@ -4,6 +4,15 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
+### Unified Tool Runtime
+
+- 2026-12-15 — Core and TUI 0.19.0, Desktop 0.5.0. Derive model
+  specifications, catalogs, and policy metadata from scoped registrations.
+  Use shared ToolRunner admission for direct, programmatic, worker, queue, and
+  protocol calls. Bind MCP approvals to the advertised tool revision. Expose
+  the catalog to CLI, TUI, Desktop, and API consumers. See the
+  [architecture and verification commands](docs/regressions/unified-tool-runtime.md).
+
 - 2026-12-15 — Desktop 0.4.0 and Core/TUI 0.18.3. Route multiple Desktop
   chats concurrently and queue work for a busy checkout. Stream scoped run
   activity into chat, generate titles for untitled chats, and add confirmed

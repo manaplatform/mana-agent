@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -19,13 +20,21 @@ def create_mcp_server(*, repo_root: str | Path) -> Any:
     except ImportError as exc:
         raise RuntimeError("MCP server support requires the 'mcp' package; reinstall mana-agent") from exc
 
+    from mana_agent.tool_runtime.providers import builtin_tools
+
+    def description(name: str) -> str:
+        item = builtin_tools().resolve(name)
+        if item is None:
+            raise ValueError(f"Unregistered MCP tool {name!r}")
+        return item.description
+
     root = Path(repo_root).resolve()
     manager = ToolsManager(root)
     app = FastMCP("Mana-Agent", instructions="Repository tools served by Mana-Agent's validated tool manager.", json_response=True)
 
     def _run(kind: QueueJobType, payload: dict[str, Any]) -> dict[str, Any]:
         job = QueueJob(
-            job_id="mcp-local-call",
+            job_id=f"mcp-{uuid.uuid4().hex}",
             job_type=kind,
             task_id="mcp",
             requested_by_agent_id="mcp_client",
@@ -34,31 +43,31 @@ def create_mcp_server(*, repo_root: str | Path) -> Any:
         result = manager.execute_job(job)
         return {"ok": result.ok, "result": result.result, "error": result.error}
 
-    @app.tool(name="repo_search", description="Search text in the configured repository.")
+    @app.tool(name="repo_search", description=description("repo_search"))
     def repo_search(query: str, glob: str = "**/*", regex: bool = False, limit: int = 100) -> dict[str, Any]:
         return _run(QueueJobType.REPO_SEARCH, {"query": query, "glob": glob, "regex": regex, "limit": limit})
 
-    @app.tool(name="repo_read", description="Read a repository-relative UTF-8 file.")
+    @app.tool(name="repo_read", description=description("repo_read"))
     def repo_read(path: str) -> dict[str, Any]:
         return _run(QueueJobType.REPO_READ, {"path": path})
 
-    @app.tool(name="git_status", description="Return repository git status.")
+    @app.tool(name="git_status", description=description("git_status"))
     def git_status() -> dict[str, Any]:
         return _run(QueueJobType.GIT_STATUS, {})
 
-    @app.tool(name="git_diff", description="Return repository git diff.")
+    @app.tool(name="git_diff", description=description("git_diff"))
     def git_diff(path: str = "", staged: bool = False) -> dict[str, Any]:
         return _run(QueueJobType.GIT_DIFF, {"path": path, "staged": staged})
 
-    @app.tool(name="run_command", description="Run a policy-checked repository shell command.")
+    @app.tool(name="run_command", description=description("run_command"))
     def run_command(command: str) -> dict[str, Any]:
         return _run(QueueJobType.SHELL, {"command": command})
 
-    @app.tool(name="document", description="Run a validated Mana-Agent document operation.")
+    @app.tool(name="document", description=description("document"))
     def document(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         return _run(QueueJobType.DOCUMENT, {"tool_name": tool_name, "args": args})
 
-    @app.tool(name="git", description="Run a validated Mana-Agent git tool.")
+    @app.tool(name="git", description=description("git"))
     def git(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         return _run(QueueJobType.GIT, {"tool_name": tool_name, "args": args})
 

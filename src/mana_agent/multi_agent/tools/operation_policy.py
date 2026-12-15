@@ -12,39 +12,12 @@ class OperationPolicy:
     repository: bool = True
 
 
-READ_TOOLS = frozenset({
-    "read_file", "read_skill", "ls", "list_files", "repo_search", "repo_batch_read",
-    "repo_batch_search", "batch_read_files", "batch_search_files", "batch_list_files",
-    "find_symbols", "call_graph", "read_symbol", "navigate_symbol", "repository_map", "context_read_artifact", "git_status", "git_diff", "git_log",
-    "git_show", "git_help", "conversation_context_read", "memory_read",
-})
-WRITE_TOOLS = frozenset({
-    "write_file", "create_file", "delete_file", "edit_file", "multi_edit_file", "apply_patch",
-    "apply_patch_batch", "batch_write_files", "batch_apply_patches", "batch_move_files", "batch_delete_files",
-})
-COMMAND_TOOLS = frozenset({"run_command", "run_script_once", "shell", "verify_project"})
-CONTROL_TOOLS = frozenset({"approval_request", "request_user_approval", "wait_for_approval"})
-
-
 def builtin_policy(name: str) -> OperationPolicy | None:
-    """Only exact registered names confer effects; unknown names fail closed."""
-    name = name.replace(".", "_")
-    if name in READ_TOOLS:
-        return OperationPolicy("repository_read", "read_only")
-    if name in WRITE_TOOLS:
-        return OperationPolicy("repository_write", "mutation")
-    if name in COMMAND_TOOLS:
-        return OperationPolicy("test_execution" if name == "verify_project" else "shell_execution", "command")
-    if name in CONTROL_TOOLS:
-        return OperationPolicy("approval", "external", repository=False)
-    # Git's own exact command registry and transactional gate validate argv.
-    if name in {
-        "git_generic", "git_branch", "git_create_branch", "git_add", "git_commit", "git_push",
-        "git_pull", "git_fetch", "git_remote", "git_merge", "git_rebase", "git_revert",
-        "git_reset", "git_clean", "git_tag", "git_config", "git_checkout", "git_switch",
-    }:
-        return OperationPolicy("git_execution", "command")
-    return None
+    """Only exact registered names confer effects."""
+    from mana_agent.tool_runtime.providers import builtin_tools
+
+    item = builtin_tools().resolve(name)
+    return item.policy() if item else None
 
 
 def validate_arguments(value: Any, schema: dict[str, Any], path: str = "arguments", *,

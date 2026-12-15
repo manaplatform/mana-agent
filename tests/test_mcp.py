@@ -196,25 +196,29 @@ def test_approved_mcp_action_rehydrates_only_its_exact_provider_tool(monkeypatch
         parent_task_id="task-kaggle",
         actor="model_tool",
         originating_agent="ask_agent",
-        server_revision="test-revision",
+        server_revision="test-revision", tool_revision="tool-1",
     )
     action = adapter.build_intent()
     calls = []
 
-    class _RegisteredTool:
-        metadata = {
-            "mcp_provider_id": "kaggle",
-            "mcp_tool_name": "authorize",
-            "mcp_server_revision": "test-revision",
-        }
+    from mana_agent.llm.tools import ToolBinding
+    from mana_agent.tool_runtime.registry import ToolRegistration
 
-        def call(self, arguments):
-            calls.append(arguments)
-            return {"ok": True, "tool_name": "authorize"}
+    registration = ToolRegistration("mcp__kaggle__authorize", "Authorize a session.", "mcp:kaggle",
+                                    "mcp", "mcp", "external", {"type": "object"},
+                                    revision="tool-1", trust="untrusted_external")
+
+    def authorize(**arguments):
+        calls.append(arguments)
+        return {"ok": True, "tool_name": "authorize"}
+
+    selected = ToolBinding.registered(name=registration.name, func=authorize, definition=registration,
+        metadata={"mcp_provider_id": "kaggle", "mcp_tool_name": "authorize",
+                  "mcp_server_revision": "test-revision", "mcp_tool_revision": "tool-1"})
 
     monkeypatch.setattr(
         "mana_agent.mcp.tools.discovered_mcp_tools",
-        lambda *, server_ids: ([_RegisteredTool()], []),
+        lambda *, server_ids: ([selected], []),
     )
 
     resumed = AgentChatGateway._mcp_adapter_for_stored_action(
@@ -226,7 +230,7 @@ def test_approved_mcp_action_rehydrates_only_its_exact_provider_tool(monkeypatch
     assert resumed.execute(action)["ok"] is True
     assert calls == [{"request": "authorize this session"}]
 
-    _RegisteredTool.metadata["mcp_server_revision"] = "changed"
+    selected.metadata["mcp_server_revision"] = "changed"
     with pytest.raises(PermissionError, match="settings changed"):
         AgentChatGateway._mcp_adapter_for_stored_action(action, protected_context=adapter.protected_action_context())
 

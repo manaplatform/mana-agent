@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from mana_agent.llm.tools import ToolBinding
+from mana_agent.tool_runtime.registry import ToolRegistration
 from pydantic import BaseModel, Field
 
 from .service import (
@@ -79,16 +80,8 @@ def _result(operation) -> str:
 def build_automation_tools(root: str | Path) -> list[Any]:
     service = AutomationService(root)
     return [
-        ToolBinding.from_callable(
-            name="automation_create",
-            description=(
-                "Create and deploy a durable automation from a complete typed semantic trigger and job. "
-                "Call this directly when the validated operation is create; do not list existing "
-                "automations first. "
-                "Use interval/every_seconds for exact elapsed intervals, cron only for calendar schedules, "
-                "and once/run_at for one-time jobs. Returns the persisted record and truthful deployment."
-            ),
-            input_model=_Create,
+        ToolBinding.registered(
+            name='automation_create',
             metadata={"transactional_adapter": "automation_create"},
             func=lambda name, description, trigger, job, timezone, target_runtime,
             permission_references, retry_policy, misfire_policy, idempotency_key,
@@ -101,57 +94,44 @@ def build_automation_tools(root: str | Path) -> list[Any]:
                 idempotency_key=idempotency_key,
             )),
         ),
-        ToolBinding.from_callable(
-            name="automation_get", description="Get one canonical persisted automation definition.",
-            input_model=_Id,
+        ToolBinding.registered(
+            name='automation_get',
             func=lambda automation_id, source_decision_id: _result(lambda: service.get(automation_id)),
         ),
-        ToolBinding.from_callable(
-            name="automation_list",
-            description=(
-                "List canonical persisted automations only when the validated operation is list. "
-                "Never use this as discovery or a prerequisite for automation creation."
-            ),
-            input_model=_Decision,
+        ToolBinding.registered(
+            name='automation_list',
             func=lambda source_decision_id: _result(
                 lambda: [item.to_dict() for item in service.list()]
             ),
         ),
-        ToolBinding.from_callable(
-            name="automation_status", description="Inspect deployment health and recent persisted runs.",
-            input_model=_Id,
+        ToolBinding.registered(
+            name='automation_status',
             func=lambda automation_id, source_decision_id: _result(lambda: service.status(automation_id)),
         ),
-        ToolBinding.from_callable(
-            name="automation_update",
-            description="Explicitly update a canonical automation and reconcile its persistent deployment.",
-            input_model=_Update,
+        ToolBinding.registered(
+            name='automation_update',
             func=lambda automation_id, changes, source_decision_id: _result(
                 lambda: service.update(automation_id, changes)
             ),
         ),
-        ToolBinding.from_callable(
-            name="automation_delete", description="Delete an automation and every managed scheduler artifact.",
-            input_model=_Id,
+        ToolBinding.registered(
+            name='automation_delete',
             func=lambda automation_id, source_decision_id: _result(lambda: service.delete(automation_id)),
         ),
-        ToolBinding.from_callable(
-            name="automation_enable", description="Enable and redeploy a persisted automation.",
-            input_model=_Id,
+        ToolBinding.registered(
+            name='automation_enable',
             func=lambda automation_id, source_decision_id: _result(
                 lambda: service.update(automation_id, {"enabled": True})
             ),
         ),
-        ToolBinding.from_callable(
-            name="automation_disable", description="Disable a persisted automation and remove its active wakeup.",
-            input_model=_Id,
+        ToolBinding.registered(
+            name='automation_disable',
             func=lambda automation_id, source_decision_id: _result(
                 lambda: service.update(automation_id, {"enabled": False})
             ),
         ),
-        ToolBinding.from_callable(
-            name="automation_run_now", description="Claim and execute one persisted automation immediately.",
-            input_model=_Id,
+        ToolBinding.registered(
+            name='automation_run_now',
             func=lambda automation_id, source_decision_id: _result(
                 lambda: service.execute(automation_id, force=True)
             ),
@@ -159,11 +139,7 @@ def build_automation_tools(root: str | Path) -> list[Any]:
     ]
 
 
-AUTOMATION_TOOL_NAMES = (
-    "automation_create", "automation_get", "automation_list", "automation_status",
-    "automation_update", "automation_delete", "automation_enable",
-    "automation_disable", "automation_run_now",
-)
+
 
 AUTOMATION_OPERATION_TOOLS: dict[str, tuple[str, ...]] = {
     "create": ("automation_create",),
@@ -176,3 +152,64 @@ AUTOMATION_OPERATION_TOOLS: dict[str, tuple[str, ...]] = {
     "disable": ("automation_disable",),
     "run_now": ("automation_run_now",),
 }
+
+
+TOOL_REGISTRATIONS = (
+    ToolRegistration(
+        name='automation_create',
+        description='Create and deploy a durable automation from a complete typed semantic trigger and job. Call this directly when the validated operation is create; do not list existing automations first. Use interval/every_seconds for exact elapsed intervals, cron only for calendar schedules, and once/run_at for one-time jobs. Returns the persisted record and truthful deployment.',
+        lane_capabilities=('automation',), provider='automation', category='automation', capability='automation', effect='external',
+        schema=_Create, surfaces=frozenset(('chat_catalog',)),
+    ),
+    ToolRegistration(
+        name='automation_get',
+        description='Get one canonical persisted automation definition.',
+        lane_capabilities=('automation',), provider='automation', category='automation', capability='automation', effect='read_only',
+        schema=_Id,
+    ),
+    ToolRegistration(
+        name='automation_list',
+        description='List canonical persisted automations only when the validated operation is list. Never use this as discovery or a prerequisite for automation creation.',
+        lane_capabilities=('automation',), provider='automation', category='automation', capability='automation', effect='read_only',
+        schema=_Decision, surfaces=frozenset(('chat_catalog',)),
+    ),
+    ToolRegistration(
+        name='automation_status',
+        description='Inspect deployment health and recent persisted runs.',
+        lane_capabilities=('automation',), provider='automation', category='automation', capability='automation', effect='read_only',
+        schema=_Id, surfaces=frozenset(('chat_catalog',)),
+    ),
+    ToolRegistration(
+        name='automation_update',
+        description='Explicitly update a canonical automation and reconcile its persistent deployment.',
+        lane_capabilities=('automation',), provider='automation', category='automation', capability='automation', effect='external',
+        schema=_Update, surfaces=frozenset(('chat_catalog',)),
+    ),
+    ToolRegistration(
+        name='automation_delete',
+        description='Delete an automation and every managed scheduler artifact.',
+        lane_capabilities=('automation',), provider='automation', category='automation', capability='automation', effect='external',
+        schema=_Id, surfaces=frozenset(('chat_catalog',)),
+    ),
+    ToolRegistration(
+        name='automation_enable',
+        description='Enable and redeploy a persisted automation.',
+        lane_capabilities=('automation',), provider='automation', category='automation', capability='automation', effect='external',
+        schema=_Id, surfaces=frozenset(('chat_catalog',)),
+    ),
+    ToolRegistration(
+        name='automation_disable',
+        description='Disable a persisted automation and remove its active wakeup.',
+        lane_capabilities=('automation',), provider='automation', category='automation', capability='automation', effect='external',
+        schema=_Id, surfaces=frozenset(('chat_catalog',)),
+    ),
+    ToolRegistration(
+        name='automation_run_now',
+        description='Claim and execute one persisted automation immediately.',
+        lane_capabilities=('automation',), provider='automation', category='automation', capability='automation', effect='external',
+        schema=_Id, surfaces=frozenset(('chat_catalog',)),
+    ),
+)
+
+
+AUTOMATION_TOOL_NAMES = tuple(tool.name for tool in TOOL_REGISTRATIONS)

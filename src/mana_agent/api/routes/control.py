@@ -65,6 +65,15 @@ def dispatch_command(payload: CommandRequest, request: Request, authorization: s
     return result.model_dump(mode="json")
 
 
+@router.get("/tools")
+def list_tools(authorization: str | None = Header(None)) -> list[dict]:
+    """Describe registered capabilities without initializing integrations."""
+    from mana_agent.tool_runtime.providers import public_tool_rows
+
+    _require_token(authorization)
+    return public_tool_rows()
+
+
 @router.get("/connectors")
 def list_connectors(request: Request) -> list[dict[str, Any]]:
     return _services(request)[3].list()

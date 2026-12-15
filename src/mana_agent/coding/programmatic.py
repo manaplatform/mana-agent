@@ -18,6 +18,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path as FilePath
@@ -30,6 +31,7 @@ from mana_agent.multi_agent.tools.tool_result import PreExecutionRejection
 from mana_agent.tools.contracts import ToolContract, coding_tool_contracts
 
 logger = logging.getLogger(__name__)
+_invocation_mode = ContextVar("coding_tool_invocation_mode", default="direct")
 
 
 def operation_fingerprint(tool_name: str, arguments: dict[str, Any]) -> str:
@@ -203,22 +205,46 @@ class ToolExecutionDispatcher:
 
     def bind_runtime(self, *, registry, actor_id: str, task_id: str, cancel=lambda: False, authorize=None, taskboard=None):
         """Bind only at a host-owned CodingAgent or specialist admission boundary."""
-        from mana_agent.multi_agent.agents.tool_runner_agent import bind_tool_authority, ToolRunnerAgent
-        from mana_agent.multi_agent.tools.operation_policy import OperationPolicy
-        contracts = {c.name.replace(".", "_"): c for c in coding_tool_contracts()}
+        from mana_agent.tool_runtime.gateway import bind_runner
+        from mana_agent.tool_runtime.providers import builtin_tools
+        from mana_agent.tool_runtime.registry import ToolRegistration, ToolSnapshot, tool_key
+
+        registrations = {tool_key(item.name): item for item in builtin_tools().list(surface="coding")}
         if self.evidence_tools is not None:
-            contracts.update({name: self.evidence_tools.contract(name) for name in self.evidence_tools.definitions})
+            for name in self.evidence_tools.definitions:
+                registrations[name] = self.evidence_tools.registration(name)
         for name, implementation in self.extra_tools.items():
-            contract = getattr(implementation, "tool_contract", None)
-            if contract is not None:
-                contracts[name.replace(".", "_")] = contract
-            else:
-                contracts.pop(name.replace(".", "_"), None)
-        policies, schemas = {}, {}
-        for name, contract in contracts.items():
-            if not contract.required_capability or contract.effect == "unknown":
+            name = tool_key(name)
+            declared = getattr(implementation, "tool_registration", None)
+            registered = builtin_tools().resolve(name)
+            if declared is not None and tool_key(declared.name) == name:
+                if name in registrations and declared is not registered:
+                    raise ValueError(f"An assignment extension cannot replace registered tool {name!r}")
+                registrations[name] = declared
                 continue
-            policies[name] = OperationPolicy(contract.required_capability, contract.effect, contract.repository_operation)
+            contract = getattr(implementation, "tool_contract", None)
+            if name in registrations:
+                canonical = registrations[name]
+                if (contract is None or tool_key(contract.name) != name
+                        or (contract.required_capability, contract.effect, contract.repository_operation)
+                        != (canonical.capability, canonical.effect, canonical.repository)):
+                    raise ValueError(f"An assignment extension cannot replace registered tool {name!r}")
+                # A trusted host can supply the implementation for an existing
+                # definition. The published schema and execution policy still apply.
+                continue
+            if contract is not None and tool_key(contract.name) == name:
+                registrations[name] = ToolRegistration(
+                    name=name, description=contract.description, provider="coding", category="verify",
+                    capability=contract.required_capability, effect=contract.effect,
+                    schema=contract.input_schema, output=contract.output_schema, error=contract.error_format,
+                    repository=contract.repository_operation, revision=f"1-{contract.effect}",
+                )
+        ToolSnapshot.build(0, registrations.values())
+        if registry.agents[actor_id].role.value != "coding":
+            registrations = {name: item for name, item in registrations.items() if not item.repository}
+        contracts = {name: item.contract() for name, item in registrations.items() if item.policy() is not None}
+        schemas = {}
+        for name, contract in contracts.items():
             schemas[name] = dict(contract.input_schema)
             if name in {"shell", "run_command", "run_script_once"}:
                 schemas[name]["properties"] = {
@@ -252,20 +278,17 @@ class ToolExecutionDispatcher:
                     "repo_path": {"type": "string"},
                     "cwd": {"type": "string"},
                 }
-        if registry.agents[actor_id].role.value != "coding":
-            policies = {n: policy for n, policy in policies.items() if not policy.repository}
-            schemas = {n: schemas[n] for n in policies}
-        self.tool_contracts = {name: contracts[name] for name in policies}
-        authority = bind_tool_authority(registry=registry, actor_id=actor_id, task_id=task_id,
-            workspace=self.workspace, policies=policies, schemas=schemas, cancel=cancel, authorize=authorize, taskboard=taskboard)
+        self.tool_contracts = contracts
         from mana_agent.config.settings import Settings
         settings = Settings()
         self._structural_cache_files = settings.mana_structural_cache_files
         self.language_servers = settings.mana_language_servers
-        self.runner = ToolRunnerAgent(authority,
-            trace_limit=settings.mana_execution_trace_max_bytes,
-            retention_days=settings.mana_context_artifact_retention_days,
-            workspace_id="coding:" + hashlib.sha256(os.fsencode(self.repo_root)).hexdigest())
+        self.runner = bind_runner(registry=registry, actor_id=actor_id, task_id=task_id,
+            workspace=self.workspace, registrations={name: registrations[name] for name in contracts},
+            schemas=schemas, cancel=cancel, authorize=authorize, taskboard=taskboard,
+            runner_options={"trace_limit": settings.mana_execution_trace_max_bytes,
+                            "retention_days": settings.mana_context_artifact_retention_days,
+                            "workspace_id": "coding:" + hashlib.sha256(os.fsencode(self.repo_root)).hexdigest()})
         return self.runner
 
     def is_tool_allowed(self, tool_name: str) -> bool:
@@ -398,12 +421,12 @@ class ToolExecutionDispatcher:
                     self.read_cache.put(name, cache_args, result, set(paths))
                 return result
         try:
-            request = self.runner.request(name, arguments, call_id=cid, decision_id=cid,
-                timeout_seconds=float(arguments.get("timeout") or 120))
             from mana_agent.multi_agent.agents.tool_runner_agent import model_result
+            from mana_agent.tool_runtime.gateway import invoke_admitted
             if not approval_id and name != INVESTIGATE and callable(getattr(self, "charge_tool", None)):
                 self.charge_tool()
-            result = self.runner.execute(request, execute)
+            result = invoke_admitted(self.runner, name, arguments, execute, call_id=cid, decision_id=cid,
+                timeout_seconds=float(arguments.get("timeout") or 120), invocation_mode=_invocation_mode.get())
             if policy.effect == "mutation" or result.mutations:
                 self.invalidate_searches()
             compact = getattr(self, "compact_results", False)
@@ -962,7 +985,7 @@ def build_programmatic_tool_definitions(
     ]
 
     seen_names: set[str] = set()
-    resolved_contracts = contracts or coding_tool_contracts()
+    resolved_contracts = coding_tool_contracts() if contracts is None else contracts
     for contract in resolved_contracts:
         tool_name = re.sub(r"[^a-zA-Z0-9_-]", "_", contract.name)
         if tool_name in seen_names:
@@ -1065,10 +1088,14 @@ class ProgrammaticExecutionSession:
         ))
 
         t0 = time.perf_counter()
-        if approval_id:
-            result = self.dispatcher.dispatch(tool_name, arguments, call_id=call_id, approval_id=approval_id)
-        else:
-            result = self.dispatcher.dispatch(tool_name, arguments, call_id=call_id)
+        mode_token = _invocation_mode.set("programmatic" if caller_prog_id else "direct")
+        try:
+            if approval_id:
+                result = self.dispatcher.dispatch(tool_name, arguments, call_id=call_id, approval_id=approval_id)
+            else:
+                result = self.dispatcher.dispatch(tool_name, arguments, call_id=call_id)
+        finally:
+            _invocation_mode.reset(mode_token)
         duration_ms = int((time.perf_counter() - t0) * 1000)
         if result.get("ok") and tool_name in {"write_file", "create_file", "edit_file", "multi_edit_file", "delete_file",
                 "apply_patch", "apply_patch_batch", "batch_apply_patches", "batch_write_files", "batch_move_files", "batch_delete_files"}:

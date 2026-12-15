@@ -1,0 +1,220 @@
+"""Versioned tool definitions. Snapshots contain metadata, never credentials or handlers."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Mapping
+from copy import deepcopy
+from dataclasses import dataclass, field
+from functools import cached_property
+from threading import RLock
+from types import MappingProxyType
+from typing import Any, Literal
+
+from pydantic import BaseModel
+
+Effect = Literal["unknown", "read_only", "mutation", "command", "external"]
+Schema = Mapping[str, Any] | type[BaseModel] | Callable[[], dict[str, Any]]
+
+
+def tool_key(name: str) -> str:
+    return name.strip().replace(".", "_")
+
+
+def _freeze_schema_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return MappingProxyType({name: _freeze_schema_value(item) for name, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_schema_value(item) for item in value)
+    return value
+
+
+def _copy_schema_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {name: _copy_schema_value(item) for name, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_copy_schema_value(item) for item in value]
+    return deepcopy(value)
+
+
+def _schema_value(schema: Schema) -> dict[str, Any]:
+    if isinstance(schema, type) and issubclass(schema, BaseModel):
+        return schema.model_json_schema()
+    if callable(schema):
+        return schema()
+    return _copy_schema_value(schema)
+
+
+@dataclass(frozen=True)
+class ToolRegistration:
+    name: str
+    description: str
+    provider: str
+    category: str
+    capability: str
+    effect: Effect
+    schema: Schema = field(repr=False, compare=False)
+    output: Schema = field(default_factory=dict, repr=False, compare=False)
+    error: Schema = field(default_factory=dict, repr=False, compare=False)
+    projections: tuple[tuple[str, Schema], ...] = field(default=(), repr=False, compare=False)
+    repository: bool = False
+    aliases: tuple[str, ...] = ()
+    groups: tuple[str, ...] = ()
+    lane_capabilities: tuple[str, ...] = ()
+    surfaces: frozenset[str] = frozenset()
+    modes: frozenset[str] = frozenset({"direct", "async", "programmatic", "worker", "queue", "protocol"})
+    trust: str = "first_party"
+    revision: str = "1"
+    approval: str = "existing_policy"
+    resources: tuple[str, ...] = ()
+    retry: str = "existing_policy"
+    safety_rules: tuple[str, ...] = ()
+    examples: tuple[dict[str, Any], ...] = field(default=(), repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        for field_name in ("schema", "output", "error"):
+            value = getattr(self, field_name)
+            if isinstance(value, Mapping):
+                object.__setattr__(self, field_name, _freeze_schema_value(value))
+        object.__setattr__(self, "projections", tuple(
+            (name, _freeze_schema_value(model)) for name, model in self.projections
+        ))
+        object.__setattr__(self, "examples", tuple(_freeze_schema_value(self.examples)))
+        object.__setattr__(self, "safety_rules", tuple(self.safety_rules))
+
+    @property
+    def identity(self) -> str:
+        return f"{self.provider}:{self.name}"
+
+    @cached_property
+    def _input_schema(self) -> dict[str, Any]:
+        return deepcopy(_schema_value(self.schema))
+
+    @cached_property
+    def _output_schema(self) -> dict[str, Any]:
+        return deepcopy(_schema_value(self.output))
+
+    def input_model(self, surface: str = "") -> Schema:
+        return next((model for name, model in self.projections if name == surface), self.schema)
+
+    def input_schema(self, surface: str = "") -> dict[str, Any]:
+        if surface and self.input_model(surface) is not self.schema:
+            return deepcopy(_schema_value(self.input_model(surface)))
+        return deepcopy(self._input_schema)
+
+    def output_schema(self) -> dict[str, Any]:
+        return deepcopy(self._output_schema)
+
+    def contract(self):
+        from mana_agent.tools.contracts import ToolContract
+
+        return ToolContract(name=self.name, description=self.description, input_schema=self.input_schema(),
+                            output_schema=self.output_schema(), error_format=deepcopy(_schema_value(self.error)),
+                            required_capability=self.capability, effect=self.effect, repository_operation=self.repository,
+                            safety_rules=list(self.safety_rules), examples=_copy_schema_value(self.examples))
+
+    def policy(self):
+        from mana_agent.multi_agent.tools.operation_policy import OperationPolicy
+
+        if not self.capability or self.effect not in {"read_only", "mutation", "command", "external"}:
+            return None
+        return OperationPolicy(self.capability, self.effect, self.repository)
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            "id": self.identity, "name": self.name, "description": self.description,
+            "category": self.category, "provider": self.provider, "required_capabilities": [self.capability],
+            "effect": self.effect, "modes": sorted(self.modes), "revision": self.revision, "trust": self.trust,
+        }
+
+
+@dataclass(frozen=True)
+class ToolSnapshot:
+    generation: int
+    _names: Mapping[str, ToolRegistration] = field(repr=False)
+    _definitions: Mapping[str, ToolRegistration] = field(repr=False)
+
+    @classmethod
+    def build(cls, generation: int, definitions: Iterable[ToolRegistration]) -> ToolSnapshot:
+        names: dict[str, ToolRegistration] = {}
+        identities: dict[str, ToolRegistration] = {}
+        for definition in definitions:
+            if not definition.name or not definition.provider or not definition.revision:
+                raise ValueError("Tool registration requires a name, provider, and revision")
+            if definition.identity in identities:
+                raise ValueError(f"Duplicate tool identity {definition.identity!r}")
+            identities[definition.identity] = definition
+            for name in {tool_key(item) for item in (definition.name, *definition.aliases)}:
+                if not name or name in names:
+                    raise ValueError(f"Conflicting tool registration for {name!r}")
+                names[name] = definition
+        return cls(generation, MappingProxyType(names), MappingProxyType(identities))
+
+    def resolve(self, name: str) -> ToolRegistration | None:
+        return self._names.get(tool_key(name))
+
+    def describe(self, name: str) -> dict[str, Any] | None:
+        definition = self.resolve(name)
+        return definition.describe() if definition else None
+
+    def list(self, *, surface: str = "", provider: str = "") -> tuple[ToolRegistration, ...]:
+        return tuple(item for item in self._definitions.values()
+                     if (not surface or surface in item.surfaces) and (not provider or provider == item.provider))
+
+    def search(self, query: str) -> tuple[ToolRegistration, ...]:
+        terms = query.casefold().split()
+        return tuple(item for item in self.list() if all(
+            term in " ".join((item.name, item.description, item.category, *item.aliases)).casefold()
+            for term in terms))
+
+    def scope(self, *, names: Iterable[str] | None = None, surface: str = "") -> ToolSnapshot:
+        selected = None if names is None else {self.resolve(name).identity for name in names if self.resolve(name)}
+        return ToolSnapshot.build(self.generation, (item for item in self.list(surface=surface)
+                                  if selected is None or item.identity in selected))
+
+    def validate(self, name: str, arguments: dict[str, Any]) -> None:
+        from mana_agent.multi_agent.tools.operation_policy import validate_arguments
+
+        item = self.resolve(name)
+        if item is None:
+            raise KeyError(name)
+        validate_arguments(arguments, item.input_schema(), redact_keys=True)
+
+
+class ToolRegistry:
+    """Atomically publish complete, conflict-checked definition snapshots."""
+
+    def __init__(self, definitions: Iterable[ToolRegistration] = ()) -> None:
+        self._lock = RLock()
+        self._snapshot = ToolSnapshot.build(0, definitions)
+
+    def snapshot(self) -> ToolSnapshot:
+        with self._lock:
+            return self._snapshot
+
+    def register(self, *definitions: ToolRegistration) -> ToolSnapshot:
+        with self._lock:
+            return self._publish((*self._snapshot.list(), *definitions))
+
+    def unregister(self, identity: str) -> ToolSnapshot:
+        with self._lock:
+            return self._publish(item for item in self._snapshot.list() if item.identity != identity)
+
+    def refresh(self, provider: str, definitions: Iterable[ToolRegistration], *, expected_generation: int) -> ToolSnapshot:
+        with self._lock:
+            if expected_generation != self._snapshot.generation:
+                raise ValueError("Tool registry changed before provider refresh")
+            supplied = tuple(definitions)
+            if any(item.provider != provider for item in supplied):
+                raise ValueError("Provider refresh contains a different provider identity")
+            old = {item.identity: item for item in self._snapshot.list(provider=provider)}
+            if any(item.identity in old and item is not old[item.identity] and
+                   item.revision == old[item.identity].revision for item in supplied):
+                raise ValueError("Replacing a tool requires a new registration revision")
+            return self._publish((*[item for item in self._snapshot.list() if item.provider != provider], *supplied))
+
+    def invalidate(self, provider: str, *, expected_generation: int) -> ToolSnapshot:
+        return self.refresh(provider, (), expected_generation=expected_generation)
+
+    def _publish(self, definitions: Iterable[ToolRegistration]) -> ToolSnapshot:
+        self._snapshot = ToolSnapshot.build(self._snapshot.generation + 1, definitions)
+        return self._snapshot

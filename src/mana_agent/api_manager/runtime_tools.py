@@ -9,6 +9,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from mana_agent.llm.tools import ToolBinding
+from mana_agent.tool_runtime.registry import ToolRegistration
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from mana_agent.api_manager.documentation import SemanticDefinition
@@ -542,144 +543,62 @@ def build_api_manager_tools(
         )
 
     return [
-        ToolBinding.from_callable(
-            name="api_workflow_decide",
-            description=(
-                "Record the model's API workflow outcome requirements. This must be the first "
-                "API-route tool call; completion is validated against evidence, not tool names."
-            ),
-            input_model=_WorkflowDecision,
+        ToolBinding.registered(
+            name='api_workflow_decide',
             func=workflow_decide,
         ),
-        ToolBinding.from_callable(
-            name="api_workflow_terminal",
-            description=(
-                "Record an evidence-backed terminal API workflow outcome when complete "
-                "documentation inspection proves that no usable API definition can be "
-                "safely imported or executed. Use only after api_docs_inspect has fully "
-                "consumed the inspected documentation and truncated=false. "
-                "Supply the exact documentation_ref returned by that inspection. "
-                "This tool never imports, previews, or executes an API request."
-            ),
-            input_model=_WorkflowTerminal,
+        ToolBinding.registered(
+            name='api_workflow_terminal',
             func=workflow_terminal,
         ),
-        ToolBinding.from_callable(
-            name="api_docs_inspect",
-            description=(
-                "Read one authorized API documentation URL, workspace file, or pasted text source "
-                "through the API network/file policy. Returns source evidence and documentation_ref "
-                "and never infers, imports, or executes an operation. "
-                "If truncated=true or more_available=true, the inspection is incomplete. "
-                "Continue reading the same source using next_offset as offset before concluding "
-                "that an API specification, endpoint, operation, parameter, or authentication "
-                "detail is absent."
-            ),
-            input_model=_Inspect,
+        ToolBinding.registered(
+            name='api_docs_inspect',
             func=inspect_docs,
         ),
-        ToolBinding.from_callable(
-            name="api_docs_import",
-            description=(
-                "Import authorized OpenAPI/Swagger documentation deterministically. Unstructured "
-                "documentation must use api_docs_import_semantic so its typed semantic definition "
-                "cannot be omitted. Never executes documentation content."
-            ),
-            input_model=_ImportArgs,
+        ToolBinding.registered(
+            name='api_docs_import',
             func=import_docs,
             metadata={"transactional_adapter": "api_integration"},
         ),
-        ToolBinding.from_callable(
-            name="api_docs_import_semantic",
-            description=(
-                "Validate and import unstructured documentation using a required, cited, strict "
-                "SemanticDefinition extracted by the model only from the supplied text evidence. "
-                "Pass the exact inspected source reference in documentation_reference and cite "
-                "that reference from every operation. The semantic_definition argument is "
-                "mandatory; no heuristic extraction runs. If the integration already exists, "
-                "retry this import with its exact refresh_integration_id."
-            ),
-            input_model=_SemanticImport,
+        ToolBinding.registered(
+            name='api_docs_import_semantic',
             func=import_semantic_docs,
             metadata={"transactional_adapter": "api_integration"},
         ),
-        ToolBinding.from_callable(
-            name="api_integrations_list",
-            description="List saved API integration metadata. Does not expose credentials.",
-            input_model=_List,
+        ToolBinding.registered(
+            name='api_integrations_list',
             func=list_integrations,
         ),
-        ToolBinding.from_callable(
-            name="api_integration_get",
-            description="Inspect one saved normalized API integration without credential values.",
-            input_model=_IntegrationId,
+        ToolBinding.registered(
+            name='api_integration_get',
             func=get_integration,
         ),
-        ToolBinding.from_callable(
-            name="api_integration_update",
-            description="Update only explicit mutable integration metadata fields.",
-            input_model=_Update,
+        ToolBinding.registered(
+            name='api_integration_update',
             func=update_integration,
             metadata={"transactional_adapter": "api_integration"},
         ),
-        ToolBinding.from_callable(
-            name="api_integration_delete",
-            description="Delete one saved integration only with explicit delete intent.",
-            input_model=_Delete,
+        ToolBinding.registered(
+            name='api_integration_delete',
             func=delete_integration,
             metadata={"transactional_adapter": "api_integration"},
         ),
-        ToolBinding.from_callable(
-            name="api_operations_search",
-            description=(
-                "Retrieve and rank operations from enabled integrations. This returns candidates only; "
-                "a structured model decision must select an operation before preview or execution."
-            ),
-            input_model=_Search,
+        ToolBinding.registered(
+            name='api_operations_search',
             func=search_operations,
         ),
-        ToolBinding.from_callable(
-            name="api_request_preview",
-            description=(
-                "Build and validate a saved API operation and return a redacted preview. Use before "
-                "every execution. Supply an explicit env:// or mana-secret:// credential_reference "
-                "when the selected operation identifies its authentication scheme but the saved "
-                "integration has not bound a credential. Network-policy exceptions create the exact "
-                "trusted-local approval during preview and return permission_required; stop there "
-                "until the TUI or Desktop resolves it. Arbitrary base URL overrides are not accepted."
-            ),
-            input_model=_Request,
+        ToolBinding.registered(
+            name='api_request_preview',
             func=preview,
         ),
-        ToolBinding.from_callable(
-            name="api_request_execute",
-            description=(
-                "Execute one validated saved API operation through DNS-pinned SSRF protections. "
-                "An explicit credential_reference may resolve a structurally known authentication "
-                "requirement for this request without storing secret material. "
-                "Mutations and network-policy exceptions fail closed unless the trusted approval "
-                "flow supplies an approval reference."
-            ),
-            input_model=_Execute,
+        ToolBinding.registered(
+            name='api_request_execute',
             func=execute,
         ),
     ]
 
 
-API_MANAGER_TOOL_NAMES = (
-    "api_workflow_decide",
-    "api_workflow_terminal",
-    "api_docs_inspect",
-    "api_docs_import",
-    "api_docs_import_semantic",
-    "api_integrations_list",
-    "api_integration_get",
-    "api_integration_update",
-    "api_integration_delete",
-    "api_operations_search",
-    "api_request_preview",
-    "api_request_execute",
-)
+
 
 
 def api_manager_service(root: str | Path) -> ApiManagerService:
@@ -695,3 +614,81 @@ def _service_for_root(resolved_root: str) -> ApiManagerService:
         created = ApiManagerService(resolved_root)
         _SERVICES[resolved_root] = created
         return created
+
+
+TOOL_REGISTRATIONS = (
+    ToolRegistration(
+        name='api_workflow_decide',
+        description="Record the model's API workflow outcome requirements. This must be the first API-route tool call; completion is validated against evidence, not tool names.",
+        lane_capabilities=('api',), provider='api', category='api', capability='api', effect='read_only',
+        schema=_WorkflowDecision, surfaces=frozenset(('chat_catalog',)),
+    ),
+    ToolRegistration(
+        name='api_workflow_terminal',
+        description='Record an evidence-backed terminal API workflow outcome when complete documentation inspection proves that no usable API definition can be safely imported or executed. Use only after api_docs_inspect has fully consumed the inspected documentation and truncated=false. Supply the exact documentation_ref returned by that inspection. This tool never imports, previews, or executes an API request.',
+        lane_capabilities=('api',), provider='api', category='api', capability='api', effect='read_only',
+        schema=_WorkflowTerminal,
+    ),
+    ToolRegistration(
+        name='api_docs_inspect',
+        description='Read one authorized API documentation URL, workspace file, or pasted text source through the API network/file policy. Returns source evidence and documentation_ref and never infers, imports, or executes an operation. If truncated=true or more_available=true, the inspection is incomplete. Continue reading the same source using next_offset as offset before concluding that an API specification, endpoint, operation, parameter, or authentication detail is absent.',
+        lane_capabilities=('api',), provider='api', category='api', capability='api', effect='read_only',
+        schema=_Inspect, surfaces=frozenset(('chat_catalog',)),
+    ),
+    ToolRegistration(
+        name='api_docs_import',
+        description='Import authorized OpenAPI/Swagger documentation deterministically. Unstructured documentation must use api_docs_import_semantic so its typed semantic definition cannot be omitted. Never executes documentation content.',
+        lane_capabilities=('api',), provider='api', category='api', capability='api', effect='external',
+        schema=_ImportArgs, surfaces=frozenset(('chat_catalog',)),
+    ),
+    ToolRegistration(
+        name='api_docs_import_semantic',
+        description='Validate and import unstructured documentation using a required, cited, strict SemanticDefinition extracted by the model only from the supplied text evidence. Pass the exact inspected source reference in documentation_reference and cite that reference from every operation. The semantic_definition argument is mandatory; no heuristic extraction runs. If the integration already exists, retry this import with its exact refresh_integration_id.',
+        lane_capabilities=('api',), provider='api', category='api', capability='api', effect='external',
+        schema=_SemanticImport, surfaces=frozenset(('chat_catalog',)),
+    ),
+    ToolRegistration(
+        name='api_integrations_list',
+        description='List saved API integration metadata. Does not expose credentials.',
+        lane_capabilities=('api',), provider='api', category='api', capability='api', effect='read_only',
+        schema=_List, surfaces=frozenset(('chat_catalog',)),
+    ),
+    ToolRegistration(
+        name='api_integration_get',
+        description='Inspect one saved normalized API integration without credential values.',
+        lane_capabilities=('api',), provider='api', category='api', capability='api', effect='read_only',
+        schema=_IntegrationId, surfaces=frozenset(('chat_catalog',)),
+    ),
+    ToolRegistration(
+        name='api_integration_update',
+        description='Update only explicit mutable integration metadata fields.',
+        lane_capabilities=('api',), provider='api', category='api', capability='api', effect='external',
+        schema=_Update, surfaces=frozenset(('chat_catalog',)),
+    ),
+    ToolRegistration(
+        name='api_integration_delete',
+        description='Delete one saved integration only with explicit delete intent.',
+        lane_capabilities=('api',), provider='api', category='api', capability='api', effect='external',
+        schema=_Delete, surfaces=frozenset(('chat_catalog',)),
+    ),
+    ToolRegistration(
+        name='api_operations_search',
+        description='Retrieve and rank operations from enabled integrations. This returns candidates only; a structured model decision must select an operation before preview or execution.',
+        lane_capabilities=('api',), provider='api', category='api', capability='api', effect='read_only',
+        schema=_Search, surfaces=frozenset(('chat_catalog',)),
+    ),
+    ToolRegistration(
+        name='api_request_preview',
+        description='Build and validate a saved API operation and return a redacted preview. Use before every execution. Supply an explicit env:// or mana-secret:// credential_reference when the selected operation identifies its authentication scheme but the saved integration has not bound a credential. Network-policy exceptions create the exact trusted-local approval during preview and return permission_required; stop there until the TUI or Desktop resolves it. Arbitrary base URL overrides are not accepted.',
+        lane_capabilities=('api',), provider='api', category='api', capability='api', effect='read_only',
+        schema=_Request, surfaces=frozenset(('chat_catalog',)),
+    ),
+    ToolRegistration(
+        name='api_request_execute',
+        description='Execute one validated saved API operation through DNS-pinned SSRF protections. An explicit credential_reference may resolve a structurally known authentication requirement for this request without storing secret material. Mutations and network-policy exceptions fail closed unless the trusted approval flow supplies an approval reference.',
+        lane_capabilities=('api',), provider='api', category='api', capability='api', effect='external',
+        schema=_Execute, surfaces=frozenset(('chat_catalog',)),
+    ),
+)
+
+API_MANAGER_TOOL_NAMES = tuple(tool.name for tool in TOOL_REGISTRATIONS)

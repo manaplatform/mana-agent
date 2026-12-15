@@ -11,6 +11,7 @@ const transfers = ['mana', 'codex', 'claude', 'cursor']
 const sizeLimit = 262_144
 const credentialKinds = ['provider', 'web', 'external', 'mcp']
 const methods: Record<keyof IntegrationMethods, string> = {
+  toolsCatalog: 'tools.catalog',
   mcpRead: 'mcp.read', mcpSave: 'mcp.save', mcpState: 'mcp.state', mcpProbe: 'mcp.probe',
   mcpImport: 'mcp.import', mcpImportCommit: 'mcp.importcommit', mcpExport: 'mcp.export',
   credentialsRead: 'credentials.read', credentialChange: 'credentials.change', credentialProbe: 'credentials.probe',

@@ -283,6 +283,7 @@ METHODS = {
     "settings.credential": Credential,
     "settings.preferences": Parameters,
     "settings.configure": RuntimePreferences,
+    "tools.catalog": Parameters,
     "mcp.read": Parameters,
     "mcp.save": McpSave,
     "mcp.state": McpState,

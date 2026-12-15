@@ -13,7 +13,7 @@ from mana_agent.agent.mode import VerificationCommand
 from mana_agent.agent.plan_service import Question
 from mana_agent.coding.evidence_tools import INTEGRATE, INVESTIGATE
 from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
-from mana_agent.coding.scheduler import WRITE_TOOL_NAMES
+from mana_agent.coding.scheduler import OperationKind, classify_tool_operation
 from mana_agent.repository_evidence.models import RuntimeWiringEvidence
 
 
@@ -51,6 +51,21 @@ VERIFICATION_DESCRIPTION = (
 )
 
 
+def verification_registration(*, read_only: bool = False):
+    from mana_agent.tool_runtime.registry import ToolRegistration
+
+    return ToolRegistration(
+        name=ISOLATED_CHECK_TOOL,
+        description=("Run a focused verification argv in a network-disabled source snapshot."
+                     if read_only else VERIFICATION_DESCRIPTION),
+        provider="coding", category="verify", capability="test_execution",
+        effect="read_only" if read_only else "command",
+        schema=VerificationCommand if read_only else AdaptiveVerificationCommand,
+        repository=True, lane_capabilities=("test_execution",),
+        revision="1-snapshot" if read_only else "1-checkout",
+    )
+
+
 def compact_tool_schema(schema: dict) -> dict:
     """Remove display annotations from a provider projection, preserving validation."""
     compact = {}
@@ -70,7 +85,6 @@ _PATCH_TOOLS = frozenset({"apply_patch", "apply_patch_batch", "batch_apply_patch
 _SOURCE_INSPECTION_PROGRAMS = frozenset({"cat", "find", "grep", "egrep", "fgrep", "head", "ls", "rg", "sed", "tail", "wc"})
 _POSIX_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish"})
 _WINDOWS_SHELLS = frozenset({"cmd", "powershell", "pwsh"})
-_EDIT_AND_CHECK_TOOLS = WRITE_TOOL_NAMES | {ISOLATED_CHECK_TOOL}
 _SEARCH_FORMAT_OPTIONS = frozenset({
     "-n", "--line-number", "-i", "--ignore-case", "-S", "--smart-case", "-F", "--fixed-strings",
     "-x", "--line-regexp", "-w", "--word-regexp", "-o", "--only-matching", "-v", "--invert-match",
@@ -100,7 +114,7 @@ class AdaptiveWriteBudget:
             return True
         if self.result_only:
             return False
-        if name in WRITE_TOOL_NAMES:
+        if classify_tool_operation(name) is OperationKind.WRITE:
             return self.remaining_tools >= 2
         if name == ISOLATED_CHECK_TOOL:
             return True
@@ -121,8 +135,8 @@ class AdaptiveWriteBudget:
     def reject_group(self, names: list[str]) -> tuple[str, str] | None:
         if self.result_only:
             return "RESULT_REQUIRED", f"Call {CODING_RESULT_TOOL} alone with the current outcome or blocker."
-        last_edit = max((index for index, name in enumerate(names) if name in WRITE_TOOL_NAMES), default=-1)
-        optional = sum(name not in _EDIT_AND_CHECK_TOOLS for name in names)
+        last_edit = max((index for index, name in enumerate(names) if classify_tool_operation(name) is OperationKind.WRITE), default=-1)
+        optional = sum(name != ISOLATED_CHECK_TOOL and classify_tool_operation(name) is not OperationKind.WRITE for name in names)
         if last_edit == -1 and self.tool_reserve == 2:
             # A diagnostic check can run before a repair when there is capacity for both.
             optional += names.count(ISOLATED_CHECK_TOOL)

@@ -83,8 +83,13 @@ export type GitHubAccount = {
   username: string; name: string; avatar: string; scopes: string[] | null
   remaining?: number | null; reset_at?: number | null; retry_after?: number | null; verified_at: string
 }
+export type RegisteredTool = {
+  id: string; name: string; description: string; provider: string; category: string
+  effect: string; required_capabilities: string[]; modes: string[]; revision: string
+  available: boolean; unavailability_reason: string; trust: string
+}
 export type IntegrationConnection = {
-  status: ConnectionStatus; job?: string; message?: string; tools?: { name: string; description: string }[]; total?: number
+  status: ConnectionStatus; job?: string; message?: string; tools?: (Pick<RegisteredTool, 'name' | 'description'> & Partial<RegisteredTool>)[]; total?: number
   account?: GitHubAccount; verified_at?: string; remaining?: number | null; retry_after?: number | null; reset_at?: number | null
 }
 export type McpDefinition = {
@@ -106,6 +111,7 @@ export type GitHubSource = 'token' | 'gh_cli' | 'environment' | 'reference'
 type Saved = { saved?: boolean; copied?: boolean; connection?: IntegrationConnection }
 type Job = { job: string }
 export type IntegrationMethods = {
+  toolsCatalog: [undefined, RegisteredTool[]]
   mcpRead: [undefined, McpServer[]]
   mcpSave: [{ version: string; definition: McpDefinition }, Saved]
   mcpState: [{ server: string; version: string; action: 'enable' | 'disable' | 'remove' }, Saved]

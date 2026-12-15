@@ -461,25 +461,44 @@ def test_schema_reference_validation_is_not_skipped():
 def test_worker_single_operation_has_no_model_calls_and_deduplicates(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from mana_agent.multi_agent.runtime import tool_worker_process as worker
+    from mana_agent.llm.tools import ToolBinding
+    from mana_agent.tool_runtime.registry import ToolRegistration
+    from mana_agent.tool_runtime.worker import worker_proof
+
     calls = []
-    class RegisteredTool:
-        name = "selected"
-        input_model = None
-        metadata = {"execution_capability": "repository_read", "execution_effect": "read_only", "repository_operation": True}
-        def call(self, arguments, **kwargs):
-            calls.append(arguments)
-            return {"ok": True, "content": "observed"}
+    registration = ToolRegistration(
+        "selected", "Read selected evidence.", "fixture", "repository",
+        "repository_read", "read_only", {"type": "object"}, repository=True,
+    )
+
+    def selected():
+        calls.append({})
+        return {"ok": True, "content": "observed"}
+
+    binding = ToolBinding.registered(definition=registration, name="selected", func=selected)
     server = worker._ToolWorkerServer()
+    server._operation_key = "test-worker-key"
     server._repo_root = str(tmp_path)
-    server._ask_agent = SimpleNamespace(_build_tools=lambda **kwargs: ([RegisteredTool()], [], [], []))
+    server._ask_agent = SimpleNamespace(_build_tools=lambda **kwargs: ([binding], [], [], []))
     replies = []
     monkeypatch.setattr(server, "_emit", replies.append)
-    runner = make_runner(tmp_path)
-    request = runner.request("selected", {}, call_id="one", decision_id="decision")
-    for _ in range(2):
-        server._handle_execute_operation(worker.WorkerEnvelope(type="execute_operation", request_id="ipc", payload=request.model_dump(mode="json")))
+    request = make_runner(tmp_path).request("selected", {}, call_id="one", decision_id="decision")
+    operation = request.model_copy(update={
+        "tool_identity": registration.identity, "registration_revision": registration.revision,
+    }).model_dump(mode="json")
+    proof = worker_proof(server._operation_key, operation)
+
+    def submit(payload):
+        server._handle_execute_operation(worker.WorkerEnvelope(
+            type="execute_operation", request_id="ipc", payload=payload,
+        ))
+
+    submit(operation)
+    submit({"operation": {**operation, "arguments": {"changed": True}}, "proof": proof})
+    submit({"operation": operation, "proof": proof})
+    submit({"operation": operation, "proof": proof})
     assert calls == [{}]
-    assert len(replies) == 2 and all(reply.type == "ok" for reply in replies)
+    assert [reply.type for reply in replies] == ["error", "error", "ok", "ok"]
 
 
 def test_legacy_redis_payload_does_not_recreate_authority(monkeypatch, tmp_path):

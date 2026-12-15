@@ -2,7 +2,7 @@
 
 > **Scope:** Entire `manaplatform/mana-agent` repository, including CLI, TUI, Desktop, API, model routing, memory, tools, coding engines, workers, and documentation.
 >
-> **Version:** 2026-10-17 · **Rules:** 73 · **Status:** Proposed replacement, for repository review.
+> **Version:** 2026-12-15 · **Rules:** 81 · **Status:** Proposed replacement, for repository review.
 >
 > **Authority:** This file defines repository-local operating rules for AI agents. It never overrides higher-priority system instructions, explicit access controls, provider contracts, platform policies, or a user's required approval. If requirements conflict, stop the affected action and explain the conflict rather than silently bypassing it.
 
@@ -304,6 +304,34 @@ A finished response must identify **Implemented**, **Files changed**, **Verifica
 **Non-negotiable:** Fix the underlying cause, not only the symptom. Do not delete tests or remove documented safety gates to make a change seem successful. Do not reintroduce a known bug or gap without a documented, explicitly approved architectural reason.
 
 ---
+
+## Unified Tool Runtime
+
+Rules 74–81 are mandatory for the entire repository. They extend the registration and decision checks in Rules 12, 18, and 19, the admission requirements in Rules 20–22 and 33, and the regression requirements in Rules 42 and 73.
+
+### Rule 74 — Register each tool once
+`mana_agent.tool_runtime` owns tool definitions through `ToolRegistration`, `ToolRegistry`, and scoped `ToolSnapshot` views. Register provider-owned definitions through the runtime composition in `tool_runtime.providers`. Derive schemas, effects, aliases, availability, catalog entries, lane metadata, and model projections from registrations.
+
+### Rule 75 — Use the runtime in every interface
+Apply the registry and admission requirements to chat, coding, MCP and external connectors, workers, queues, automation, CLI, TUI, Desktop, API, and new interfaces. A protocol-specific schema must be an explicit compatibility projection of its registration. Keep specialized implementations with their domain adapters.
+
+### Rule 76 — Extend the existing provider path
+Inspect the runtime and look for an existing provider and contract before defining a capability. Implement domain behavior with its provider and register it through the composition point. Bind credentials, handlers, task authority, and mutable state at execution scope. Add focused contract and admission tests for new capabilities.
+
+### Rule 77 — Keep discovery model-directed
+Expose scoped manifests before loading full schemas. A validated model decision selects the next tool. The registry validates that choice and supports changes to the active set within the same task.
+
+### Rule 78 — Require shared execution admission
+Use `tool_runtime.gateway` for Mana-managed invocation. Preserve ToolRunner, role and workspace checks, TaskBoard, Execution Supervisor, and transactional authority. Workers must verify exact parent admission before using a registered implementation.
+
+### Rule 79 — Keep external registration and approval current
+Reject conflicting namespaces, disabled providers, stale schemas, and unknown effects. Revalidate an external tool against the applicable configuration, schema revision, and exact approval before execution.
+
+### Rule 80 — Reject duplicate ownership and unauthorized bypasses
+Compatibility adapters must delegate to the canonical runtime. Preserve explicit policy allowlists and specialized enforcement. Test every new production entry point for rejection of missing or stale execution authority.
+
+### Rule 81 — Govern architecture replacements
+A competing registration or admission system is an architectural regression. Extend the current runtime to meet new requirements. A replacement requires an explicitly authorized decision, a documented migration, and comprehensive verification.
 
 ## Minimal agent execution contract
 

@@ -172,7 +172,7 @@ def test_bounded_parent_cannot_delegate_repository_wide_search(checkout):
     gate = ToolCallGate(
         root=root, task_id="bounded-parent",
         tools={"repo_search": ToolBinding.from_callable(lambda **kwargs: None, name="repo_search")},
-        transport=send, repository_search_allowed=False,
+        transport=send, repository_search_allowed=False, allow_local=True,
     )
     blocked = json.loads(gate.invoke("repo_search", {
         "query": "authorize", "repository_reason": "Audit all packages",

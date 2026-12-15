@@ -66,40 +66,63 @@ class ToolsManager:
         return self.root
 
     def execute_job(self, job: QueueJob) -> ToolResult:
-        from mana_agent.multi_agent.agents.tool_runner_agent import bind_tool_authority, ToolRunnerAgent
-        from mana_agent.multi_agent.tools.operation_policy import OperationPolicy
         from mana_agent.coding.models import WorkspaceContext
-        registry = getattr(self, "execution_registry", None)
-        if registry is None:
-            from mana_agent.services.activity_context import current_activity_context
-            context = current_activity_context()
-            registry = getattr(context, "execution_registry", None)
-        if registry is None:
-            return self._execute_bound_job(job)
+        from mana_agent.multi_agent.core.types import AgentRole
+        from mana_agent.multi_agent.registry.agent_registry import AgentRegistry
+        from mana_agent.services.activity_context import current_activity_context
+        from mana_agent.tool_runtime.gateway import bind_runner, invoke_admitted
+        from mana_agent.tool_runtime.providers import builtin_tools
+
+        context = current_activity_context()
+        registry = getattr(self, "execution_registry", None) or getattr(context, "execution_registry", None)
+        name = job.job_type.value
+        registration = builtin_tools().resolve(name)
+        if registration is None:
+            return ToolResult(job.job_id, job.task_id, False, {}, "Queue tool is unregistered")
         root = self.execution_root_for_job(job)
-        reads = {QueueJobType.REPO_READ, QueueJobType.REPO_SEARCH, QueueJobType.REPO_BATCH_READ,
-                 QueueJobType.GIT_STATUS, QueueJobType.GIT_DIFF}
-        effect = "read_only" if job.job_type in reads else "command" if job.job_type in {QueueJobType.GIT, QueueJobType.SHELL, QueueJobType.RUN_TESTS, QueueJobType.RUN_LINT} else "mutation"
-        policy = OperationPolicy("repository_read" if effect == "read_only" else "repository_execution", effect,
-            repository=job.job_type not in {QueueJobType.DOCUMENT, QueueJobType.BROWSER, QueueJobType.MCP_TOOL, QueueJobType.MCP_RESOURCE_READ})
-        if not policy.repository:
-            policy = OperationPolicy("specialist_execution", "read_only" if job.job_type == QueueJobType.MCP_RESOURCE_READ else "external", repository=False)
-        authority = bind_tool_authority(registry=registry, actor_id=job.requested_by_agent_id,
-            task_id=job.task_id, workspace=WorkspaceContext(repository_path=root, worktree_path=root, allow_in_place_write=True),
-            policies={job.job_type.value: policy}, schemas={job.job_type.value: {"type": "object"}},
-            worker_id=job.assigned_worker_agent_id, taskboard=getattr(self, "execution_taskboard", None))
-        runner = ToolRunnerAgent(authority, workspace_id=job.workspace_id)
+        board = getattr(self, "execution_taskboard", None)
+        actor_id, worker_id = job.requested_by_agent_id, job.assigned_worker_agent_id
+        if registry is None:
+            # Legacy local hosts can use the configured root or a worktree
+            # registered for this exact task and primary repository.
+            if root != self.root:
+                from mana_agent.multi_agent.worktrees.models import WorkspaceStatus
+                from mana_agent.multi_agent.worktrees.store import ManagedWorkspaceStore
+                from mana_agent.workspaces.paths import repository_id_for_path
+
+                workspace = ManagedWorkspaceStore(repository_id_for_path(self.root)).get_by_task_id(job.task_id)
+                if (workspace is None or Path(workspace.worktree_path).resolve() != root
+                        or workspace.status not in {WorkspaceStatus.READY, WorkspaceStatus.RUNNING}):
+                    return ToolResult(job.job_id, job.task_id, False, {}, "Queue workspace requires an assigned task")
+            if board is not None:
+                assigned = board.get_task(job.task_id)
+                if assigned is None or (assigned.execution_repo_root
+                        and Path(assigned.execution_repo_root).resolve() != root):
+                    return ToolResult(job.job_id, job.task_id, False, {}, "Queue workspace differs from the task assignment")
+            # A legacy standalone queue has already authorized the job. Its
+            # local admission actor must not acquire an assignment on the board.
+            board = None
+            registry = AgentRegistry()
+            role = AgentRole.CODING if registration.repository else AgentRole.TOOL
+            actor_id, worker_id = registry.find_by_role(role).agent_id, ""
         payload = dict(job.payload)
         if job.job_type is QueueJobType.GIT:
-            payload["argv"] = ["git", *list((job.payload.get("args") or {}).get("args") or [])]
-        request = runner.request(job.job_type.value, payload, call_id=job.job_id,
-            decision_id=job.job_id, timeout_seconds=float(job.payload.get("timeout_seconds") or 120))
+            payload["argv"] = ["git", *list((job.payload.get("args") or {}).get("args") or [])] if isinstance(job.payload.get("args"), dict) else ["git"]
         def execute(arguments):
             result = self._execute_bound_job(job)
             return {**result.result, "ok": result.ok, **({"error": result.error} if result.error else {})}
-        operation = runner.execute(request, execute)
+        try:
+            runner = bind_runner(registry=registry, actor_id=actor_id, task_id=job.task_id,
+                workspace=WorkspaceContext(repository_path=root, worktree_path=root, allow_in_place_write=True),
+                registrations={name: registration}, schemas={name: {"type": "object"}}, worker_id=worker_id,
+                taskboard=board, authorize=getattr(context, "authorize_tool", None),
+                invocation_mode="queue", runner_options={"workspace_id": job.workspace_id})
+            operation = invoke_admitted(runner, name, payload, execute, call_id=job.job_id, decision_id=job.job_id,
+                                        timeout_seconds=float(payload.get("timeout_seconds") or 120))
+        except (PermissionError, ValueError) as exc:
+            return ToolResult(job.job_id, job.task_id, False, {"ok": False, "error_code": "tool_rejected"}, str(exc))
         return ToolResult(job.job_id, job.task_id, operation.status == "success", operation.result,
-                          operation.termination_reason or None)
+                          operation.termination_reason or operation.result.get("error") or None)
 
     def _execute_bound_job(self, job: QueueJob) -> ToolResult:
         res = self._execute_job_inner(job)

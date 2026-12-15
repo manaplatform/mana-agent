@@ -520,6 +520,7 @@ def _mutation_failure_error(trace_rows: list[dict[str, Any]]) -> tuple[str, str]
 # ---------------------------------------------------------------------------
 
 class WorkerInitPayload(BaseModel):
+    operation_key: str = Field(default="", repr=False)
     api_key: str
     model: str
     session_id: str
@@ -689,6 +690,7 @@ class ToolWorkerClient:
             workspace_id=workspace_id,
             repository_id=repository_id,
         )
+        self._operation_key = ""
         self._model_level = str(model_level or "").strip()
         self._operation_lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
@@ -701,7 +703,7 @@ class ToolWorkerClient:
         )
 
     def init_payload_dict(self) -> dict[str, Any]:
-        return self._init_payload.model_dump()
+        return self._init_payload.model_dump(exclude={"operation_key"})
 
     def update_model(self, model_name: str) -> None:
         logger.info(f"[ToolWorkerClient] Updating model to {model_name}")
@@ -789,7 +791,11 @@ class ToolWorkerClient:
             )
         
         logger.info("[ToolWorkerClient] Worker process started, sending init...")
-        self._request("init", self._init_payload.model_dump(), expect_event=True)
+        import secrets
+
+        self._operation_key = secrets.token_hex(32)
+        self._request("init", {**self._init_payload.model_dump(exclude={"operation_key"}),
+                               "operation_key": self._operation_key}, expect_event=True)
         logger.info("[ToolWorkerClient] Worker initialized successfully")
 
     def stop(self) -> None:
@@ -875,7 +881,12 @@ class ToolWorkerClient:
                 if channel in {"stdout", "stderr"}:
                     operation.retain(channel, str(event.data.get("output_preview") or ""))
             try:
-                payload = self._request("execute_operation", request.model_dump(mode="json"), expect_event=False, on_event=observe)
+                from mana_agent.tool_runtime.worker import worker_proof
+
+                serialized = request.model_dump(mode="json")
+                payload = self._request("execute_operation",
+                    {"operation": serialized, "proof": worker_proof(self._operation_key, serialized)},
+                    expect_event=False, on_event=observe)
                 return payload["result"]
             except Exception as exc:
                 class UncertainToolOutcome(RuntimeError):
@@ -1401,6 +1412,8 @@ class TurnToolExecutionState:
 
 class _ToolWorkerServer:
     def __init__(self) -> None:
+        self._operation_key = ""
+        self._operation_gates = {}
         self._ask_agent: AskAgent | None = None
         self._tools_only_strict = True
         self._turn_tool_state = TurnToolExecutionState()
@@ -1464,6 +1477,7 @@ class _ToolWorkerServer:
         try:
             payload = WorkerInitPayload.model_validate(env.payload)
             self._ask_agent = _build_worker_ask_agent(payload)
+            self._operation_key = payload.operation_key
             self._tools_only_strict = bool(payload.tools_only_strict)
             self._repo_root = str(payload.repo_root or payload.project_root or "") or None
             self._repository_id = payload.repository_id
@@ -1510,11 +1524,11 @@ class _ToolWorkerServer:
 
     def _handle_execute_operation(self, env: WorkerEnvelope) -> None:
         from mana_agent.multi_agent.tools.tool_request import ToolOperationRequest
-        from mana_agent.coding.programmatic import ToolExecutionDispatcher
-        from mana_agent.coding.models import WorkspaceContext
         from mana_agent.coding.live_events import coding_event_scope
+        from mana_agent.tool_runtime.gateway import ToolCallGate, registration_for_binding
+        from mana_agent.tool_runtime.worker import validate_worker_proof
         try:
-            request = ToolOperationRequest.model_validate(env.payload)
+            request = ToolOperationRequest.model_validate(validate_worker_proof(self._operation_key, env.payload))
             root = Path(self._repo_root or "").resolve()
             if not self._repo_root or Path(request.workspace_root).resolve() != root:
                 raise PermissionError("Operation workspace differs from initialized worker")
@@ -1522,7 +1536,6 @@ class _ToolWorkerServer:
                 if event.operation_id != request.operation_id and event.event_type in {"command.started", "command.completed", "command.failed", "command.cancelled", "tool.stdout", "tool.stderr"}:
                     self._emit(WorkerReply(type="event", request_id=env.request_id,
                         payload=WorkerEvent(name="operation.observation", data={"event": event.model_dump(mode="json")}).model_dump()))
-            from mana_agent.multi_agent.runtime.tool_call_gate import ToolCallGate
             if self._ask_agent is None:
                 raise RuntimeError("Worker registry is not initialized")
             cached = getattr(self, "_operation_catalog", None)
@@ -1530,12 +1543,17 @@ class _ToolWorkerServer:
                 tools, _, _, _ = self._ask_agent._build_tools(k_default=8,
                     timeout_seconds=int(request.timeout_seconds), run_id=request.task_id)
                 cached = self._operation_catalog = (request.task_id, {tool.name: tool for tool in tools})
-            if not hasattr(self, "_operation_gates"):
-                self._operation_gates = {}
-            key = (request.task_id, request.authorization_scope)
+            selected = cached[1].get(request.tool_name)
+            registration = registration_for_binding(selected) if selected is not None else None
+            if (registration is None or request.tool_identity != registration.identity
+                    or request.registration_revision != registration.revision
+                    or request.required_capability != registration.capability):
+                raise PermissionError("Worker tool registration differs from the parent admission")
+            key = (request.task_id, request.attempt_id, request.attempt_generation, request.authorization_scope)
             gate = self._operation_gates.get(key)
             if gate is None:
-                gate = self._operation_gates[key] = ToolCallGate(root=root, tools=cached[1], task_id=request.task_id, externally_locked=True)
+                gate = self._operation_gates[key] = ToolCallGate(root=root, tools=cached[1], task_id=request.task_id,
+                    externally_locked=True, allow_local=True, invocation_mode="worker")
             from mana_agent.utils.process_stream import shared_process_group
             with shared_process_group(), coding_event_scope(publish):
                 result = json.loads(gate.invoke(request.tool_name, request.arguments, call_id=request.tool_call_id))

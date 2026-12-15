@@ -13,7 +13,27 @@ from mana_agent.multi_agent.tools.operation_policy import validate_arguments
 from mana_agent.utils.redaction import redact_secrets
 
 if TYPE_CHECKING:
+    from mana_agent.tool_runtime.registry import ToolRegistration
     from mana_agent.tools.contracts import ToolContract
+
+
+def callable_input_model(function: Callable[..., Any], tool_name: str,
+                         exclude: tuple[str, ...] = ()) -> type[BaseModel]:
+    signature = inspect.signature(function)
+    hints = get_type_hints(function)
+    fields = {}
+    has_var_keyword = False
+    for key, parameter in signature.parameters.items():
+        if key in exclude:
+            continue
+        if parameter.kind == parameter.VAR_POSITIONAL:
+            raise ValueError(f"{tool_name}: variadic tools require an explicit input schema")
+        if parameter.kind == parameter.VAR_KEYWORD:
+            has_var_keyword = True
+            continue
+        fields[key] = (hints.get(key, Any), ... if parameter.default is parameter.empty else parameter.default)
+    extra_policy = "allow" if has_var_keyword else "forbid"
+    return create_model(f"{tool_name}Input", __config__=ConfigDict(extra=extra_policy, strict=True), **fields)
 
 
 @dataclass
@@ -27,10 +47,33 @@ class ToolBinding:
     metadata: dict[str, Any] | None = None
     contract: ToolContract | None = None
     return_direct: bool = False
+    registration: ToolRegistration | None = None
 
     @property
     def input_schema(self) -> dict[str, Any]:
         return self.input_model if isinstance(self.input_model, dict) else self.input_model.model_json_schema()
+
+    @classmethod
+    def registered(cls, *, name: str, func: Callable[..., Any] | None = None,
+                   coroutine: Callable[..., Any] | None = None, metadata: dict[str, Any] | None = None,
+                   input_model: Any = None, definition: ToolRegistration | None = None,
+                   return_direct: bool = False, surface: str = "") -> ToolBinding:
+        """Bind a registered definition to the implementation for this invocation scope."""
+        if definition is None:
+            from mana_agent.tool_runtime.providers import builtin_tools
+
+            definition = builtin_tools().resolve(name)
+        if definition is None:
+            raise ValueError(f"Unknown tool registration {name!r}")
+        if input_model is None:
+            schema = definition.input_model(surface)
+            input_model = (schema if isinstance(schema, type) and issubclass(schema, BaseModel)
+                           else definition.input_schema(surface))
+        bound = cls.from_callable(func, name=name, description=definition.description,
+                                  input_model=input_model, coroutine=coroutine,
+                                  metadata=metadata, return_direct=return_direct)
+        bound.registration = definition
+        return bound
 
     @classmethod
     def from_callable(cls, func: Callable[..., Any] | None = None, *, name: str | None = None,
@@ -43,19 +86,7 @@ class ToolBinding:
             raise ValueError("A native tool requires a registered implementation")
         tool_name = name or function.__name__
         if input_model is None:
-            signature = inspect.signature(function)
-            hints = get_type_hints(function)
-            fields = {}
-            has_var_keyword = False
-            for key, parameter in signature.parameters.items():
-                if parameter.kind == parameter.VAR_POSITIONAL:
-                    raise ValueError(f"{tool_name}: variadic tools require an explicit input schema")
-                if parameter.kind == parameter.VAR_KEYWORD:
-                    has_var_keyword = True
-                    continue
-                fields[key] = (hints.get(key, Any), ... if parameter.default is parameter.empty else parameter.default)
-            extra_policy = "allow" if has_var_keyword else "forbid"
-            input_model = create_model(f"{tool_name}Input", __config__=ConfigDict(extra=extra_policy, strict=True), **fields)
+            input_model = callable_input_model(function, tool_name)
         meta = dict(metadata) if metadata is not None else None
         return cls(tool_name, description or inspect.getdoc(function) or tool_name, func, input_model,
                    coroutine, output_model, meta, contract, return_direct)
@@ -104,8 +135,10 @@ class ToolBinding:
                         loop = None
                     if loop and loop.is_running():
                         import concurrent.futures
+                        from contextvars import copy_context
+
                         with concurrent.futures.ThreadPoolExecutor() as pool:
-                            result = self._output(pool.submit(asyncio.run, self.async_handler(**values)).result())
+                            result = self._output(pool.submit(copy_context().run, asyncio.run, self.async_handler(**values)).result())
                     else:
                         result = self._output(asyncio.run(self.async_handler(**values)))
                 else:
