@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 
 const LIMIT = 8 * 1024 * 1024
-const PROTOCOL = 1
+const PROTOCOL = 2
 
 type Pending = { resolve: (value: unknown) => void; reject: (reason: Error) => void; timer: NodeJS.Timeout }
 
@@ -17,6 +17,7 @@ export class Runtime {
   constructor(
     private readonly launch: () => { binary: string; env: NodeJS.ProcessEnv; cwd: string; isolated?: boolean },
     private readonly selectedProject: () => { id: string; directory: string } | undefined,
+    private readonly onActivity: (activity: unknown) => void,
   ) {}
 
   async call(method: string, params: object = {}): Promise<unknown> {
@@ -83,6 +84,11 @@ export class Runtime {
   }
 
   private receive(state: NonNullable<Runtime['state']>, value: unknown) {
+    if (typeof value === 'object' && value !== null && 'event' in value &&
+        value.event === 'session.activity' && 'activity' in value && !('id' in value)) {
+      if (this.state === state) this.onActivity(value.activity)
+      return
+    }
     if (typeof value !== 'object' || value === null || !('id' in value) || typeof value.id !== 'string') {
       throw new Error('Invalid runtime response')
     }

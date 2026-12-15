@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from mana_agent.utils.redaction import redact_json_line, redact_secrets
-from mana_agent.workspaces.paths import session_dir
+from mana_agent.workspaces.paths import session_dir, session_write_fence
 
 
 def _utc_now() -> str:
@@ -86,9 +86,12 @@ class ChatSessionHistory:
             attachments=tuple(normalized_attachments),
         )
         path = self.path(sid)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with self._lock, path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(message.to_dict(), ensure_ascii=False, default=str) + "\n")
+        with self._lock, session_write_fence(sid) as tombstone:
+            if tombstone.exists():
+                raise FileNotFoundError("The session has been deleted.")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(message.to_dict(), ensure_ascii=False, default=str) + "\n")
         return message
 
     def list(self, session_id: str | None = None, *, limit: int = 500) -> list[ChatSessionMessage]:

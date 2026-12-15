@@ -71,7 +71,7 @@ class RepositoryMetadataInspector:
 
     def _fingerprint(self, root: Path) -> str:
         values = [f"status:{line}" for line in self._git_lines(root, ["status", "--porcelain=v1"])]
-        values.extend(f"index:{line}" for line in self._git_lines(root, ["write-tree"]))
+        values.extend(f"index:{line}" for line in self._git_lines(root, ["ls-files", "--stage", "-z"]))
         values.extend(f"head:{line}" for line in self._git_lines(root, ["rev-parse", "HEAD"]))
         for relative in ("pyproject.toml", "package.json", "Cargo.toml", "go.mod"):
             path = root / relative
@@ -80,7 +80,7 @@ class RepositoryMetadataInspector:
                 values.append(f"{relative}:{stat.st_mtime_ns}:{stat.st_size}")
             except OSError:
                 continue
-        return hashlib.sha256("|".join(values).encode()).hexdigest()[:20]
+        return hashlib.sha256("|".join(values).encode("utf-8", "surrogateescape")).hexdigest()[:20]
 
     @staticmethod
     def _git_lines(root: Path, args: list[str]) -> list[str]:
@@ -92,7 +92,7 @@ class RepositoryMetadataInspector:
             return []
         try:
             result = subprocess.run(
-                ["git", *args],
+                ["git", "--no-optional-locks", *args],
                 cwd=root,
                 text=True,
                 encoding="utf-8",

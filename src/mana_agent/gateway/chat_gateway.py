@@ -34,7 +34,7 @@ from urllib.parse import urlsplit
 from mana_agent.config.settings import Settings, mana_home
 from mana_agent._version import get_runtime_git_sha, get_version
 from mana_agent.gateway.config import ChatGatewayConfig
-from mana_agent.runtime.ownership import requires_workspace_writer
+from mana_agent.runtime.turn_admission import current_desktop_admission, guard_chat_turn
 from mana_agent.gateway.conversation_context import recent_conversation_context
 from mana_agent.batch.policy import TaskExecutionPolicy, BatchPending
 from mana_agent.chat.mode_display import mode_reply_metadata
@@ -4488,7 +4488,7 @@ class AgentChatGateway:
             message_id=message_id,
             attachments=attachments,
         )
-        if role == "user":
+        if role == "user" and self._session(session_id).get("frontend") != "desktop":
             try:
                 self.session_service.maybe_title_from_message(session_id, content)
             except (FileNotFoundError, ValueError):
@@ -5863,7 +5863,7 @@ class AgentChatGateway:
     # Full turn engine (auto-chat + coding agent + model decision)
     # ------------------------------------------------------------------
 
-    @requires_workspace_writer
+    @guard_chat_turn
     @authenticated_computer_client
     @activity_turn
     def process_turn(
@@ -5889,11 +5889,14 @@ class AgentChatGateway:
                     "is_resumable": False,
                 },
             )
+        desktop_admission = current_desktop_admission(self.root, session_id)
         parts = text.lstrip().split(maxsplit=1)
         explicit_plan = bool(parts and (parts[0].lower() == "/plan"
                               or (parts[0].lower() == "/mode" and len(parts) > 1
                                   and parts[1].strip().lower() == "plan")))
         if explicit_plan:
+            if desktop_admission is not None:
+                desktop_admission.enter_dispatch()
             session = self._session(session_id)
             command = self.dispatch_command(text, session_id=session_id,
                 frontend=str(session.get("frontend") or "api"),
@@ -5905,6 +5908,9 @@ class AgentChatGateway:
             plan_task = self.mode_workflow.active(session_id)
             session = self._session(session_id)
             if plan_task or session.get("execution_mode") == "plan":
+                if desktop_admission is not None:
+                    desktop_admission.enter_dispatch()
+                    plan_task = self.mode_workflow.active(session_id)
                 local = session.get("frontend") in {"cli", "tui", "desktop"}
                 actor = str(options.get("authenticated_user_id") or "") or (None if local else "")
                 rendered = self.mode_workflow.receive(session_id, text, task=plan_task,
@@ -6058,9 +6064,9 @@ class AgentChatGateway:
             # per-task admission envelope. Prior turn consumption must not leave
             # effective remaining at 0 for this session's next message.
             self._stack.context_cost_governor.ensure_admission_budget()
-            retention_metrics = self._workspaces.run_retention_pass()
             state = self._session(session_id)
-            state["_last_retention_metrics"] = retention_metrics
+            if desktop_admission is None:
+                state["_last_retention_metrics"] = self._workspaces.run_retention_pass()
             conversation_id = str(state.get("conversation_id") or session_id)
 
             state["_turn_record"] = turn_record
@@ -6340,34 +6346,38 @@ class AgentChatGateway:
                         "status": "running",
                     },
                 )
-            entry_model_decision = self.routing_authority.route(
-                RoutingRequest(
-                    role="head_decision",
-                    task_description=f"Classify the gateway entry route for: {text}",
-                    task_type="routing",
-                    complexity=Complexity.MEDIUM,
-                    risk=RiskLevel.MEDIUM,
-                    required_capabilities=frozenset(),
-                    latency_requirement=LatencyClass.INTERACTIVE,
-                    budgets=routing_budgets_from_settings(self.settings),
-                    task_id=f"{turn_id}:entry",
-                    session_id=session_id,
-                    workspace_id=str(self._stack.workspace_id or ""),
-                    repository_id=str(self._stack.repository_id or ""),
-                    execution_lane="entry_routing",
-                    expected_output_type="entry_routing_decision",
-                )
-            )
-            self._apply_selected_model(
-                getattr(self._entry_router, "llm", None),
-                entry_model_decision.selected_model,
-                entry_model_decision.provider,
-                entry_model_decision.model_configuration,
-            )
             try:
-                route_options: dict[str, EntryRoutingControl] = {}
                 if entry_routing_control is not None:
                     entry_routing_control.begin()
+                    entry_routing_control.remaining()
+                timing = {"control": entry_routing_control} if desktop_admission is not None else {}
+                entry_model_decision = self.routing_authority.route(
+                    RoutingRequest(
+                        role="head_decision",
+                        task_description=f"Classify the gateway entry route for: {text}",
+                        task_type="routing",
+                        complexity=Complexity.MEDIUM,
+                        risk=RiskLevel.MEDIUM,
+                        required_capabilities=frozenset(),
+                        latency_requirement=LatencyClass.INTERACTIVE,
+                        budgets=routing_budgets_from_settings(self.settings),
+                        task_id=f"{turn_id}:entry",
+                        session_id=session_id,
+                        workspace_id=str(self._stack.workspace_id or ""),
+                        repository_id=str(self._stack.repository_id or ""),
+                        execution_lane="entry_routing",
+                        expected_output_type="entry_routing_decision",
+                    ),
+                    **timing,
+                )
+                self._apply_selected_model(
+                    getattr(self._entry_router, "llm", None),
+                    entry_model_decision.selected_model,
+                    entry_model_decision.provider,
+                    entry_model_decision.model_configuration,
+                )
+                route_options: dict[str, EntryRoutingControl] = {}
+                if entry_routing_control is not None:
                     route_options["control"] = entry_routing_control
                 entry_decision = options.get("entry_decision")
                 if entry_decision is None:
@@ -6471,6 +6481,36 @@ class AgentChatGateway:
                     "gateway.entry_route",
                     {"decision": entry_decision.to_dict(), "turn_id": turn_id},
                 )
+                if desktop_admission is not None:
+                    checkout_free = (
+                        entry_decision.route in {"unsupported", "capability_error"}
+                        or (
+                            entry_decision.route == "conversation"
+                            and not route_context.memory_task_candidates
+                            and not entry_decision.execution_policy.required
+                            and entry_decision.response_kind != "task"
+                            and set(entry_decision.required_sources) <= {"none", "internal_knowledge"}
+                        )
+                    )
+                    desktop_admission.enter_dispatch(checkout=not checkout_free)
+                    options["_checkout_free_conversation"] = checkout_free
+                    if desktop_admission.waited:
+                        current = self._recovery_candidates(
+                            lane_id=None, session_id=session_id, workspace_id=self._lane_coordinator.taskboard.store.workspace_id,
+                            repository_id=self._lane_coordinator.taskboard.store.repository_id,
+                        )
+                        current = [item for item in current if str(item.get("session_id") or "") in {"", session_id}]
+                        current_policies = {}
+                        for task_id in task_execution_policies:
+                            saved = self._lane_coordinator.execution_supervisor.store.get_task_or_none(task_id)
+                            current_policies[task_id] = saved.execution_policy.model_dump(mode="json") if saved else {}
+                        if current != session_rec_candidates or current_policies != task_execution_policies:
+                            return self._finalize_turn_result(
+                                result=ChatTurnResult(answer="This chat's task state changed while it waited for the checkout. Send the message again.",
+                                                      error="entry_state_changed", mode="route-error"),
+                                session_id=session_id, conversation_id=conversation_id, turn_id=turn_id,
+                                text=text, state=state,
+                            )
                 state["active_route"] = entry_decision.route
                 if entry_decision.memory_task_id:
                     offered_task_ids = {
@@ -8184,6 +8224,12 @@ class AgentChatGateway:
                 memory_warning=memory_warning,
             )
         except BaseException as exc:
+            if desktop_admission and isinstance(exc, EntryRoutingError) and exc.code == "cancelled":
+                return self._finalize_turn_result(
+                    result=ChatTurnResult(answer=str(exc), error="cancelled", mode="cancelled"),
+                    session_id=session_id, conversation_id=conversation_id, turn_id=turn_id,
+                    text=text, state=state,
+                )
             turn_record.status = "failed"
             turn_store.update(turn_record)
             record_current(
@@ -9812,7 +9858,8 @@ class AgentChatGateway:
         try:
             return ask_conversation(execution_text, **kwargs)
         except RuntimeError as exc:
-            if "conversational model is not configured" in str(exc) and hasattr(self._chat_service, "ask"):
+            if (not options.get("_checkout_free_conversation")
+                    and "conversational model is not configured" in str(exc) and hasattr(self._chat_service, "ask")):
                 return self._chat_service.ask(text)
             raise
 

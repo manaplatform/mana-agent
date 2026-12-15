@@ -21,30 +21,55 @@ Codex CLI is needed when using the existing external Codex engine.
 
 ## Working while a run is active
 
-You can open Settings, create a chat, or switch projects while a chat turn is
-running. Use **Return to run** to reopen its chat, or **Cancel run** to ask the
-runtime to stop it. Draft text and attachments stay in their chats. Start another
-chat turn after the active one settles. The run banner names the model while
-the current chat is waiting on its response. Desktop keeps showing the run
-until the runtime settles it.
+Desktop supports four active turns per window, with one turn per chat. Send a
+message in another chat while the first one is working. Each chat can start
+routing right away. Work that needs the same checkout or Git common directory
+waits for the current writer, including an open project shell. A tool-free chat
+reply can finish during that wait.
 
-The previous composer used one pending message for the entire window. That
-disabled project and chat navigation and left the composer busy while it waited
-for transcript and Task Board reads. The active turn now retains its project,
-session, and turn IDs across navigation. Its result, approval prompt, and preview
-stay in the original chat. Activity, transcript, and Task Board reads run on
-independent polling schedules. New Chat creates local session metadata while
-repository execution still goes through the existing writer guard.
+Each run shows its current stage and elapsed time. Use **Return to run** to
+reopen the originating chat or **Cancel run** to stop its routing, checkout
+wait, or execution. Drafts, approvals, previews, and replies follow the chat.
+Desktop pushes activity to the box under the originating message and replays
+the journal after reconnecting.
 
-**Do not reintroduce** window-wide navigation locks tied to a pending turn or
-hold the composer busy for a transcript refresh. Build Desktop and check both
-the held-turn Electron regression and sidecar writer admission.
+Earlier releases reserved the checkout before routing and tracked one active
+turn for the whole window. Two chats could compete for the writer even before
+the model decided what work to do. A rejected lock acquisition surfaced as
+“Another Mana-Agent client is writing to this project.” In the December 15
+`mana-agent-test` investigation, the running Desktop sidecar held both the
+project-directory lock and the Git common-directory lock. That observation
+identified the writer at inspection time. The request in the reported stack
+trace was unavailable for correlation.
+
+**Do not reintroduce** window-wide run admission or take the checkout writer
+before ordinary Desktop model routing. Keep command execution, approved
+plans, and repository changes under OS-backed writer admission. See the
+[writer regression notes](regressions/desktop-writer-and-legacy-import.md).
 
 ```sh
-venv/bin/python -m pytest -q tests/runtime/test_desktop_protocol.py
+venv/bin/python -m pytest -q tests/runtime/test_desktop_protocol.py tests/runtime/test_desktop_settings_and_stream.py tests/test_model_routing.py tests/test_package_version.py
+npm --prefix apps/desktop run check
 npm --prefix apps/desktop run build
-MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- run-responsiveness.spec.ts
+MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- run-responsiveness.spec.ts workspace.spec.ts
 ```
+
+### Session titles and deletion
+
+Desktop generates short titles for new chats after their first answered turn
+and for existing untitled chats with a message when opened. A background
+request uses bounded, redacted message text and the configured provider.
+Existing names take precedence. If title generation fails, the chat keeps its
+current name and the reply stays available.
+
+Use **Session actions** beside the chat title and choose **Delete session**.
+The confirmation names the chat and permanently removes its stored history.
+Resolve or cancel active work for that chat before deleting it. Desktop opens
+the next chat if one is available.
+
+**Do not reintroduce** titles copied from the user's first message on Desktop,
+or recreate saved messages, metadata, or activity after a session tombstone
+has been written.
 
 ### Waiting for the routing model
 
@@ -54,11 +79,11 @@ took about 17 seconds to return the entry decision. The journal recorded a
 600-second inference deadline. Since routing takes place before a supervised
 task is created, the previous Cancel handler could not interrupt that request.
 
-Desktop now gives native entry routing one 45-second budget across metadata
-refresh, inference, and decision corrections. **Cancel run** interrupts the
-pending native request during routing. A timeout or accepted cancellation
-settles the turn without dispatching a task. The selected model stays in use,
-and admitted tasks continue to use their existing execution limits.
+Desktop starts the 45-second routing budget when the sidecar accepts the turn.
+The budget covers setup, model selection and capability checks, inference,
+and decision corrections. The checkout wait starts after the routing decision
+and remains cancellable. A routing timeout or cancellation before dispatch
+settles the turn without admitting execution.
 
 **Do not reintroduce** the general inference timeout for Desktop entry routing
 or rely on a Task Board task to cancel a model decision that precedes admission.
@@ -85,6 +110,13 @@ bounded read. The authenticated provider check and capability expiry rules
 still apply. If foreground inference needs a refresh, the banner shows
 **Checking model capabilities** before it shows which model is responding.
 The Activity row records the refresh outcome and its duration.
+
+In a follow-up replay using a fresh temporary `mana-agent-test` checkout and
+the configured `gpt-6-luna` model, routing activity arrived after 0.29 seconds
+on the first turn and 0.01 seconds on the second. The first model request
+started after 0.83 and 0.33 seconds respectively. The complete replies took
+8.69 and 6.38 seconds, including provider inference. This replay used a fresh
+local state directory and observed no in-turn capability refresh.
 
 **Do not reintroduce** a serial first-prompt public catalog read when Desktop
 can start it ahead of the run, or use a failed refresh to renew expired facts.

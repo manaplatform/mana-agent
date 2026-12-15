@@ -8,6 +8,8 @@ import { desktopEnvironment } from './release-environment'
 
 type HeldRun = {
   scope?: ExecutionScope
+  secondScope?: ExecutionScope
+  releaseSecond?: () => void
   releaseRun?: () => void
   historyWaiting: boolean
   releaseReads?: () => void
@@ -15,7 +17,7 @@ type HeldRun = {
   modelReady: boolean
 }
 
-test('a held run allows navigation and settles in its originating chat', async () => {
+test('two held runs stream to their own chats and can settle independently', async () => {
   test.setTimeout(120_000)
   const sidecarWait = { timeout: 20_000 }
   const scratch = await mkdtemp(join(tmpdir(), 'mana-active-run-'))
@@ -44,7 +46,7 @@ for session, title in (("session_existing", "Existing chat"), ("session_origin",
       args: [...(packaged ? [] : ['.']), `--user-data-dir=${join(scratch, 'electron')}`], env,
     })
     const page = await application.firstWindow()
-    await application.evaluate(({ app, dialog }, directory) => {
+    await application.evaluate(({ app, BrowserWindow, dialog }, directory) => {
       dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [directory] })
       // Hold only the turn and its projections. The real bridge, main-process
       // scope checks, project selection, and session creation stay in use.
@@ -58,6 +60,16 @@ for session, title in (("session_existing", "Existing chat"), ("session_origin",
       runtime.call = async function (method, params = {}) {
         const requested = params as Partial<ExecutionScope> & { after?: number }
         if (method === 'execution.start') {
+          if (requested.session === 'session_existing') {
+            fixture.secondScope = params as ExecutionScope
+            BrowserWindow.getAllWindows()[0].webContents.send('mana:session:activity', {
+              type: 'agent.checkout', title: 'Second chat is waiting for the checkout writer', status: 'running',
+              repository_id: requested.project, conversation_id: requested.session,
+              execution_id: 'second-task', turn_id: requested.turn, event_id: 'second-live', sequence: 1,
+            })
+            await new Promise<void>((release) => { fixture.releaseSecond = release })
+            return { answer: 'Answer for the second chat' }
+          }
           fixture.scope = params as ExecutionScope
           await new Promise<void>((release) => { fixture.releaseRun = release })
           return { answer: 'Answer for the original chat', next_prompt: {
@@ -68,6 +80,10 @@ for session, title in (("session_existing", "Existing chat"), ("session_origin",
         if (method === 'execution.cancel' && fixture.scope?.turn === requested.turn) {
           fixture.cancelled = true
           fixture.releaseRun?.()
+          return { cancelled: true }
+        }
+        if (method === 'execution.cancel' && fixture.secondScope?.turn === requested.turn) {
+          fixture.releaseSecond?.()
           return { cancelled: true }
         }
         if (fixture.scope && fixture.scope.project === requested.project && fixture.scope.session === requested.session) {
@@ -118,10 +134,19 @@ for session, title in (("session_existing", "Existing chat"), ("session_origin",
 
     await page.getByRole('button', { name: 'Existing chat' }).click()
     await expect(page.getByText('Preview for the original chat')).toHaveCount(0)
+    await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Start the second turn')
+    await page.getByRole('button', { name: 'Send message' }).click()
+    await expect(page.getByRole('region', { name: 'Activity', exact: true })
+      .getByText('Second chat is waiting for the checkout writer')).toBeVisible(sidecarWait)
+    await expect(page.getByRole('button', { name: 'Cancel run', exact: true })).toHaveCount(2)
+    await page.locator('.run-banner').filter({ hasText: 'Existing chat' })
+      .getByRole('button', { name: 'Cancel run', exact: true }).click()
+    await expect(page.getByText('Answer for the second chat')).toBeVisible(sidecarWait)
+    await expect(page.getByRole('button', { name: 'Cancel run', exact: true })).toHaveCount(1)
     await page.getByRole('button', { name: 'New session' }).click()
     await expect(page.getByRole('button', { name: 'New chat' })).toHaveAttribute('aria-current', 'true', sidecarWait)
     await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Keep my second draft')
-    await expect(page.getByRole('button', { name: 'Send message' })).toBeDisabled()
+    await expect(page.getByRole('button', { name: 'Send message' })).toBeEnabled()
     await page.getByRole('button', { name: 'Return to run' }).click()
     await expect(page.getByRole('textbox', { name: 'Steer execution' })).toBeVisible()
     await page.getByRole('button', { name: 'New chat' }).click()
@@ -162,6 +187,18 @@ for session, title in (("session_existing", "Existing chat"), ("session_origin",
     await expect(page.getByText('Answer for the original chat')).toBeVisible()
     await expect(page.getByText('Review in the original chat')).toBeVisible()
     await application.evaluate(() => (globalThis as typeof globalThis & { heldRun: HeldRun }).heldRun.releaseReads?.())
+    await page.getByLabel('Actions for Existing chat').click()
+    await application.evaluate(({ dialog }) => {
+      dialog.showMessageBox = async () => ({ response: 0, checkboxChecked: false })
+    })
+    const deleteButton = page.getByRole('button', { name: 'Delete session Existing chat' })
+    await deleteButton.click()
+    await expect(page.getByRole('button', { name: 'Existing chat', exact: true })).toBeVisible(sidecarWait)
+    await application.evaluate(({ dialog }) => {
+      dialog.showMessageBox = async () => ({ response: 1, checkboxChecked: false })
+    })
+    await deleteButton.click()
+    await expect(page.getByRole('button', { name: 'Existing chat', exact: true })).toHaveCount(0, sidecarWait)
   } finally {
     await application?.close()
     await rm(scratch, { recursive: true, force: true })

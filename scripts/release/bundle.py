@@ -200,7 +200,10 @@ def main() -> None:
             "core_version": core_version, "python_version": source["version"], "python_release": source["release"],
             "platform": system, "architecture": arch, "python_target": triple,
             "wheel": wheel.name, "wheel_sha256": sha256(wheel),
-            "runtime_requirements_sha256": sha256(RUNTIME_REQUIREMENTS), "protocol": 1,
+            "runtime_requirements_sha256": sha256(RUNTIME_REQUIREMENTS),
+            "protocol": int(subprocess.check_output([
+                binary, "-I", "-B", "-c", "from mana_agent.runtime.protocol import PROTOCOL_VERSION; print(PROTOCOL_VERSION)",
+            ], cwd=work, text=True).strip()),
         }
         if native_crypto:
             metadata["native_cryptography"] = native_crypto

@@ -4,6 +4,11 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
+- 2026-12-15 — Desktop 0.4.0 and Core/TUI 0.18.3. Route multiple Desktop
+  chats concurrently and queue work for a busy checkout. Stream scoped run
+  activity into chat, generate titles for untitled chats, and add confirmed
+  session deletion. See the [verification commands](docs/electron-desktop.md#working-while-a-run-is-active)
+  and [writer and deletion regressions](docs/regressions/desktop-writer-and-legacy-import.md).
 - 2026-12-15 — Desktop. Warm the public model catalog before the first prompt
   and show active capability refreshes in the run banner. Foreground discovery
   shares the public read and still requires current evidence for the selected

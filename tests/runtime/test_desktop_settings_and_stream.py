@@ -186,6 +186,42 @@ def test_cancel_scopes_to_the_active_desktop_entry_decision(tmp_path, monkeypatc
         runtime.execution_cancel(p.Execution(**target))
 
 
+def test_desktop_titles_use_redacted_text_and_preserve_manual_names(tmp_path, monkeypatch):
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "home"))
+    root = tmp_path / "project"
+    root.mkdir()
+    runtime = desktop.DesktopRuntime()
+    project = runtime.project_open(p.OpenProject(directory=str(root)))["id"]
+    settings = desktop.Settings(OPENAI_API_KEY="fixture-title-provider")
+    messages = []
+    renamed = None
+
+    class Model:
+        def decide_sync(self, prompt, schema, **kwargs):
+            messages.append(prompt[-1].content)
+            assert kwargs["decision_timeout"] == 10
+            if renamed:
+                runtime.sessions.rename(renamed, "My manual title")
+            return schema(title="Project release notes")
+
+    monkeypatch.setattr("mana_agent.llm.engine.create_model", lambda **kwargs: Model())
+    try:
+        session = runtime.session_create(p.Workspace(project=project))["session_id"]
+        runtime._generate_title(p.Session(project=project, session=session),
+                                "Summarize the release. api_key=fixture-title-provider", settings, "fixture")
+        assert runtime.projects.get_session(session).title == "Project release notes"
+        assert "fixture-title-provider" not in messages[-1]
+        assert "[REDACTED]" in messages[-1]
+
+        renamed = runtime.session_create(p.Workspace(project=project))["session_id"]
+        runtime._generate_title(p.Session(project=project, session=renamed), "Explain the build", settings, "fixture")
+        assert runtime.projects.get_session(renamed).title == "My manual title"
+        runtime._generate_title(p.Session(project=project, session=renamed), "Leave this alone", settings, "fixture")
+        assert len(messages) == 2
+    finally:
+        runtime.close()
+
+
 def test_conversation_publishes_provider_assistant_deltas_and_keeps_final_response(monkeypatch):
     chain = QnAChain(api_key="fixture", model="fixture", provider="openai")
 

@@ -7,6 +7,7 @@ import os
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from queue import Empty, Full, Queue
 
 from pydantic import ValidationError
 
@@ -18,13 +19,42 @@ logger = logging.getLogger(__name__)
 
 def run(source, destination) -> int:
     from mana_agent.chat.activity import safe_text
-    from mana_agent.runtime.desktop import DesktopRuntime, public_payload
+    from mana_agent.chat.activity import is_public_activity
+    from mana_agent.runtime.desktop import MAX_ACTIVE_TURNS, DesktopRuntime, public_payload
     from mana_agent.runtime.ownership import WorkspaceBusyError
 
     writer = threading.Lock()
     inflight = threading.Lock()
     slots = set()
     runtime = None
+    activity = Queue(maxsize=256)
+    closing = threading.Event()
+
+    def send_activity():
+        while not closing.is_set():
+            try:
+                event = activity.get(timeout=0.25)
+            except Empty:
+                continue
+            try:
+                frame = encode_frame({"event": "session.activity", "activity": public_payload(event)})
+            except (InvalidFrame, ValueError):
+                continue
+            try:
+                with writer:
+                    destination.write(frame)
+                    destination.flush()
+            except (BrokenPipeError, ValueError):
+                return
+
+    def publish(event):
+        if closing.is_set() or not is_public_activity(event):
+            return
+        try:
+            activity.put_nowait(event)
+        except Full:
+            # The durable session journal supplies replay when the renderer falls behind.
+            pass
 
     def reply(request_id, *, result=None, code=None, message=None):
         response = {"id": request_id, "error": {"code": code, "message": message}} if code else {
@@ -40,9 +70,10 @@ def run(source, destination) -> int:
             destination.write(frame)
             destination.flush()
 
-    def dispatch(request, params):
+    def dispatch(request, params, routing=None):
         try:
-            response = {"result": runtime.dispatch(request.method, params)}
+            response = {"result": runtime.execution_start(params, routing=routing) if routing is not None
+                        else runtime.dispatch(request.method, params)}
         except (WorkspaceBusyError, FileNotFoundError, PermissionError, ValueError, LookupError) as exc:
             response = {"code": "workspace_busy" if isinstance(exc, WorkspaceBusyError) else "request_failed",
                         "message": safe_text(exc)}
@@ -51,12 +82,15 @@ def run(source, destination) -> int:
             response = {"code": "runtime_error", "message": "The runtime operation failed."}
         with inflight:
             slots.remove(request.id)
-            try:
-                reply(request.id, **response)
-            except BrokenPipeError:
-                pass
+        try:
+            reply(request.id, **response)
+        except BrokenPipeError:
+            pass
 
-    with ThreadPoolExecutor(max_workers=6, thread_name_prefix="desktop-runtime") as pool:
+    with (
+        ThreadPoolExecutor(max_workers=6, thread_name_prefix="desktop-runtime") as pool,
+        ThreadPoolExecutor(max_workers=MAX_ACTIVE_TURNS, thread_name_prefix="desktop-turn") as turns,
+    ):
         try:
             while (frame := read_frame(source)) is not None:
                 try:
@@ -77,8 +111,9 @@ def run(source, destination) -> int:
                     if runtime is not None or params.protocol != PROTOCOL_VERSION:
                         reply(request.id, code="protocol_mismatch", message="The Desktop and runtime protocol versions differ.")
                         continue
-                    runtime = DesktopRuntime()
+                    runtime = DesktopRuntime(activity_sink=publish)
                     reply(request.id, result={"protocol": PROTOCOL_VERSION, "runtime_version": get_version()})
+                    threading.Thread(target=send_activity, name="desktop-activity", daemon=True).start()
                     continue
                 if runtime is None:
                     reply(request.id, code="not_initialized", message="Negotiate the runtime protocol first.")
@@ -90,10 +125,22 @@ def run(source, destination) -> int:
                         reply(request.id, code="busy", message="The runtime request queue is full.")
                         continue
                     slots.add(request.id)
-                pool.submit(dispatch, request, params)
+                if request.method == "execution.start":
+                    try:
+                        routing = runtime.reserve_turn(params)
+                    except (WorkspaceBusyError, ValueError) as exc:
+                        with inflight:
+                            slots.remove(request.id)
+                        reply(request.id, code="workspace_busy" if isinstance(exc, WorkspaceBusyError) else "request_failed",
+                              message=safe_text(exc))
+                    else:
+                        turns.submit(dispatch, request, params, routing)
+                else:
+                    pool.submit(dispatch, request, params)
         except (InvalidFrame, BrokenPipeError):
             return 1
         finally:
+            closing.set()
             if runtime is not None:
                 runtime.close()
     return 0

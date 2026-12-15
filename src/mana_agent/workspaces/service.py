@@ -44,7 +44,7 @@ def _git(path: Path, *args: str) -> str:
     check_runtime_startup()
     try:
         result = subprocess.run(
-            ["git", *args],
+            ["git", "--no-optional-locks", *args],
             cwd=path,
             text=True,
             encoding="utf-8",
@@ -471,39 +471,39 @@ class WorkspaceService:
         """Idempotently finalize one chat session without deleting its history."""
         if status not in {"closed", "abandoned"}:
             raise ValueError("session close status must be closed or abandoned")
-        record = self.store.get_session(session_id)
-        if record.status in {"closed", "abandoned", "archived"}:
-            return record
-        now = _now()
-        record.status = status  # type: ignore[assignment]
-        record.closed_at = now
-        record.updated_at = now
-        return self.store.save_session(record)
+        with self.store.edit_session(session_id) as record:
+            if record.status in {"closed", "abandoned", "archived"}:
+                return record
+            now = _now()
+            record.status = status  # type: ignore[assignment]
+            record.closed_at = now
+            record.updated_at = now
+        return record
 
     def reopen_session(self, session_id: str) -> SessionRecord:
-        record = self.store.get_session(session_id)
-        if record.status == "archived":
-            raise ValueError("archived sessions cannot be reopened")
-        record.status = "active"
-        record.opened_at = _now()
-        record.closed_at = None
-        record.owner_pid = os.getpid()
-        record.updated_at = _now()
-        return self.store.save_session(record)
+        with self.store.edit_session(session_id) as record:
+            if record.status == "archived":
+                raise ValueError("archived sessions cannot be reopened")
+            record.status = "active"
+            record.opened_at = _now()
+            record.closed_at = None
+            record.owner_pid = os.getpid()
+            record.updated_at = _now()
+        return record
 
     def rename_session(self, session_id: str, title: str) -> SessionRecord:
         clean = " ".join(str(title or "").split())[:120]
         if not clean:
             raise ValueError("session title is required")
-        record = self.store.get_session(session_id)
-        record.title = clean
-        record.updated_at = _now()
-        return self.store.save_session(record)
+        with self.store.edit_session(session_id) as record:
+            record.title = clean
+            record.updated_at = _now()
+        return record
 
     def touch_session(self, session_id: str) -> SessionRecord:
-        record = self.store.get_session(session_id)
-        record.updated_at = _now()
-        return self.store.save_session(record)
+        with self.store.edit_session(session_id) as record:
+            record.updated_at = _now()
+        return record
 
     def delete_session(self, session_id: str) -> None:
         self.store.get_session(session_id)
@@ -554,11 +554,11 @@ class WorkspaceService:
         return WorkspaceContext(workspace=workspace, session=session, repositories=repos)
 
     def archive_session(self, session_id: str) -> SessionRecord:
-        record = self.store.get_session(session_id)
-        record.status = "archived"
-        record.closed_at = record.closed_at or _now()
-        record.updated_at = _now()
-        return self.store.save_session(record)
+        with self.store.edit_session(session_id) as record:
+            record.status = "archived"
+            record.closed_at = record.closed_at or _now()
+            record.updated_at = _now()
+        return record
 
     def _import_legacy_state(self, repo: RepositoryRecord) -> None:
         if repo.legacy_imported_at:

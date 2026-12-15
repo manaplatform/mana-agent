@@ -11,7 +11,7 @@ import { registerIntegrations } from './integrations'
 import { Updates } from './updates'
 import { TerminalHost } from './terminal'
 import { appIconFiles } from '../branding'
-import type { ExecutionScope, Project } from '../contracts'
+import type { ExecutionScope, Project, SessionScope } from '../contracts'
 
 if (app.isPackaged && process.platform === 'linux' &&
     (app.commandLine.hasSwitch('no-sandbox') || process.env.ELECTRON_DISABLE_SANDBOX === '1')) {
@@ -25,7 +25,7 @@ const usesMacIconCatalog = process.platform === 'darwin' && Number.parseInt(proc
   existsSync(join(process.resourcesPath, 'Assets.car'))
 const launchGit = promisify(execFile)
 const allowed = new Set([
-  'runtime.health', 'project.list', 'project.view', 'session.list', 'session.create', 'session.read', 'session.events',
+  'runtime.health', 'project.list', 'project.view', 'session.list', 'session.create', 'session.read', 'session.events', 'session.watch',
   'execution.start', 'execution.inspect', 'execution.steer', 'execution.cancel', 'execution.preview', 'execution.pause', 'execution.resume',
   'canvas.surfaces', 'canvas.action', 'canvas.close',
   'execution.approve', 'execution.respond', 'execution.content', 'taskboard.read', 'git.status', 'git.diff',
@@ -34,8 +34,9 @@ const allowed = new Set([
 const idPattern = /^[a-zA-Z0-9_-]{1,100}$/
 let window: BrowserWindow
 let project: Project | undefined
-let activeTurn: (ExecutionScope & { directory: string }) | undefined
-let cancellingTurn = false
+const activeTurns = new Map<string, ExecutionScope & { directory: string }>()
+const cancellingTurns = new Set<string>()
+let watchedSession: SessionScope | undefined
 let quitting = false
 const updates = new Updates()
 const terminal = new TerminalHost()
@@ -61,7 +62,18 @@ function runtimeLaunch() {
   return { binary: env.MANA_DESKTOP_PYTHON || (windows ? 'python.exe' : 'python3'), cwd, env }
 }
 
-const runtime = new Runtime(runtimeLaunch, () => project)
+const runtime = new Runtime(runtimeLaunch, () => project, (event) => {
+  if (typeof event !== 'object' || event === null || window?.isDestroyed() !== false) return
+  const row = event as Record<string, unknown>
+  if (typeof row.conversation_id !== 'string' || typeof row.repository_id !== 'string') return
+  const active = activeTurns.get(row.conversation_id)
+  const watched = watchedSession?.session === row.conversation_id && watchedSession.project === row.repository_id
+  const titleUpdate = row.type === 'agent.session_title' && project?.id === row.repository_id
+  if (watched || titleUpdate ||
+      (active?.project === row.repository_id && (active.turn === row.turn_id || active.turn === row.execution_id))) {
+    window.webContents.send('mana:session:activity', row)
+  }
+})
 
 function verifySender(event: IpcMainInvokeEvent) {
   const source = event.senderFrame
@@ -86,6 +98,7 @@ function verifyProject(params: Record<string, unknown>) {
 async function openDirectory(directory: string) {
   const result = await runtime.call('project.open', { directory }) as Project
   if (!result || !idPattern.test(result.id) || typeof result.directory !== 'string') throw new Error('Invalid project reply.')
+  if (project?.id !== result.id) watchedSession = undefined
   project = result
   return result
 }
@@ -253,20 +266,26 @@ ipcMain.handle('mana:runtime', async (event, method: unknown, values: unknown) =
     return { ...health, desktopVersion: app.getVersion(), coreVersion: await runtime.version() }
   }
   if (method === 'execution.cancel') {
-    if (!activeTurn || params.project !== activeTurn.project || params.session !== activeTurn.session ||
-        params.turn !== activeTurn.turn) throw new Error('The selected turn is no longer active.')
-    if (cancellingTurn) throw new Error('Cancellation is already in progress.')
-    cancellingTurn = true
+    const active = typeof params.session === 'string' ? activeTurns.get(params.session) : undefined
+    if (!active || params.project !== active.project || params.turn !== active.turn) throw new Error('The selected turn is no longer active.')
+    if (cancellingTurns.has(active.turn)) throw new Error('Cancellation is already in progress.')
+    cancellingTurns.add(active.turn)
     try { return await runtime.call(method, params) }
-    finally { cancellingTurn = false }
+    finally { cancellingTurns.delete(active.turn) }
   }
   if (!['project.list', 'settings.read', 'settings.models', 'settings.preferences'].includes(method)) verifyProject(params)
+  if (method === 'session.watch') {
+    if (!project || typeof params.session !== 'string' || !idPattern.test(params.session)) throw new Error('Invalid session.')
+    watchedSession = { project: project.id, session: params.session }
+    return runtime.call(method, watchedSession)
+  }
   if (method === 'execution.start') {
     const selected = project
     if (!selected || typeof params.session !== 'string' || !idPattern.test(params.session) ||
         typeof params.turn !== 'string' || !idPattern.test(params.turn)) throw new Error('Invalid run target.')
-    if (activeTurn || cancellingTurn) throw new Error('Finish the active run before sending another message.')
-    activeTurn = { project: selected.id, session: params.session, turn: params.turn, directory: selected.directory }
+    if (activeTurns.has(params.session)) throw new Error('This session already has an active run.')
+    const active = { project: selected.id, session: params.session, turn: params.turn, directory: selected.directory }
+    activeTurns.set(active.session, active)
     try {
       if (params.permission === 'full_access') {
         const result = await dialog.showMessageBox(window, {
@@ -278,7 +297,7 @@ ipcMain.handle('mana:runtime', async (event, method: unknown, values: unknown) =
         verifyProject(params)
       }
       return await runtime.call(method, params)
-    } finally { activeTurn = undefined }
+    } finally { activeTurns.delete(active.session) }
   }
   if (method === 'execution.respond' && params.operation === 'approve') {
     if (typeof params.digest !== 'string' || !/^[0-9a-f]{64}$/.test(params.digest)) throw new Error('Invalid plan revision.')
@@ -311,7 +330,8 @@ ipcMain.handle('mana:project', async (event, operation: unknown, argument: unkno
   if (terminal.open) throw new Error('Close the project terminal before switching projects.')
   if (operation === 'recent') {
     if (typeof argument !== 'string' || !idPattern.test(argument)) throw new Error('Invalid project.')
-    if (argument === activeTurn?.project) return openDirectory(activeTurn.directory)
+    const active = [...activeTurns.values()].find((turn) => turn.project === argument)
+    if (active) return openDirectory(active.directory)
     const known = (await runtime.call('project.list') as Project[]).find((item) => item.id === argument)
     if (!known) throw new Error('This project is no longer available.')
     return openDirectory(known.directory)
@@ -375,6 +395,28 @@ ipcMain.handle('mana:attach', async (event, values: unknown) => {
   if (selection.canceled) return null
   verifyProject(params)
   return runtime.call('session.attach', { project: params.project, session: params.session, path: selection.filePaths[0] })
+})
+
+ipcMain.handle('mana:session:delete', async (event, values: unknown) => {
+  verifySender(event)
+  const params = object(values)
+  verifyProject(params)
+  if (typeof params.session !== 'string' || !idPattern.test(params.session)) throw new Error('Invalid session.')
+  const target = { project: project!.id, session: params.session }
+  if (activeTurns.has(target.session)) throw new Error("Cancel this session's run before deleting the session.")
+  const details = await runtime.call('session.describe', target) as { title: string }
+  verifyProject(target)
+  const answer = await dialog.showMessageBox(window, {
+    type: 'warning', message: 'Permanently delete this session?',
+    detail: details.title,
+    buttons: ['Cancel', 'Delete session'], defaultId: 0, cancelId: 0,
+  })
+  if (answer.response !== 1) return { deleted: false }
+  verifyProject(target)
+  if (activeTurns.has(target.session)) throw new Error("Cancel this session's run before deleting the session.")
+  const result = await runtime.call('session.delete', target)
+  if (watchedSession?.session === target.session) watchedSession = undefined
+  return result
 })
 
 async function makeWindow() {

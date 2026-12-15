@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -74,6 +75,31 @@ def repository_managed_worktrees_metadata_dir(repository_id: str) -> Path:
 
 def session_dir(session_id: str) -> Path:
     return mana_home() / "sessions" / str(session_id)
+
+
+def session_tombstone(session_id: str) -> Path:
+    if not session_id or session_id in {".", ".."} or any(c in session_id for c in "/\\\x00"):
+        raise ValueError("Invalid session ID")
+    return mana_home() / "runtime" / "session-tombstones" / f"{session_id}.json"
+
+
+@contextmanager
+def session_write_fence(session_id: str):
+    """Serialize short durable writes and tombstone creation across processes."""
+    from mana_agent.execution_supervisor.store import (
+        _acquire_file_lock, _release_file_lock, _thread_lock_for_store_path,
+    )
+
+    tombstone = session_tombstone(session_id)
+    key = hashlib.sha256(session_id.encode()).hexdigest()
+    path = mana_home() / "runtime" / "session-data-locks" / f"{key}.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _thread_lock_for_store_path(path), path.open("a+b") as handle:
+        _acquire_file_lock(handle)
+        try:
+            yield tombstone
+        finally:
+            _release_file_lock(handle)
 
 
 def ensure_home_layout() -> Path:

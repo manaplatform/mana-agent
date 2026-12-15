@@ -11,6 +11,7 @@ export type Activity = {
   title?: string; message?: string; summary?: string; status?: string; category?: string
   started_at?: string; duration_ms?: number; metadata?: Record<string, unknown>
 }
+export type SessionActivity = Activity & { repository_id: string; conversation_id: string }
 export type Mode = 'auto' | 'debug' | 'plan'
 export type Permission = 'default' | 'auto_approve_safe' | 'full_access'
 export type ModePrompt = {
@@ -153,7 +154,10 @@ export type DesktopAPI = {
   projectView(params: Scope & { view: ProjectView; query: string }): Promise<ProjectViewRow[]>
   sessions(project: string): Promise<Session[]>
   createSession(project: string): Promise<Session>
+  deleteSession(scope: SessionScope): Promise<{ deleted: boolean }>
   session(scope: SessionScope): Promise<{ session: Session; messages: Message[] }>
+  watchSession(scope: SessionScope): Promise<{ watching: boolean }>
+  onActivity(listener: (activity: SessionActivity) => void): () => void
   events(scope: SessionScope, after: number): Promise<Activity[]>
   executions(scope: SessionScope): Promise<Execution[]>
   attach(scope: SessionScope): Promise<Attachment | null>
