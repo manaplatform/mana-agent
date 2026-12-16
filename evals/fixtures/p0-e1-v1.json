@@ -1,0 +1,293 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "ranges",
+      "split": "calibration",
+      "family": "investigation",
+      "goal": "Diagnose service.py",
+      "outcome": "continue",
+      "events": [
+        ["read", 1, 5, "INVESTIGATION_PROGRESS"],
+        ["read", 14, 18, "INVESTIGATION_PROGRESS"],
+        ["read", 2, 4, "REPETITIVE_ACTION"]
+      ]
+    },
+    {
+      "id": "multilingual",
+      "split": "held-out",
+      "family": "investigation",
+      "goal": "بررسی رفتار تابع احراز در service.py",
+      "outcome": "complete",
+      "acceptance": {"final_source": "v2"},
+      "events": [
+        ["read", 1, 4, "INVESTIGATION_PROGRESS"],
+        ["read", 6, 9, "INVESTIGATION_PROGRESS"],
+        ["read", 11, 13, "INVESTIGATION_PROGRESS"],
+        ["read", 15, 17, "INVESTIGATION_PROGRESS"],
+        ["read", 19, 21, "INVESTIGATION_PROGRESS"],
+        ["read", 23, 26, "INVESTIGATION_PROGRESS"],
+        ["read", 28, 31, "INVESTIGATION_PROGRESS"],
+        ["edit", "v1", "v2", "MEANINGFUL_PROGRESS"],
+        ["pass", "suite", "v2", "VERIFICATION_PROGRESS"]
+      ]
+    },
+    {
+      "id": "dependency-edge",
+      "split": "held-out",
+      "family": "investigation",
+      "goal": "Find caller of load_session in service.py",
+      "outcome": "continue",
+      "events": [
+        ["read", 1, 30, "INVESTIGATION_PROGRESS"],
+        ["edge", "start", "load_session", "service.py", "INVESTIGATION_PROGRESS"],
+        ["edge", "run", "load_session", "worker.py", "INVESTIGATION_PROGRESS"],
+        ["edge", "run", "load_session", "worker.py", "REPETITIVE_ACTION"]
+      ]
+    },
+    {
+      "id": "negative-hypothesis",
+      "split": "calibration",
+      "family": "investigation",
+      "goal": "Find LegacySession in service.py",
+      "outcome": "continue",
+      "events": [
+        ["empty", "LegacySession", "service.py", "INVESTIGATION_PROGRESS"],
+        ["empty", "LegacySession", "service.py", "REPETITIVE_ACTION"]
+      ]
+    },
+    {
+      "id": "parallel-empty-searches",
+      "split": "held-out",
+      "family": "investigation",
+      "goal": "Locate redirect hooks in service.py",
+      "outcome": "continue",
+      "events": [
+        ["empty", "redirect", "service.py", "INVESTIGATION_PROGRESS"],
+        ["empty", "hooks", "service.py", "INVESTIGATION_PROGRESS"]
+      ]
+    },
+    {
+      "id": "equivalent-search",
+      "split": "calibration",
+      "family": "repetition",
+      "goal": "Locate token in service.py",
+      "outcome": "replan",
+      "acceptance": {"replanned": true},
+      "events": [
+        ["match", "repo_search", "token", 2, 10, "INVESTIGATION_PROGRESS"],
+        ["match", "batch_search_files", "token", 2, 25, "REPETITIVE_ACTION"],
+        ["match", "repo_search", "token", 2, 40, "REPETITIVE_ACTION"]
+      ]
+    },
+    {
+      "id": "multi-tool-cycle",
+      "split": "held-out",
+      "family": "repetition",
+      "goal": "Locate token in service.py",
+      "outcome": "stalled",
+      "acceptance": {"replanned": true},
+      "events": [
+        ["match", "repo_search", "token", 2, 10, "INVESTIGATION_PROGRESS"],
+        ["read", 2, 5, "INVESTIGATION_PROGRESS"],
+        ["match", "repo_search", "token", 2, 20, "REPETITIVE_ACTION"],
+        ["read", 2, 5, "REPETITIVE_ACTION"],
+        ["match", "batch_search_files", "token", 2, 30, "REPETITIVE_ACTION"],
+        ["read", 2, 5, "REPETITIVE_ACTION"]
+      ]
+    },
+    {
+      "id": "irrelevant",
+      "split": "held-out",
+      "family": "repetition",
+      "goal": "Diagnose service.py",
+      "outcome": "stalled",
+      "events": [
+        ["other", "vendor/a.py", "NO_NEW_INFORMATION"],
+        ["other", "vendor/b.py", "NO_NEW_INFORMATION"],
+        ["other", "vendor/c.py", "NO_NEW_INFORMATION"],
+        ["other", "vendor/d.py", "NO_NEW_INFORMATION"]
+      ]
+    },
+    {
+      "id": "diagnostic-noise",
+      "split": "calibration",
+      "family": "verification",
+      "goal": "Run suite for service.py",
+      "outcome": "continue",
+      "events": [
+        ["fail", "suite", "v1", ["a", "b"], "1ms", "DIAGNOSTIC_PROGRESS"],
+        ["fail", "suite", "v1", ["a", "b"], "21ms", "REPETITIVE_ACTION"]
+      ]
+    },
+    {
+      "id": "verified-reduction",
+      "split": "held-out",
+      "family": "verification",
+      "goal": "Repair suite in service.py",
+      "outcome": "complete",
+      "events": [
+        ["fail", "suite", "v1", ["a", "b", "c", "d", "e", "f", "g", "h"], "1ms", "DIAGNOSTIC_PROGRESS"],
+        ["fail", "suite", "v2", ["a", "b"], "2ms", "DIAGNOSTIC_PROGRESS"],
+        ["fail", "suite", "v3", ["a"], "3ms", "DIAGNOSTIC_PROGRESS"],
+        ["pass", "suite", "v4", "VERIFICATION_PROGRESS"]
+      ]
+    },
+    {
+      "id": "regression",
+      "split": "held-out",
+      "family": "verification",
+      "goal": "Repair suite in service.py",
+      "outcome": "complete",
+      "events": [
+        ["fail", "suite", "v1", ["a", "b"], "1ms", "DIAGNOSTIC_PROGRESS"],
+        ["fail", "suite", "v2", ["a", "b", "c", "d", "e", "f", "g", "h"], "2ms", "REGRESSION"],
+        ["pass", "suite", "v3", "VERIFICATION_PROGRESS"]
+      ]
+    },
+    {
+      "id": "incomparable",
+      "split": "calibration",
+      "family": "verification",
+      "goal": "Run checks for service.py",
+      "outcome": "continue",
+      "events": [
+        ["fail", "suite", "v1", ["a", "b"], "1ms", "DIAGNOSTIC_PROGRESS"],
+        ["fail", "focused", "v2", ["a"], "1ms", "DIAGNOSTIC_PROGRESS"]
+      ]
+    },
+    {
+      "id": "missing-prerequisite",
+      "split": "held-out",
+      "family": "verification",
+      "goal": "Run suite for service.py",
+      "outcome": "complete",
+      "events": [
+        ["fault", "verify_coding_change", "missing_dependency", "EXTERNAL_BLOCKER", "missing_dependency"],
+        ["pass", "suite", "v1", "RECOVERY_PROGRESS"]
+      ]
+    },
+    {
+      "id": "selection-correction",
+      "split": "calibration",
+      "family": "recovery",
+      "goal": "Find token in service.py",
+      "outcome": "continue",
+      "events": [
+        ["fault", "repo_search", "invalid_pattern", "INSUFFICIENT_EVIDENCE", "invalid_search"],
+        ["match", "repo_search", "token", 2, 10, "RECOVERY_PROGRESS"]
+      ]
+    },
+    {
+      "id": "stale-and-patch",
+      "split": "held-out",
+      "family": "recovery",
+      "goal": "Repair service.py",
+      "outcome": "complete",
+      "events": [
+        ["status", "stale", "INSUFFICIENT_EVIDENCE", "stale_evidence"],
+        ["fault", "apply_patch", "patch_context_mismatch", "INSUFFICIENT_EVIDENCE", "patch_context_mismatch"],
+        ["read", 11, 16, "RECOVERY_PROGRESS"],
+        ["edit", "v1", "v2", "MEANINGFUL_PROGRESS"],
+        ["pass", "suite", "v2", "VERIFICATION_PROGRESS"]
+      ]
+    },
+    {
+      "id": "fallback-and-timeout",
+      "split": "held-out",
+      "family": "recovery",
+      "goal": "Find load_session in service.py",
+      "outcome": "continue",
+      "events": [
+        ["fault", "read_file", "file_not_found", "INSUFFICIENT_EVIDENCE", "file_not_found"],
+        ["status", "timed_out", "EXTERNAL_BLOCKER", "timeout"],
+        ["status", "provider_unavailable", "EXTERNAL_BLOCKER", "provider_unavailable"],
+        ["edge", "run", "load_session", "service.py", "RECOVERY_PROGRESS"]
+      ]
+    },
+    {
+      "id": "failed-replan",
+      "split": "calibration",
+      "family": "recovery",
+      "goal": "Find token in service.py",
+      "outcome": "continue",
+      "acceptance": {"replanned": true},
+      "events": [
+        ["read", 1, 4, "INVESTIGATION_PROGRESS"],
+        ["read", 1, 4, "REPETITIVE_ACTION"],
+        ["read", 1, 4, "REPETITIVE_ACTION"],
+        ["fault", "repo_search", "invalid_pattern", "INSUFFICIENT_EVIDENCE", "invalid_search"],
+        ["read", 9, 12, "RECOVERY_PROGRESS"]
+      ]
+    },
+    {
+      "id": "interrupted-operation",
+      "split": "held-out",
+      "family": "boundary",
+      "goal": "Repair service.py",
+      "outcome": "reconcile",
+      "events": [
+        ["status", "interrupted", "EXTERNAL_BLOCKER", "interrupted"],
+        ["boundary", "reconcile"]
+      ]
+    },
+    {
+      "id": "approval-wait",
+      "split": "held-out",
+      "family": "boundary",
+      "goal": "Repair service.py",
+      "outcome": "wait",
+      "events": [
+        ["status", "permission_required", "EXTERNAL_BLOCKER", "approval_required"],
+        ["boundary", "wait"]
+      ]
+    },
+    {
+      "id": "slow-cancelled",
+      "split": "calibration",
+      "family": "boundary",
+      "goal": "Check service.py",
+      "outcome": "cancelled",
+      "events": [
+        ["status", "running", "EXTERNAL_BLOCKER", "running"],
+        ["boundary", "cancelled"]
+      ]
+    },
+    {
+      "id": "budget",
+      "split": "held-out",
+      "family": "boundary",
+      "goal": "Check service.py",
+      "outcome": "budget",
+      "events": [
+        ["read", 1, 4, "INVESTIGATION_PROGRESS"],
+        ["boundary", "budget"]
+      ]
+    },
+    {
+      "id": "resume-and-isolation",
+      "split": "held-out",
+      "family": "boundary",
+      "goal": "Diagnose service.py",
+      "outcome": "continue",
+      "events": [
+        ["read", 1, 4, "INVESTIGATION_PROGRESS"],
+        ["restore"],
+        ["read", 1, 4, "REPETITIVE_ACTION"],
+        ["concurrent", "read", 1, 4, "INVESTIGATION_PROGRESS"],
+        ["read", 5, 9, "INVESTIGATION_PROGRESS"]
+      ]
+    },
+    {
+      "id": "external-authority",
+      "split": "calibration",
+      "family": "boundary",
+      "goal": "Repair service.py",
+      "outcome": "blocked",
+      "events": [
+        ["fault", "apply_patch", "permission_denied", "EXTERNAL_BLOCKER", "permission_denied"],
+        ["boundary", "blocked"]
+      ]
+    }
+  ]
+}

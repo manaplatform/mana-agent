@@ -729,3 +729,42 @@ def test_tool_execution_dispatcher_defaults_model_for_batch_tools(tmp_path: Path
     assert dispatcher.provider == "openai"
     assert dispatcher.task_id == "task_disp_test"
 
+
+
+def test_adaptive_native_loop_keeps_same_file_range_investigation_open(tmp_path):
+    from mana_agent.coding.models import CODING_RESULT_TOOL
+    from mana_agent.observability.events import EventType, telemetry_scope
+
+    (tmp_path / "handler.py").write_text("".join(f"value_{line} = {line}\n" for line in range(1, 31)))
+    events = []
+
+    class Model:
+        turn = 0
+
+        async def generate(self, messages, *, continuation):
+            self.turn += 1
+            if self.turn <= 7:
+                start = 1 + 3 * (self.turn - 1)
+                return SimpleNamespace(tool_calls=[{
+                    "id": f"range-{self.turn}", "name": "read_file",
+                    "args": {"path": "handler.py", "start_line": start, "end_line": start + 2},
+                }])
+            return SimpleNamespace(tool_calls=[{
+                "id": "done", "name": CODING_RESULT_TOOL,
+                "args": {"disposition": "complete", "summary": "Inspected seven distinct ranges in handler.py."},
+            }])
+
+    engine = InternalCodingEngine(llm_client=Model(), programmatic_tool_calling_enabled=False)
+    engine.max_no_progress_cycles = 1
+    workspace = WorkspaceContext(repository_path=tmp_path, worktree_path=tmp_path, sandbox="readOnly")
+    task = CodingTask(task_id="several-ranges", goal="Trace handler.py", requires_repository_write=False,
+                      context={"adaptive_mode": "debug"})
+    with telemetry_scope(events.append, trace_id="semantic-progress-integration"):
+        result = asyncio.run(engine.execute(task, workspace))
+
+    assert result.status == "completed", result.errors
+    assert len(result.continuation_context["executed_operations"]) == 7
+    observed = [event for event in events if event.event_type == EventType.PROGRESS_ASSESSED]
+    assert {event.progress_classification for event in observed} == {"INVESTIGATION_PROGRESS"}
+    assert len({event.evidence_fingerprint for event in observed}) == 7
+    assert not any(event.event_type == EventType.PROGRESS_STALLED for event in events)

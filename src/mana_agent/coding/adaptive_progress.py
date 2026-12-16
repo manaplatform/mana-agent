@@ -1,18 +1,29 @@
 """Receipt-backed progress and bounded recovery within a native coding assignment."""
 
-from dataclasses import dataclass, field
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass, field, replace
+from enum import Enum
+import json
 import re
 from typing import Any
 
 from mana_agent.coding.adaptive import EVIDENCE_NEED, REPOSITORY_EVIDENCE_TOOLS, SHELL_TOOL_NAMES
+from mana_agent.coding.evidence_tools import INTEGRATE, INVESTIGATE
 from mana_agent.coding.models import ISOLATED_CHECK_TOOL
 from mana_agent.coding.scheduler import extract_target_paths
+from mana_agent.coding.verification_evidence import check_identity, qualifies_for_completion, verification_kind
 from mana_agent.human_inbox.models import canonical_digest
+from mana_agent.repository_evidence.models import relative_source
 from mana_agent.repository_evidence.observations import source_rows
 from mana_agent.tools.repository_search import search_selection_key
 
 
 _HISTORY_LIMIT = 256
+_RECENT_LIMIT = 32
+_ROWS_LIMIT = 40  # The existing bounded evidence projection.
+CHECKPOINT_BYTES = 256 * 1024
+SCORING_POLICY = "p0-e1-v1"
+PROGRESS_THRESHOLD = 0.5
 _ALIASES = {"batch_read_files": "repo_batch_read", "batch_search_files": "repo_batch_search"}
 _SOURCE_LOCATION = re.compile(r"(?<![\w./-])([\w./-]+\.[A-Za-z][\w-]*)(?=:\d|\(\d|[\s\"'\x60,!?)]|\.(?:\s|$)|$)")
 _DIAGNOSTIC_NOISE = re.compile(r"\b(?:0x[\da-fA-F]+|\d+(?:\.\d+)?\s*(?:ms|seconds?|s))\b")
@@ -30,8 +41,9 @@ _COMMON_TERMS = frozenset({
 
 
 def _engineering_terms(text: str) -> set[str]:
-    words = re.findall(r"[A-Za-z][a-z]+|[A-Z]+(?=[A-Z][a-z]|[^A-Za-z]|$)|[a-z]+", text)
-    terms = {word.casefold().rstrip("s") for word in words if len(word) >= 4}
+    text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", text)
+    words = re.findall(r"[^\W\d_]+", text.casefold())
+    terms = {word.removesuffix("s") for word in words if len(word) >= 3}
     return terms - _COMMON_TERMS
 
 
@@ -58,10 +70,11 @@ def action_identity(name: str, arguments: dict[str, Any]) -> str:
             command = command[0]
         normalized = {"command": command, "cwd": normalized.get("cwd") or "."}
     elif name == ISOLATED_CHECK_TOOL:
-        from mana_agent.coding.verification_evidence import check_identity
-
         if normalized.get("argv"):
             normalized = check_identity(normalized)
+    elif name == "read_file":
+        normalized = [normalized.get("path"), normalized.get("start_line") or 1,
+                      normalized.get("end_line")]
     return canonical_digest([_ALIASES.get(name, name), normalized])
 
 
@@ -71,16 +84,26 @@ def recovery_feedback(name: str, result: dict[str, Any]) -> tuple[str, str] | No
     status = result.get("search_status")
     if result.get("permission_required"):
         return "approval_required", "The exact action is waiting for approval."
+    if result.get("running"):
+        return "running", "Wait for the authorized operation to settle."
+    if result.get("provider_unavailable"):
+        return "provider_unavailable", "Use the existing provider retry or resume path if available."
     if code in {"tool_not_authorized", "permissionerror", "permission_denied", "search_permission_denied", "invalid_approval",
-                "sandbox_violation", "execution_authority_rejected"} or status == "permission_denied":
+                "sandbox_violation", "execution_authority_rejected", "approval_denied", "approval_expired"
+                } or status == "permission_denied":
         return "permission_denied", "Use the existing approval path where offered or choose an authorized operation."
     if result.get("stale"):
         return "stale_evidence", "Refresh the affected source if it still matters to the task."
-    if result.get("cancelled") or (result.get("execution") or {}).get("status") == "interrupted" or code == "recovery_reconciliation_required":
+    if code == "stale_verification_approval":
+        return "stale_evidence", "Review the current inputs and request fresh approval for the check."
+    if (result.get("cancelled") or result.get("reconciliation_required")
+            or (result.get("execution") or {}).get("status") == "interrupted"
+            or code in {"cancelled", "recovery_reconciliation_required"}):
         return "interrupted", "Use the durable operation receipt to reconcile the outcome before any retry."
     if code == "lsp_timeout":
         return "timeout", "The server request stopped. Select scoped structural navigation or text search when useful."
-    if result.get("timed_out") or status == "timed_out" or (result.get("execution") or {}).get("status") == "timed_out":
+    if (result.get("timed_out") or status == "timed_out" or code == "tool_group_timeout"
+            or (result.get("execution") or {}).get("status") == "timed_out"):
         return "timeout", "Focus the operation or inspect its prerequisites before retrying."
     if status in {"invalid_pattern", "invalid_selection"} or code == "search_scope_rejected":
         return "invalid_search", "Correct the query, glob, or scoped paths specified in the result."
@@ -123,145 +146,584 @@ def recovery_feedback(name: str, result: dict[str, Any]) -> tuple[str, str] | No
     return None
 
 
+class ProgressKind(str, Enum):
+    MEANINGFUL_PROGRESS = "MEANINGFUL_PROGRESS"
+    INVESTIGATION_PROGRESS = "INVESTIGATION_PROGRESS"
+    DIAGNOSTIC_PROGRESS = "DIAGNOSTIC_PROGRESS"
+    VERIFICATION_PROGRESS = "VERIFICATION_PROGRESS"
+    RECOVERY_PROGRESS = "RECOVERY_PROGRESS"
+    NO_NEW_INFORMATION = "NO_NEW_INFORMATION"
+    REPETITIVE_ACTION = "REPETITIVE_ACTION"
+    REGRESSION = "REGRESSION"
+    INSUFFICIENT_EVIDENCE = "INSUFFICIENT_EVIDENCE"
+    EXTERNAL_BLOCKER = "EXTERNAL_BLOCKER"
+
+
+class ProgressDimension(str, Enum):
+    EVIDENCE_NOVELTY = "evidence_novelty"
+    DIAGNOSTIC_IMPROVEMENT = "diagnostic_improvement"
+    IMPLEMENTATION_PROGRESS = "implementation_progress"
+    VERIFICATION_PROGRESS = "verification_progress"
+    UNCERTAINTY_REDUCTION = "uncertainty_reduction"
+    RECOVERY_PROGRESS = "recovery_progress"
+    REPETITION_PENALTY = "repetition_penalty"
+    REGRESSION_PENALTY = "regression_penalty"
+
+
+@dataclass(frozen=True)
+class ProgressAssessment:
+    classification: ProgressKind
+    reason: str
+    score: float = 0.0
+    relevance: float = 0.0
+    confidence: float = 0.0
+    contributions: tuple[tuple[ProgressDimension, float], ...] = ()
+    evidence_refs: tuple[tuple[str, int], ...] = ()
+    established: tuple[str, ...] = ()
+    uncertainty: tuple[str, ...] = ()
+    repetition: tuple[str, ...] = ()
+    regression: tuple[str, ...] = ()
+    recovery: str = ""
+    receipt_credit: bool = False
+    ineffective: bool = False
+    action: str = ""
+    evidence: str = ""
+
+    @property
+    def meaningful(self) -> bool:
+        return self.classification in _PROGRESS_KINDS and self.score >= PROGRESS_THRESHOLD
+
+    def storage(self) -> dict:
+        return {**asdict(self), "classification": self.classification.value,
+                "contributions": [[dimension.value, value] for dimension, value in self.contributions]}
+
+
+_EXTERNAL = frozenset({"approval_required", "permission_denied", "interrupted", "timeout", "running",
+                       "missing_dependency", "prerequisite_failed", "provider_unavailable", "budget_exhausted"})
+_RECOVERABLE = frozenset({"invalid_search", "invalid_arguments", "stale_evidence", "stale_patch_source",
+                          "patch_context_mismatch", "file_not_found", "missing_dependency", "prerequisite_failed",
+                          "timeout", "provider_unavailable"})
+_STRUCTURAL_RESULTS = ("symbols", "edges", "relationships", "references", "locations", "source_locations")
+_PROGRESS_KINDS = frozenset({
+    ProgressKind.MEANINGFUL_PROGRESS, ProgressKind.INVESTIGATION_PROGRESS, ProgressKind.DIAGNOSTIC_PROGRESS,
+    ProgressKind.VERIFICATION_PROGRESS, ProgressKind.RECOVERY_PROGRESS,
+})
+
+
+def _positive(kind, reason, dimension, *, strength=1.0, confidence=1.0, relevance=1.0,
+              uncertainty=(), receipt_credit=False, evidence=""):
+    return ProgressAssessment(
+        kind, reason, round(strength * relevance * confidence, 3), relevance, confidence,
+        ((dimension, strength),), established=(reason,), uncertainty=uncertainty,
+        receipt_credit=receipt_credit, evidence=evidence,
+    )
+
+
+def _ineffective(kind: ProgressKind, reason: str, *, evidence="", repetition=()):
+    penalty = ((ProgressDimension.REPETITION_PENALTY, -1.0),) if repetition else ()
+    return ProgressAssessment(kind, reason, confidence=1.0, contributions=penalty,
+                              repetition=repetition, ineffective=True, evidence=evidence)
+
+
+def _path(value) -> str:
+    if not isinstance(value, str) or len(value) > 260:
+        return ""
+    try:
+        return relative_source(value)
+    except ValueError:
+        return ""
+
+
+def _rows(value) -> list[dict]:
+    return [row for row in value[:_ROWS_LIMIT] if isinstance(row, dict)] if isinstance(value, list) else []
+
+
 @dataclass
 class AdaptiveProgress:
-    """Keep only bounded digests, relevant paths and counters in the native checkpoint."""
+    """Assess settled native receipts. Dispatch, authority and task outcomes belong to their existing owners."""
 
     cycles: int = 0
     recovery_cycles: int = 0
     recovering: bool = False
     corrections: list[str] = field(default_factory=list)
     witnesses: list[str] = field(default_factory=list)
+    displayed_evidence: list[str] = field(default_factory=list)
     versions: dict[str, list[str]] = field(default_factory=dict)
     diagnostic_paths: list[str] = field(default_factory=list)
-    diagnostic_topics: list[str] = field(default_factory=list)
     relevant_paths: list[str] = field(default_factory=list)
     last_action: str = ""
     renewal_waiting: bool = False
     renewal_credit: bool = False
     renewal_disabled: bool = False
+    binding: str = ""
+    epoch: int = 0
+    goal_version: str = ""
+    ranges: dict[str, list[list[int]]] = field(default_factory=dict)
+    checks: dict[str, dict] = field(default_factory=dict)
+    recent: list[dict] = field(default_factory=list)
+    recovery_context: dict = field(default_factory=dict)
+    recovery_episode: str = ""
+    recovery_attempt: int = 0
+    exhausted: bool = False
 
     @classmethod
-    def restore(cls, data: dict) -> "AdaptiveProgress":
-        if data.get("version") != 1:
-            return cls()
-        return cls(**{key: data[key] for key in cls.__dataclass_fields__ if key in data})
+    def restore(cls, data: dict, *, binding: str = "") -> "AdaptiveProgress":
+        if not isinstance(data, dict) or data.get("version") not in {1, 2}:
+            return cls(binding=binding)
+        if data["version"] == 2 and (data.get("policy") != SCORING_POLICY
+                                      or data.get("binding", "") != binding):
+            return cls(binding=binding)
+        if data["version"] == 1:
+            # The enclosing continuation already binds v1 to its task. Old
+            # counters and path anchors lack evidence to force a v2 stop.
+            names = ("corrections", "witnesses", "versions", "renewal_credit",
+                     "renewal_waiting", "renewal_disabled")
+        else:
+            names = tuple(cls.__dataclass_fields__.keys() - {"binding"})
+        defaults = cls(binding=binding)
+        try:
+            progress = cls(binding=binding, **{key: data[key] for key in names if key in data
+                                               and type(data[key]) is type(getattr(defaults, key))})
+            progress._bound()
+            if any(not {"epoch", "signature", "positive", "assessment"} <= row.keys() for row in progress.recent):
+                return defaults
+        except (AttributeError, TypeError, ValueError):
+            return defaults
+        return progress
 
     def checkpoint(self) -> dict:
-        return {"version": 1, **vars(self)}
+        self._bound()
+        state = {"version": 2, "policy": SCORING_POLICY, **asdict(self)}
+        for key in ("ranges", "checks", "versions"):
+            history = state[key]
+            if len(json.dumps(state, ensure_ascii=False).encode()) <= CHECKPOINT_BYTES:
+                break
+            for oldest in list(history)[:max(1, len(history) - _RECENT_LIMIT)]:
+                del history[oldest]
+        return state
+
+    def _bound(self):
+        self.corrections = list(self.corrections)[-_HISTORY_LIMIT:]
+        self.witnesses = list(self.witnesses)[-_HISTORY_LIMIT:]
+        self.displayed_evidence = list(self.displayed_evidence)[-_HISTORY_LIMIT:]
+        self.versions = {path: list(versions)[-4:] for path, versions in
+                         list(self.versions.items())[-_HISTORY_LIMIT:] if _path(path)}
+        self.relevant_paths = self.relevant_paths[-_RECENT_LIMIT:]
+        self.diagnostic_paths = self.diagnostic_paths[-_RECENT_LIMIT:]
+        self.ranges = {key: spans[-_RECENT_LIMIT:] for key, spans in list(self.ranges.items())[-_HISTORY_LIMIT:]}
+        self.checks = dict(list(self.checks.items())[-_RECENT_LIMIT:])
+        self.recent = self.recent[-_RECENT_LIMIT:]
+
+    def invalidate(self, paths=(), *, goal_changed=False):
+        """Clear stall deductions after the host reconciles source or objective drift."""
+        self.epoch += 1
+        self.cycles = self.recovery_cycles = 0
+        self.exhausted = False
+        affected = set(paths)
+        self.relevant_paths = [path for path in self.relevant_paths if path not in affected and not goal_changed]
+        self.diagnostic_paths = [path for path in self.diagnostic_paths if path not in affected and not goal_changed]
+        if goal_changed:
+            self.checks.clear()
+            self.recovery_context.clear()
+        self.displayed_evidence.clear()
+        for path in affected:
+            self.versions.pop(path, None)
+        self.renewal_credit = False
 
     def correction_key(self, code: str, selections: list[tuple[str, dict]]) -> str:
         paths = {path for name, args in selections for path in extract_target_paths(name, args)}
         versions = {path: self.versions.get(path, [])[-1:] for path in paths}
-        return canonical_digest([code, sorted(action_identity(name, args) for name, args in selections), versions])
+        return canonical_digest([code, sorted(action_identity(name, args) for name, args in selections),
+                                 versions, self.epoch])
 
-    def _remember(self, digest: str) -> bool:
-        if digest in self.witnesses:
+    def _novel(self, identity: str) -> bool:
+        if identity in self.witnesses:
             return False
-        self.witnesses[:] = [*self.witnesses[-(_HISTORY_LIMIT - 1):], digest]
+        self.witnesses.append(identity)
+        if len(self.witnesses) > _HISTORY_LIMIT:
+            del self.witnesses[:-_HISTORY_LIMIT]
         return True
 
-    def observe(self, name: str, args: dict, result: dict, *, goal: str, targets: set[str]) -> bool:
-        self.last_action = name
-        advanced = False
-        goal_paths = set(_SOURCE_LOCATION.findall(goal))
-        current_targets = targets | set(self.diagnostic_paths) | set(self.relevant_paths) | goal_paths
-        has_confirmed_targets = bool(targets or goal_paths.intersection(self.versions))
+    def already_displayed(self, identity: str) -> bool:
+        if identity in self.displayed_evidence:
+            return True
+        self.displayed_evidence.append(identity)
+        del self.displayed_evidence[:-_HISTORY_LIMIT]
+        return False
 
-        def in_scope(path: str) -> bool:
-            return any(path == target or path.startswith(target.rstrip("/") + "/") for target in current_targets)
+    def _version(self, path, version):
+        versions = self.versions.pop(path, [])
+        if not versions or versions[-1] != version:
+            versions = [*versions[-3:], version]
+        self.versions[path] = versions
+        if len(self.versions) > _HISTORY_LIMIT:
+            self.versions.pop(next(iter(self.versions)))
 
-        for row in result.get("mutations") or ():
-            path, before, after = row.get("path"), row.get("before_sha256"), row.get("after_sha256")
+    def _range_novel(self, key, start, end):
+        spans = self.ranges.pop(key, [])
+        if any(left <= start <= end <= right for left, right in spans):
+            self.ranges[key] = spans
+            return False
+        merged = []
+        for left, right in sorted([*spans, [start, end]]):
+            if merged and left <= merged[-1][1] + 1:
+                merged[-1][1] = max(merged[-1][1], right)
+            else:
+                merged.append([left, right])
+        self.ranges[key] = merged[-_RECENT_LIMIT:]
+        if len(self.ranges) > _HISTORY_LIMIT:
+            self.ranges.pop(next(iter(self.ranges)))
+        return True
+
+    def _mutations(self, result, in_scope, has_targets):
+        rows = _rows(result.get("mutations"))
+        fresh = []
+        reverted = []
+        for row in rows:
+            path, before, after = _path(row.get("path")), row.get("before_sha256"), row.get("after_sha256")
             if not path or row.get("status") == "unknown" or before == after:
                 continue
-            versions = self.versions.setdefault(path, [before or "missing"])
+            seen = self.versions.get(path, []) or [before or "missing"]
             after = after or "missing"
-            fresh = self._remember(canonical_digest(["change", path, after]))
-            relevant = not has_confirmed_targets or in_scope(path)
-            advanced |= fresh and after not in versions and relevant
-            versions[:] = [*versions[-15:], after]
-            if relevant:
-                self.relevant_paths[:] = list(dict.fromkeys([*self.relevant_paths, path]))[-_HISTORY_LIMIT:]
-        if len(self.versions) > _HISTORY_LIMIT:
-            self.versions = dict(list(self.versions.items())[-_HISTORY_LIMIT:])
+            current = canonical_digest(["change", path, after])
+            # The first known before-version also suppresses rollbacks.
+            self._novel(canonical_digest(["change", path, before or "missing"]))
+            novel = self._novel(current)
+            self._version(path, after)
+            self.epoch += 1
+            if not has_targets or in_scope(path):
+                self._retain_path(self.relevant_paths, path)
+                if after in seen or not novel:
+                    reverted.append(current)
+                elif result.get("ok") is True:
+                    fresh.append(current)
+        if fresh:
+            observation = _positive(ProgressKind.MEANINGFUL_PROGRESS, "relevant_source_changed",
+                                    ProgressDimension.IMPLEMENTATION_PROGRESS, strength=0.5,
+                                    uncertainty=("needs_current_verification",), receipt_credit=True,
+                                    evidence=canonical_digest(fresh))
+            return replace(observation, regression=("returned_to_previous_source",)) if reverted else observation
+        if reverted:
+            return _ineffective(ProgressKind.REPETITIVE_ACTION, "returned_to_previous_source",
+                                evidence=canonical_digest(reverted), repetition=("source_revert_or_oscillation",))
+        if rows:
+            return ProgressAssessment(ProgressKind.INSUFFICIENT_EVIDENCE, "mutation_without_goal_progress",
+                                      uncertainty=("mutation_unconfirmed_or_out_of_scope",))
+        return None
 
+    @staticmethod
+    def _retain_path(paths, path):
+        if path in paths:
+            paths.remove(path)
+        paths.append(path)
+        del paths[:-_RECENT_LIMIT]
+
+    def _verification(self, args, result, reason):
+        key = (result.get("command_identity") or canonical_digest(check_identity(args))) if args.get("argv") else ""
+        if not key or not result.get("verification_progress_digest") or result.get("exit_code") is None:
+            return ProgressAssessment(ProgressKind.INSUFFICIENT_EVIDENCE, "check_outcome_unavailable",
+                                      uncertainty=("check_incomplete",))
+        if result.get("verification_available") is False or result["exit_code"] in {126, 127}:
+            return ProgressAssessment(ProgressKind.EXTERNAL_BLOCKER, "check_unavailable",
+                                      uncertainty=("check_coverage_unavailable",))
+
+        rows = _rows(result.get("diagnostics"))
+        preview = str(result.get("output") or "")[:4000]
+        for path in [*(_path(row.get("path")) for row in rows), *(_path(path) for path in _SOURCE_LOCATION.findall(preview))]:
+            if path:
+                self._retain_path(self.diagnostic_paths, path)
+        ids = sorted({row["id"] for row in rows if isinstance(row.get("id"), str)})
+        locations = canonical_digest(sorted((path, line, row.get("column") or 0)
+                                            for row in rows if (path := _path(row.get("path")))
+                                            and type(line := row.get("line")) is int))
+        categories = sorted({row["category"] for row in rows if isinstance(row.get("category"), str)})
+        fallback = _DIAGNOSTIC_LINE.sub(r"\g<1>#", _DIAGNOSTIC_NOISE.sub("#", preview))
+        ids = ids or [canonical_digest(" ".join(fallback.split()))]
+        coverage = result.get("failure_coverage") or {}
+        previous = self.checks.pop(key, {})
+        passed = bool(result.get("passed"))
+        source = canonical_digest([result.get("source_versions"), result.get("input_versions")])
+        environment = result.get("environment_identity")
+        check_inputs = canonical_digest(result.get("input_versions", {}))
+        comparable = bool(environment and environment == previous.get("environment")
+                          and check_inputs == previous.get("inputs"))
+        complete = (comparable and coverage.get("inventory") and
+                    coverage["inventory"] == previous.get("inventory")
+                    and not result.get("capture_truncated"))
+        expected = result.get("expected", args.get("expected", "pass"))
+        failed = coverage.get("failed", [])[:128] if not result.get("capture_truncated") else []
+        state = {"passed": passed, "source": source, "environment": environment, "inputs": check_inputs,
+                 "ids": ids, "inventory": coverage.get("inventory"), "failed": failed,
+                 "expected": expected, "locations": locations, "categories": categories}
+        self.checks[key] = state
+        if len(self.checks) > _RECENT_LIMIT:
+            self.checks.pop(next(iter(self.checks)))
+        facts = canonical_digest([key, passed, ids if not passed else None, failed])
+        known = self._novel(canonical_digest(["check", facts, environment, check_inputs]))
+        if comparable and expected == "pass" and not passed and (
+            previous.get("passed") is True and (complete or verification_kind(args["argv"]) == "static")
+            or complete and set(failed) - set(previous["failed"])
+        ):
+            return ProgressAssessment(ProgressKind.REGRESSION, "new_check_failures", relevance=1, confidence=1,
+                                      contributions=((ProgressDimension.REGRESSION_PENALTY, -1.0),),
+                                      regression=("new_check_failures",),
+                                      uncertainty=("check_inconsistent_on_observed_sources",)
+                                      if previous.get("source") == source else (), evidence=facts)
+        if complete and not passed and set(failed) < set(previous["failed"]) and previous.get("source") != source:
+            return _positive(ProgressKind.DIAGNOSTIC_PROGRESS, "fewer_comparable_failures",
+                             ProgressDimension.DIAGNOSTIC_IMPROVEMENT, receipt_credit=True, evidence=facts)
+        if not known:
+            observed = _ineffective(ProgressKind.REPETITIVE_ACTION, "known_check_outcome", evidence=facts,
+                                    repetition=("equivalent_diagnostic",))
+            if previous.get("locations") and previous["locations"] != locations:
+                return replace(observed, established=("diagnostic_location_changed",),
+                               uncertainty=("failure_identity_unchanged",))
+            return observed
+        observed_pass = {**result, "argv": args["argv"], "purpose": "acceptance"}
+        if passed and expected == "pass" and qualifies_for_completion(observed_pass):
+            uncertainty = ()
+            if previous and not comparable:
+                uncertainty = ("prior_check_incomparable",)
+            elif previous and not previous.get("passed") and previous.get("source") == source:
+                uncertainty = ("check_inconsistent_on_observed_sources",)
+            return _positive(ProgressKind.VERIFICATION_PROGRESS, "observed_check_pass",
+                             ProgressDimension.VERIFICATION_PROGRESS,
+                             receipt_credit="check_inconsistent_on_observed_sources" not in uncertainty,
+                             uncertainty=uncertainty, evidence=facts)
+        if not previous or not result.get("command_identity"):
+            # A newly established failure (or an expected failure) guides
+            # diagnosis. Only trusted measured improvements qualify for renewal.
+            return _positive(ProgressKind.DIAGNOSTIC_PROGRESS, "observed_check_diagnostic",
+                             ProgressDimension.UNCERTAINTY_REDUCTION, confidence=0.5,
+                             uncertainty=("failure_cause_unconfirmed",), evidence=facts)
+        known_change = "diagnostic_category_changed" if previous.get("categories") != categories else "check_outcome_changed"
+        return ProgressAssessment(ProgressKind.INSUFFICIENT_EVIDENCE, reason or "check_changed_without_comparison",
+                                  relevance=1, confidence=0.5, established=(known_change,),
+                                  uncertainty=("failure_delta_unconfirmed",), evidence=facts)
+
+    def _evidence(self, name, args, result, goal, targets):
+        goal_paths = {_path(path) for path in _SOURCE_LOCATION.findall(goal)} - {""}
+        anchors = (targets | goal_paths | set(self.relevant_paths) | set(self.diagnostic_paths)) - {".", ""}
+        terms = _engineering_terms(goal)
+        goal_folded = goal.casefold()
+        query = args.get("query") or args.get("symbol") or ""
+        anchored = isinstance(query, str) and bool(query.strip()) and query.strip().casefold() in goal_folded
+
+        def in_scope(path):
+            return bool(path) and any(path == target or path.startswith(target + "/") for target in anchors)
+
+        def names_text(value):
+            return bool(value) and (value.casefold() in goal_folded or
+                                    len(_engineering_terms(value) & terms) >= 2)
+
+        relevant = False
+        new = []
+        old = []
+        for row in _rows(result.get("matches")):
+            path = _path(row.get("file"))
+            content = row.get("text")
+            if not path or not (in_scope(path) or anchored or isinstance(content, str) and names_text(content)):
+                continue
+            self._retain_path(self.relevant_paths, path)
+            if type(row.get("line")) is not int or not isinstance(content, str) or not content:
+                continue
+            relevant = True
+            match = canonical_digest(["match", path, row["line"], " ".join(content.split())])
+            (new if self._novel(match) else old).append(match)
+
+        structural = name in {"find_symbols", "call_graph", "navigate_symbol", "repository_map"}
+        for index, row in enumerate(source_rows(result)):
+            if index >= _ROWS_LIMIT:
+                break
+            source = row.get("source_evidence") or {}
+            path, version = _path(source.get("path")), source.get("sha256")
+            if (not path or not isinstance(version, str) or not version or len(version) > 64
+                    or row.get("stale") or row.get("ok") is False):
+                continue
+            symbol = str(source.get("symbol") or row.get("qualified_name") or row.get("name") or "")[:240]
+            relation = tuple(str(row.get(key, ""))[:240] for key in
+                             ("caller", "callee", "kind", "relation", "target", "resolution"))
+            linked = any(names_text(value) or (anchored and query.casefold() in value.casefold())
+                         for value in (symbol, *relation) if value)
+            content = row.get("content")
+            if not structural and isinstance(content, str) and content:
+                linked |= len(terms & _engineering_terms(content[:4000])) >= 2
+            if not (in_scope(path) or linked or name == "read_file" and anchored):
+                continue
+            relevant = True
+            self._retain_path(self.relevant_paths, path)
+            self._version(path, version)
+            start, end = source.get("start_line"), source.get("end_line")
+            if type(start) is int and type(end) is int and 0 < start <= end:
+                coverage = canonical_digest([path, version])
+                uncovered = (not structural or not any(relation) and not symbol) and self._range_novel(coverage, start, end)
+                if isinstance(content, str) and content and not (row.get("truncated") or row.get("model_context_truncated")
+                        or result.get("model_context_truncated")) and len(content.splitlines()) == end - start + 1:
+                    range_fact = canonical_digest(["source_range", path, start, end, content])
+                else:
+                    range_fact = canonical_digest(["source_range", path, version, start, end])
+                if structural and (any(relation) or symbol):
+                    identity = canonical_digest(["relation", path, start, end, symbol, relation,
+                                                 result.get("resolution")])
+                    fresh = self._novel(identity)
+                else:
+                    identity = range_fact
+                    fresh = uncovered and self._novel(identity)
+            else:
+                identity = canonical_digest(["source", path, version, symbol, relation])
+                fresh = self._novel(identity)
+            (new if fresh else old).append(identity)
+
+        selection = search_selection_key(name, args)
+        if (name == "repo_search" and result.get("search_status") == "no_matches" and result.get("ok")
+                and not result.get("truncated") and selection and selection[1]
+                and (anchored or any(in_scope(path) for path in selection[1]))):
+            relevant = True
+            identity = canonical_digest(["scoped_absence", action_identity(name, args), self.epoch])
+            (new if self._novel(identity) else old).append(identity)
+            if new:
+                return _positive(ProgressKind.INVESTIGATION_PROGRESS, "scoped_search_eliminated_match",
+                                 ProgressDimension.UNCERTAINTY_REDUCTION, evidence=identity,
+                                 uncertainty=("absence_limited_to_searched_scope",))
+        if new:
+            return _positive(ProgressKind.INVESTIGATION_PROGRESS, "new_relevant_evidence",
+                             ProgressDimension.EVIDENCE_NOVELTY, evidence=canonical_digest(sorted(new)))
+        if relevant and old:
+            return _ineffective(ProgressKind.REPETITIVE_ACTION, "equivalent_repository_evidence",
+                                evidence=canonical_digest(sorted(old)), repetition=("equivalent_evidence",))
+        if (targets or goal_paths) and (result.get("source_evidence") or result.get("matches")):
+            return _ineffective(ProgressKind.NO_NEW_INFORMATION, "no_goal_relevant_evidence")
+        return ProgressAssessment(ProgressKind.INSUFFICIENT_EVIDENCE, "evidence_relevance_unresolved",
+                                  uncertainty=("evidence_relevance_unresolved",))
+
+    def _operation(self, name, args, result, *, goal, targets, reason):
+        if reason in _EXTERNAL:
+            return ProgressAssessment(ProgressKind.EXTERNAL_BLOCKER, reason, confidence=1.0,
+                                      uncertainty=("continuation_depends_on_execution_authority_or_environment",))
+        current_retained = name == "context_read_artifact" and result.get("freshness") == "current"
+        if (result.get("reused") and not current_retained) or reason in {"repeated_search", "unchanged_failed_check"}:
+            return _ineffective(ProgressKind.REPETITIVE_ACTION, reason or "reused_result",
+                                repetition=("prior_outcome_reused",))
         if name == ISOLATED_CHECK_TOOL and result.get("verification_progress_digest"):
-            # Ignore timing, receipt IDs and source-version churn in diagnostic credit.
-            output = str(result.get("output") or "")[:4000]
-            outcome = (result.get("passed"), result.get("exit_code"),
-                       [row.get("exit_code") for row in result.get("setup_receipts") or ()])
-            diagnostic = _DIAGNOSTIC_LINE.sub(r"\g<1>#", _DIAGNOSTIC_NOISE.sub("#", output)) if result.get("passed") is False else ""
-            observed = result.get("diagnostics") or ()
-            identities = sorted({row["id"] for row in observed if "id" in row})
-            if observed and result.get("passed") is False:
-                diagnostic = "\n".join(row.get("message", "") for row in observed[:2])
-            digest = canonical_digest([name, outcome, identities]) if identities and result.get("passed") is False else (
-                canonical_digest([name, action_identity(name, args), outcome, diagnostic]))
-            if result.get("verification_available") is False:
-                return advanced
-            self.diagnostic_paths[:] = list(dict.fromkeys([
-                *self.diagnostic_paths, *_SOURCE_LOCATION.findall(output),
-                *(row["path"] for row in observed if row.get("path")),
-            ]))[-_HISTORY_LIMIT:]
-            if diagnostic:
-                self.diagnostic_topics[:] = list(dict.fromkeys(
-                    [*self.diagnostic_topics, diagnostic[:500]]))[-8:]
-            return self._remember(digest) or advanced
+            return self._verification(args, result, reason)
+        if result.get("inspection_matches") and name in SHELL_TOOL_NAMES:
+            return self._evidence("repo_search", {}, {"matches": result["inspection_matches"]}, goal, targets)
+        goal_paths = {_path(path) for path in _SOURCE_LOCATION.findall(goal)} - {""}
+        anchors = targets | goal_paths | set(self.relevant_paths) | set(self.diagnostic_paths)
+        if result.get("mutations"):
+            return self._mutations(result, lambda path: any(
+                path == target or path.startswith(target + "/") for target in anchors if target != "."),
+                bool((targets - {"."}) or goal_paths))
+        if name in {"repo_batch_search", "batch_search_files", INVESTIGATE}:
+            if name == INVESTIGATE:
+                requests = _rows(args.get("requests"))
+                parts = [(row.get("tool", ""), requests[index] if 0 <= index < len(requests) else {},
+                          {**(row.get("result") or {}), "reused": row.get("reused", False)})
+                         for row in _rows(result.get("observations"))
+                         if type(index := row.get("index")) is int]
+            else:
+                parts = [("repo_search", selected, row)
+                         for selected, row in zip(_rows(args.get("patterns")), _rows(result.get("results")))]
+            if parts:
+                assessments = [self._operation(tool, arguments, output, goal=goal, targets=targets,
+                                               reason=(recovery_feedback(tool, output) or ("", ""))[0])
+                               for tool, arguments, output in parts]
+                return max(assessments, key=lambda item: (item.score, not item.ineffective))
+        if name in {"repository_evidence_query", INTEGRATE}:
+            rows = [{"source_evidence": source, "name": source.get("symbol")} for record in _rows(result.get("records"))
+                    if record.get("freshness") == "current" and record.get("validation") == "supported"
+                    for source in _rows(record.get("sources"))][:_ROWS_LIMIT]
+            if rows:
+                return self._evidence(name, args, {"source_locations": rows}, goal, targets)
+        if name in REPOSITORY_EVIDENCE_TOOLS and not result.get("stale") and (result.get("ok") or result.get("files")):
+            return self._evidence(name, args, result, goal, targets)
+        return ProgressAssessment(ProgressKind.INSUFFICIENT_EVIDENCE, reason or "settled_outcome_unqualified",
+                                  uncertainty=("goal_impact_unconfirmed",))
 
-        if name in REPOSITORY_EVIDENCE_TOOLS and (result.get("ok") or result.get("files")) and not result.get("reused"):
-            query = args.get("query") or args.get("symbol")
-            goal_text = goal + "\n" + "\n".join(self.diagnostic_topics)
-            anchored_query = isinstance(query, str) and bool(query.strip()) and query.strip().casefold() in goal_text.casefold()
-            terms = _engineering_terms(goal_text)
-            for match in (result.get("matches") or ())[:40]:
-                path = match.get("file") if isinstance(match, dict) else None
-                matching_text = match.get("text", "") if isinstance(match, dict) else ""
-                behavior = isinstance(matching_text, str) and len(terms.intersection(_engineering_terms(matching_text))) >= 2
-                if path and (in_scope(path) or anchored_query or behavior):
-                    # The subsequent source read can establish a relevant file revision.
-                    self.relevant_paths[:] = list(dict.fromkeys([*self.relevant_paths, path]))[-_HISTORY_LIMIT:]
-            if name in {"repository_map", "context_read_artifact"}:
-                return advanced
-            for index, row in enumerate(source_rows(result)):
-                if index >= 40:
-                    break
-                source = row.get("source_evidence") or {}
-                path = source.get("path")
-                revision = source.get("sha256")
-                if not path or not revision or row.get("stale") or row.get("ok") is False:
-                    continue
-                symbol = source.get("symbol", "")
-                observed = " ".join(str(row.get(key, ""))[:400] for key in
-                                    ("name", "qualified_name", "caller", "callee", "signature"))
-                observed = f"{observed} {symbol}"
-                short_name = (row.get("name") or symbol.rsplit(".", 1)[-1]).strip()
-                named = bool(short_name and re.search(rf"(?<![\w]){re.escape(short_name)}(?![\w])", goal_text, re.I))
-                behavior = len(terms.intersection(_engineering_terms(observed))) >= 2
-                structural = name in {"find_symbols", "call_graph", "navigate_symbol"}
-                relevant = (path in current_targets or not structural and in_scope(path)
-                            or bool(observed.strip()) and (named or behavior or
-                                anchored_query and query.strip().casefold() in observed.casefold()))
-                if relevant:
-                    versions = self.versions.setdefault(path, [])
-                    advanced |= revision not in versions and self._remember(canonical_digest(["source", path, revision]))
-                    self.relevant_paths[:] = list(dict.fromkeys([*self.relevant_paths, path]))[-_HISTORY_LIMIT:]
-                    if not versions or versions[-1] != revision:
-                        versions[:] = [*versions[-15:], revision]
-            if len(self.versions) > _HISTORY_LIMIT:
-                self.versions = dict(list(self.versions.items())[-_HISTORY_LIMIT:])
-        return advanced
+    def assess(self, name: str, args: dict, result: dict, *, goal: str, targets: set[str]) -> ProgressAssessment:
+        self.last_action = name
+        goal_version = canonical_digest(goal)
+        if self.goal_version and self.goal_version != goal_version:
+            self.invalidate(goal_changed=True)
+        self.goal_version = goal_version
+        targets = {_path(target) for target in targets} - {""}
+        reason, _ = recovery_feedback(name, result) or ("", "")
+        observation = self._operation(name, args, result, goal=goal, targets=targets, reason=reason)
+        action = action_identity(name, args)
+        paths = sorted(path for candidate in extract_target_paths(name, args) if (path := _path(candidate)))
+        state = canonical_digest([self.epoch, [(path, self.versions.get(path, [])[-1:]) for path in paths]])
+        outcome = observation.evidence or reason
+        if not outcome and observation.classification == ProgressKind.INSUFFICIENT_EVIDENCE:
+            output = result.get("stdout") or result.get("output")
+            if isinstance(output, str) and output:
+                outcome = canonical_digest(" ".join(_DIAGNOSTIC_NOISE.sub("#", output[:4000]).split()))
+        signature = canonical_digest([action, state, outcome])
+        previous = [row for row in self.recent if row["epoch"] == self.epoch]
+        positive = observation.classification in _PROGRESS_KINDS
+        if (not positive and observation.classification not in {ProgressKind.EXTERNAL_BLOCKER, ProgressKind.REGRESSION}
+                and any(row["signature"] == signature for row in previous)):
+            observation = _ineffective(ProgressKind.REPETITIVE_ACTION, "equivalent_action_and_state",
+                                       evidence=observation.evidence, repetition=("same_action_on_same_state",))
+        history = [row["signature"] for row in previous] + [signature]
+        cycle = observation.ineffective and any(
+            history[-size:] == history[-2 * size:-size]
+            and all(not row["positive"] for row in previous[-(size - 1):])
+            for size in range(2, len(history) // 2 + 1)
+        )
+        if cycle:
+            observation = replace(observation, repetition=(*observation.repetition, "multi_action_cycle"),
+                                  recovery="change_investigation_strategy")
 
-    def advance(self, meaningful: bool, max_cycles: int) -> str | None:
+        family = "verification" if name == ISOLATED_CHECK_TOOL else "repository"
+        if positive and (self.recovering or self.recovery_context.get("family") == family):
+            observation = replace(observation, classification=ProgressKind.RECOVERY_PROGRESS,
+                                  contributions=(*observation.contributions, (ProgressDimension.RECOVERY_PROGRESS, 1.0)),
+                                  established=(*observation.established, "useful_work_after_blocker"))
+            self.recovery_context.clear()
+        elif reason in _RECOVERABLE:
+            self.recovery_context = {"reason": reason, "family": family}
+        refs = []
+        for ref in _rows(result.get("repository_evidence_refs")):
+            identity, revision = ref.get("evidence_id"), ref.get("revision")
+            if isinstance(identity, str) and identity.startswith("repo_ev_") and len(identity) <= 80 and type(revision) is int:
+                refs.append((identity, revision))
+        observation = replace(observation, action=action, recovery=observation.recovery or reason,
+                              evidence_refs=tuple(refs[:8]))
+        self.recent.append({"epoch": self.epoch, "signature": signature, "positive": positive,
+                            "assessment": observation.storage()})
+        del self.recent[:-_RECENT_LIMIT]
+        return observation
+
+    def observe(self, name: str, args: dict, result: dict, *, goal: str, targets: set[str]) -> bool:
+        """Compatibility for callers that only need the positive observation predicate."""
+        return self.assess(name, args, result, goal=goal, targets=targets).meaningful
+
+    def advance(self, observations: Iterable[ProgressAssessment] | bool, max_cycles: int,
+                *, threshold: float = PROGRESS_THRESHOLD) -> str | None:
+        if isinstance(observations, bool):
+            meaningful, ineffective = observations, not observations
+        else:
+            completed = tuple(observations)
+            meaningful = any(item.classification in _PROGRESS_KINDS and item.score >= threshold for item in completed)
+            ineffective = bool(completed) and all(item.ineffective for item in completed)
         if meaningful:
             self.cycles = self.recovery_cycles = 0
-            self.recovering = False
+            self.recovering = self.exhausted = False
+            return None
+        if not ineffective:
+            self.cycles = self.recovery_cycles = 0
             return None
         self.cycles += 1
         if self.recovering:
+            if self.exhausted:
+                return None
             self.recovery_cycles += 1
-            return "exhausted" if self.recovery_cycles >= max_cycles else None
+            if self.recovery_cycles >= max_cycles:
+                self.exhausted = True
+                return "exhausted"
+            return None
         if self.cycles >= max_cycles:
             self.recovering = True
+            self.recovery_attempt += 1
             return "replan"
         return None

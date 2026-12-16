@@ -634,3 +634,50 @@ def test_patch_receipt_does_not_attribute_external_drift_to_the_assignment(tmp_p
     assert {mutation.path: mutation.status for mutation in receipt.mutations} == {
         "applied.py": "partial", "external.py": "unknown",
     }
+
+
+def test_completed_search_reuses_presentation_variants_but_allows_changed_sources(tmp_path, monkeypatch):
+    from mana_agent.tools import repository_search
+
+    if not repository_search._executable("rg"):
+        pytest.skip("native ripgrep is unavailable")
+    (tmp_path / "app.py").write_text("example token\n")
+    dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=tmp_path, task_id="semantic-search")
+    commands = []
+    process = repository_search._command
+
+    def run(argv, root, deadline):
+        commands.append(argv)
+        return process(argv, root, deadline)
+
+    monkeypatch.setattr(repository_search, "_command", run)
+    query = {"query": "token", "paths": ["app.py"]}
+    assert dispatcher.dispatch("repo_search", {**query, "limit": 100})["search_status"] == "matches"
+    assert dispatcher.dispatch("repo_search", {**query, "limit": 20})["search_status"] == "repeated_search"
+    assert dispatcher.dispatch("repo_batch_search", {"patterns": [{**query, "limit": 10}]})[
+        "search_status"] == "repeated_search"
+    assert len(commands) == 1
+    (tmp_path / "app.py").write_text("changed\n")
+    dispatcher.invalidate_searches()
+    assert dispatcher.dispatch("repo_search", query)["search_status"] == "no_matches"
+    assert len(commands) == 2
+
+
+def test_admitted_shell_search_and_structured_matches_share_evidence(tmp_path):
+    from mana_agent.coding.adaptive_progress import AdaptiveProgress, ProgressKind
+    from mana_agent.tools.repository_search import admitted_search_matches
+
+    (tmp_path / "app.py").write_text("first\nreturn token\n")
+    args = ["rg", "-n", "-H", "-e", "token", "--", "app.py"]
+    parsed = admitted_search_matches(args, "app.py:2:return token\nother.py:1:return token\n", cwd=tmp_path, root=tmp_path)
+    assert parsed == [{"file": "app.py", "line": 2, "text": "return token"}]
+
+    progress = AdaptiveProgress()
+    goal = "Locate token in app.py"
+    first = progress.assess("repo_search", {"query": "token", "paths": ["app.py"]},
+                            {"ok": True, "matches": parsed}, goal=goal, targets=set())
+    repeat = progress.assess("run_command", {"argv": args}, {"ok": True, "inspection_matches": parsed},
+                             goal=goal, targets=set())
+    assert first.classification == ProgressKind.INVESTIGATION_PROGRESS
+    assert repeat.classification == ProgressKind.REPETITIVE_ACTION
+    assert first.evidence == repeat.evidence

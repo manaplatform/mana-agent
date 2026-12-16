@@ -38,6 +38,15 @@ All notable repository changes should be recorded here.
   and Desktop jobs passed, including the macOS Desktop retry.
   [Validation evidence](docs/evals/p0-e0.md#december-16-validation-evidence)
 
+### Semantic Progress & Recovery — P0-E1
+
+- 2026-12-16 — Assess native progress from task-relevant source ranges, structural
+  findings, and comparable verification receipts. Detect equivalent observations
+  and action cycles, preserve model-selected recovery, and carry bounded recovery
+  context across supervised resume. The held-out receipt replay accepted all 14
+  traces and retained both genuine stalls.
+  [Verification commands and results](docs/evals/p0-e1.md)
+
 ### Unified Tool Runtime
 
 - 2026-12-15 — Core and TUI 0.19.0, Desktop 0.5.0. Derive model

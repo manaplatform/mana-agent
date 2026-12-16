@@ -35,6 +35,7 @@ class EventType(str, Enum):
     EVIDENCE_DISCOVERED = "evidence.discovered"
     CONTEXT_UPDATED = "context.updated"
     PROGRESS_DETECTED = "progress.detected"
+    PROGRESS_ASSESSED = "progress.assessed"
     PROGRESS_STALLED = "progress.stalled"
     PLAN_REVISED = "plan.revised"
     PLAN_STARTED = "plan.started"
@@ -98,10 +99,18 @@ class TelemetryEvent(BaseModel):
     recovery_attempt: int | None = Field(default=None, ge=1)
     recovery_outcome: str | None = None
     completion_impact: str | None = None
+    progress_classification: str | None = None
+    progress_score: float | None = Field(default=None, ge=0, le=1)
+    progress_confidence: float | None = Field(default=None, ge=0, le=1)
+    progress_reason: str | None = None
+    progress_policy: str | None = None
+    repetition_detected: bool | None = None
+    regression_detected: bool | None = None
 
     @field_validator("trace_id", "span_id", "parent_span_id", "run_id", "task_id", "session_id",
                      "attempt_id", "provider", "model", "tool", "action_id", "status", "stage",
-                     "cause_code", "recovery_strategy", "recovery_outcome", "completion_impact")
+                     "cause_code", "recovery_strategy", "recovery_outcome", "completion_impact",
+                     "progress_classification", "progress_reason", "progress_policy")
     @classmethod
     def validate_identifier(cls, value):
         if value is not None and safe_identifier(value) is None:
@@ -185,6 +194,11 @@ def _number(value, *, integer=False):
     return value
 
 
+def _fraction(value):
+    number = _number(value)
+    return number if number is not None and number <= 1 else None
+
+
 def project_event(event_type: str, payload: dict, *, defaults: dict | None = None) -> TelemetryEvent | None:
     """Project existing events without retaining prompts, arguments, output or error prose."""
     kind = _ALIASES.get(event_type)
@@ -218,6 +232,11 @@ def project_event(event_type: str, payload: dict, *, defaults: dict | None = Non
     family = kind.value.partition(".")[0]
     attempt = safe_identifier(fields.get("attempt_id"))
     scope = trace if family == "task" else f"{trace}:{task or ''}:{attempt or ''}"
+    if family == "recovery" and fields.get("recovery_strategy") == "native_replan" and (
+        operation and re.fullmatch(r"coding-recovery-[0-9a-f]{32}", operation)
+    ):
+        # Native recovery IDs are unique and persisted across supervised attempts.
+        scope = f"{trace}:{task or ''}"
     span = hashlib.sha256(f"{scope}:{family}:{base}".encode()).hexdigest()[:32]
     parent = safe_identifier(fields.get("parent_span_id") or fields.get("parent_event_id"))
     parent_task = safe_identifier(fields.get("parent_task_id")) if family == "task" else task
@@ -259,6 +278,13 @@ def project_event(event_type: str, payload: dict, *, defaults: dict | None = Non
         recovery_attempt=_number(fields.get("recovery_attempt"), integer=True) or None,
         recovery_outcome=safe_identifier(fields.get("recovery_outcome")),
         completion_impact=safe_identifier(fields.get("completion_impact")),
+        progress_classification=safe_identifier(fields.get("progress_classification")),
+        progress_score=_fraction(fields.get("progress_score")),
+        progress_confidence=_fraction(fields.get("progress_confidence")),
+        progress_reason=safe_identifier(fields.get("progress_reason")),
+        progress_policy=safe_identifier(fields.get("progress_policy")),
+        repetition_detected=fields.get("repetition_detected") if type(fields.get("repetition_detected")) is bool else None,
+        regression_detected=fields.get("regression_detected") if type(fields.get("regression_detected")) is bool else None,
     )
 
 

@@ -916,6 +916,7 @@ class ModeWorkflow:
             messages.append({"role": "user", "content": notice})
             emit_activity("coding.progress", title="Repository changes detected", summary=notice, status="running")
         return {**resume, "changed_files": sorted(owned), "adaptive_source_changes": bool(versions),
+                "native_progress_drift": sorted(set(resume.get("native_progress_drift", ())) | set(changed) | set(stale_reads)),
                 "native_messages": messages,
                 "native_continuation": None if stale_reads or changed else resume.get("native_continuation"),
                 "native_seen_evidence": [] if stale_reads else resume.get("native_seen_evidence", []),
@@ -3297,12 +3298,24 @@ async def run_checkout_verification(root: Path, command: AdaptiveVerificationCom
             observed = observe(result)
         command_receipt = {"exit_code": exit_code, "action_id": result.get("action_id"), **observed}
         if not setup:
+            import sys
+
+            executable = shutil.which(argv[0])
+            try:
+                binary = Path(executable).resolve() if executable else None
+                stamp = binary.stat() if binary else None
+            except OSError:
+                stamp = None
+            environment_identity = canonical_digest([
+                "checkout", sys.platform, sys.version_info[:3], str(binary), stamp.st_size, stamp.st_mtime_ns,
+            ]) if stamp else None
             passed = (exit_code == 0 and result.get("ok") is True if command.expected == "pass"
                       else observed["expected_failure_observed"])
             if passed and command.expected == "pass" and not observed["verification_available"]:
                 return {**command_receipt, "passed": False, "setup_receipts": setup_receipts,
                         "error_code": "VERIFICATION_UNAVAILABLE", "error": "The check reported no executed tests."}
-            return {**command_receipt, "passed": passed, "setup_receipts": setup_receipts}
+            return {**command_receipt, "passed": passed, "setup_receipts": setup_receipts,
+                    "environment_identity": environment_identity}
         setup_receipts.append(command_receipt)
         if exit_code != 0 or result.get("ok") is not True:
             return {**command_receipt, "exit_code": None, "passed": False, "setup_receipts": setup_receipts,
@@ -3389,5 +3402,6 @@ async def run_isolated_verification(root: Path, command: VerificationCommand, *,
         exit_code=result.exit_code, operation=current_operation(), capture_truncated=result.capture_truncated)
     return {"argv": list(command.argv), "cwd": command.cwd, "exit_code": result.exit_code,
             "passed": passed and observed["verification_available"], **observed,
+            "environment_identity": canonical_digest(["isolated", image_lookup.stdout.strip()]),
             "execution_receipt": result.model_dump(mode="json", exclude={"stdout", "stderr", "resource_usage"}),
             **({"setup_receipts": setup_receipts} if setup_receipts else {})}

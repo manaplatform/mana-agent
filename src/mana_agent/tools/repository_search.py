@@ -242,6 +242,42 @@ def _native_records(backend: str, stdout: str, *, listing: bool, truncated: bool
             position = end + 1
 
 
+def admitted_search_matches(argv: list[str], stdout: str, *, cwd: Path, root: Path) -> list[dict]:
+    """Project matches from a validated direct search over explicit files."""
+    command = Path(argv[0]).name.lower().removesuffix(".exe")
+    if command not in {"rg", "grep", "egrep", "fgrep"} or "--" not in argv or len(stdout) > 16_000:
+        return []
+    separator = argv.index("--")
+    options = argv[1:separator]
+    if any(flag in options for flag in {"-o", "--only-matching", "--column", "-U", "--multiline", "--multiline-dotall"}):
+        return []
+    selected = {(cwd / path).resolve() for path in argv[separator + 1:]}
+    if not selected or not all(path.is_relative_to(root) for path in selected):
+        return []
+
+    def text_records():
+        if not {"-n", "--line-number"}.intersection(options):
+            return
+        for line in stdout.splitlines():
+            if match := re.fullmatch(r"(.+?):(\d+):(.*)", line):
+                yield match[1], int(match[2]), match[3], False
+            elif len(selected) == 1 and (match := re.fullmatch(r"(\d+):(.*)", line)):
+                yield str(next(iter(selected))), int(match[1]), match[2], False
+
+    records = _native_records("rg", stdout, listing=False, truncated=False) if "--json" in options else text_records()
+    rows = []
+    try:
+        for file, line, content, context in records:
+            path = (cwd / file).resolve()
+            if not context and path in selected and type(line) is int and line > 0:
+                rows.append(_row(path.relative_to(root).as_posix(), line, content))
+                if len(rows) >= 40:
+                    break
+    except (ValueError, KeyError, TypeError, OSError):
+        return []
+    return rows
+
+
 def _portable(root, targets, shallow, filters, exclusions, matcher, context, check_active):
     from mana_agent.tools.repository import _matches_file_glob
 

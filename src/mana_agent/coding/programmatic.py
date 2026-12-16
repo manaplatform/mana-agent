@@ -377,23 +377,30 @@ class ToolExecutionDispatcher:
 
             search_key = search_selection_key(name, selected_arguments)
             if search_key is not None:
-                with self._read_locks.setdefault(search_key, threading.Lock()):
+                from mana_agent.coding.adaptive_progress import action_identity
+
+                semantic_key = ("semantic", action_identity(name, selected_arguments))
+                with self._read_locks.setdefault(semantic_key, threading.Lock()):
                     with self._search_lock:
                         generation = self._search_generation
-                        previous = self._completed_searches.get(search_key)
+                        previous = self._completed_searches.get(semantic_key) or self._completed_searches.get(search_key)
                     if previous is not None:
                         return {"ok": False, "search_status": "repeated_search",
                                 "error_code": "REPEATED_SEARCH",
                                 "error": f"Equivalent search already ran ({previous}). Use its result, change scope "
                                          "or query, or read a relevant file directly."}
                     result = execute_once(selected_arguments)
-                    status = result.get("search_status")
-                    if status is None and result.get("results"):
-                        status = "batch completed" if result.get("ok") else "batch returned errors"
-                    if status:
+                    rows = result.get("results") or [result]
+                    successful = result.get("ok") and all(row.get("ok") and row.get("search_status") in {
+                        "matches", "no_matches", "output_limited",
+                    } for row in rows)
+                    if successful:
+                        status = result.get("search_status") or "batch completed"
                         with self._search_lock:
                             if self._search_generation == generation:
                                 self._completed_searches[search_key] = status
+                                if not any(row.get("truncated") or row.get("search_status") == "output_limited" for row in rows):
+                                    self._completed_searches[semantic_key] = status
                     return result
             if self.read_cache is None:
                 return execute_once(selected_arguments)
@@ -725,10 +732,12 @@ class ToolExecutionDispatcher:
                 return _reject_command("Command cwd escapes the assigned workspace")
             from mana_agent.services.activity_context import current_activity_context
             activity = current_activity_context()
+            admitted_inspection = False
             if activity and activity.defer_action_approval and isinstance(direct_argv, list) and direct_argv:
                 from mana_agent.coding.adaptive import validate_advanced_inspection
                 try:
                     direct_argv = validate_advanced_inspection(direct_argv, self.repo_root, working)
+                    admitted_inspection = True
                 except ValueError as exc:
                     return PreExecutionRejection(ok=False, error_code="SEARCH_SCOPE_REJECTED", error=str(exc))
             action_runtime = default_action_gateway(self.repo_root)
@@ -756,8 +765,15 @@ class ToolExecutionDispatcher:
             )
             if approved_action is not None and approved_action.intent_digest() != safe_adapter.build_intent().intent_digest():
                 return {"ok": False, "error_code": "INVALID_APPROVAL", "error": "Approval does not match the exact command and execution context."}
-            return execute_coding_shell_action(action_runtime, safe_adapter, approval_id=approval_id,
-                                               wait_for_approval=getattr(self, "wait_for_approval", True))
+            outcome = execute_coding_shell_action(action_runtime, safe_adapter, approval_id=approval_id,
+                                                 wait_for_approval=getattr(self, "wait_for_approval", True))
+            if admitted_inspection and outcome.get("ok") and isinstance(outcome.get("stdout"), str):
+                from mana_agent.tools.repository_search import admitted_search_matches
+
+                matches = admitted_search_matches(direct_argv, outcome["stdout"], cwd=working, root=self.repo_root)
+                if matches:
+                    outcome = {**outcome, "inspection_matches": matches}
+            return outcome
 
         elif name == "conversation_context_read":
             from mana_agent.chat.history import get_history

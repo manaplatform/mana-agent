@@ -57,8 +57,9 @@ errors. If a backend is missing, results identify it and the backend used.
 Search again with a different query or scope, or read an identified file.
 Equivalent searches within the same source state are stopped before a
 second command launches. A write or detected checkout drift allows a new
-search. Empty results can guide the next decision, but provide no progress
-credit. Coding can report a concrete blocker if recovery runs out.
+search. An executed, complete, goal-relevant empty search can narrow an
+investigation within its selected scope. Repeating the same negative search
+adds no evidence. Coding can report a concrete blocker if recovery runs out.
 
 The Evidence Board retains bounded observed match locations and provenance.
 When coding memory is enabled, the adaptive attempt mirrors supported search
@@ -67,19 +68,33 @@ when verifying a finding.
 
 ### Progress, recovery, and resources
 
-The loop distinguishes exact observation identity from engineering progress.
-A source revision can advance work when it relates to an explicit target,
-the task goal, a diagnostic, or a followed-up scoped finding. A new failed
-verification diagnostic can advance a repair. Timing, changing receipt IDs,
-unrelated reads, equivalent searches, and reversions to previously observed
-source do not provide progress credit. At the configured no-progress threshold
-the model gets retained context and a bounded window to change its approach.
-Exhausting that window leaves the typed result available for a verified
-outcome or a blocker.
+The loop assesses settled, task-bound receipts before compacting them for the
+model. A relevant source range, symbol, or relationship can advance work
+within an unchanged file. The assessor links findings to the task goal,
+selected targets, or observed diagnostic evidence. Equivalent evidence earns
+one credit across supported tools. Repetition tracks actions and information
+gain on the observed source state, including multi-action cycles.
+
+Focused checks preserve diagnostic identities and source locations. The
+assessor confirms changes in a test failure set when the command, environment,
+selected inputs, and complete per-test inventory support comparison. Cosmetic output
+changes can accompany the same failure. A mutation can advance implementation
+while independent verification remains outstanding.
+
+The configured no-progress threshold counts consecutive groups with
+corroborated ineffective results. The model receives a bounded recovery
+window with the retained observations and guidance. Useful new evidence
+clears that window. Pending approvals, timeouts, mismatched environments, and
+inconclusive results leave the execution and budget authorities in charge.
+Exhausting recovery leaves the existing typed result available for a verified
+outcome or a concrete blocker. [Scoring, regression fixtures, and rollout evidence](evals/p0-e1.md)
 
 Failures include stable tool error codes and recovery guidance. A correction
 is keyed to the normalized operation and relevant observed source version.
-The pending recovery state travels with the existing native checkpoint.
+The versioned progress state travels with the existing native checkpoint.
+Resume binds it to the original task, repository, and worktree. Workspace
+drift invalidates affected source anchors and prior stall deductions. The
+supervisor continues to own reconciliation of uncertain side effects.
 Structured inspection tools remain available after a shell selection fails.
 For advanced `rg` or `grep` use direct `argv` with `-e` and name the source
 files after `--`. The command policy and exact approval flow still apply.

@@ -110,6 +110,18 @@ Budget renewal must use the existing accounting-backed authorization and renewal
 ### Rule 28 — Detect no-progress loops
 Measure meaningful changes in evidence, completed subtasks, and external state. Repeatedly calling the same tools or restating the same plan does not count as progress. At the configured no-progress threshold, ask the model to replan, wait, or stop; never recurse indefinitely to consume a budget.
 
+In native coding, ground progress in settled, goal-relevant observations. A
+different relevant source range or relationship can advance investigation at
+the same file revision. Compare repeated actions by observed state and
+information gain. Treat a mutation receipt as an observed source change.
+Correctness requires current independent verification. Pending approvals,
+transient external failures, and authorized operations still in flight are
+lifecycle observations.
+
+Keep evidence gathering demand-driven within the existing loop. The model
+chooses tools and capabilities during recovery. Preserve validated results,
+current grants, and reconciliation boundaries across replanning and resume.
+
 ### Rule 29 — Verify before declaring completion
 Require evidence specific to the user goal: implemented diff, returned API payload, created document, confirmed external state, or other check appropriate to the task. Preserve distinctions among `attempted`, `executed`, `observed`, `verified`, and `unverified`; never promote one to another through prose alone.
 
@@ -343,6 +355,11 @@ independent acceptance, manifest replay, and comparison gates without provider
 spend. Paid model measurements require an explicitly authorized provider, model,
 and spending cap. SWE-bench is optional for P0-E0 and for subsequent algorithm
 phases. Preserve its isolation and contamination regressions.
+
+Evaluate progress algorithm changes against frozen calibration and held-out
+trace fixtures. Preserve sealed artifacts, explicit acceptance outcomes,
+baseline parity, and timing and memory measurements. Base activation on
+reproducible evidence from the native path. See [Semantic progress verification](docs/evals/p0-e1.md).
 
 ### Rule 83 — Emit shared telemetry
 Use the shared versioned observability contract from existing execution owners. Keep tool measurements at centralized admission and execution boundaries, with adapters for external engines. Preserve correlation and bounded, content-minimizing capture.
