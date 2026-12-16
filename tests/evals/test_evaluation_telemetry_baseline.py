@@ -1,5 +1,4 @@
 import json
-import shutil
 import threading
 from pathlib import Path
 
@@ -110,8 +109,10 @@ def test_shallow_snapshot_excludes_later_objects_and_has_independent_git(tmp_pat
     assert not (target / "hidden.txt").exists()
     with pytest.raises(SnapshotError):
         isolated_git(target, "cat-file", "-p", future)
-    shutil.rmtree(source)
+    # Make the original Git path unavailable despite read-only loose objects on Windows.
+    source.rename(tmp_path / "moved-source")
     verify_snapshot(target, base)
+    assert isolated_git(target, "show", "HEAD:file.txt") == "public task"
 
 
 def test_broker_rejects_hosted_retrieval_and_unpinned_model_without_opening_network():

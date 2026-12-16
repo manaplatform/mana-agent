@@ -11,6 +11,7 @@ import pytest
 from mana_agent.coding.models import WorkspaceContext
 from mana_agent.coding.programmatic import ToolExecutionDispatcher
 from mana_agent.human_inbox.approval_tools import approval_request
+from mana_agent.transactional_actions.adapters import ShellActionAdapter
 from mana_agent.transactional_actions.runtime import default_action_gateway
 
 
@@ -94,18 +95,22 @@ def test_model_assessment_is_explicitly_advisory():
 
 def test_foreign_changed_and_unknown_approvals_fail_closed(tmp_path, monkeypatch):
     monkeypatch.setenv("MANA_HOME", str(tmp_path / "home"))
-    agent = dispatcher(tmp_path)
-    args = {"command": "python -c 'print(1)'"}
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    agent = dispatcher(workspace)
+    args = {"command": 'python -c "print(1)"'}
+    monkeypatch.setattr(ShellActionAdapter, "execute", lambda *_: pytest.fail("command must not execute"))
     pending = agent.dispatch("run_command", args, call_id="first")
-    gateway = default_action_gateway(tmp_path)
+    assert pending["permission_required"]
+    gateway = default_action_gateway(workspace)
     grant = gateway.approve(pending["action_id"], approved_by=getpass.getuser())
-    for other, request in [
-        (agent, {"command": "python -c 'print(2)'", "action_approval_id": grant}),
-        (dispatcher(tmp_path, "task-two"), {**args, "action_approval_id": grant}),
-        (agent, {**args, "action_approval_id": "unrecognized"}),
+    for call_id, caller, request in [
+        ("changed-command", agent, {"command": 'python -c "print(2)"', "action_approval_id": grant}),
+        ("foreign-task", dispatcher(workspace, "task-two"), {**args, "action_approval_id": grant}),
+        ("unknown-grant", agent, {**args, "action_approval_id": "unrecognized"}),
     ]:
-        result = other.dispatch("run_command", request, call_id="retry")
-        assert not result["ok"] and result["error_code"] == "INVALID_APPROVAL"
+        result = caller.dispatch("run_command", request, call_id=call_id)
+        assert not result["ok"] and result["error_code"] == "INVALID_APPROVAL", (call_id, result)
     assert gateway.approvals.get(grant).consumed_at is None
 
 

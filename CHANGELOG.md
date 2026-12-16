@@ -4,6 +4,12 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
+- 2026-12-16 — Windows Core CI. Isolate the approval-binding fixture's tool
+  calls and runtime state, and verify the evaluation snapshot after moving
+  its source checkout. See the focused pytest commands for
+  [approval binding](docs/approval-action-binding-incident.md#windows-ci-approval-binding-fixture)
+  and [snapshot independence](docs/evals/p0-e0.md#windows-snapshot-fixture).
+
 ### Evaluation & Observability Foundation — P0-E0
 
 - 2026-12-15 — Add versioned evaluation manifests, digest-checked artifacts,
