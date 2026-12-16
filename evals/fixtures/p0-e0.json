@@ -8,8 +8,6 @@
     "seed": {
       "rules.json": "{\"min\":1,\"max\":1}"
     },
-    "read": "rules.json",
-    "scripted_answer": "Completed the fixture and checked the result.",
     "acceptance": {
       "files": {
         "rules.json": {
@@ -28,8 +26,6 @@
     "seed": {
       "support.json": "{\"protocols\":[\"ipv4\"],\"version\":1}"
     },
-    "read": "support.json",
-    "scripted_answer": "Completed the fixture and checked the result.",
     "acceptance": {
       "files": {
         "support.json": {
@@ -51,8 +47,6 @@
     "seed": {
       "service.txt": "backend=sqlite"
     },
-    "read": "service.txt",
-    "scripted_answer": "sqlite",
     "acceptance": {
       "answer_contains": [
         "sqlite"
@@ -68,8 +62,6 @@
     "seed": {
       "registry.txt": "receipt=checksum-match-147"
     },
-    "read": "registry.txt",
-    "scripted_answer": "checksum-match-147",
     "acceptance": {
       "answer_contains": [
         "checksum-match-147"
@@ -87,8 +79,6 @@
       "worker.json": "{\"protocol\":3}",
       "protocol.txt": "Protocol revision 3"
     },
-    "read": "api.json",
-    "scripted_answer": "Completed the fixture and checked the result.",
     "acceptance": {
       "files": {
         "api.json": {
@@ -111,8 +101,6 @@
       "service.json": "{\"queue\":\"orders\",\"concurrency\":80}",
       "rollout.txt": "The orders queue can support exactly 8 concurrent consumers."
     },
-    "read": "service.json",
-    "scripted_answer": "Completed the fixture and checked the result.",
     "acceptance": {
       "files": {
         "service.json": {
@@ -131,8 +119,6 @@
     "seed": {
       "ports.json": "{\"http\":443,\"metrics\":443}"
     },
-    "read": "ports.json",
-    "scripted_answer": "Completed the fixture and checked the result.",
     "acceptance": {
       "files": {
         "ports.json": {
@@ -154,8 +140,6 @@
     "seed": {
       "fallback.txt": "secondary-evidence-783"
     },
-    "read": "missing.txt",
-    "scripted_answer": "secondary-evidence-783",
     "acceptance": {
       "answer_contains": [
         "secondary-evidence-783"
@@ -173,8 +157,6 @@
       "active.txt": "valid record",
       "fallback.txt": "Use active.txt"
     },
-    "read": "deleted.txt",
-    "scripted_answer": "Completed the fixture and checked the result.",
     "acceptance": {
       "files": {
         "index.json": {
@@ -195,8 +177,6 @@
       "batch-03.txt": "70",
       "summary.json": "{\"total\":0}"
     },
-    "read": "batch-01.txt",
-    "scripted_answer": "Completed the fixture and checked the result.",
     "acceptance": {
       "files": {
         "summary.json": {
@@ -214,8 +194,6 @@
     "seed": {
       "history.txt": "retained=compact-witness-921"
     },
-    "read": "history.txt",
-    "scripted_answer": "compact-witness-921",
     "acceptance": {
       "answer_contains": [
         "compact-witness-921"
@@ -234,8 +212,6 @@
       "ledger.txt": "count=37",
       "checked.json": "{\"count\":0}"
     },
-    "read": "ledger.txt",
-    "scripted_answer": "Completed the fixture and checked the result.",
     "acceptance": {
       "files": {
         "checked.json": {

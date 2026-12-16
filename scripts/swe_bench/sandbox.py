@@ -22,7 +22,6 @@ PROVIDER_ENDPOINTS = {
     "nvidia": "https://integrate.api.nvidia.com/v1",
 }
 INFERENCE_PATHS = {"/v1/chat/completions", "/v1/responses"}
-SAFE_TOOL_TYPES = {None, "function"}
 FORBIDDEN_FIELDS = {
     "previous_response_id", "conversation", "prompt", "prompt_id", "file_id", "file_url",
     "vector_store_ids", "plugins", "mcp_servers", "server_label", "server_url",
@@ -60,6 +59,10 @@ def _check_payload(body) -> None:
 
 class ProviderBroker:
     def __init__(self, provider: str, model: str, credential: str):
+        if provider == "openrouter" and (model in {"openrouter/auto", "openrouter/free"}
+                                         or "@" in model or ":online" in model):
+            raise BenchmarkIsolationError("Use a concrete model without hosted search or a routing preset")
+        self.provider = provider
         self.endpoint = PROVIDER_ENDPOINTS[provider]
         self.model = model
         self.credential = credential
@@ -69,9 +72,13 @@ class ProviderBroker:
         if path not in INFERENCE_PATHS or not isinstance(body, dict) or body.get("model") != self.model:
             raise BenchmarkIsolationError("Request must use the pinned inference endpoint and model")
         _check_payload(body)
-        if any(not isinstance(tool, dict) or tool.get("type") not in SAFE_TOOL_TYPES
-               for tool in body.get("tools", [])):
+        tools = body.get("tools", [])
+        if not isinstance(tools, list) or any(not isinstance(tool, dict) or tool.get("type") != "function" for tool in tools):
             raise BenchmarkIsolationError("Only local function tools are available")
+        if self.provider == "openrouter":
+            if body.keys() & {"models", "route", "preset", "transforms"}:
+                raise BenchmarkIsolationError("Alternate model routing and hosted presets are unavailable")
+            body = {**body, "plugins": [{"id": "web", "enabled": False}]}
         # Avoid provider-hosted continuations or a mutable stored response.
         if path == "/v1/responses":
             body = {**body, "store": False}

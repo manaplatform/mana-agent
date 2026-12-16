@@ -22,6 +22,7 @@ class EventType(str, Enum):
     TASK_COMPLETED = "task.completed"
     TASK_FAILED = "task.failed"
     TASK_CANCELLED = "task.cancelled"
+    TASK_DELEGATED = "task.delegated"
     MODEL_REQUESTED = "model.requested"
     MODEL_COMPLETED = "model.completed"
     MODEL_FAILED = "model.failed"
@@ -30,11 +31,14 @@ class EventType(str, Enum):
     TOOL_STARTED = "tool.started"
     TOOL_COMPLETED = "tool.completed"
     TOOL_FAILED = "tool.failed"
+    TOOL_ADMISSION_REJECTED = "tool.admission_rejected"
     EVIDENCE_DISCOVERED = "evidence.discovered"
     CONTEXT_UPDATED = "context.updated"
     PROGRESS_DETECTED = "progress.detected"
     PROGRESS_STALLED = "progress.stalled"
     PLAN_REVISED = "plan.revised"
+    PLAN_STARTED = "plan.started"
+    CHECKPOINT_RESUME_QUEUED = "checkpoint.resume_queued"
     RECOVERY_STARTED = "recovery.started"
     RECOVERY_COMPLETED = "recovery.completed"
     VERIFICATION_STARTED = "verification.started"
@@ -129,6 +133,7 @@ _ALIASES = {
     "tool.cancelled": EventType.TOOL_FAILED, "tool.interrupted": EventType.TOOL_FAILED,
     "command.started": EventType.TOOL_STARTED, "command.completed": EventType.TOOL_COMPLETED,
     "tool.call.started": EventType.TOOL_STARTED, "tool.call.completed": EventType.TOOL_COMPLETED,
+    "tool.call.failed": EventType.TOOL_FAILED,
     "plan.step.completed": EventType.PLAN_REVISED, "context.compacted": EventType.CONTEXT_UPDATED,
     "codex.turn.started": EventType.TASK_STARTED, "codex.turn.completed": EventType.TASK_COMPLETED,
     "codex.turn.cancelled": EventType.TASK_CANCELLED, "codex.turn.failed": EventType.TASK_FAILED,
@@ -136,7 +141,8 @@ _ALIASES = {
 }
 _CODES = {
     **dict.fromkeys(("permission_denied", "approval_required", "tool_not_authorized", "invalid_approval",
-                     "sandbox_violation", "execution_authority_rejected"), FailureCategory.PERMISSION_DENIED),
+                     "sandbox_violation", "execution_authority_rejected", "execution_authority_required",
+                     "unknown_tool", "tool_unavailable"), FailureCategory.PERMISSION_DENIED),
     **dict.fromkeys(("context_length_exceeded", "context_overflow", "context_budget_exceeded"), FailureCategory.CONTEXT_OVERFLOW),
     **dict.fromkeys(("repeated_search", "repetitive_action", "repeated_action"), FailureCategory.REPETITIVE_ACTION),
     **dict.fromkeys(("no_matches", "file_not_found", "evidence_not_found"), FailureCategory.EVIDENCE_NOT_FOUND),
@@ -210,7 +216,9 @@ def project_event(event_type: str, payload: dict, *, defaults: dict | None = Non
     operation = safe_identifier(fields.get("operation_id") or fields.get("request_id") or fields.get("call_id"))
     base = (task if kind.value.startswith("task.") else operation or safe_identifier(fields.get("event_id"))) or task or trace
     family = kind.value.partition(".")[0]
-    span = hashlib.sha256(f"{trace}:{family}:{base}".encode()).hexdigest()[:32]
+    attempt = safe_identifier(fields.get("attempt_id"))
+    scope = trace if family == "task" else f"{trace}:{task or ''}:{attempt or ''}"
+    span = hashlib.sha256(f"{scope}:{family}:{base}".encode()).hexdigest()[:32]
     parent = safe_identifier(fields.get("parent_span_id") or fields.get("parent_event_id"))
     parent_task = safe_identifier(fields.get("parent_task_id")) if family == "task" else task
     if parent is None and parent_task:
@@ -231,7 +239,7 @@ def project_event(event_type: str, payload: dict, *, defaults: dict | None = Non
     prior = fields.get("prior_action_ids")
     return TelemetryEvent(
         event_type=kind, trace_id=trace, span_id=span, parent_span_id=parent,
-        run_id=run, task_id=task, session_id=session, attempt_id=safe_identifier(fields.get("attempt_id")),
+        run_id=run, task_id=task, session_id=session, attempt_id=attempt,
         engine={"codex": "external", "native": "internal", "local": "internal"}.get(engine, engine)
         if engine in {"codex", "native", "local", "internal", "external", "scripted"} else None,
         provider=safe_identifier(fields.get("provider")), model=safe_identifier(fields.get("model")),
@@ -267,6 +275,7 @@ class BufferedTelemetry:
         self._closed = False
         self.dropped = 0
         self.errors = 0
+        self.peak_queued = 0
 
     def submit(self, item) -> None:
         with self._condition:
@@ -277,6 +286,7 @@ class BufferedTelemetry:
                 self._worker = threading.Thread(target=self._drain, name="mana-telemetry", daemon=True)
                 self._worker.start()
             self._items.append(item)
+            self.peak_queued = max(self.peak_queued, len(self._items))
             self._condition.notify()
 
     def _drain(self) -> None:

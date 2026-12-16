@@ -338,6 +338,12 @@ A competing registration or admission system is an architectural regression. Ext
 ### Rule 82 — Establish measurable acceptance
 Define tasks, independent acceptance checks, metrics, and comparison criteria before changing an algorithm. Pair trials against a qualified baseline and preserve verified correctness when improving efficiency.
 
+Use the representative Mana-Agent suite as the primary P0-E0 reference. Run its
+independent acceptance, manifest replay, and comparison gates without provider
+spend. Paid model measurements require an explicitly authorized provider, model,
+and spending cap. SWE-bench is optional for P0-E0 and for subsequent algorithm
+phases. Preserve its isolation and contamination regressions.
+
 ### Rule 83 — Emit shared telemetry
 Use the shared versioned observability contract from existing execution owners. Keep tool measurements at centralized admission and execution boundaries, with adapters for external engines. Preserve correlation and bounded, content-minimizing capture.
 
@@ -351,7 +357,7 @@ Record pinned code, datasets, tasks, runtime, effective configuration, isolation
 Distinguish provider-reported usage and cost from estimates. Publish denominators and missing-data coverage. Record infrastructure failures and variability. Never fabricate missing measurements or infer a verified success from a tool receipt.
 
 ### Rule 87 — Protect correctness during comparison
-Use matched tasks, trials, isolation, and grader contracts. Report correctness regressions independently of cost, latency, or tool-count reductions. A scripted fixture check cannot establish a live benchmark baseline.
+Use matched tasks, trials, isolation, and verifier contracts. Report correctness regressions independently of cost, latency, or tool-count reductions. Label the scripted reference as deterministic. Claims about agent quality or provider performance require corresponding live measurements.
 
 ### Rule 88 — Extend existing runtime authority
 Use the existing supervisor, TaskBoard, continuation, tool admission, evaluation storage, and observability components. Keep benchmark policies scoped to benchmark execution. Instrument current recovery behavior before changing it.

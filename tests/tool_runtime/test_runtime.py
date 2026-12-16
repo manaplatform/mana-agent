@@ -98,6 +98,8 @@ def test_one_provider_registration_supplies_each_projection(monkeypatch):
 
 
 def test_shared_admission_rejects_unscoped_calls_and_normalized_collisions(tmp_path):
+    from mana_agent.observability.events import EventType, FailureCategory, telemetry_scope
+
     calls = []
     item = definition(aliases=("inspect_fixture",))
 
@@ -110,9 +112,14 @@ def test_shared_admission_rejects_unscoped_calls_and_normalized_collisions(tmp_p
     with pytest.raises(ToolAdmissionError, match="Conflicting"):
         indexed_bindings([binding, conflicting])
     gate = ToolCallGate(root=tmp_path, tools={binding.name: binding}, task_id="fixture")
-    with pytest.raises(ToolAdmissionError, match="host-admitted"):
+    events = []
+    with telemetry_scope(events.append, trace_id="fixture-turn"), pytest.raises(ToolAdmissionError, match="host-admitted"):
         gate.invoke(binding.name, {}, call_id="denied")
     assert calls == []
+    rejected, = events
+    assert rejected.event_type == EventType.TOOL_ADMISSION_REJECTED
+    assert rejected.failure == FailureCategory.PERMISSION_DENIED
+    assert rejected.task_id == "fixture" and rejected.action_id == "denied"
 
     gate = ToolCallGate(root=tmp_path, tools={binding.name: binding}, task_id="fixture", allow_local=True)
     assert json.loads(gate.invoke("inspect_fixture", {}, call_id="allowed"))["value"] == 42

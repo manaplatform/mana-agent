@@ -8,7 +8,7 @@ All notable repository changes should be recorded here.
   calls and runtime state, and verify the evaluation snapshot after moving
   its source checkout. See the focused pytest commands for
   [approval binding](docs/approval-action-binding-incident.md#windows-ci-approval-binding-fixture)
-  and [snapshot independence](docs/evals/p0-e0.md#windows-snapshot-fixture).
+  and [snapshot independence](docs/evals/p0-e0.md#regression-guards).
 
 ### Evaluation & Observability Foundation — P0-E0
 
@@ -20,9 +20,16 @@ All notable repository changes should be recorded here.
 - Add a shared metadata-only event contract for the native and Codex
   boundaries, tool execution, verification, adaptive progress, and recovery.
   Report incomplete telemetry and unsupported usage or billing explicitly.
-- Add a representative fixture suite and a paired telemetry overhead check.
-  The live performance baseline remains pending.
-  [Evaluation workflow and verification commands](docs/evals/p0-e0.md)
+- 2026-12-16 — Make the representative Mana-Agent suite the primary P0-E0
+  reference. Verify seeded task operations independently, replay sealed trials,
+  enforce matching schedules, and emit paired timing, CPU, memory, storage,
+  and queue measurements. SWE-bench stays optional. Paid inference remains
+  deferred pending explicit authorization.
+- 2026-12-16 — Correlate tool spans by task and attempt, retain structured admission
+  and execution failures, and expose supervised delegation, verification and
+  checkpoint queueing. Exercise deterministic comparisons and the reviewed Docker
+  guest in evaluation CI. Pin hosted Python 3.15 CI to the supported 3.15.2 patch.
+  [Verification commands](docs/evals/p0-e0.md#verification-and-acceptance)
 
 ### Unified Tool Runtime
 

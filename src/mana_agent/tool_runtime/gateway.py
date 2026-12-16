@@ -163,6 +163,13 @@ class ToolCallGate:
         return await asyncio.to_thread(self.invoke, name, arguments, call_id=call_id,
                                        config=config, invocation_mode="async")
 
+    def _rejected(self, code: str, detail: str, tool: str, call_id: str) -> ToolAdmissionError:
+        from mana_agent.observability.events import emit
+
+        emit("tool.admission_rejected", task_id=self.task_id, tool_name=tool, operation_id=call_id,
+             reason_code=code, status="denied")
+        return ToolAdmissionError(code, detail)
+
     def invoke(self, name: str, arguments: dict, *, call_id: str, config: dict | None = None,
                invocation_mode: str | None = None):
         from mana_agent.coding.models import WorkspaceContext
@@ -170,19 +177,20 @@ class ToolCallGate:
         from mana_agent.multi_agent.core.types import AgentRole
         from mana_agent.multi_agent.registry.agent_registry import AgentRegistry
 
+        call_id = call_id or uuid.uuid4().hex
         with self._lock:
             snapshot = self._definitions()
             item = snapshot.resolve(name)
             if item is None or item.policy() is None:
-                raise ToolAdmissionError("UNKNOWN_TOOL", f"Tool {name!r} has no scoped registration")
+                raise self._rejected("UNKNOWN_TOOL", f"Tool {name!r} has no scoped registration", name, call_id)
             name = self._binding_names[item.identity]
             tool = self.tools[name]
             if item.trust == "first_party":
                 available, reason = availability(item)
                 if not available:
-                    raise ToolAdmissionError("TOOL_UNAVAILABLE", reason)
+                    raise self._rejected("TOOL_UNAVAILABLE", reason, name, call_id)
             if not self.task_id or self.context is None and not self.allow_local:
-                raise ToolAdmissionError("EXECUTION_AUTHORITY_REQUIRED", "Tool execution requires a host-admitted task")
+                raise self._rejected("EXECUTION_AUTHORITY_REQUIRED", "Tool execution requires a host-admitted task", name, call_id)
             if self.registry is None:
                 self.registry = AgentRegistry()
             key = item.repository
@@ -209,7 +217,6 @@ class ToolCallGate:
                     taskboard=board, externally_locked=self.externally_locked, invocation_mode=self.invocation_mode,
                 )
             runner = self.runners[key]
-        call_id = call_id or uuid.uuid4().hex
         request = runner.request(name, arguments, call_id=call_id, decision_id=call_id, invocation_mode=invocation_mode)
 
         def execute(selected):

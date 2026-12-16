@@ -347,17 +347,20 @@ class ExecutionSupervisor:
         telemetry_kind = {
             "task_started": "task.started", "task_completed": "task.completed",
             "task_failed": "task.failed", "task_cancelled": "task.cancelled",
-            "verification_started": "verification.started", "reverification_started": "verification.started",
-            "verification_failed": "verification.completed", "lease_expired": "recovery.started",
-            "retry_started": "recovery.completed", "task_recovered": "recovery.completed",
-            "replan_completed": "plan.revised", "budget_overrun_finalized": "budget.exhausted",
+            "child_created": "task.delegated",
+            "verification_failed": "verification.completed", "verification_passed": "verification.completed",
+            "lease_expired": "recovery.started", "task_recovered": "recovery.completed",
+            "replan_started": "plan.started", "replan_completed": "plan.revised",
+            "task_budget_exhausted": "budget.exhausted", "checkpoint_resume_queued": "checkpoint.resume_queued",
         }.get(event_type)
         if telemetry_kind:
             emit(telemetry_kind, repository_id=task.repository_id, task_id=task.task_id,
                  parent_task_id=task.parent_task_id, attempt_id=task.attempt_id,
                  session_id=task.session_id, model=task.assigned_model, provider=task.runtime_provider,
-                 status="failed" if event_type == "verification_failed" else task.state.value,
-                 operation_id=task.attempt_id or task.task_id, recovery_attempt=task.retry_count or None,
+                 status={"verification_failed": "failed", "verification_passed": "success"}.get(event_type, task.state.value),
+                 operation_id=details.get("operation_id") or task.attempt_id or task.task_id,
+                 duration_seconds=details.get("duration_seconds"),
+                 recovery_attempt=task.retry_count or None,
                  recovery_strategy=details.get("action"), recovery_outcome=task.state.value)
         if event_type == "heartbeat":
             previous = self._last_live_heartbeat.get(task.task_id)
@@ -2290,20 +2293,30 @@ class ExecutionSupervisor:
         return task
 
     def verify_completion(self, task_id: str) -> TaskRecord:
+        from mana_agent.observability.events import emit
+
         task = self.store.get_task(task_id)
         if task.state not in {
             ExecutionState.COMPLETED_PENDING_VERIFICATION,
             ExecutionState.PENDING_BUDGET_DECISION,
         }:
             raise CompletionVerificationError("task is not awaiting completion verification")
+        verification_id = f"verification-{uuid4().hex}"
+        verification_started = self.clock()
+        emit("verification.started", repository_id=task.repository_id, task_id=task.task_id,
+             session_id=task.session_id, attempt_id=task.attempt_id, operation_id=verification_id, status="running")
+
+        def record_check(event_name: str, **details: Any) -> None:
+            duration = max(0.0, (self.clock() - verification_started).total_seconds())
+            self._emit(event_name, task, operation_id=verification_id, duration_seconds=duration, **details)
+
         result = self.store.get_result(task.result_id)
         if result is None:
-            self._emit("verification_failed", task, reason="result escrow is missing")
+            record_check("verification_failed", reason="result escrow is missing")
             raise CompletionVerificationError("durable result escrow is missing")
         if not self.config.verify_completion_artifacts:
-            self._emit(
+            record_check(
                 "verification_failed",
-                task,
                 reason=(
                     "completion verification is disabled; the claimed result remains in escrow "
                     "and cannot be advertised as completed"
@@ -2412,6 +2425,7 @@ class ExecutionSupervisor:
             },
         )
         if report.status == VerificationStatus.PASSED and task.state is ExecutionState.COMPLETED:
+            record_check("verification_passed")
             for artifact in report.artifacts:
                 self._emit("artefact_verified", task, artifact=artifact.model_dump(mode="json"))
             self._emit("task_completed", task, result_id=result.result_id)
@@ -2421,7 +2435,7 @@ class ExecutionSupervisor:
                 attempt.finished_at = task.finished_at
                 self.store.save_attempt(attempt)
         else:
-            self._emit("verification_failed", task, checks=report.checks)
+            record_check("verification_failed", checks=report.checks)
         return task
 
     def acknowledge_result(
@@ -3107,6 +3121,8 @@ class ExecutionSupervisor:
             retry_not_before=task.retry_not_before,
             checkpoint_id=checkpoint.checkpoint_id if checkpoint else "",
         )
+        if checkpoint is not None:
+            self._emit("checkpoint_resume_queued", task, operation_id=checkpoint.checkpoint_id)
         if decision.action == RecoveryAction.REASSIGN or any(
             (decision.selected_agent, decision.selected_worker, decision.selected_model)
         ):

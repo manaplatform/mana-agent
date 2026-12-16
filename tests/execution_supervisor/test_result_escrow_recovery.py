@@ -97,8 +97,11 @@ def test_scenario_a_durable_recovery_after_caller_restart(supervisor_runtime):
 
 def test_scenario_b_async_completion_and_verification(supervisor_runtime):
     """Lane and caller execute asynchronously: result persisted in escrow before verification."""
+    from mana_agent.observability.events import EventType, telemetry_scope
+
     supervisor, clock, tmp_path = supervisor_runtime
     task, attempt_id, token = _start_task(supervisor, tmp_path)
+    events = []
 
     # Set completion contract requiring an artifact
     supervisor.set_completion_contract(
@@ -114,12 +117,13 @@ def test_scenario_b_async_completion_and_verification(supervisor_runtime):
     )
 
     # Submit result before artifact is created (verification fails/remains pending)
-    supervisor.submit_result(
-        task.task_id,
-        attempt_id=attempt_id,
-        lease_token=token,
-        payload={"chat_result": {"answer": "Pending check.", "mode": "chat"}},
-    )
+    with telemetry_scope(events.append):
+        supervisor.submit_result(
+            task.task_id,
+            attempt_id=attempt_id,
+            lease_token=token,
+            payload={"chat_result": {"answer": "Pending check.", "mode": "chat"}},
+        )
 
     # Caller checks status while verification is pending
     lookup_pending = supervisor.get_verified_execution_result(task.task_id)
@@ -128,7 +132,13 @@ def test_scenario_b_async_completion_and_verification(supervisor_runtime):
 
     # Async worker creates expected artifact and triggers verification
     (tmp_path / "out.txt").write_text("completed artifact", encoding="utf-8")
-    supervisor.verify_completion(task.task_id)
+    with telemetry_scope(events.append):
+        supervisor.verify_completion(task.task_id)
+    checks = [event for event in events if event.event_type in {EventType.VERIFICATION_STARTED, EventType.VERIFICATION_COMPLETED}]
+    first, failure, retry, success = checks
+    assert first.span_id == failure.span_id and failure.status == "failed"
+    assert retry.span_id == success.span_id and success.status == "success"
+    assert retry.span_id != first.span_id
 
     lookup_done = supervisor.get_verified_execution_result(task.task_id)
     assert lookup_done.status == EscrowLookupStatus.FOUND

@@ -101,16 +101,33 @@ def _metric(numerator: int | float, denominator: int, observed: int, *, average=
     return {"value": value, "observed": observed, "denominator": denominator, "unavailable_reason": reason}
 
 
-def _recovery_success(events: tuple[TelemetryEvent, ...]) -> tuple[int, int]:
+def _recovery_episodes(events: tuple[TelemetryEvent, ...]) -> list[dict]:
     completed = {event.span_id: event for event in events if event.event_type == EventType.RECOVERY_COMPLETED}
-    eligible = {event.span_id for event in events if event.event_type == EventType.RECOVERY_STARTED}
-    return sum(completed.get(span) is not None and completed[span].recovery_outcome in {
-        "success", "recovered", "completed",
-    } for span in eligible), len(eligible)
+    eligible = {event.span_id: event for event in events if event.event_type == EventType.RECOVERY_STARTED}
+    failures = {(event.trace_id, event.task_id, event.attempt_id, event.action_id): event
+                for event in events if event.failure is not None and event.action_id}
+    episodes = []
+    for span, initial in eligible.items():
+        final = completed.get(span)
+        cause = initial if initial.failure else next((
+            failures[key] for action in initial.prior_action_ids
+            if (key := (initial.trace_id, initial.task_id, initial.attempt_id, action)) in failures
+        ), initial)
+        episodes.append({
+            "trace_id": initial.trace_id, "span_id": span, "task_id": initial.task_id,
+            "strategy": initial.recovery_strategy, "failure_category": cause.failure,
+            "cause_code": cause.cause_code, "cause_confidence": cause.cause_confidence,
+            "prior_action_ids": initial.prior_action_ids,
+            "attempt": (final.recovery_attempt if final else None) or initial.recovery_attempt,
+            "duration_seconds": final.duration_seconds if final else None,
+            "outcome": final.recovery_outcome if final else None,
+            "completion_impact": final.completion_impact if final else None,
+        })
+    return episodes
 
 
-def _summarize(trials: list[EvaluationTrial]) -> dict:
-    total = len(trials)
+def _summarize(trials: list[EvaluationTrial], *, missing: int = 0) -> dict:
+    total = len(trials) + missing
     outcomes = [trial.manifest.outcome for trial in trials if trial.manifest.outcome is not None]
     verified = [outcome.verified_success for outcome in outcomes if outcome.verified_success is not None]
     solved = sum(verified)
@@ -119,7 +136,8 @@ def _summarize(trials: list[EvaluationTrial]) -> dict:
     latencies = [outcome.latency_seconds for outcome in outcomes if outcome.latency_seconds is not None]
     covered = [trial for trial in trials if trial.telemetry_complete]
     adjudicated = [trial.false_stop for trial in trials if trial.false_stop in {"confirmed", "ruled_out"}]
-    calls = redundant = checks = checks_passed = recoveries = recovery_eligible = 0
+    calls = redundant = checks = checks_passed = 0
+    recovery_episodes = []
     measured = {key: [] for key in ("input_tokens", "output_tokens", "billed_cost_usd")}
     failures: Counter = Counter()
     for trial in covered:
@@ -147,9 +165,7 @@ def _summarize(trials: list[EvaluationTrial]) -> dict:
             if event.event_type == EventType.VERIFICATION_COMPLETED and event.status in {"success", "failed"}:
                 checks += 1
                 checks_passed += event.status == "success"
-        recovered, eligible = _recovery_success(trial.events)
-        recoveries += recovered
-        recovery_eligible += eligible
+        recovery_episodes.extend(_recovery_episodes(trial.events))
     costs = measured["billed_cost_usd"]
     known_latencies = sorted(latencies)
     metrics = {
@@ -164,8 +180,16 @@ def _summarize(trials: list[EvaluationTrial]) -> dict:
         "output_tokens": _metric(sum(measured["output_tokens"]), total, len(measured["output_tokens"]),
                                  average=False, complete=True),
         "mean_latency_seconds": _metric(sum(latencies), len(latencies), len(latencies)),
+        "total_latency_seconds": _metric(sum(latencies), total, len(latencies), average=False, complete=True),
+        "p50_latency_seconds": _metric(statistics.median(latencies) if latencies else 0, total, len(latencies),
+                                       average=False, complete=True),
+        "p95_latency_seconds": _metric(known_latencies[(95 * len(known_latencies) + 99) // 100 - 1]
+                                       if known_latencies else 0, total, len(latencies), average=False, complete=True),
+        "telemetry_coverage": _metric(len(covered), total, total),
         "false_stop_rate": _metric(adjudicated.count("confirmed"), len(adjudicated), len(adjudicated)),
-        "recovery_success_rate": _metric(recoveries, recovery_eligible, recovery_eligible),
+        "recovery_success_rate": _metric(
+            sum(item["outcome"] in {"success", "recovered", "completed"} for item in recovery_episodes),
+            len(recovery_episodes), sum(item["outcome"] is not None for item in recovery_episodes)),
         "verification_pass_rate": _metric(checks_passed, checks, checks),
         "cost_per_solved_usd": {
             "value": sum(costs) / solved if solved and len(costs) == total else None,
@@ -177,6 +201,7 @@ def _summarize(trials: list[EvaluationTrial]) -> dict:
     return {
         "scheduled_trials": total, "terminal_outcomes": len(outcomes), "graded_trials": len(graded),
         "verified_trials": len(verified), "telemetry_covered_trials": len(covered), "failure_categories": dict(failures),
+        "recovery_episodes": recovery_episodes,
         "suspected_false_stops": sum(trial.false_stop == "suspected" for trial in trials),
         "metrics": metrics,
         "latency_variability_seconds": {
@@ -185,6 +210,17 @@ def _summarize(trials: list[EvaluationTrial]) -> dict:
             "min": known_latencies[0], "max": known_latencies[-1],
         } if latencies else None,
     }
+
+
+def _missing_trial_keys(trials: list[EvaluationTrial]) -> set[tuple[str, str, int]]:
+    schedules = set()
+    for trial in trials:
+        count = trial.manifest.inputs.budgets.get("scheduled_trials")
+        if type(count) is int and 1 <= count <= 1000:
+            schedules.add((trial.manifest.inputs.dataset.task_ids, trial.manifest.variant_id, count))
+    scheduled = {(task, variant, number) for tasks, variant, count in schedules
+                 for task in tasks for number in range(1, count + 1)}
+    return scheduled - {trial.key for trial in trials}
 
 
 def build_report(trials: list[EvaluationTrial]) -> dict:
@@ -196,7 +232,8 @@ def build_report(trials: list[EvaluationTrial]) -> dict:
         raise ValueError("Report requires one dataset, variant, and measurement profile")
     profile = trials[0].manifest.inputs.measurement_profile
     expected = set(trials[0].manifest.inputs.dataset.task_ids)
-    count = max(trial.manifest.trial for trial in trials)
+    missing = _missing_trial_keys(trials)
+    count = max([trial.manifest.trial for trial in trials] + [key[2] for key in missing])
     uniforms = {
         (trial.manifest.inputs.runtime.mana_commit, trial.manifest.inputs.runtime.image,
          trial.manifest.inputs.engine, trial.manifest.inputs.configuration_fingerprint)
@@ -207,14 +244,19 @@ def build_report(trials: list[EvaluationTrial]) -> dict:
         per_task.setdefault(trial.manifest.task_id, set()).add(trial.manifest.fingerprint)
     eligible = (
         len(uniforms) == 1 and all(len(fingerprints) == 1 for fingerprints in per_task.values())
-        and profile == "live" and count >= 3 and len(trials) == len(expected) * count
-        and all(trial.manifest.validity == "valid" for trial in trials)
+        and count >= 3 and len(trials) == len(expected) * count and not missing
+        and all(trial.manifest.validity == "valid" and trial.manifest.outcome is not None
+                and trial.manifest.outcome.verified_success is not None for trial in trials)
     )
     return {
-        "schema_version": 1, "profile": profile, "eligible_for_official_baseline": eligible,
+        "schema_version": 1, "profile": profile, "eligible_for_official_baseline": eligible and profile == "live",
+        "eligible_for_fixture_reference": eligible and profile == "scripted" and trials[0].manifest.kind == "eval-lab"
+        and all(trial.telemetry_complete for trial in trials),
+        "missing_trials": sorted(missing),
         "dataset": trials[0].manifest.inputs.dataset.model_dump(mode="json"),
-        "summary": _summarize(trials),
-        "by_trial": {str(number): _summarize([trial for trial in trials if trial.manifest.trial == number])
+        "summary": _summarize(trials, missing=len(missing)),
+        "by_trial": {str(number): _summarize([trial for trial in trials if trial.manifest.trial == number],
+                                              missing=sum(key[2] == number for key in missing))
                      for number in range(1, count + 1)},
         "provenance": [{
             "run_id": trial.manifest.run_id, "task_id": trial.manifest.task_id, "trial": trial.manifest.trial,
@@ -233,6 +275,8 @@ def compare_trials(baseline: list[EvaluationTrial], candidate: list[EvaluationTr
         errors.append("missing or duplicate trial keys")
     if left.keys() != right.keys():
         errors.append("dataset selections or trial keys differ")
+    if missing := _missing_trial_keys(baseline) | _missing_trial_keys(candidate):
+        errors.append(f"scheduled trials are missing: {sorted(missing)}")
     paired_successes = regressed = 0
     for key in sorted(left.keys() & right.keys()):
         before, after = left[key], right[key]
@@ -281,11 +325,23 @@ def write_kpi_report(directory: Path, name: str, result: dict) -> dict[str, str]
         lines += [f"Compatible: {result['compatible']}", ""]
         lines += [f"- {reason}" for reason in result["incompatibilities"]]
     if "summary" in result:
-        lines += [f"Profile: {result['profile']}", f"Official baseline eligible: {result['eligible_for_official_baseline']}", "",
-                  "| Metric | Value | Observed | Denominator |", "|---|---:|---:|---:|"]
+        lines += [f"Profile: {result['profile']}", f"Official baseline eligible: {result['eligible_for_official_baseline']}",
+                  f"Fixture reference eligible: {result['eligible_for_fixture_reference']}", "",
+                  "| Metric | Value | Observed | Denominator | Limitation |", "|---|---:|---:|---:|---|"]
         lines += [f"| {key} | {metric['value'] if metric['value'] is not None else 'Unavailable'} | "
-                  f"{metric['observed']} | {metric['denominator']} |"
+                  f"{metric['observed']} | {metric['denominator']} | {metric['unavailable_reason'] or ''} |"
                   for key, metric in result["summary"]["metrics"].items()]
+    if overhead := result.get("telemetry_overhead"):
+        lines += ["", "## Telemetry overhead", "",
+                  f"{len(overhead['samples'])} measured pairs after {overhead['warmup_pairs']} warm-up pair, "
+                  f"{overhead['events_per_sample']} events per sample.", "",
+                  f"- Median wall time with capture disabled: {overhead['disabled_seconds']['median'] * 1000:.2f} ms",
+                  f"- Median wall time with capture enabled: {overhead['enabled_seconds']['median'] * 1000:.2f} ms",
+                  f"- Paired median process CPU overhead: {overhead['paired_median_cpu_overhead_seconds'] * 1000:.2f} ms",
+                  f"- Paired median peak traced memory overhead: {overhead['paired_median_traced_memory_overhead_bytes']:.0f} bytes",
+                  f"- Median producer wall time per event: {overhead['median_producer_seconds_per_event'] * 1e6:.2f} μs",
+                  f"- Median storage: {overhead['median_artifact_bytes']:.0f} bytes per sample",
+                  f"- Peak queue depth: {overhead['peak_queue_depth']}. Dropped events: {overhead['dropped_events']}."]
     if "metric_deltas" in result:
         lines += [f"Regression: {result['regression']}", "", "| Metric | Absolute change | Relative change |",
                   "|---|---:|---:|"]

@@ -798,6 +798,7 @@ class ToolRunnerAgent:
             ) if rows else "\n".join(public_result.get("files", [])[:4])
         operation.emit("tool.completed" if status == "success" else "tool.waiting" if status == "waiting_approval" else "tool.cancelled" if status == "cancelled" else "tool.failed",
             status=status, exit_code=result.exit_code, termination_reason=result.termination_reason,
+            reason_code=public_result.get("error_code") or ("no_matches" if public_result.get("search_status") == "no_matches" else None),
             result_summary=str(public_result.get("summary") or public_result.get("error") or status),
             output_preview=output_preview, evidence_result=public_result,
             changed_files=[m.path for m in mutations if m.status != "unknown"], output_references=operation.references, **activity_update)

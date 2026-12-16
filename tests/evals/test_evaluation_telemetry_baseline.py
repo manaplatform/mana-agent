@@ -29,7 +29,8 @@ def _manifest(*, commit="1" * 40, trial=1, success=True, engine="internal"):
                         "workspace_fingerprint": digest, "os": "Linux", "architecture": "arm64", "python": "3.12", "git": "2"},
             "models": {"coding": {"provider": "openai", "model": "fixed"}},
             "engine": engine, "mode": "auto", "prompt_fingerprints": {"issue": digest},
-            "tool_policy_fingerprint": digest, "budgets": {"tools": 100}, "configuration_fingerprint": digest,
+            "tool_policy_fingerprint": digest, "budgets": {"tools": 100, "scheduled_trials": 3},
+            "configuration_fingerprint": digest,
             "acceptance_fingerprint": digest, "isolation_policy": "offline-docker", "measurement_profile": "live",
         },
         "outcome": {"status": "completed", "task_success": success, "verified_success": success, "latency_seconds": 2.0},
@@ -67,9 +68,26 @@ def test_comparison_uses_all_trials_and_flags_verified_regression():
     assert comparison["regression"]
     assert comparison["regression_rate"]["value"] == pytest.approx(1 / 3)
     assert not compare_trials(baseline, candidate[:-1])["compatible"]
+    assert not compare_trials(baseline[:-1], candidate[:-1])["compatible"]
+    assert build_report(baseline[:-1])["missing_trials"] == [("case", "native", 3)]
     assert not compare_trials(
         baseline, [*candidate[:-1], EvaluationTrial(_manifest(trial=3, engine="external"))]
     )["compatible"]
+
+    def measured(trial, *, cost, seconds):
+        manifest = trial.manifest
+        model = {"task_id": manifest.task_id, "operation_id": "model", "trace_id": manifest.run_id}
+        events = (project_event("model.requested", model), project_event("model.completed", {
+            **model, "usage": {"input_tokens": 2, "output_tokens": 1, "billed_cost_usd": cost},
+        }))
+        outcome = manifest.outcome.model_copy(update={"latency_seconds": seconds})
+        return EvaluationTrial(manifest.model_copy(update={"outcome": outcome}), events, telemetry_complete=True)
+
+    economical = compare_trials([measured(item, cost=1.0, seconds=2.0) for item in baseline],
+                                [measured(item, cost=0.25, seconds=1.0) for item in candidate])
+    assert economical["regression"]
+    assert economical["metric_deltas"]["cost_per_solved_usd"]["absolute"] == -0.625
+    assert economical["metric_deltas"]["p95_latency_seconds"]["relative"] == -0.5
 
 
 def test_problem_projection_excludes_hints_patches_and_test_metadata():
@@ -121,6 +139,8 @@ def test_broker_rejects_hosted_retrieval_and_unpinned_model_without_opening_netw
         ("/v1/files", {"model": "pinned"}),
         ("/v1/responses", {"model": "different"}),
         ("/v1/responses", {"model": "pinned", "tools": [{"type": "web_search"}]}),
+        ("/v1/responses", {"model": "pinned", "tools": [{"type": "openrouter:web_search"}]}),
+        ("/v1/responses", {"model": "pinned", "tools": {"type": "function"}}),
         ("/v1/responses", {"model": "pinned", "previous_response_id": "prior"}),
         ("/v1/chat/completions", {"model": "pinned", "messages": [
             {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.test/hidden"}}]},
@@ -128,6 +148,16 @@ def test_broker_rejects_hosted_retrieval_and_unpinned_model_without_opening_netw
     ):
         with pytest.raises(BenchmarkIsolationError):
             broker.request(path, body)
+
+    with pytest.raises(BenchmarkIsolationError):
+        ProviderBroker("openrouter", "openrouter/auto", "not-a-live-credential")
+    router = ProviderBroker("openrouter", "pinned", "not-a-live-credential")
+    with pytest.raises(BenchmarkIsolationError):
+        router.request("/v1/chat/completions", {"model": "pinned", "models": ["other"]})
+    requests = []
+    router.opener.open = lambda request, **_: requests.append(json.loads(request.data))
+    router.request("/v1/chat/completions", {"model": "pinned"})
+    assert requests == [{"model": "pinned", "plugins": [{"id": "web", "enabled": False}]}]
 
 
 def test_cross_engine_correlation_and_privacy():
@@ -153,13 +183,37 @@ def test_cross_engine_correlation_and_privacy():
         TelemetryEvent.model_validate({**completed.model_dump(), "model": "sk-fakecredentialforfixture"})
 
 
+def test_operation_spans_are_distinct_across_tasks_and_attempts():
+    from concurrent.futures import ThreadPoolExecutor
+
+    def observe(identity):
+        task, attempt = identity
+        rows = []
+        with telemetry_scope(rows.append, trace_id="shared-turn", task_id=task, attempt_id=attempt):
+            emit("task.started")
+            emit("tool.started", operation_id="model-local-tool-id")
+            emit("tool.completed", operation_id="model-local-tool-id")
+        return rows
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        runs = list(pool.map(observe, [("a", "first"), ("a", "second"), ("b", "first")]))
+    assert len({started.span_id for _, started, _ in runs}) == 3
+    for task, started, completed in runs:
+        assert started.span_id == completed.span_id
+        assert started.parent_span_id == completed.parent_span_id == task.span_id
+
+
 def test_buffer_is_bounded_and_sink_failure_isolated():
     arrived, release = threading.Event(), threading.Event()
 
-    def persist(_event):
+    saved = []
+
+    def persist(event):
         arrived.set()
         release.wait(2)
-        raise OSError("telemetry sink is read-only")
+        if event == 1:
+            raise OSError("telemetry sink is temporarily read-only")
+        saved.append(event)
 
     sink = BufferedTelemetry(persist, capacity=1)
     sink.submit(1)
@@ -167,8 +221,10 @@ def test_buffer_is_bounded_and_sink_failure_isolated():
     sink.submit(2)
     sink.submit(3)
     assert sink.dropped == 1
+    assert sink.peak_queued == sink.capacity
     release.set()
-    assert sink.flush(close=True) == {"dropped": 1, "sink_errors": 2, "drained": True}
+    assert sink.flush(close=True) == {"dropped": 1, "sink_errors": 1, "drained": True}
+    assert saved == [2]
     with telemetry_scope(lambda _: (_ for _ in ()).throw(OSError("write failed")), task_id="t"):
         emit("task.started")
 
@@ -194,32 +250,60 @@ def test_docker_boundary_keeps_sibling_artifacts_offline(tmp_path, monkeypatch):
     image = os.environ.get("MANA_TEST_DOCKER_IMAGE")
     if not image:
         pytest.skip("Set MANA_TEST_DOCKER_IMAGE to a local Python Docker image")
+    source_repository = tmp_path / "source"
+    source_repository.mkdir()
+    isolated_git(source_repository, "init", "--quiet", "--template=")
+    (source_repository / "public.txt").write_text("public task")
+    isolated_git(source_repository, "add", "public.txt")
+    author = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test")
+    isolated_git(source_repository, *author, "commit", "--quiet", "-m", "Public base")
+    base = isolated_git(source_repository, "rev-parse", "HEAD")
+    (source_repository / "public.txt").write_text("future content")
+    isolated_git(source_repository, *author, "commit", "--quiet", "-am", "Future commit")
+    future = isolated_git(source_repository, "rev-parse", "HEAD")
     workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    (workspace / "public.txt").write_text("public task")
-    (tmp_path / "grader.json").write_text("hidden tests")
+    create_snapshot(source_repository, workspace, base)
+    for name in ("grade-fixture.json", "hints-fixture.txt", "previous-memory.json", "evidence-cache.json"):
+        (tmp_path / name).write_text("trusted-only-canary")
     monkeypatch.setenv("OPENAI_API_KEY", "not-a-live-credential")
     launch = LocalDockerProvider().benchmark_launch(image)
     source = f"""
 import os
+import shutil
 import socket
+import subprocess
 from pathlib import Path
 assert os.geteuid()
 assert Path("/workspace/public.txt").read_text() == "public task"
-assert not Path({str(tmp_path / "grader.json")!r}).exists()
+assert not Path({str(tmp_path)!r}).exists()
 assert not os.environ.get("OPENAI_API_KEY")
 active = {{name for _, name in socket.if_nameindex()
           if int((Path("/sys/class/net") / name / "flags").read_text(), 16) & 1}}
 assert active == {{"lo"}}
 assert not Path("/var/run/docker.sock").exists()
+assert shutil.which("codex") is None
+assert subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == {base!r}
+assert subprocess.run(["git", "cat-file", "-e", {future!r}], capture_output=True).returncode != 0
+assert not Path("/tmp/p0-e0-previous-attempt").exists()
+Path("/tmp/p0-e0-previous-attempt").write_text("private memory")
 """
     from uuid import uuid4
-    result = subprocess.run(
-        launch.argv(workspace, f"mana-p0-e0-test-{uuid4().hex}", source),
-        cwd=tmp_path, env={**launch.environment, "DOCKER_CONFIG": str(tmp_path)},
-        capture_output=True, text=True, timeout=30, check=False,
-    )
-    assert result.returncode == 0, result.stderr
+    for _ in range(2):
+        result = subprocess.run(
+            launch.argv(workspace, f"mana-p0-e0-test-{uuid4().hex}", source),
+            cwd=tmp_path, env={**launch.environment, "DOCKER_CONFIG": str(tmp_path)},
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert result.returncode == 0, result.stderr
+
+    if os.environ.get("MANA_TEST_FULL_BENCHMARK_IMAGE") == "1":
+        from scripts.swe_bench.sandbox import run_guest
+
+        probe = run_guest(launch, workspace, {"probe": True, "settings": {}}, None, timeout=30, record_event=None)
+        tools = {name for name, _revision in probe["tools"]}
+        assert "read_file" in tools
+        assert not {"web_search", "github_search", "mcp_call_tool", "git.fetch"} & tools
+        assert probe["mana_commit"] and probe["base_image"] and probe["uncommitted"] is False
 
 
 def test_false_stop_assessment_keeps_evidence_and_cause_separate(tmp_path):

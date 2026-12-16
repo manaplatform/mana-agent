@@ -175,6 +175,8 @@ def replay_command(
         if manifest is not None:
             if manifest.kind != "eval-lab":
                 raise EvalConfigurationError("Use the SWE-bench runner to replay a SWE-bench manifest")
+            if manifest.inputs.dataset.name == "p0-e0":
+                raise EvalConfigurationError("Replay representative trials with scripts/benchmark_evaluation_baseline.py --replay-manifest")
             if variant is not None and variant != manifest.variant_id:
                 raise EvalConfigurationError("Manifest replay uses the pinned variant")
             verify_artifacts(manifest, manifest_path.parent)
@@ -366,21 +368,23 @@ def gate_command(
 def baseline_create_command(
     experiment_id: str,
     name: str = typer.Option(..., "--name"),
-    suite: str = typer.Option(..., "--suite"),
+    suite: str | None = typer.Option(None, "--suite"),
     suite_version: str = typer.Option("1", "--suite-version"),
     output_dir: Path = typer.Option(Path("evals/baselines"), "--output-dir"),
     eval_root: Path = typer.Option(Path(".mana/evals"), "--eval-root"),
     manifests: bool = typer.Option(False, "--manifests", help="Freeze a qualified, independently graded baseline."),
+    fixture_reference: bool = typer.Option(False, "--fixture-reference", help="Freeze a deterministic fixture reference."),
     yes: bool = typer.Option(False, "--yes"),
     allow_non_reproducible: bool = typer.Option(False, "--allow-non-reproducible", hidden=True),
 ) -> None:
     storage = _storage(eval_root)
-    if manifests:
+    if manifests or fixture_reference:
         try:
             trials = _manifest_trials(storage, experiment_id)
             report = build_report(trials)
-            if not report["eligible_for_official_baseline"]:
-                raise EvalStorageError("Only complete, independently graded live trials qualify for an official baseline")
+            eligibility = "eligible_for_fixture_reference" if fixture_reference else "eligible_for_official_baseline"
+            if not report[eligibility]:
+                raise EvalStorageError("Incomplete or unverified trials cannot qualify for the requested baseline profile")
             if not name or Path(name).name != name or name in {".", ".."}:
                 raise EvalStorageError("Invalid baseline name")
             path = output_dir / f"{name}.json"
@@ -401,6 +405,9 @@ def baseline_create_command(
         except (OSError, ValueError, EvalStorageError) as exc:
             typer.echo(redact_text(str(exc)), err=True)
             raise typer.Exit(CONFIGURATION_FAILURE) from exc
+    if suite is None:
+        typer.echo("--suite is required for a legacy baseline", err=True)
+        raise typer.Exit(CONFIGURATION_FAILURE)
     runs = _load_experiment(storage, experiment_id)
     if not runs:
         typer.echo(f"experiment not found: {experiment_id}", err=True)

@@ -59,7 +59,7 @@ def lab_inputs(suite, task: EvalTask, variant: EvalVariant, env: EnvironmentSnap
         tools=tuple(item[0] for item in sandbox["tools"]) if sandbox.get("tools") else tuple(sorted(variant.tool_allowlist)),
         tool_policy_fingerprint=stable_hash({"policy": env.tool_policy_hash, "catalog": sandbox["tools"]})
         if sandbox.get("tools") else env.tool_policy_hash,
-        budgets={"task_timeout_seconds": task.timeout_seconds,
+        budgets={"task_timeout_seconds": task.timeout_seconds, "scheduled_trials": suite.defaults.trials,
                  **{f"context.{key}": value for key, value in variant.context_limits.items()},
                  **{f"tokens.{key}": value for key, value in variant.token_budgets.items()},
                  **{f"cost.{key}": value for key, value in variant.cost_budgets.items()}},

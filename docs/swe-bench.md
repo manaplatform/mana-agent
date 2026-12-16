@@ -1,7 +1,9 @@
 # SWE-bench Verified integration
 
-The runner generates standard SWE-bench predictions and can invoke the official
-local grader. P0-E0 uses Verified's test split at revision
+This optional external benchmark generates standard SWE-bench predictions and
+can invoke the official local grader. P0-E0 and subsequent algorithm phases use
+the representative Mana-Agent suite for baseline acceptance. The optional
+Verified panel uses the test split at revision
 `c104f840cc67f8b6eec6f759ebc8b2693d585d4a`. See the [evaluation policy,
 historical register and reporting commands](evals/p0-e0.md).
 
@@ -39,7 +41,8 @@ Set `MANA_SWE_BENCH_API_KEY` to a dedicated provider credential with an authoriz
 spend cap. Set `MANA_EVAL_PROVIDER` and `MANA_EVAL_MODEL` to the exact approved
 provider and model. The relay supports OpenAI, OpenRouter, and NVIDIA compatible
 inference and permits local function tools. Placeholders used in the guest carry
-no provider authority.
+no provider authority. Use a concrete OpenRouter model and disable hosted
+retrieval and account-default plugins in the dedicated provider profile.
 
 ## Run the panel
 
