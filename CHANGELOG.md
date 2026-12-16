@@ -30,6 +30,13 @@ All notable repository changes should be recorded here.
   checkpoint queueing. Exercise deterministic comparisons and the reviewed Docker
   guest in evaluation CI. Pin hosted Python 3.15 CI to the supported 3.15.2 patch.
   [Verification commands](docs/evals/p0-e0.md#verification-and-acceptance)
+- 2026-12-16 — Qualify the clean v2 representative reference at `25636b22`.
+  The independent reference and candidate each verified 36 trials. Manifest
+  replay passed and strict comparison found zero lost passes. The hosted Linux
+  evaluation run built the complete image and passed all 94 contracts, including
+  Docker isolation and guest startup. Close P0-E0 after all 11 required Core
+  and Desktop jobs passed, including the macOS Desktop retry.
+  [Validation evidence](docs/evals/p0-e0.md#december-16-validation-evidence)
 
 ### Unified Tool Runtime
 
