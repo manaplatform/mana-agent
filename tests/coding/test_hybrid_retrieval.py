@@ -17,6 +17,7 @@ from mana_agent.observability.events import EventType, telemetry_scope
 from mana_agent.tools.hybrid_retrieval import RETRIEVE, RetrievalSelection, retrieve, validate_retrieval
 from mana_agent.tools.retrieval_ranking import DEFAULT_POLICY, fuse, tokens
 from mana_agent.tools.structural_analysis import StructuralAnalysis
+from mana_agent.utils.tool_policy import expand_tool_aliases
 
 
 def write(root, path, text):
@@ -202,6 +203,7 @@ def test_admission_programmatic_and_metadata_only_telemetry(fixture, monkeypatch
     dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=fixture.root, task_id="retrieve-contract")
     definitions = InternalCodingEngine._build_tool_definitions(None, dispatcher)
     assert any(item["function"]["name"] == RETRIEVE for item in definitions)
+    assert RETRIEVE not in expand_tool_aliases(["file_system", "inspect", "search"])[0]
     args = {"query": "SubscriptionProvisioningService", "paths": ["src"], "mode": "exact_symbol"}
     session = ProgrammaticExecutionSession(task_id="retrieve-contract", dispatcher=dispatcher)
     events = []

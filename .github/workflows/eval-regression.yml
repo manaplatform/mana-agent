@@ -57,7 +57,8 @@ jobs:
           python scripts/benchmark_hybrid_retrieval.py --split held-out --require-clean --output "$RUNNER_TEMP/p0-e2/held-out"
           python -m pytest -q tests/coding/test_hybrid_retrieval.py tests/coding/test_repository_intelligence.py \
             tests/coding/test_language_server.py tests/test_project_search.py tests/test_intent_driven_discovery.py \
-            tests/evidence
+            tests/evidence tests/test_tool_policy.py \
+            tests/test_tool_worker_process.py::test_run_tool_request_expands_file_system_alias
 
       - name: Build and validate the offline benchmark image
         run: |

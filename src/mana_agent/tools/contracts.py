@@ -439,7 +439,7 @@ def coding_tool_registrations() -> list[ToolRegistration]:
         ToolRegistration(
             name=RETRIEVE, provider="search", category="search", capability="repository_read",
             lane_capabilities=("repository_read",), effect="read_only", repository=True,
-            surfaces=frozenset(("coding", "chat_catalog")), groups=("file_system", "inspect", "search"),
+            surfaces=frozenset(("coding",)),
             description=("Rank relevant repository ranges and structural candidates in a selected scope. "
                          "Use exact_path or exact_symbol for known locations, or select graph with a path or symbol seed. "
                          + DISCOVERY_DESCRIPTION),
