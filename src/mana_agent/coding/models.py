@@ -327,6 +327,7 @@ class InternalCodingEngineConfig(BaseModel):
     cache_enabled: bool = True
     cache_ttl_seconds: int = Field(default=300, ge=0)
     rollback_on_batch_failure: bool = True
+    tool_utility_mode: Literal["disabled", "shadow", "advisory"] = "shadow"
 
     @property
     def max_tool_calls(self) -> int:

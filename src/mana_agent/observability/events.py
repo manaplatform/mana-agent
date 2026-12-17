@@ -28,6 +28,7 @@ class EventType(str, Enum):
     MODEL_FAILED = "model.failed"
     ROUTE_DECIDED = "route.decision"
     TOOL_SELECTED = "tool.selected"
+    TOOL_DECISION = "tool.decision"
     TOOL_STARTED = "tool.started"
     TOOL_COMPLETED = "tool.completed"
     TOOL_FAILED = "tool.failed"
@@ -109,11 +110,21 @@ class TelemetryEvent(BaseModel):
     regression_detected: bool | None = None
     retrieval: dict[str, int | float | bool | str | None] | None = None
     invocation_mode: Literal["direct", "programmatic", "delegated"] | None = None
+    utility_policy: str | None = None
+    utility_mode: Literal["disabled", "shadow", "advisory"] | None = None
+    recommended_tool: str | None = None
+    selected_tool: str | None = None
+    missing_signals: tuple[str, ...] = ()
+    redundancy_class: str | None = None
+    evidence_gain: str | None = None
+    utility_overhead_ms: float | None = Field(default=None, ge=0)
 
     @field_validator("trace_id", "span_id", "parent_span_id", "run_id", "task_id", "session_id",
                      "attempt_id", "provider", "model", "tool", "action_id", "status", "stage",
                      "cause_code", "recovery_strategy", "recovery_outcome", "completion_impact",
-                     "progress_classification", "progress_reason", "progress_policy")
+                     "progress_classification", "progress_reason", "progress_policy",
+                     "utility_policy", "recommended_tool", "selected_tool", "redundancy_class",
+                     "evidence_gain")
     @classmethod
     def validate_identifier(cls, value):
         if value is not None and safe_identifier(value) is None:
@@ -125,6 +136,13 @@ class TelemetryEvent(BaseModel):
     def validate_prior_actions(cls, value):
         if len(value) > 32 or any(safe_identifier(item) is None for item in value):
             raise ValueError("telemetry action references are invalid")
+        return value
+
+    @field_validator("missing_signals")
+    @classmethod
+    def validate_missing_signals(cls, value):
+        if len(value) > 16 or any(safe_identifier(item) is None for item in value):
+            raise ValueError("telemetry missing-signal references are invalid")
         return value
 
     @field_validator("action_fingerprint", "evidence_fingerprint", "prompt_fingerprint", "tools_fingerprint")
@@ -142,6 +160,7 @@ _ALIASES = {
     "model.started": EventType.MODEL_REQUESTED, "model.call.failed": EventType.MODEL_FAILED,
     "verification.finished": EventType.VERIFICATION_COMPLETED,
     "tool.finished": EventType.TOOL_COMPLETED, "tool.requested": EventType.TOOL_SELECTED,
+    "tool.decision": EventType.TOOL_DECISION,
     "tool.cancelled": EventType.TOOL_FAILED, "tool.interrupted": EventType.TOOL_FAILED,
     "command.started": EventType.TOOL_STARTED, "command.completed": EventType.TOOL_COMPLETED,
     "tool.call.started": EventType.TOOL_STARTED, "tool.call.completed": EventType.TOOL_COMPLETED,
@@ -308,6 +327,15 @@ def project_event(event_type: str, payload: dict, *, defaults: dict | None = Non
         retrieval=_retrieval_measurements(fields.get("retrieval")) if kind == EventType.REPOSITORY_RETRIEVAL else None,
         invocation_mode=fields.get("invocation_mode") if kind == EventType.REPOSITORY_RETRIEVAL
         and fields.get("invocation_mode") in ("direct", "programmatic", "delegated") else None,
+        utility_policy=safe_identifier(fields.get("utility_policy")),
+        utility_mode=fields.get("utility_mode") if fields.get("utility_mode") in ("disabled", "shadow", "advisory") else None,
+        recommended_tool=safe_identifier(fields.get("recommended_tool")),
+        selected_tool=safe_identifier(fields.get("selected_tool")),
+        missing_signals=tuple(filter(None, map(safe_identifier, fields.get("missing_signals") or ())))[:16]
+        if isinstance(fields.get("missing_signals"), (list, tuple)) else (),
+        redundancy_class=safe_identifier(fields.get("redundancy_class")),
+        evidence_gain=safe_identifier(fields.get("evidence_gain")),
+        utility_overhead_ms=_number(fields.get("utility_overhead_ms")),
     )
 
 

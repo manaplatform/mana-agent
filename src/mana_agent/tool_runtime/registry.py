@@ -15,6 +15,8 @@ from typing import Any, Literal
 from pydantic import BaseModel
 
 Effect = Literal["unknown", "read_only", "mutation", "command", "external"]
+CostClass = Literal["unknown", "cheap", "moderate", "expensive"]
+OutputKind = Literal["unknown", "matches", "source", "candidates", "diagnostics", "mutation", "listing"]
 Schema = Mapping[str, Any] | type[BaseModel] | Callable[[], dict[str, Any]]
 
 
@@ -71,6 +73,9 @@ class ToolRegistration:
     retry: str = "existing_policy"
     safety_rules: tuple[str, ...] = ()
     examples: tuple[dict[str, Any], ...] = field(default=(), repr=False, compare=False)
+    cost_class: CostClass = "unknown"
+    output_kind: OutputKind = "unknown"
+    cancellation: str = "existing_policy"
 
     def __post_init__(self) -> None:
         for field_name in ("schema", "output", "error"):
@@ -82,6 +87,10 @@ class ToolRegistration:
         ))
         object.__setattr__(self, "examples", tuple(_freeze_schema_value(self.examples)))
         object.__setattr__(self, "safety_rules", tuple(self.safety_rules))
+        if self.cost_class not in {"unknown", "cheap", "moderate", "expensive"}:
+            object.__setattr__(self, "cost_class", "unknown")
+        if self.output_kind not in {"unknown", "matches", "source", "candidates", "diagnostics", "mutation", "listing"}:
+            object.__setattr__(self, "output_kind", "unknown")
 
     @property
     def identity(self) -> str:
@@ -126,6 +135,8 @@ class ToolRegistration:
             "id": self.identity, "name": self.name, "description": self.description,
             "category": self.category, "provider": self.provider, "required_capabilities": [self.capability],
             "effect": self.effect, "modes": sorted(self.modes), "revision": self.revision, "trust": self.trust,
+            "cost_class": self.cost_class, "output_kind": self.output_kind, "cancellation": self.cancellation,
+            "approval": self.approval, "repository": self.repository,
         }
 
 

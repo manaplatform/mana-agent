@@ -51,6 +51,14 @@ jobs:
           python scripts/benchmark_semantic_progress.py --split calibration --output "$RUNNER_TEMP/p0-e1/calibration"
           python scripts/benchmark_semantic_progress.py --split held-out --output "$RUNNER_TEMP/p0-e1/held-out"
 
+      - name: Calibrate and evaluate contextual tool utility
+        run: |
+          python scripts/benchmark_tool_utility.py --split calibration --output "$RUNNER_TEMP/p0-e3/calibration"
+          python scripts/benchmark_tool_utility.py --split held-out --output "$RUNNER_TEMP/p0-e3/held-out"
+          python -m pytest -q tests/tool_runtime/test_utility.py tests/tool_runtime/test_runtime.py \
+            tests/test_tool_policy.py \
+            tests/test_tool_worker_process.py::test_run_tool_request_expands_file_system_alias
+
       - name: Calibrate and evaluate hybrid repository retrieval
         run: |
           python scripts/benchmark_hybrid_retrieval.py --split calibration --require-clean --output "$RUNNER_TEMP/p0-e2/calibration"
@@ -120,6 +128,9 @@ jobs:
             ${{ runner.temp }}/p0-e2/**/*.json
             ${{ runner.temp }}/p0-e2/**/*.jsonl
             ${{ runner.temp }}/p0-e2/**/*.md
+            ${{ runner.temp }}/p0-e3/**/*.json
+            ${{ runner.temp }}/p0-e3/**/*.jsonl
+            ${{ runner.temp }}/p0-e3/**/*.md
 
   live-representative:
     if: github.event_name == 'workflow_dispatch' && inputs.run_live && github.ref_name == github.event.repository.default_branch

@@ -204,6 +204,12 @@ class InternalCodingEngine(CodingEngine):
         self.cache_ttl_seconds = cache_ttl_seconds
         self.enabled = True
         self.parallel_scheduling_enabled = parallel_scheduling_enabled
+        try:
+            from mana_agent.tool_runtime.utility import resolve_utility_mode
+
+            self.tool_utility_mode = resolve_utility_mode()
+        except Exception:
+            self.tool_utility_mode = "shadow"
 
         self.executor = ParallelToolExecutor(
             max_concurrency=self.max_concurrency,
@@ -720,6 +726,10 @@ class InternalCodingEngine(CodingEngine):
         from mana_agent.coding.adaptive_progress import (
             AdaptiveProgress, ProgressAssessment, ProgressKind, SCORING_POLICY, recovery_feedback,
         )
+        from mana_agent.tool_runtime.providers import builtin_tools
+        from mana_agent.tool_runtime.utility import (
+            DecisionContext, ObservationStore, observation_from_receipt, resolve_utility_mode, score_tools,
+        )
         from mana_agent.human_inbox.models import canonical_digest
         from mana_agent.coding.verification_evidence import verification_evidence
         from mana_agent.context_cost.estimator import estimate_value_tokens
@@ -911,8 +921,14 @@ class InternalCodingEngine(CodingEngine):
         missing_action_corrected = False
         progress_binding = canonical_digest([task.task_id, str(workspace.repository_path), str(workspace.worktree_path)])
         progress = AdaptiveProgress.restore(saved_native.get("native_adaptive_progress") or {}, binding=progress_binding)
+        utility_mode = resolve_utility_mode(getattr(self, "tool_utility_mode", None))
+        session.dispatcher.utility_mode = utility_mode
+        utility_store = ObservationStore.restore(saved_native.get("native_tool_utility") or {}, binding=progress_binding)
+        session.dispatcher.utility_observations = utility_store
+        last_utility = None
         if drift := saved_native.get("native_progress_drift"):
             progress.invalidate(drift)
+            utility_store.reset(mutated=True)
         action_wait = saved_native.get("native_action_wait")
         source_changes = bool(saved_native.get("adaptive_source_changes"))
         renewal_available = callable(renew_budget) and not (progress.renewal_waiting or progress.renewal_disabled)
@@ -948,6 +964,7 @@ class InternalCodingEngine(CodingEngine):
             if adaptive_mode or investigation:
                 session.state.native_recovery = {
                     "native_adaptive_progress": progress.checkpoint(),
+                    "native_tool_utility": utility_store.checkpoint(),
                     "native_action_wait": action_wait,
                     "adaptive_source_changes": source_changes,
                 }
@@ -1026,6 +1043,15 @@ class InternalCodingEngine(CodingEngine):
         def assess_result(name, arguments, result, call_id):
             started = time.monotonic()
             observation = progress.assess(name, arguments, result, goal=progress_goal, targets=progress_targets)
+            if utility_mode != "disabled":
+                try:
+                    redundancy = "equivalent_evidence" if observation.repetition else ""
+                    utility_store.annotate_last(
+                        progress=observation.classification.value, useful=observation.meaningful,
+                        redundancy=redundancy,
+                    )
+                except Exception:
+                    pass
             receipt = result.get("execution") or {}
             operation = result.get("operation_id") or receipt.get("operation_id") or call_id
             emit_telemetry(
@@ -1230,6 +1256,39 @@ class InternalCodingEngine(CodingEngine):
                 max_turns - turn == 1 or session.state.tool_calls_executed >= session.state.max_tool_calls
                 or evidence_misses >= max_evidence_misses
             )
+            if utility_mode != "disabled" and not finish_proposal:
+                try:
+                    latest_check = (session.state.verification_results[-1].get("result", {})
+                                    if session.state.verification_results else {})
+                    registrations = {item.name: item for item in builtin_tools().list(surface="coding")}
+                    offered = definitions if adaptive_mode else tool_defs
+                    eligible = tuple(
+                        entry["function"]["name"] for entry in offered
+                        if session.dispatcher.is_tool_allowed(entry["function"]["name"])
+                    ) or session.dispatcher.eligible_tool_names()
+                    last_utility = score_tools(DecisionContext(
+                        goal=progress_goal, eligible=eligible, registrations=registrations,
+                        relevant_paths=tuple(progress.relevant_paths),
+                        diagnostic_paths=tuple(progress.diagnostic_paths),
+                        changed_files=tuple(session.state.changed_files),
+                        last_check_passed=latest_check.get("passed") if latest_check else None,
+                        language_server_available=session.dispatcher.can_use_language_server(),
+                        workspace_mutated=bool(session.state.changed_files or source_changes),
+                        recovering=progress.recovering, observations=utility_store,
+                        last_progress=progress.recent[-1]["assessment"]["classification"] if progress.recent else "",
+                    ), mode=utility_mode)
+                    emit_telemetry(
+                        "tool.decision", task_id=task.task_id, operation_id=f"utility-{task.task_id}-{turn}",
+                        engine="internal", utility_policy=last_utility.policy, utility_mode=utility_mode,
+                        recommended_tool=last_utility.recommended or None,
+                        missing_signals=last_utility.missing_signals,
+                        utility_overhead_ms=last_utility.overhead_ms,
+                        status="failed" if last_utility.failed else "success",
+                    )
+                    if utility_mode == "advisory" and last_utility.hint:
+                        messages.append(UserMessage(last_utility.hint))
+                except Exception:
+                    last_utility = None
             if finish_proposal:
                 messages.append(UserMessage(
                     "Use the current observations to return the scoped patch now. If a specific unresolved fact "
@@ -1307,6 +1366,15 @@ class InternalCodingEngine(CodingEngine):
                 turn += 1
                 continue
             raw_tool_calls = getattr(response, "tool_calls", None) or []
+            if utility_mode != "disabled" and last_utility is not None and raw_tool_calls:
+                selected = raw_tool_calls[0].get("name")
+                emit_telemetry(
+                    "tool.decision", task_id=task.task_id,
+                    operation_id=f"utility-select-{task.task_id}-{turn}",
+                    engine="internal", utility_policy=last_utility.policy, utility_mode=utility_mode,
+                    recommended_tool=last_utility.recommended or None, selected_tool=selected,
+                    missing_signals=last_utility.missing_signals, status="selected",
+                )
             protocol_pending = getattr(response, "protocol_pending", False)
             protocol_events = getattr(response, "protocol_events", ())
             if investigation:

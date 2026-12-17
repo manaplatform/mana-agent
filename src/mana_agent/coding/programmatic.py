@@ -202,6 +202,11 @@ class ToolExecutionDispatcher:
             operation.get("fingerprint") or operation_fingerprint(operation["tool"], operation.get("arguments") or {})
             for operation in (completed_operations or [])
         }
+        from mana_agent.tool_runtime.utility import ObservationStore, resolve_utility_mode
+
+        self.utility_mode = resolve_utility_mode()
+        binding = f"{task_id or ''}:{self.workspace.repository_path}:{self.workspace.worktree_path}"
+        self.utility_observations = ObservationStore(binding=binding)
 
     def bind_runtime(self, *, registry, actor_id: str, task_id: str, cancel=lambda: False, authorize=None, taskboard=None):
         """Bind only at a host-owned CodingAgent or specialist admission boundary."""
@@ -303,6 +308,9 @@ class ToolExecutionDispatcher:
             if context is None or not context.conversation_id or not context.repository_id:
                 return False
         return self.workspace.sandbox != "readOnly" or policy.effect == "read_only"
+
+    def eligible_tool_names(self) -> tuple[str, ...]:
+        return tuple(name for name in self.tool_contracts if self.is_tool_allowed(name))
 
     def invalidate_searches(self) -> None:
         with self._search_lock:
@@ -436,6 +444,7 @@ class ToolExecutionDispatcher:
                 timeout_seconds=float(arguments.get("timeout") or 120), invocation_mode=_invocation_mode.get())
             if policy.effect == "mutation" or result.mutations:
                 self.invalidate_searches()
+                self.utility_observations.reset(mutated=True)
             if self._structural_cache is not None and result.mutations:
                 if any(mutation.status == "unknown" for mutation in result.mutations):
                     self._structural_cache.clear()
@@ -452,6 +461,14 @@ class ToolExecutionDispatcher:
                     "These are text occurrences. For a declaration, use find_symbols in a matching file or "
                     "package. Use read_symbol with the qualified name to read only its body."
                 )
+            if self.utility_mode != "disabled":
+                try:
+                    from mana_agent.tool_runtime.utility import observation_from_receipt
+
+                    payload = observation if isinstance(observation, dict) else {}
+                    self.utility_observations.observe(observation_from_receipt(name, arguments, payload))
+                except Exception:
+                    pass
             return observation
         except (ExecutionAuthorityError, ValueError) as exc:
             return {"ok": False, "error_code": "SANDBOX_VIOLATION" if self.workspace.sandbox == "readOnly" else "EXECUTION_AUTHORITY_REJECTED", "error": str(exc)}

@@ -191,6 +191,25 @@ class ToolCallGate:
                     raise self._rejected("TOOL_UNAVAILABLE", reason, name, call_id)
             if not self.task_id or self.context is None and not self.allow_local:
                 raise self._rejected("EXECUTION_AUTHORITY_REQUIRED", "Tool execution requires a host-admitted task", name, call_id)
+            try:
+                from mana_agent.tool_runtime.utility import DecisionContext, resolve_utility_mode, score_tools
+
+                mode = resolve_utility_mode()
+                if mode != "disabled":
+                    eligible = tuple(candidate.name for candidate in snapshot.list() if candidate.policy() is not None)
+                    decision = score_tools(DecisionContext(
+                        eligible=eligible, registrations={candidate.name: candidate for candidate in snapshot.list()},
+                        selected_tool=name, arguments=arguments,
+                    ), mode=mode)
+                    from mana_agent.observability.events import emit
+
+                    emit("tool.decision", task_id=self.task_id, operation_id=call_id, tool_name=name,
+                         utility_policy=decision.policy, utility_mode=mode,
+                         recommended_tool=decision.recommended or None, selected_tool=name,
+                         missing_signals=decision.missing_signals, utility_overhead_ms=decision.overhead_ms,
+                         status="failed" if decision.failed else "admitted")
+            except Exception:
+                pass
             if self.registry is None:
                 self.registry = AgentRegistry()
             key = item.repository

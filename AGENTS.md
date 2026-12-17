@@ -2,7 +2,7 @@
 
 > **Scope:** Entire `manaplatform/mana-agent` repository, including CLI, TUI, Desktop, API, model routing, memory, tools, coding engines, workers, and documentation.
 >
-> **Version:** 2026-12-17 · **Rules:** 90 · **Status:** Proposed replacement, for repository review.
+> **Version:** 2026-12-18 · **Rules:** 103 · **Status:** Proposed replacement, for repository review.
 >
 > **Authority:** This file defines repository-local operating rules for AI agents. It never overrides higher-priority system instructions, explicit access controls, provider contracts, platform policies, or a user's required approval. If requirements conflict, stop the affected action and explain the conflict rather than silently bypassing it.
 
@@ -384,6 +384,45 @@ Keep exact lexical search, regex, direct reads, and structural navigation availa
 
 ### Rule 90 — Validate retrieval and preserve roadmap lineage
 Freeze independently labeled calibration and held-out datasets. Compare matched scopes and source revisions, measure overhead alongside relevance, and preserve qualified artifacts. Stack each algorithm phase on its validated predecessor and keep it on its own feature branch. Keep the roadmap off protected `main` until the full roadmap has passed independent validation and integration has explicit authorization. Release approval remains separate.
+
+### Rule 91 — Keep every tool on the centralized runtime
+All tools must use the centralized tool runtime. Do not add a second registry, gateway, ToolRunner, or coding engine for scoring or selection.
+
+### Rule 92 — Take tool metadata from registration
+Tool metadata must originate from the authoritative registration system. Configured metadata stays distinct from observed runtime measurements. Unknown cost, latency, or capability remains explicit.
+
+### Rule 93 — Keep utility scoring advisory
+Tool utility scoring is advisory. Existing admission, permission, approval, workspace, and capability policies always take precedence. A high score never grants execution.
+
+### Rule 94 — Preserve model autonomy
+The model may select any authorized tool, including a lower-ranked valid tool. Do not force the highest-scoring tool, hide low-scoring tools, or introduce mandatory investigation-before-implementation stages.
+
+### Rule 95 — Bound model-facing recommendations
+Tool recommendations must remain contextual and bounded. Do not inject a full ranked inventory or numeric utility scores into every model request or the user activity panel.
+
+### Rule 96 — Classify tool failures accurately
+Permission denial, cancellation, empty search, unavailable backends, and failing tests are not interchangeable with tool unreliability. Isolated failures must not permanently blacklist a tool.
+
+### Rule 97 — Count equivalent cross-tool observations once
+Equivalent observations from different tools must not count as independent progress. A later read of a discovered range can still be useful.
+
+### Rule 98 — Prefer correctness over tool efficiency
+Tool efficiency must never override correctness, necessary verification, security checks, or recovery.
+
+### Rule 99 — Evaluate utility policies independently
+Utility policies must be independently evaluated on frozen calibration and held-out decision contexts. Do not generate expected labels from the scorer.
+
+### Rule 100 — Keep existing workflow stages optional
+Existing workflow stages must not become mandatory because a scoring policy exists.
+
+### Rule 101 — Record privacy-preserving decision telemetry
+Record recommendations and actual selections as distinct metadata-only events. Do not log credentials, private source, sensitive arguments, or hidden reasoning.
+
+### Rule 102 — Fail open to authorized selection
+If scoring fails, times out, or lacks metadata, preserve existing authorized tool-selection behavior.
+
+### Rule 103 — Keep algorithm phases on cumulative feature branches
+Algorithm phases must remain on cumulative feature branches until final integration is authorized. Do not merge P0 work into `main` or publish a release from an incomplete roadmap.
 
 ## Minimal agent execution contract
 

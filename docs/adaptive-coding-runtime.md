@@ -380,6 +380,7 @@ InternalCodingEngineConfig(
     cache_enabled=True,
     cache_ttl_seconds=300,
     rollback_on_batch_failure=True,
+    tool_utility_mode="shadow",
 )
 ```
 

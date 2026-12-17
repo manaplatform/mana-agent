@@ -47,6 +47,15 @@ All notable repository changes should be recorded here.
   traces and retained both genuine stalls.
   [Verification commands and results](docs/evals/p0-e1.md)
 
+### Tool Decision Intelligence — P0-E3
+
+- 2026-12-18 — Add advisory contextual tool utility scoring on the existing
+  registry and admission path. Shadow mode records recommendations without
+  changing model-facing context. Unknown cost and capability stay explicit.
+  Equivalent cross-tool search observations reduce utility, while a later
+  source read remains available. Scoring never grants execution.
+  [Verification commands](docs/evals/p0-e3.md#evaluation)
+
 ### Hybrid Evidence Retrieval — P0-E2
 
 - 2026-12-17 — Add model-selected scoped retrieval with code-aware BM25,

@@ -64,6 +64,7 @@ def verification_registration(*, read_only: bool = False):
         schema=VerificationCommand if read_only else AdaptiveVerificationCommand,
         repository=True, lane_capabilities=("test_execution",),
         revision="1-snapshot" if read_only else "1-checkout",
+        output_kind="diagnostics",
     )
 
 

@@ -662,6 +662,11 @@ class Settings(BaseSettings):
         alias="MANA_INTERNAL_MAX_TOOL_CALLS",
         description="Maximum tool calls allowed per programmatic execution session.",
     )
+    mana_tool_utility_mode: str = Field(
+        default="shadow",
+        alias="MANA_TOOL_UTILITY_MODE",
+        description="Contextual tool utility mode: disabled, shadow, or advisory.",
+    )
     coding_engine: dict[str, Any] | None = Field(
         default=None,
         alias="CODING_ENGINE",

@@ -440,6 +440,7 @@ def coding_tool_registrations() -> list[ToolRegistration]:
             name=RETRIEVE, provider="search", category="search", capability="repository_read",
             lane_capabilities=("repository_read",), effect="read_only", repository=True,
             surfaces=frozenset(("coding",)),
+            output_kind="candidates",
             description=("Rank relevant repository ranges and structural candidates in a selected scope. "
                          "Use exact_path or exact_symbol for known locations, or select graph with a path or symbol seed. "
                          + DISCOVERY_DESCRIPTION),
@@ -456,6 +457,7 @@ def coding_tool_registrations() -> list[ToolRegistration]:
             provider='search', category='search', capability='repository_read',
             effect='read_only', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
             groups=('file_system', 'inspect', 'search'),
+            output_kind="matches",
             description="Search repository text with regex or literal matching. " + DISCOVERY_DESCRIPTION,
             schema=lambda: _schema(
                 _TEXT_SEARCH_PROPERTIES,
@@ -472,6 +474,7 @@ def coding_tool_registrations() -> list[ToolRegistration]:
             provider='repository', category='repository', capability='repository_read',
             effect='read_only', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
             groups=('file_system', 'inspect'),
+            output_kind="source",
             description="Read a known repository file. Omit the range to read the whole file if it fits the output budget; use line bounds for focused or oversized files.",
             schema=lambda: _schema(
                 {
