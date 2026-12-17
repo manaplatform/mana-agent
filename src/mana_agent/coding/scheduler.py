@@ -127,7 +127,10 @@ def extract_target_paths(tool_name: str, arguments: dict[str, Any]) -> set[str]:
         if isinstance(val, str) and val.strip():
             paths.add(_normalize_path_key(val))
 
-    if normalized in {"list_files", "repo_search", "find_symbols", "call_graph", "navigate_symbol", "repository_map"}:
+    if normalized in {"list_files", "repo_search", "find_symbols", "call_graph", "navigate_symbol", "repository_map",
+                      "retrieve_repository_evidence"}:
+        if normalized == "retrieve_repository_evidence" and arguments.get("mode") == "exact_path":
+            return {str(arguments.get("query") or ".")}
         paths.update(_normalize_path_key(path) for path in (arguments.get("paths") or ()) if isinstance(path, str))
 
     if normalized == "read_symbol" and isinstance(arguments.get("location"), dict):

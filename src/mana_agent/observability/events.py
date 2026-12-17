@@ -33,6 +33,7 @@ class EventType(str, Enum):
     TOOL_FAILED = "tool.failed"
     TOOL_ADMISSION_REJECTED = "tool.admission_rejected"
     EVIDENCE_DISCOVERED = "evidence.discovered"
+    REPOSITORY_RETRIEVAL = "repository.retrieval"
     CONTEXT_UPDATED = "context.updated"
     PROGRESS_DETECTED = "progress.detected"
     PROGRESS_ASSESSED = "progress.assessed"
@@ -106,6 +107,8 @@ class TelemetryEvent(BaseModel):
     progress_policy: str | None = None
     repetition_detected: bool | None = None
     regression_detected: bool | None = None
+    retrieval: dict[str, int | float | bool | str | None] | None = None
+    invocation_mode: Literal["direct", "programmatic", "delegated"] | None = None
 
     @field_validator("trace_id", "span_id", "parent_span_id", "run_id", "task_id", "session_id",
                      "attempt_id", "provider", "model", "tool", "action_id", "status", "stage",
@@ -173,6 +176,23 @@ _STAGE_FAILURES = {
 }
 _SAFE = re.compile(r"^[a-zA-Z0-9_.:/@+-]{1,160}$")
 _SECRET_PREFIX = re.compile(r"(?i)(?:sk-|sk_|gh[pousr]_|github_pat_|xox[baprs]-|akia|aiza|eyj[a-z0-9])")
+
+
+def _retrieval_measurements(value):
+    if not isinstance(value, dict):
+        return None
+    fields = {key: _number(value.get(key)) for key in (
+        "candidates", "files_examined", "indexed_files", "input_bytes", "cache_hits", "files_parsed",
+        "index_ms", "fusion_ms", "deduplicated", "stale_rejected", "invalidated_entries",
+    )}
+    for channel in ("lexical", "bm25", "structure", "graph", "embedding"):
+        fields[f"{channel}_ms"] = _number(value.get(f"{channel}_ms"))
+        fields[f"{channel}_status"] = safe_identifier(value.get(f"{channel}_status"))
+    fields["coverage_complete"] = value.get("coverage_complete") if type(value.get("coverage_complete")) is bool else None
+    fields["scope_kind"] = value.get("scope_kind") if value.get("scope_kind") in ("literal", "filtered", "repository") else None
+    fields["outcome"] = value.get("outcome") if value.get("outcome") in (
+        "matches", "no_matches", "partial", "stale", "failed") else None
+    return fields
 _DIGEST = re.compile(r"^[a-f0-9]{64}$")
 
 
@@ -285,6 +305,9 @@ def project_event(event_type: str, payload: dict, *, defaults: dict | None = Non
         progress_policy=safe_identifier(fields.get("progress_policy")),
         repetition_detected=fields.get("repetition_detected") if type(fields.get("repetition_detected")) is bool else None,
         regression_detected=fields.get("regression_detected") if type(fields.get("regression_detected")) is bool else None,
+        retrieval=_retrieval_measurements(fields.get("retrieval")) if kind == EventType.REPOSITORY_RETRIEVAL else None,
+        invocation_mode=fields.get("invocation_mode") if kind == EventType.REPOSITORY_RETRIEVAL
+        and fields.get("invocation_mode") in ("direct", "programmatic", "delegated") else None,
     )
 
 

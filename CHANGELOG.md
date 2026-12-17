@@ -47,6 +47,15 @@ All notable repository changes should be recorded here.
   traces and retained both genuine stalls.
   [Verification commands and results](docs/evals/p0-e1.md)
 
+### Hybrid Evidence Retrieval — P0-E2
+
+- 2026-12-17 — Add model-selected scoped retrieval with code-aware BM25,
+  syntax and dependency candidates, and reciprocal rank fusion. Reuse the
+  structural cache and Evidence Board to recheck source revisions and unify
+  repeated occurrences across search channels. Extend credential-free regression
+  evaluation with a pinned lexical reference, calibration, and held-out cases.
+  [Verification commands](docs/evals/p0-e2.md#verification)
+
 ### Unified Tool Runtime
 
 - 2026-12-15 — Core and TUI 0.19.0, Desktop 0.5.0. Derive model

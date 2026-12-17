@@ -124,10 +124,17 @@ def source_rows(result: dict):
     """Individual observations with source stamps, including projected tool results."""
     if "source_evidence" in result:
         yield result
-    for key in ("files", "symbols", "edges", "references", "relationships", "locations", "source_locations"):
+    for key in ("files", "symbols", "edges", "references", "relationships", "locations", "source_locations", "candidates"):
         rows = result.get(key)
         if isinstance(rows, list):
             yield from (row for row in rows if isinstance(row, dict) and "source_evidence" in row)
+
+
+def source_stamps(row: dict):
+    """Return the source locations a single observation depends on."""
+    for key in ("source_evidence", "target_evidence"):
+        if isinstance(stamp := row.get(key), dict):
+            yield stamp
 
 
 def ingest_operation(authority, result) -> None:
@@ -137,7 +144,9 @@ def ingest_operation(authority, result) -> None:
     if taskboard is None or context is None or not context.attempt_id or result.tool_name == "context_read_artifact":
         return
     board = taskboard.evidence_board(root=Path(result.result.get("execution", {}).get("workspace_root")
-                                                or authority.workspace.worktree_path))
+                                                or authority.workspace.worktree_path),
+                                    **({"repository_id": context.repository_id} if result.tool_name ==
+                                       "retrieve_repository_evidence" and context.repository_id else {}))
     digest = sha256(json.dumps(result.result, sort_keys=True, default=str).encode()).hexdigest()
     provenance = EvidenceProvenance(
         task_id=result.task_id, attempt_id=result.attempt_id, attempt_generation=result.attempt_generation,
@@ -158,6 +167,13 @@ def ingest_operation(authority, result) -> None:
             {key: value for key, value in row.items() if key != "source_evidence"} for row in locations],
             truncated=bool(result.result.get("truncated")),
             content_digest=sha256(json.dumps(locations, sort_keys=True).encode()).hexdigest())
+    if result.tool_name == "retrieve_repository_evidence" and result.status == "success":
+        candidates = [row for row in source_rows(result.result) if row.get("freshness") == "current"]
+        sources = tuple(dict.fromkeys(EvidenceSource.model_validate(stamp)
+                                     for row in candidates for stamp in source_stamps(row)))
+        observation.update(retrieval_status=result.result["retrieval_status"], coverage=result.result["coverage"],
+                           locations=[{key: value for key, value in row.items()
+                                       if key not in {"rrf_score", "preview", "line_identity"}} for row in candidates])
     if sources and result.tool_name in {"read_file", "read_symbol"}:
         observation["coverage"] = result.result.get("coverage") or (
             "truncated" if result.result.get("truncated") else "file" if result.result.get("complete") else "range")

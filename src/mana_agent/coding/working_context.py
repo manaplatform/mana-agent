@@ -7,7 +7,7 @@ from hashlib import sha256
 from pydantic import BaseModel, ConfigDict, Field
 
 from mana_agent.repository_evidence.models import EvidenceRef, relative_source
-from mana_agent.repository_evidence.observations import source_rows
+from mana_agent.repository_evidence.observations import source_rows, source_stamps
 
 
 class CodingContextSelection(BaseModel):
@@ -34,9 +34,9 @@ def _fresh_sources(root, payload, check, allowed=()):
 
     versions = {}
     stale = set()
-    for row in source_rows(payload):
+    stamps = (stamp for row in source_rows(payload) for stamp in source_stamps(row))
+    for stamp in stamps:
         check()
-        stamp = row["source_evidence"]
         path = stamp.get("path")
         if stamp.get("source_kind") == "directory":
             continue

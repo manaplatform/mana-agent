@@ -48,6 +48,16 @@ A compatible session reuses the same language, image configuration, checkout, an
 
 ## Working Context and retrieval
 
+Select `retrieve_repository_evidence` to rank source ranges in a named scope.
+Text mode combines literal occurrences, BM25, and available declarations.
+For a known path, use `{"mode":"exact_path","query":"src/settings.py"}`.
+Use `exact_symbol` for a known identifier or qualified name. Regex mode uses
+the bounded lexical backend. For reverse dependencies, select
+`channels: ["graph"]`, a `seed_path` or `seed_symbol`, and `direction: "reverse"`.
+Use the candidate's relative path, line range, and SHA-256 to select source
+for a follow-up read. The result describes the searched scope, incomplete
+coverage, and any unsupported resolution. [P0-E2 evaluation and limits](evals/p0-e2.md)
+
 When a literal identifier search returns several occurrences, the result can
 point to declaration tools already available in the assignment. Use package
 scope and declaration kind with `find_symbols`. Use a qualified name with

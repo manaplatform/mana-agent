@@ -2,7 +2,7 @@
 
 > **Scope:** Entire `manaplatform/mana-agent` repository, including CLI, TUI, Desktop, API, model routing, memory, tools, coding engines, workers, and documentation.
 >
-> **Version:** 2026-12-15 · **Rules:** 88 · **Status:** Proposed replacement, for repository review.
+> **Version:** 2026-12-17 · **Rules:** 90 · **Status:** Proposed replacement, for repository review.
 >
 > **Authority:** This file defines repository-local operating rules for AI agents. It never overrides higher-priority system instructions, explicit access controls, provider contracts, platform policies, or a user's required approval. If requirements conflict, stop the affected action and explain the conflict rather than silently bypassing it.
 
@@ -378,6 +378,12 @@ Use matched tasks, trials, isolation, and verifier contracts. Report correctness
 
 ### Rule 88 — Extend existing runtime authority
 Use the existing supervisor, TaskBoard, continuation, tool admission, evaluation storage, and observability components. Keep benchmark policies scoped to benchmark execution. Instrument current recovery behavior before changing it.
+
+### Rule 89 — Keep repository retrieval model-selected and source-backed
+Keep exact lexical search, regex, direct reads, and structural navigation available throughout the native loop. Admit ranked retrieval through ToolRunner. Populate bounded worktree indexes on demand and integrate their invalidation with observed mutations, source revisions, and assignment resets. Report incomplete coverage, candidate provenance, and static, syntactic, ambiguous, or server-resolved relationships. Keep stale sources out of current observations and count equivalent cross-channel evidence once for semantic progress. Evidence Board validation establishes findings independently of rank. Require explicit opt-in to a supported embedding backend and explicit authorization before sending repository content externally.
+
+### Rule 90 — Validate retrieval and preserve roadmap lineage
+Freeze independently labeled calibration and held-out datasets. Compare matched scopes and source revisions, measure overhead alongside relevance, and preserve qualified artifacts. Stack each algorithm phase on its validated predecessor and keep it on its own feature branch. Keep the roadmap off protected `main` until the full roadmap has passed independent validation and integration has explicit authorization. Release approval remains separate.
 
 ## Minimal agent execution contract
 

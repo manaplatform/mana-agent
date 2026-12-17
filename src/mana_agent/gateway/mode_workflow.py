@@ -926,14 +926,15 @@ class ModeWorkflow:
 
     @staticmethod
     def _adaptive_source_rows(result: dict):
-        from mana_agent.repository_evidence.observations import source_rows
+        from mana_agent.repository_evidence.observations import source_rows, source_stamps
 
         for row in source_rows(result):
-            source = row["source_evidence"]
-            if (not row.get("stale") and isinstance(source, dict) and source.get("source_kind") == "file"
-                    and isinstance(source.get("path"), str) and source["path"]
-                    and isinstance(source.get("sha256"), str) and source["sha256"]):
-                yield row, source
+            if not row.get("stale"):
+                for source in source_stamps(row):
+                    if (source.get("source_kind") == "file"
+                            and isinstance(source.get("path"), str) and source["path"]
+                            and isinstance(source.get("sha256"), str) and source["sha256"]):
+                        yield row, source
 
     @classmethod
     def _adaptive_source_stamps(cls, content: str) -> tuple[tuple[str, str], ...]:
@@ -974,6 +975,8 @@ class ModeWorkflow:
                         row.pop(key, None)
                     source.pop("excerpt", None)
                     row.update(ok=False, stale=True, error="The file changed since this observation. Refresh only if needed.")
+                    if "freshness" in row:
+                        row["freshness"] = "historical"
             stale.update(changed)
             messages.append({**message, "content": json.dumps(result, ensure_ascii=False)})
         return messages, stale

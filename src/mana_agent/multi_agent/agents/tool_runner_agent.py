@@ -592,6 +592,14 @@ class ToolRunnerAgent:
                 old_fingerprint, result = self.results[request.tool_call_id]
                 if old_fingerprint != fingerprint:
                     raise ExecutionAuthorityError("A tool-call identity cannot be reused with different arguments")
+                if request.tool_name == "retrieve_repository_evidence":
+                    from mana_agent.tools.hybrid_retrieval import revalidate_replay
+
+                    replay = RunningOperation(request, a, self)
+                    replay.validate_live()
+                    result = result.model_copy(deep=True)
+                    revalidate_replay(Path(request.workspace_root), a.workspace.repository_path,
+                                      result.result, request.arguments, replay.check_active)
                 return result
             running = RunningOperation(request, a, self)
             with running.scope():
@@ -676,6 +684,11 @@ class ToolRunnerAgent:
                 operation.check_active()
             if not isinstance(raw, dict):
                 raw = {"ok": True, "result": raw}
+            if request.tool_name == "retrieve_repository_evidence":
+                from mana_agent.tools.hybrid_retrieval import validate_retrieval
+
+                validate_retrieval(root, raw, operation.check_active)
+                operation.validate_live()
             if raw.get("permission_required") or raw.get("status") in {"awaiting_approval", "waiting_approval"}:
                 status = "waiting_approval"
             elif raw.get("cancelled") or raw.get("error_code") == "CANCELLED":
@@ -805,7 +818,7 @@ class ToolRunnerAgent:
         result.trace_complete = operation.trace_complete
         result.result["execution"] = result.model_dump(mode="json", exclude={"result", "mutations"})
         result.result["mutations"] = _public_value([m.model_dump() for m in mutations], operation.protected)
-        if queue_store is not None:
+        if queue_store is not None and request.tool_name != "retrieve_repository_evidence":
             with context.publication() if context else nullcontext():
                 queue_store.finish_operation(operation_key, result)
         if (self.authority.taskboard is not None and self.authority.record_taskboard_evidence
@@ -817,11 +830,31 @@ class ToolRunnerAgent:
             with context.publication():
                 try:
                     ingest_operation(self.authority, result)
-                except (EvidenceConflict, StaleEvidenceSource, ValueError, sqlite3.Error):
+                except (EvidenceConflict, StaleEvidenceSource, ValueError, sqlite3.Error) as exc:
+                    if isinstance(exc, StaleEvidenceSource) and request.tool_name == "retrieve_repository_evidence":
+                        from mana_agent.tools.hybrid_retrieval import mark_stale
+
+                        mark_stale(result.result, [], len(result.result.get("candidates", ())))
                     result.result["repository_evidence_warning"] = (
                         "Evidence could not be saved. The executed tool result is available on this turn."
                     )
                     logger.warning("Could not record repository evidence for %s", request.operation_id)
+        if request.tool_name == "retrieve_repository_evidence":
+            if queue_store is not None:
+                with context.publication() if context else nullcontext():
+                    queue_store.finish_operation(operation_key, result)
+            coverage = result.result.get("coverage", {})
+            operation.emit("repository.retrieval", status=status,
+                retrieval={**result.result.get("retrieval_metrics", {}),
+                           "outcome": result.result.get("retrieval_status"),
+                           "scope_kind": "literal" if result.result.get("scope") else
+                           "repository" if request.arguments.get("repository_reason") else "filtered",
+                           "candidates": len(result.result.get("candidates", [])),
+                           "coverage_complete": coverage.get("complete"),
+                           "files_examined": coverage.get("files_examined"), "indexed_files": coverage.get("indexed_files"),
+                           **{f"{channel}_{suffix}": values.get(key)
+                              for channel, values in result.result.get("channels", {}).items()
+                              for suffix, key in (("ms", "duration_ms"), ("status", "status"))}})
         return result
 
 

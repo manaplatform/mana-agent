@@ -180,14 +180,15 @@ def _rg_arguments(filters: tuple[str, ...], exclusions: tuple[str, ...]) -> list
     return argv
 
 
-def _command(argv: list[str], root: Path, deadline: float) -> subprocess.CompletedProcess | None:
+def _command(argv: list[str], root: Path, deadline: float, *, input=None) -> subprocess.CompletedProcess | None:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("Repository search exceeded its time limit")
     try:
         return run_streaming_process(argv, cwd=root, env=_search_environment(), timeout=remaining,
                                      capture_limit_bytes=_CAPTURE_BYTES, stream_stdout=False,
-                                     stop_on_capture_limit=True, success_exit_codes=(0, 1))
+                                     stop_on_capture_limit=True, success_exit_codes=(0, 1),
+                                     **({"input": input} if input is not None else {}))
     except FileNotFoundError:
         # A discovered executable can disappear between discovery and launch.
         return None

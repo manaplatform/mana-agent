@@ -436,6 +436,13 @@ class ToolExecutionDispatcher:
                 timeout_seconds=float(arguments.get("timeout") or 120), invocation_mode=_invocation_mode.get())
             if policy.effect == "mutation" or result.mutations:
                 self.invalidate_searches()
+            if self._structural_cache is not None and result.mutations:
+                if any(mutation.status == "unknown" for mutation in result.mutations):
+                    self._structural_cache.clear()
+                else:
+                    self._structural_cache.invalidate({
+                        path for mutation in result.mutations for path in (mutation.path, mutation.old_path) if path
+                    })
             compact = getattr(self, "compact_results", False)
             observation = model_result(result, self.runner.authority, compact=compact)
             if (compact and name == "repo_search" and str(arguments.get("query", "")).isidentifier()
@@ -530,7 +537,8 @@ class ToolExecutionDispatcher:
                 return {"ok": False, "backend": "lsp", "error_code": "LSP_UNAVAILABLE", "error": str(exc),
                         "guidance": "Select structural navigation or scoped text search."}
 
-        elif name in {"find_symbols", "call_graph", "read_symbol", "navigate_symbol", "repository_map"}:
+        elif name in {"find_symbols", "call_graph", "read_symbol", "navigate_symbol", "repository_map",
+                      "retrieve_repository_evidence"}:
             from mana_agent.tools.structural_analysis import StructuralAnalysis
 
             with self._structural_lock:
@@ -542,15 +550,26 @@ class ToolExecutionDispatcher:
 
             operation = current_operation()
             taskboard = operation.authority.taskboard
+            allowed = ()
             if taskboard is not None:
                 task = taskboard.get_task(operation.request.task_id)
                 allowed = (task.coding_assignment or {}).get("allowed_scope") or ()
-                if allowed and "." not in allowed:
-                    selected = args.get("paths") or ([args["path"]] if args.get("path") else [])
-                    if not selected or any(not any(path == prefix or path.startswith(prefix + "/") for prefix in allowed)
-                                           for path in selected):
-                        return {"ok": False, "error_code": "TOOL_NOT_AUTHORIZED",
-                                "error": "Select explicit source paths within the current assignment scope."}
+            if name == "retrieve_repository_evidence":
+                from mana_agent.tools.hybrid_retrieval import RetrievalSelection, retrieve
+
+                activity = operation.authority.activity
+                repository_id = getattr(activity, "repository_id", None) or (
+                    getattr(task, "primary_repository_id", None) if taskboard is not None else None)
+                return retrieve(self._structural_cache, RetrievalSelection.model_validate(args),
+                                authority_scope=allowed, check_active=operation.check_active,
+                                repository_id=repository_id or "", workspace_id=operation.runner.workspace_id,
+                                defer_validation=True)
+            if allowed and "." not in allowed:
+                selected = args.get("paths") or ([args["path"]] if args.get("path") else [])
+                if not selected or any(not any(path == prefix or path.startswith(prefix + "/") for prefix in allowed)
+                                       for path in selected):
+                    return {"ok": False, "error_code": "TOOL_NOT_AUTHORIZED",
+                            "error": "Select explicit source paths within the current assignment scope."}
             return execute_repository_discovery(self.repo_root, name, args, structural_cache=self._structural_cache,
                                                 max_output_bytes=self.source_output_bytes)
 

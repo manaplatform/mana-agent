@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import ast
 import importlib
+import os
 import re
+import stat
 import threading
 import time
 from collections import OrderedDict
@@ -90,6 +92,37 @@ def source_bytes(target: Path) -> bytes:
     return data
 
 
+def checkout_source_bytes(root: Path, path: str, limit: int = MAX_SOURCE_BYTES) -> bytes:
+    """Read a bounded regular file without following checkout symlinks."""
+    target = checked_source(root, path)
+    if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+        before = target.stat(follow_symlinks=False)
+        with target.open("rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if not os.path.samestat(before, opened) or checked_source(root, path) != target:
+                raise ValueError("Source changed while opening it")
+            data = stream.read(limit + 1)
+    else:
+        parts = Path(path).parts
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        directory = os.open(root, directory_flags)
+        try:
+            for part in parts[:-1]:
+                child = os.open(part, directory_flags, dir_fd=directory)
+                os.close(directory)
+                directory = child
+            descriptor = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            with os.fdopen(descriptor, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise ValueError("Source is not a regular file")
+                data = stream.read(limit + 1)
+        finally:
+            os.close(directory)
+    if len(data) > limit or b"\0" in data:
+        raise ValueError("Source is binary or exceeds the retrieval size limit")
+    return data
+
+
 def checkout_marker(root: Path, repository_root: Path | None = None) -> tuple:
     """Observe Git metadata only for the checkout and its registered worktree."""
     git = root / ".git"
@@ -139,6 +172,10 @@ class ParsedSource:
     limitation: str = ""
     tree: Any = None
     data: bytes = b""
+    lexical: tuple = ()
+    lexical_profile: tuple | None = None
+    lexical_weight: int = 0
+    lexical_limited: bool = False
 
     def location(self, start: int, end: int, *, resolution: str = "syntactic",
                  column: int = 1, symbol: str = "") -> dict[str, Any]:
@@ -150,14 +187,20 @@ class ParsedSource:
         }
 
     def declaration(self, name: str, kind: str, parents: tuple[str, ...], start: int, end: int,
-                    column: int, signature: str) -> None:
+                    column: int, signature: str, *, definition_line=None) -> None:
         qualified = ".".join((*parents, name))
         self.symbols.append({
             **self.location(start, end, column=column, symbol=qualified), "name": name,
             "qualified_name": qualified, "kind": kind, "parent": ".".join(parents), "parents": list(parents),
+            "definition_line": definition_line or start,
             "signature": signature[:400],
             **({"signature_truncated": True} if len(signature) > 400 else {}),
         })
+
+    @property
+    def retained_weight(self):
+        return (len(self.data) * 8 + self.lexical_weight
+                + (len(self.symbols) + len(self.edges) + len(self.references)) * 1000)
 
     def relation(self, caller: str, callee: str, kind: str, start: int, end: int,
                  column: int) -> None:
@@ -196,7 +239,7 @@ def _python_analysis(parsed: ParsedSource, check: Callable[[], None]) -> None:
             declaration_start = min((item.lineno for item in node.decorator_list), default=start)
             signature_end = min(max(start, node.body[0].lineno - 1), start + 12)
             parsed.declaration(node.name, kind, parents, declaration_start, end, column,
-                               " ".join(line.strip() for line in lines[start - 1:signature_end]))
+                               " ".join(line.strip() for line in lines[start - 1:signature_end]), definition_line=start)
             child_parents, child_container = (*parents, node.name), kind
             if kind == "class":
                 for base in node.bases:
@@ -206,8 +249,13 @@ def _python_analysis(parsed: ParsedSource, check: Callable[[], None]) -> None:
             for alias in node.names:
                 imported = prefix + ("." if prefix and not prefix.endswith(".") else "") + alias.name
                 parsed.relation(caller, imported, "import", start, end, column)
+                parsed.edges[-1].update(module=prefix if isinstance(node, ast.ImportFrom) else alias.name,
+                                        imported_name=alias.name if isinstance(node, ast.ImportFrom) else "",
+                                        binding=alias.asname or alias.name.split(".", 1)[0])
         elif isinstance(node, ast.Call):
-            parsed.relation(caller, _python_name(node.func), "call", start, end, column)
+            callee = _python_name(node.func)
+            kind = "dynamic_import" if callee in {"importlib.import_module", "__import__"} else "call"
+            parsed.relation(caller, callee, kind, start, end, column)
         elif isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
             name = node.id if isinstance(node, ast.Name) else node.attr
             byte_column = column if isinstance(node, ast.Name) else (node.end_col_offset or column) - len(name.encode()) + 1
@@ -350,7 +398,7 @@ def _tree_analysis(parsed: ParsedSource, parser: Any, previous: ParsedSource | N
                 declaration = declaration.parent
             declaration_start, declaration_end, declaration_column = position(declaration)
             parsed.declaration(name, kind, parents, declaration_start, declaration_end, declaration_column,
-                               " ".join(signature.split()))
+                               " ".join(signature.split()), definition_line=position(name_node)[0])
             child_parents, child_container = (*parents, name), kind
             qualified = ".".join(child_parents)
             fields = [(node.child_by_field_name(key), relation) for key, relation in _RELATION_FIELDS.items()]
@@ -382,6 +430,8 @@ def _tree_analysis(parsed: ParsedSource, parser: Any, previous: ParsedSource | N
                     target = target.named_children[0]
                 target = target.child_by_field_name("name") or target
             parsed.relation(caller, text(target or node).split("\n", 1)[0], "export", start, end, column)
+            if node.type == "export_statement" and node.child_by_field_name("source") is not None:
+                parsed.edges[-1]["reexport"] = True
         if node.type in _CALLS:
             callee = (node.child_by_field_name("function") or node.child_by_field_name("name")
                       or node.child_by_field_name("constructor") or node.child_by_field_name("type"))
@@ -405,31 +455,78 @@ class StructuralAnalysis:
         self._parsers: dict[str, Any] = {}
         self._lock = threading.RLock()
         self._checkout = None
+        self._invalidated = 0
 
     def clear(self) -> None:
         with self._lock:
+            self._invalidated += len(self._cache)
             self._cache.clear()
 
-    def analyze(self, path: str, check: Callable[[], None]) -> tuple[ParsedSource, str]:
+    def invalidate(self, paths) -> None:
+        with self._lock:
+            for path in list(self._cache):
+                if any(path == changed or path.startswith(changed + "/") for changed in paths):
+                    del self._cache[path]
+                    self._invalidated += 1
+
+    def invalidated_entries(self) -> int:
+        with self._lock:
+            return self._invalidated
+
+    def _trim(self) -> None:
+        size = sum(entry.retained_weight for entry in self._cache.values())
+        while self._cache and (len(self._cache) > self.cache_files or size > 32_000_000):
+            size -= self._cache.popitem(last=False)[1].retained_weight
+
+    def index(self, path, data, check, *, parse, policy=None, marker=None):
+        """Project lexical and structural data from the same source snapshot."""
+        parsed, status = self.analyze(path, check, data=data, parse=parse, marker=marker)
+        if policy is None:
+            return parsed, status, ()
+        from mana_agent.tools.retrieval_ranking import lexical_units
+
+        profile = (policy.unit, policy.subtokens, bool(parsed.symbols))
+        with self._lock:
+            check()
+            if parsed.lexical_profile != profile:
+                lines = data.decode("utf-8", errors="replace").splitlines()
+                parsed.lexical, parsed.lexical_limited = lexical_units(path, lines, parsed.symbols, policy, check)
+                parsed.lexical_profile = profile
+                parsed.lexical_weight = sum(256 + sum(128 + len(term) * 4 for term in unit.counts)
+                                            for unit in parsed.lexical)
+                self._trim()
+            return parsed, status, parsed.lexical
+
+    def analyze(self, path: str, check: Callable[[], None], *, data: bytes | None = None,
+                parse: bool = True, marker: tuple | None = None) -> tuple[ParsedSource, str]:
         check()
         language = language_for(path)
-        if not language:
+        if not language and data is None:
             return ParsedSource(path, "", "", "none", limitation="unsupported_language"), "skipped"
-        data = source_bytes(checked_source(self.root, path))
+        if data is None:
+            data = source_bytes(checked_source(self.root, path))
         digest = sha256(data).hexdigest()
         with self._lock:
             check()
-            marker = checkout_marker(self.root, self.repository_root)
+            if marker is None:
+                marker = checkout_marker(self.root, self.repository_root)
             if marker != self._checkout:
+                self._invalidated += len(self._cache)
                 self._cache.clear()
                 self._checkout = marker
             previous = self._cache.get(path)
-            if previous and previous.digest == digest:
+            wants_parse = parse and bool(language)
+            if previous and previous.digest == digest and (not wants_parse or previous.backend != "none"):
                 self._cache.move_to_end(path)
                 return previous, "hit"
+            if previous and previous.digest != digest:
+                self._invalidated += 1
             backend = "python_ast" if language == "python" else "tree_sitter"
-            parsed = ParsedSource(path, digest, language, backend, data=data)
-            if language == "python":
+            parsed = ParsedSource(path, digest, language, backend if wants_parse else "none", data=data)
+            if not wants_parse:
+                if not language:
+                    parsed.limitation = "unsupported_language"
+            elif language == "python":
                 _python_analysis(parsed, check)
             else:
                 try:
@@ -441,17 +538,15 @@ class StructuralAnalysis:
                     _tree_analysis(parsed, self._parsers[language], previous, check)
                 except (ImportError, OSError, AttributeError, TypeError, ValueError):
                     parsed.limitation = "grammar_unavailable"
-                    return parsed, "skipped"
+                    if language in self._parsers:
+                        del self._parsers[language]
             check()
             if self.cache_files:
                 self._cache[path] = parsed
                 self._cache.move_to_end(path)
-                def retained_weight(item):
-                    return len(item.data) * 8 + (len(item.symbols) + len(item.edges) + len(item.references)) * 1000
-
-                while (len(self._cache) > self.cache_files or
-                       sum(retained_weight(entry) for entry in self._cache.values()) > 32_000_000):
-                    self._cache.popitem(last=False)
+                self._trim()
+            if not wants_parse or parsed.limitation == "grammar_unavailable":
+                return parsed, "skipped"
             return parsed, "incremental" if previous and previous.tree and parsed.tree else "parsed"
 
 

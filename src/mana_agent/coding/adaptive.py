@@ -22,13 +22,13 @@ REPOSITORY_EVIDENCE_TOOLS = frozenset({
     "ls", "list_files", "batch_list_files", "read_file", "repo_batch_read", "batch_read_files",
     "repo_search", "repo_batch_search", "batch_search_files", "find_symbols", "call_graph",
     "read_symbol", "navigate_symbol", "repository_map", "context_read_artifact",
-    "repository_evidence_query", EVIDENCE_REFERENCE_TOOL, INVESTIGATE, INTEGRATE,
+    "repository_evidence_query", "retrieve_repository_evidence", EVIDENCE_REFERENCE_TOOL, INVESTIGATE, INTEGRATE,
 })
 SCOPED_SOURCE_TOOLS = frozenset({"ls", "read_file", "repo_search", "find_symbols", "call_graph",
-                                  "read_symbol", "navigate_symbol", "repository_map"})
+                                  "read_symbol", "navigate_symbol", "repository_map", "retrieve_repository_evidence"})
 SCOPED_DISCOVERY_TOOLS = frozenset({
     "repo_search", "list_files", "find_symbols", "call_graph", "read_symbol", "navigate_symbol", "repository_map",
-    "repo_batch_search", "batch_search_files", "batch_list_files",
+    "repo_batch_search", "batch_search_files", "batch_list_files", "retrieve_repository_evidence",
 })
 EVIDENCE_NEED = "evidence_need"
 EVIDENCE_NEED_MAX_LENGTH = 500
@@ -37,7 +37,8 @@ BUDGET_RENEWAL_TOOL = "renew_coding_budget"
 SHELL_TOOL_NAMES = frozenset({"run_command", "run_script_once", "shell"})
 USE_REPOSITORY_TOOL = "USE_REPOSITORY_TOOL"
 REPOSITORY_INSPECTION_DESCRIPTION = (
-    "Use read_file for a known range and repo_search for text. For an ambiguous identifier or a type "
+    "Use read_file for a known range and repo_search for text. Select retrieve_repository_evidence "
+    "to rank scoped source ranges or follow bounded dependency relationships. For an ambiguous identifier or a type "
     "definition, use find_symbols with the owning package and declaration kind. For a known method in "
     "a large file, read_symbol with its qualified name. Use navigate_symbol for references or callers. "
     "For advanced rg or grep, select run_command with literal argv, using -e for the pattern and -- before explicit source files. "

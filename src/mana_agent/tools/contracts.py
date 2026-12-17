@@ -427,6 +427,7 @@ def coding_tool_registrations() -> list[ToolRegistration]:
         "error": {"code": "string", "message": "string", "details": "object"},
     }
     from mana_agent.coding.working_context import CodingContextSelection
+    from mana_agent.tools.hybrid_retrieval import RETRIEVE, RetrievalSelection
 
     structural_location = {
         "path": {"type": "string"}, "symbol": {"type": "string"},
@@ -435,6 +436,20 @@ def coding_tool_registrations() -> list[ToolRegistration]:
     structural_scope = {**_DISCOVERY_PROPERTIES, "path": structural_location["path"],
                         "limit": {"type": "integer", "minimum": 1, "maximum": 1000}}
     contracts = [
+        ToolRegistration(
+            name=RETRIEVE, provider="search", category="search", capability="repository_read",
+            lane_capabilities=("repository_read",), effect="read_only", repository=True,
+            surfaces=frozenset(("coding", "chat_catalog")), groups=("file_system", "inspect", "search"),
+            description=("Rank relevant repository ranges and structural candidates in a selected scope. "
+                         "Use exact_path or exact_symbol for known locations, or select graph with a path or symbol seed. "
+                         + DISCOVERY_DESCRIPTION),
+            schema=RetrievalSelection,
+            output=lambda: _schema({"candidates": {"type": "array"}, "coverage": {"type": "object"}}),
+            error=common_error,
+            safety_rules=["Read only within the assigned worktree and selected scope.",
+                          "Ranked candidates require independent evidence validation."],
+            examples=[{"input": {"query": "SubscriptionProvisioningService", "paths": ["src"], "mode": "exact_symbol"}}],
+        ),
         ToolRegistration(
             name="repo_search",
             lane_capabilities=('repository_read',),

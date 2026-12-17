@@ -75,6 +75,11 @@ def action_identity(name: str, arguments: dict[str, Any]) -> str:
     elif name == "read_file":
         normalized = [normalized.get("path"), normalized.get("start_line") or 1,
                       normalized.get("end_line")]
+    elif name == "retrieve_repository_evidence":
+        normalized.pop("limit", None)
+        for key in ("paths", "globs", "exclude_dirs", "channels", "anchors"):
+            if isinstance(normalized.get(key), list):
+                normalized[key] = sorted(normalized[key])
     return canonical_digest([_ALIASES.get(name, name), normalized])
 
 
@@ -531,23 +536,33 @@ class AdaptiveProgress:
             match = canonical_digest(["match", path, row["line"], " ".join(content.split())])
             (new if self._novel(match) else old).append(match)
 
-        structural = name in {"find_symbols", "call_graph", "navigate_symbol", "repository_map"}
+        hybrid = name == "retrieve_repository_evidence"
         for index, row in enumerate(source_rows(result)):
             if index >= _ROWS_LIMIT:
                 break
             source = row.get("source_evidence") or {}
             path, version = _path(source.get("path")), source.get("sha256")
             if (not path or not isinstance(version, str) or not version or len(version) > 64
-                    or row.get("stale") or row.get("ok") is False):
+                    or row.get("stale") or row.get("ok") is False
+                    or hybrid and row.get("freshness") != "current"):
                 continue
+            structural = name in {"find_symbols", "call_graph", "navigate_symbol", "repository_map"} or (
+                hybrid and row["kind"] in {"declaration", "reference", "relationship"})
             symbol = str(source.get("symbol") or row.get("qualified_name") or row.get("name") or "")[:240]
+            relationship = row.get("relationship") if hybrid else None
+            if hybrid and structural:
+                row = ({**row, "caller": relationship["source"], "callee": relationship["name"],
+                        "kind": relationship["type"], "resolution": "syntactic"} if relationship
+                       else {**row, "kind": row.get("declaration_kind", "")})
             relation = tuple(str(row.get(key, ""))[:240] for key in
                              ("caller", "callee", "kind", "relation", "target", "resolution"))
             linked = any(names_text(value) or (anchored and query.casefold() in value.casefold())
                          for value in (symbol, *relation) if value)
-            content = row.get("content")
+            content = row.get("content") or (row.get("preview") if hybrid else None)
             if not structural and isinstance(content, str) and content:
                 linked |= len(terms & _engineering_terms(content[:4000])) >= 2
+            if hybrid and not structural:
+                linked |= anchored and (args.get("mode") == "exact_path" or bool(content and names_text(content)))
             if not (in_scope(path) or linked or name == "read_file" and anchored):
                 continue
             relevant = True
@@ -564,8 +579,15 @@ class AdaptiveProgress:
                     range_fact = canonical_digest(["source_range", path, version, start, end])
                 if structural and (any(relation) or symbol):
                     identity = canonical_digest(["relation", path, start, end, symbol, relation,
-                                                 result.get("resolution")])
+                                                 "syntactic" if hybrid else result.get("resolution")])
                     fresh = self._novel(identity)
+                    if relationship and (target := row.get("target_evidence")):
+                        identity = canonical_digest([identity, version, target["path"], target["sha256"],
+                                                     relationship["target_symbol"]])
+                        fresh = self._novel(identity) or fresh
+                elif hybrid and row.get("line_identity"):
+                    identity = row["line_identity"]
+                    fresh = self._novel(identity) and uncovered
                 else:
                     identity = range_fact
                     fresh = uncovered and self._novel(identity)
@@ -575,11 +597,19 @@ class AdaptiveProgress:
             (new if fresh else old).append(identity)
 
         selection = search_selection_key(name, args)
-        if (name == "repo_search" and result.get("search_status") == "no_matches" and result.get("ok")
+        negative = name == "repo_search" and result.get("search_status") == "no_matches"
+        if hybrid and result.get("negative_scope_sha256") and result.get("retrieval_status") == "no_matches":
+            selection = search_selection_key("repo_search", {**args, "paths": result.get("scope"),
+                "regex": args.get("mode") == "regex"})
+            negative = True
+        if (negative and result.get("ok")
                 and not result.get("truncated") and selection and selection[1]
                 and (anchored or any(in_scope(path) for path in selection[1]))):
             relevant = True
-            identity = canonical_digest(["scoped_absence", action_identity(name, args), self.epoch])
+            selected_args = {**args, "paths": result.get("scope"), "regex": args.get("mode") == "regex"} if hybrid else args
+            absence = action_identity("repo_search" if not hybrid or args.get("mode", "text") in {"text", "regex"}
+                                      else name, selected_args)
+            identity = canonical_digest(["scoped_absence", absence, self.epoch])
             (new if self._novel(identity) else old).append(identity)
             if new:
                 return _positive(ProgressKind.INVESTIGATION_PROGRESS, "scoped_search_eliminated_match",
