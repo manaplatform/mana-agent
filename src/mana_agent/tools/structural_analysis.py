@@ -187,12 +187,13 @@ class ParsedSource:
         }
 
     def declaration(self, name: str, kind: str, parents: tuple[str, ...], start: int, end: int,
-                    column: int, signature: str, *, definition_line=None) -> None:
+                    column: int, signature: str, *, definition_line=None, definition_column=None) -> None:
         qualified = ".".join((*parents, name))
         self.symbols.append({
             **self.location(start, end, column=column, symbol=qualified), "name": name,
             "qualified_name": qualified, "kind": kind, "parent": ".".join(parents), "parents": list(parents),
             "definition_line": definition_line or start,
+            **({"definition_column": definition_column} if definition_column else {}),
             "signature": signature[:400],
             **({"signature_truncated": True} if len(signature) > 400 else {}),
         })
@@ -398,7 +399,8 @@ def _tree_analysis(parsed: ParsedSource, parser: Any, previous: ParsedSource | N
                 declaration = declaration.parent
             declaration_start, declaration_end, declaration_column = position(declaration)
             parsed.declaration(name, kind, parents, declaration_start, declaration_end, declaration_column,
-                               " ".join(signature.split()), definition_line=position(name_node)[0])
+                               " ".join(signature.split()), definition_line=position(name_node)[0],
+                               definition_column=position(name_node)[2])
             child_parents, child_container = (*parents, name), kind
             qualified = ".".join(child_parents)
             fields = [(node.child_by_field_name(key), relation) for key, relation in _RELATION_FIELDS.items()]

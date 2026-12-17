@@ -198,17 +198,21 @@ def judge(case, rows, *, baseline=False):
     def dcg(scores):
         return sum((2 ** score - 1) / math.log2(index + 2) for index, score in enumerate(scores))
 
-    identity = lambda row: (row["source_evidence"]["path"],
-                            row.get("anchor_line", row["source_evidence"].get("start_line")),
-                            row.get("relationship", {}).get("type"),
-                            row.get("relationship", {}).get("target"))
+    def identity(row):
+        source = row["source_evidence"]
+        return (source["path"], row.get("anchor_line", source.get("start_line")), row.get("column"),
+                source.get("symbol"), row["kind"], tuple(sorted(row.get("relationship", {}).items())))
+
+    locations = {(row["source_evidence"]["path"], row.get("anchor_line", row["source_evidence"].get("start_line")))
+                 for row in top}
     return {"recall_at_10": len(matches) / len(ideal) if ideal else None,
             "precision_at_10": sum(bool(grade) for grade in grades) / 10 if ideal else None,
             "mrr": next((1 / (index + 1) for index, grade in enumerate(grades) if grade), 0) if ideal else None,
             "ndcg_at_10": dcg(grades) / dcg(ideal) if ideal else None, "exact": exact,
             "relationships_expected": len(expected), "relationships_correct": len(expected & actual),
             "relationships_missing": len(unsupported), "relationships_incorrect": len(wrong),
-            "duplicate_rows": len(top) - len({identity(row) for row in top}), "returned_rows": len(top),
+            "duplicate_rows": len(top) - len({identity(row) for row in top}),
+            "shared_line_rows": len(top) - len(locations), "returned_rows": len(top),
             "excluded": sorted(set(excluded)), "accepted": bool(matches or not ideal and not top) and not excluded
             and (exact is None or exact) and expected <= actual and not wrong}
 
@@ -266,7 +270,7 @@ def candidate(root, case, arguments, policy, *, performance=True, warm_before_ed
     resource_ok = coverage["files_examined"] <= MAX_FILES and timing["input_bytes"] <= MAX_INPUT_BYTES and (
         len(json.dumps(rows, ensure_ascii=False).encode()) <= MAX_RESULT_BYTES)
     values.update(stale=stale, provenance_ok=not stale, limits_ok=limits and resource_ok,
-                  accepted=values["accepted"] and not stale and limits and resource_ok)
+                  accepted=values["accepted"] and not stale and not values["duplicate_rows"] and limits and resource_ok)
     emit("repository.retrieval", operation_id="retrieve", tool_name=RETRIEVE,
          status=result["retrieval_status"], duration_ms=cold, retrieval={**result["retrieval_metrics"],
               "scope_kind": "literal", "coverage_complete": coverage["complete"],
@@ -283,7 +287,7 @@ def summarize(rows):
         values = [item[key] for item in metrics if item[key] is not None]
         result[key] = {"value": statistics.mean(values) if values else None, "samples": len(values)}
     for key in ("relationships_expected", "relationships_correct", "relationships_missing", "relationships_incorrect",
-                "duplicate_rows", "returned_rows", "stale"):
+                "duplicate_rows", "shared_line_rows", "returned_rows", "stale"):
         result[key] = sum(item.get(key, 0) for item in metrics)
     result["duplicate_rate"] = result["duplicate_rows"] / max(1, result["returned_rows"])
     result["relationship_accuracy"] = result["relationships_correct"] / max(1, result["relationships_expected"])

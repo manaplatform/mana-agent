@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from itertools import chain
 import posixpath
 from pathlib import PurePosixPath
 import re
@@ -131,14 +132,13 @@ def dependency_neighbors(documents, seed_path, seed_symbol, direction, depth, ch
                 check()
             if edge.get("binding") and edge["caller"] == "<module>":
                 bindings[edge["binding"]].extend(_targets(document, edge, documents, modules, declarations, {}))
-        links = document.edges
+        calls = {(edge["line"], edge["column"], edge["callee"]) for edge in document.edges if edge["kind"] == "call"}
         # References with explicit import bindings have independently anchored
         # source sites. The symbol channel carries remaining syntax candidates.
         references = ({**row, "caller": "", "callee": row["name"], "kind": "reference"}
-                      for row in document.references if row["name"] in bindings)
-        from itertools import chain
-
-        for edge in chain(links, references, _extra_edges(document, check)):
+                      for row in document.references if row["name"] in bindings and
+                      (row["line"], row["column"], row["name"]) not in calls)
+        for edge in chain(document.edges, references, _extra_edges(document, check)):
             check()
             if total >= 4096:
                 truncated = True

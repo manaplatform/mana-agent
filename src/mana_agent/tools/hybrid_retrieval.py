@@ -381,10 +381,14 @@ def _symbol_candidates(documents, query, selection, policy, check):
 
     def observations():
         for doc in documents.values():
+            declarations = {(row["name"], row.get("definition_line", row["line"]), row["definition_column"])
+                            for row in doc.symbols if "definition_column" in row}
             for rows, kind in ((doc.symbols, "declaration"), (doc.references, "reference")):
                 for index, row in enumerate(rows):
                     if index % 64 == 0:
                         check()
+                    if kind == "reference" and (row["name"], row["line"], row["column"]) in declarations:
+                        continue
                     names = (row["name"], row.get("qualified_name", row["name"]))
                     exact = query in names if selection.case_sensitive else query.casefold() in {
                         name.casefold() for name in names}
