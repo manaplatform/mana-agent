@@ -233,7 +233,7 @@ def test_conversation_publishes_provider_assistant_deltas_and_keeps_final_respon
         def supports(self, name):
             return name == "streaming"
 
-    async def stream(_messages):
+    async def stream(_messages, **_kwargs):
         yield StreamEvent(type="summary", request_id="x", sequence=1, delta="private")
         yield StreamEvent(type="text.delta", request_id="x", sequence=2, delta="Visible")
         yield StreamEvent(type="completed", request_id="x", sequence=3, response=ModelResponse(content="Visible answer"))
@@ -243,3 +243,55 @@ def test_conversation_publishes_provider_assistant_deltas_and_keeps_final_respon
     captured = []
     assert chain.chat("Question", on_answer_delta=captured.append) == "Visible answer"
     assert captured == ["Visible"]
+
+
+def test_conversation_streams_when_context_tools_are_bound(monkeypatch):
+    from mana_agent.llm.tools import ToolBinding
+
+    chain = QnAChain(api_key="fixture", model="fixture", provider="openai")
+
+    class Profile:
+        def supports(self, name):
+            return name in {"streaming", "tool_call_streaming"}
+
+    async def stream(_messages, **_kwargs):
+        yield StreamEvent(type="text.delta", request_id="x", sequence=1, delta="Pong")
+        yield StreamEvent(type="completed", request_id="x", sequence=2, response=ModelResponse(content="Pong"))
+
+    def retrieve(query: str = "", max_turns: int = 1, **_extra):
+        return {"turns": []}
+
+    tool = ToolBinding.from_callable(
+        func=retrieve,
+        name="conversation_context_read",
+        description="Read history",
+        input_model={"type": "object", "properties": {"query": {"type": "string"}, "max_turns": {"type": "integer"}}},
+    )
+    monkeypatch.setattr(chain.llm, "profile", Profile)
+    monkeypatch.setattr(chain.llm, "stream", stream)
+    monkeypatch.setattr(chain.llm, "with_tools", lambda tools, **_kwargs: chain.llm)
+    captured = []
+    assert chain.chat("ping", context_tools=[tool], on_answer_delta=captured.append) == "Pong"
+    assert captured == ["Pong"]
+
+
+def test_conversation_does_not_stream_without_verified_support(monkeypatch):
+    chain = QnAChain(api_key="fixture", model="fixture", provider="openai")
+
+    class Profile:
+        def supports(self, name):
+            return False
+
+    def generate_sync(_messages, **_kwargs):
+        return ModelResponse(content="Pong")
+
+    async def stream(_messages, **_kwargs):
+        raise AssertionError("unknown streaming evidence must not start a stream")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(chain.llm, "profile", Profile)
+    monkeypatch.setattr(chain.llm, "generate_sync", generate_sync)
+    monkeypatch.setattr(chain.llm, "stream", stream)
+    captured = []
+    assert chain.chat("ping", on_answer_delta=captured.append) == "Pong"
+    assert captured == []

@@ -1264,6 +1264,9 @@ class AgentChatGateway:
 
         self.config = config.normalized()
         self._event_sink = self.config.event_sink
+        self._retention_lock = threading.Lock()
+        self._retention_running = False
+        self._last_retention_at: float | None = None
 
         # Parity flags
         self._dir_mode = bool(self.config.dir_mode)
@@ -5879,6 +5882,33 @@ class AgentChatGateway:
     # Full turn engine (auto-chat + coding agent + model decision)
     # ------------------------------------------------------------------
 
+    def _schedule_retention_pass(self) -> None:
+        """Keep workspace cleanup off the interactive turn path."""
+        from time import monotonic
+
+        lock = getattr(self, "_retention_lock", None)
+        if lock is None:
+            lock = self.__dict__.setdefault("_retention_lock", threading.Lock())
+        with lock:
+            last = getattr(self, "_last_retention_at", None)
+            if getattr(self, "_retention_running", False):
+                return
+            if last is not None and monotonic() - last < 900:
+                return
+            self._retention_running = True
+            self._last_retention_at = monotonic()
+
+        def maintain() -> None:
+            try:
+                self._workspaces.run_retention_pass()
+            except Exception:
+                logger.warning("Workspace retention could not complete")
+            finally:
+                with lock:
+                    self._retention_running = False
+
+        threading.Thread(target=maintain, name="gateway-retention", daemon=True).start()
+
     @guard_chat_turn
     @authenticated_computer_client
     @activity_turn
@@ -6082,7 +6112,7 @@ class AgentChatGateway:
             self._stack.context_cost_governor.ensure_admission_budget()
             state = self._session(session_id)
             if desktop_admission is None:
-                state["_last_retention_metrics"] = self._workspaces.run_retention_pass()
+                self._schedule_retention_pass()
             conversation_id = str(state.get("conversation_id") or session_id)
 
             state["_turn_record"] = turn_record
@@ -9860,6 +9890,15 @@ class AgentChatGateway:
         if context_tools is None:
             conv_tool = state.get("_conversation_context_tool")
             context_tools = [conv_tool] if conv_tool is not None else []
+        conversation_context = state.get("conversation_context") or {}
+        has_history = bool(
+            conversation_context.get("messages") or conversation_context.get("retrieval_required")
+        )
+        if not has_history:
+            context_tools = [
+                tool for tool in context_tools or []
+                if getattr(tool, "name", "") != "conversation_context_read"
+            ]
         ask_conversation = self._chat_service.ask_conversation
         try:
             parameters = inspect.signature(ask_conversation).parameters
@@ -9892,7 +9931,11 @@ class AgentChatGateway:
                 for att in attachments_data
             ]
             kwargs["multimodal_content"] = normalize_multimodal_content(execution_text, att_objs)
-        if callable(options.get("on_answer_delta")) and "on_answer_delta" in parameters:
+        if callable(options.get("on_answer_delta")) and (
+            "on_answer_delta" in parameters or any(
+                item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters.values()
+            )
+        ):
             kwargs["on_answer_delta"] = options["on_answer_delta"]
         try:
             return ask_conversation(execution_text, **kwargs)

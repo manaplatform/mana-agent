@@ -2733,6 +2733,25 @@ class ManaChatApp(ManaThemeApp):
                         except Exception:
                             pass
 
+                    streamed_reply: dict[str, AssistantMessageEvent | None] = {"event": None}
+
+                    def _on_answer_delta(delta: str) -> None:
+                        token = str(delta or "")
+                        if not token:
+                            return
+                        event = streamed_reply["event"]
+                        if event is None:
+                            event = AssistantMessageEvent(content="", is_streaming=True, turn_id=turn_id)
+                            streamed_reply["event"] = event
+                            self.history.add(event)
+                        self.history.add(
+                            StreamTokenEvent(
+                                token=token,
+                                assistant_event_id=event.event_id,
+                                turn_id=turn_id,
+                            )
+                        )
+
                     def _run_gateway_turn() -> Any:
                         return self.gateway.process_turn(
                             sid,
@@ -2745,6 +2764,7 @@ class ManaChatApp(ManaThemeApp):
                             user_message_id=user_event.event_id,
                             event_sink=_on_gateway_sink_event,
                             attachments=list(getattr(user_event, "attachments", ()) or []),
+                            on_answer_delta=_on_answer_delta,
                         )
 
                     tools_before = self._count_tool_events_for_turn(turn_id)
@@ -2816,7 +2836,25 @@ class ManaChatApp(ManaThemeApp):
 
                     self.update_status(f"Ready ({route_mode})" if route_mode else "Ready")
                     message = answer or ("" if route_mode == "command" else "(No response)")
-                    self._present_gateway_reply(message, result_payload, result_payload.get("next_prompt"), turn_id)
+                    streamed_event = streamed_reply["event"]
+                    if streamed_event is not None:
+                        metadata = mode_reply_metadata(result_payload, result_payload.get("next_prompt"))
+                        if text := mode_transcript_text(message, metadata):
+                            self.history.add(
+                                AssistantMessageEvent(
+                                    content=text,
+                                    is_streaming=False,
+                                    turn_id=turn_id,
+                                    event_id=streamed_event.event_id,
+                                )
+                            )
+                        if kind := metadata.get("mode_prompt_kind"):
+                            self.update_status(
+                                "Waiting for your answers" if kind == "mode.clarification" else "Waiting for plan review"
+                            )
+                            self._show_mode_prompt(result_payload.get("next_prompt"))
+                    else:
+                        self._present_gateway_reply(message, result_payload, result_payload.get("next_prompt"), turn_id)
                     return
                 except Exception as exc:
                     answer = f"Gateway execution failed: {exc}. No direct model fallback was executed."

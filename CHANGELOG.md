@@ -4,6 +4,12 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
+- 2026-12-18 — Sending a chat message no longer waits for a full workspace
+  retention pass, first-turn conversation skips an empty history lookup, and
+  the TUI shows conversation tokens as they arrive when streaming is verified.
+  Verify with
+  `venv/bin/python -m pytest -q tests/gateway/test_chat_gateway.py tests/runtime/test_desktop_settings_and_stream.py -k 'first_conversation_turn_omits_empty_history_lookup or followup_conversation_keeps_history_lookup or gateway_retention_does_not_block_the_turn or conversation_publishes_provider_assistant_deltas or conversation_streams_when_context_tools or conversation_does_not_stream_without_verified_support'`.
+  See the [message-send latency regression](docs/regressions/chat-message-send-latency.md).
 - 2026-12-18 — Chat startup warms the public models.dev catalog in the
   background so the first turn can join that read instead of waiting on a
   cold download after expired `gpt-6-luna` evidence. Desktop starts the same

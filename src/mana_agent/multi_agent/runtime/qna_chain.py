@@ -178,26 +178,35 @@ class QnAChain:
         user_content = multimodal_content if multimodal_content is not None else question
         messages.append(UserMessage(content=user_content))
 
-        if on_answer_delta and not tool_map and isinstance(active_llm, NativeLLMEngine) and active_llm.profile().supports("streaming"):
-            from mana_agent.execution.manager import run_sync
-
-            async def stream_answer() -> str:
-                final = None
-                async for event in active_llm.stream(messages):
-                    if event.type == "text.delta":
-                        on_answer_delta(event.delta)
-                    elif event.type == "completed":
-                        final = event.response
-                if final is None:
-                    raise RuntimeError("The conversational response stream did not complete.")
-                return extract_model_text(final.content)
-
-            return run_sync(stream_answer())
+        profile = active_llm.profile() if isinstance(active_llm, NativeLLMEngine) else None
+        can_stream = bool(
+            on_answer_delta
+            and profile is not None
+            and profile.supports("streaming")
+            and (not tool_map or profile.supports("tool_call_streaming"))
+        )
 
         continuation = None
         max_retrieval_rounds = 2
+        response = None
         for _ in range(max_retrieval_rounds + 1):
-            response = active_llm.generate_sync(messages, continuation=continuation)
+            if can_stream:
+                from mana_agent.execution.manager import run_sync
+
+                async def stream_answer():
+                    final = None
+                    async for event in active_llm.stream(messages, continuation=continuation):
+                        if event.type == "text.delta" and event.delta:
+                            on_answer_delta(event.delta)
+                        elif event.type == "completed":
+                            final = event.response
+                    if final is None:
+                        raise RuntimeError("The conversational response stream did not complete.")
+                    return final
+
+                response = run_sync(stream_answer())
+            else:
+                response = active_llm.generate_sync(messages, continuation=continuation)
             continuation = getattr(response, "continuation", None)
 
             # Check for structured tool calls first

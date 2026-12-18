@@ -2643,3 +2643,63 @@ def test_gateway_process_turn_runtime_capability_feature_integration_e2e(
     assert result.payload["status"] == "completed"
     assert result.payload["pending_required_work"] is False
     assert result.payload.get("resume_required") is not True
+
+
+def test_first_conversation_turn_omits_empty_history_lookup(tmp_path: Path) -> None:
+    captured: list[list[Any]] = []
+
+    class Conversation:
+        _ask_service = _DummyAskService()
+
+        def ask_conversation(self, question: str, **kwargs: Any):
+            captured.append(list(kwargs.get("context_tools") or []))
+            return "pong"
+
+    gateway = AgentChatGateway(tmp_path, coding_agent=False, agent_tools=False, chat_service=Conversation())
+    session_id = gateway.create_session(frontend="tui")
+    result = gateway.process_turn(session_id, "ping")
+    assert not result.error
+    assert result.answer == "pong"
+    assert captured
+    assert "conversation_context_read" not in {getattr(tool, "name", "") for tool in captured[-1]}
+
+
+def test_followup_conversation_keeps_history_lookup(tmp_path: Path) -> None:
+    captured: list[list[Any]] = []
+
+    class Conversation:
+        _ask_service = _DummyAskService()
+
+        def ask_conversation(self, question: str, **kwargs: Any):
+            captured.append(list(kwargs.get("context_tools") or []))
+            return "pong"
+
+    gateway = AgentChatGateway(tmp_path, coding_agent=False, agent_tools=False, chat_service=Conversation())
+    session_id = gateway.create_session(frontend="tui")
+    first = gateway.process_turn(session_id, "ping")
+    second = gateway.process_turn(session_id, "and then?")
+    assert not first.error and not second.error
+    assert len(captured) == 2
+    assert "conversation_context_read" in {getattr(tool, "name", "") for tool in captured[-1]}
+
+
+def test_gateway_retention_does_not_block_the_turn(tmp_path: Path) -> None:
+    from threading import Event
+
+    started = Event()
+    release = Event()
+
+    class Conversation:
+        _ask_service = _DummyAskService()
+
+        def ask_conversation(self, question: str, **kwargs: Any):
+            return "pong"
+
+    gateway = AgentChatGateway(tmp_path, coding_agent=False, agent_tools=False, chat_service=Conversation())
+    gateway._workspaces.run_retention_pass = lambda: started.set() or release.wait()
+    session_id = gateway.create_session(frontend="tui")
+    result = gateway.process_turn(session_id, "ping")
+    assert not result.error
+    assert result.answer == "pong"
+    assert started.wait(1)
+    release.set()
