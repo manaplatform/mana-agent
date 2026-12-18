@@ -448,7 +448,7 @@ class NativeLLMEngine:
         except asyncio.CancelledError:
             status = "cancelled"
             raise
-        except TimeoutError as exc:
+        except (TimeoutError, asyncio.TimeoutError) as exc:
             detail = str(exc).strip() or "Model metadata refresh timed out"
             raise CapabilityError(
                 f"{self.provider}/{self.model}: {detail}. "

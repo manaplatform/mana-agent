@@ -208,6 +208,19 @@ that automatic renewal did not complete. Blank exception messages fall back
 to the exception type. Expired evidence is still not treated as current, and
 a timed-out catalog still cannot renew it.
 
+On 2026-12-18, Ubuntu CI on Python 3.10 failed
+`test_metadata_refresh_has_a_total_deadline`. `asyncio.wait_for` raised
+`asyncio.TimeoutError` with an empty message. Python 3.10 keeps that class
+distinct from builtin `TimeoutError`, so the refresh path did not rewrite
+the timeout and the test's `timed out after` match saw `''`. Later Python
+versions alias the two classes, which is why 3.11+ jobs could pass. The
+refresh deadline now treats both timeout classes as the same failure,
+rewrites a blank message, and the engine metadata path catches both.
+
+**Do not reintroduce** a metadata timeout handler that checks only builtin
+`TimeoutError` on Python 3.10, or a refresh deadline that can surface an
+empty `TimeoutError` message.
+
 On 2026-12-18, a later `ping` on the same expired Luna evidence succeeded
 after the twenty-second deadline, but the first-turn capability check still
 waited about eight seconds for a cold models.dev download. Interactive chat
@@ -217,8 +230,9 @@ still does not wait for the catalog, and expired evidence remains stale
 until the refresh renews it.
 
 **Do not reintroduce** a metadata deadline shorter than the catalog HTTP
-timeout, an entry-route failure whose `Reason:` is blank, or a first-turn
-catalog download that chat could have started while the composer was idle.
+timeout, an entry-route failure whose `Reason:` is blank, a first-turn
+catalog download that chat could have started while the composer was idle,
+or a Python 3.10 timeout handler that ignores `asyncio.TimeoutError`.
 
 ```sh
 venv/bin/python -m pytest -q tests/llm/test_engine.py -k 'luna_entry_route_refreshes or refresh_timeout_keeps_a_reason or blank_routing_exception'

@@ -531,7 +531,7 @@ def test_entry_route_refresh_timeout_keeps_a_reason(native_profile, tmp_path, mo
     model.metadata_discovery = ModelDiscoveryService()
 
     async def timed_out(**_kwargs):
-        raise TimeoutError()
+        raise asyncio.TimeoutError()
 
     monkeypatch.setattr(model.metadata_discovery, "refresh_metadata", timed_out)
     monkeypatch.setattr(model, "profile", lambda *args, **kwargs: native_profile)

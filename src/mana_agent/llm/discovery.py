@@ -22,17 +22,18 @@ from mana_agent.workspaces.paths import mana_home
 # so a public models.dev download is not cancelled while it is still in budget.
 _REFRESH_DEADLINE_SECONDS = 20
 _CATALOG_HTTP_TIMEOUT_SECONDS = 15
+# Python 3.10 keeps asyncio.TimeoutError distinct from builtin TimeoutError.
+_REFRESH_TIMEOUT_ERRORS = (TimeoutError, asyncio.TimeoutError)
 _public_warmups: dict[Path, Future[tuple[dict[str, Any], datetime]]] = {}
 _public_warmups_lock = Lock()
 
 
-def _refresh_timeout_error(exc: BaseException) -> TimeoutError:
-    detail = str(exc).strip()
-    if detail:
-        return TimeoutError(detail)
-    return TimeoutError(
+def _refresh_timeout_error(exc: BaseException) -> BaseException:
+    detail = str(exc).strip() or (
         f"Model metadata refresh timed out after {_REFRESH_DEADLINE_SECONDS:g} seconds"
     )
+    timeout_type = type(exc) if isinstance(exc, _REFRESH_TIMEOUT_ERRORS) else TimeoutError
+    return timeout_type(detail)
 
 
 class ModelMetadataResolver:
@@ -96,7 +97,7 @@ class ModelDiscoveryService:
                 return await asyncio.wait_for(
                     asyncio.shield(asyncio.wrap_future(future)), timeout=_REFRESH_DEADLINE_SECONDS,
                 )
-            except TimeoutError as exc:
+            except _REFRESH_TIMEOUT_ERRORS as exc:
                 raise _refresh_timeout_error(exc) from exc
 
         mark_startup("catalog_refresh_started")
@@ -117,7 +118,7 @@ class ModelDiscoveryService:
             mark_startup("catalog_refresh_finished", "cancelled")
             raise
         except Exception as exc:
-            if isinstance(exc, TimeoutError):
+            if isinstance(exc, _REFRESH_TIMEOUT_ERRORS):
                 exc = _refresh_timeout_error(exc)
             with self._refresh_lock:
                 self._refreshes[key] = (future, monotonic() + 10)

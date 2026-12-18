@@ -4,6 +4,14 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
+- 2026-12-18 — Metadata refresh timeouts on Python 3.10 now keep a non-empty
+  `timed out after` reason. Python 3.10 treats `asyncio.TimeoutError` as a
+  separate class from builtin `TimeoutError`, so Ubuntu 3.10 CI missed the
+  deadline rewrite and failed
+  `tests/test_tui_startup.py::test_metadata_refresh_has_a_total_deadline`.
+  Verify with
+  `python -m pytest -q tests/test_tui_startup.py tests/llm/test_engine.py -k 'metadata_refresh_has_a_total_deadline or refresh_timeout_keeps_a_reason'`.
+  See the [expired Luna routing refresh](docs/regressions/dynamic-capability-discovery-and-autorouter-startup.md#expired-luna-refresh-timeout-during-entry-routing).
 - 2026-12-18 — Sending the first TUI message now clears the composer, shows
   the sent message immediately, and paints chat-service startup under that
   message. Cancel still restores the draft. Verify with
