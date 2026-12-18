@@ -418,6 +418,34 @@ share one isolated snapshot. A failed setup leaves the final command unrun.
 tool selections, or mixed edit and verification scripts in the isolated
 checker. Keep approved mutations and check receipts on the same assignment.
 
+## Retained receipts after a later write
+
+On December 18, Ubuntu CI failed
+`test_adaptive_coding_renews_through_accounting_on_the_same_assignment[True]`.
+The assignment wrote `app.py`, ran a failing checkout check, renewed two tool
+calls through accounting, then patched `caller.py`. The next turn offered only
+`submit_coding_result`, so the scripted model could not call
+`verify_coding_change`.
+
+P1-E0 stopped clearing every verification receipt on write and now retains
+receipts whose bound scope misses the new path. The first check was bound to
+the earlier `app.py` mutation, so the failed receipt survived the `caller.py`
+repair. The write budget then treated that retained failure as a current
+check, raised the reserve to two calls, and with one call left entered
+result-only mode. Before receipt retention, the write cleared the failed
+check and the remaining call could still verify.
+
+After a later write, native coding now reserves the remaining call for a
+focused check unless a check has already run after that write. Retained
+receipts stay available as diagnostic history.
+
+**Do not reintroduce** a verification reserve that treats a retained
+pre-write receipt as proof that the latest write has already been checked.
+
+```sh
+venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py::test_adaptive_coding_renews_through_accounting_on_the_same_assignment tests/test_internal_coding_engine_workflow.py::test_adaptive_coding_protects_model_turns_for_edit_check_and_result
+```
+
 The agent did not run these checks or replay the live assignment.
 
 ```sh

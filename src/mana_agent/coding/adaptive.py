@@ -151,6 +151,18 @@ class AdaptiveWriteBudget:
         return None
 
 
+def isolated_check_follows_latest_write(operations: list[dict[str, Any]]) -> bool:
+    """Return whether a focused check ran after the latest repository write."""
+    last_write = last_check = -1
+    for index, operation in enumerate(operations):
+        name = str(operation.get("tool") or "")
+        if classify_tool_operation(name) is OperationKind.WRITE:
+            last_write = index
+        elif name == ISOLATED_CHECK_TOOL:
+            last_check = index
+    return last_check > last_write
+
+
 def validate_adaptive_group(
     calls: list[dict[str, Any]], budget: AdaptiveWriteBudget, offered_names: set[str],
 ) -> tuple[list[dict[str, Any]], tuple[str, str] | None, str | None]:

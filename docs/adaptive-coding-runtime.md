@@ -107,9 +107,11 @@ and tool-call correlation stay intact.
 
 Current budget guidance lives in the offered result tool description. The
 loop reserves a final result turn and enough capacity for required
-verification. It can spend remaining capacity on a focused diagnostic and
-group the repair with its check. Accounting-backed renewal is offered at
-configured headroom. Authorized grants and consumed calls survive resume.
+verification. After a later write, that reserve still covers a focused check
+even when an earlier receipt was retained. It can spend remaining capacity
+on a focused diagnostic and group the repair with its check. Accounting-backed
+renewal is offered at configured headroom. Authorized grants and consumed
+calls survive resume.
 When policy requires progress, eligibility needs a new observed mutation or
 verification outcome. Further grants also require new receipt-backed progress.
 

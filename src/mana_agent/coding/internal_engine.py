@@ -719,7 +719,7 @@ class InternalCodingEngine(CodingEngine):
             BUDGET_RENEWAL_TOOL, EVIDENCE_NEED, EVIDENCE_NEED_DESCRIPTION, EVIDENCE_NEED_MAX_LENGTH,
             REPOSITORY_EVIDENCE_TOOLS, REPOSITORY_INSPECTION_DESCRIPTION, SCOPED_SOURCE_TOOLS,
             AdaptiveBudgetRenewal, AdaptiveCodingResult, AdaptiveWriteBudget, compact_adaptive_history,
-            compact_tool_schema, renewal_tool, result_tool,
+            compact_tool_schema, isolated_check_follows_latest_write, renewal_tool, result_tool,
             validate_adaptive_group,
         )
         from mana_agent.observability.events import emit as emit_telemetry
@@ -1221,7 +1221,10 @@ class InternalCodingEngine(CodingEngine):
                 if session.state.changed_files or source_changes:
                     isolated_checks = [receipt for receipt in session.state.verification_results
                                        if receipt.get("tool") == ISOLATED_CHECK_TOOL]
-                    if not isolated_checks:
+                    # Retained receipts from an earlier check must not hide a later write
+                    # that still needs its reserved focused verification call.
+                    if (not isolated_checks
+                            or not isolated_check_follows_latest_write(session.state.executed_operations)):
                         tool_reserve = 1
                     elif verification_evidence(isolated_checks, [])[1]:
                         tool_reserve = 0

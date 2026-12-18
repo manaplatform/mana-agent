@@ -302,6 +302,19 @@ def test_adaptive_coding_protects_model_turns_for_edit_check_and_result():
     assert final_turn.allows(CODING_RESULT_TOOL)
     assert not final_turn.allows(ISOLATED_CHECK_TOOL)
 
+    from mana_agent.coding.adaptive import isolated_check_follows_latest_write
+
+    assert isolated_check_follows_latest_write([
+        {"tool": "write_file"}, {"tool": ISOLATED_CHECK_TOOL},
+    ])
+    assert not isolated_check_follows_latest_write([
+        {"tool": "write_file"}, {"tool": ISOLATED_CHECK_TOOL}, {"tool": "apply_patch_batch"},
+    ])
+    after_repair = AdaptiveWriteBudget(remaining_tools=1, remaining_turns=3, tool_reserve=1)
+    assert after_repair.allows(ISOLATED_CHECK_TOOL)
+    retained_failure = AdaptiveWriteBudget(remaining_tools=1, remaining_turns=3, tool_reserve=2)
+    assert not retained_failure.allows(ISOLATED_CHECK_TOOL)
+
 
 def test_adaptive_coding_routes_shell_inspection_and_rejects_inline_verification():
     from mana_agent.coding.adaptive import validate_adaptive_tool

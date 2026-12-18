@@ -6,6 +6,18 @@ All notable repository changes should be recorded here.
 
 ### Verification Intelligence — P1-E0
 
+- 2026-12-18 — After a later write, native coding again reserves the remaining
+  tool call for a focused check even when an earlier receipt was retained.
+  P1-E0 keeps receipts whose bound scope misses the new path, which previously
+  left a failed check looking current, raised the reserve to two calls, and
+  offered only `submit_coding_result` with one call left. That broke
+  accounting renewal on the same assignment in
+  `test_adaptive_coding_renews_through_accounting_on_the_same_assignment`.
+  Verify with
+  `venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py::test_adaptive_coding_renews_through_accounting_on_the_same_assignment tests/test_internal_coding_engine_workflow.py::test_adaptive_coding_protects_model_turns_for_edit_check_and_result`.
+  See [P1-E0 verification intelligence](docs/evals/p1-e0.md) and the
+  [adaptive coding regression](docs/regressions/unified-adaptive-coding.md#retained-receipts-after-a-later-write).
+
 - 2026-12-18 — Add impact-aware verification recommendations on the existing
   native coding path. Mutation receipts, bounded dependency traversal, and
   repository framework evidence select a compact relevant test set, classify
