@@ -21,9 +21,12 @@ comparison showed a five-second subprocess wait on that path.
 - Interactive chat mounts and focuses the composer using local settings.
   A new chat starts its gateway on the first runtime-dependent action. An
   explicitly resumed chat restores the recent transcript and reattaches its
-  session after the first frame. A pending message and its attachments
-  survive a preparation error and can be retried or cancelled. Escape and
-  quit stop a pending handoff.
+  session after the first frame. Sending that first message clears the
+  composer, shows the sent message in the transcript, and paints chat-service
+  startup under it. The pending message and its attachments stay available
+  until the gateway accepts them. A preparation error keeps the sent message
+  visible for `/retry`. Escape restores the draft to the composer and quit
+  stops a pending handoff.
 - Initializing the TUI never depends on provider connectivity. Chat launch
   starts a background public models.dev catalog read that first-turn refresh
   can join. On-demand metadata refresh shares work for the same authenticated
@@ -38,8 +41,10 @@ comparison showed a five-second subprocess wait on that path.
 **Do not reintroduce** a network request, repository scan, or optional
 integration check that the Textual startup screen must await. Keep a submitted
 draft and its attachments until the initialized gateway can accept them.
-Do not treat an expired public catalog as current capability evidence, and
-do not make composer readiness wait for the background catalog warmup.
+Do not leave that submitted draft in the composer, and do not hide the sent
+message until chat services finish starting. Do not treat an expired public
+catalog as current capability evidence, and do not make composer readiness
+wait for the background catalog warmup.
 
 ## Gateway and setup regression fixtures
 
@@ -96,8 +101,9 @@ elapsed milliseconds.
 
 Repeat using a fresh `MANA_HOME` to check setup. Then test a configured
 offline profile, submit while preparation is pending, and cancel. Confirm the
-terminal stays responsive, the draft survives cancellation, and no turn runs
-after cancelling. Target median usable input under one second warm and two
+terminal stays responsive, the composer clears on send, the sent message and
+startup line appear in the transcript, the draft survives cancellation, and
+no turn runs after cancelling. Target median usable input under one second warm and two
 seconds cold on the reference Mac, plus a setup screen under two seconds.
 
 ## Local measurements

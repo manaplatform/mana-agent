@@ -4,6 +4,11 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
+- 2026-12-18 — Sending the first TUI message now clears the composer, shows
+  the sent message immediately, and paints chat-service startup under that
+  message. Cancel still restores the draft. Verify with
+  `venv/bin/python -m pytest -q tests/test_tui_startup.py -k 'early_message or cancel_prevents_late_dispatch'`.
+  See the [TUI startup regression](docs/regressions/tui-startup-latency.md).
 - 2026-12-18 — Sending a chat message no longer waits for a full workspace
   retention pass, first-turn conversation skips an empty history lookup, and
   the TUI shows conversation tokens as they arrive when streaming is verified.

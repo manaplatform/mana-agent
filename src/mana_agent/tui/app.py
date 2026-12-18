@@ -50,6 +50,7 @@ from mana_agent.tui.startup import TuiRuntime
 class PendingStartupInput:
     value: str
     attachments: tuple[ChatAttachment, ...]
+    user_event: UserMessageEvent | None = None
 
 
 class ManaChatApp(ManaThemeApp):
@@ -322,8 +323,6 @@ class ManaChatApp(ManaThemeApp):
             self.input.focus()
             mark_startup("composer_ready")
         if self.initial_prompt and self._runtime_factory is not None:
-            if self.input is not None:
-                self.input.load_text(self.initial_prompt)
             self._startup_input = PendingStartupInput(self.initial_prompt, ())
             self.initial_prompt = None
         self.call_after_refresh(self._after_first_frame)
@@ -345,6 +344,9 @@ class ManaChatApp(ManaThemeApp):
     def _after_first_frame(self) -> None:
         if self._transcript_loader is not None:
             self.run_worker(self._restore_startup_transcript(), group="startup-transcript")
+        if self._startup_input is not None and self._startup_input.user_event is None:
+            pending = self._startup_input
+            self._present_pending_startup_message(pending.value, pending.attachments)
         if self._startup_input is not None or self._transcript_loader is not None:
             self._start_runtime()
 
@@ -362,16 +364,53 @@ class ManaChatApp(ManaThemeApp):
 
     def _set_startup_status(self, value: str) -> None:
         self._startup_text = value
+        pending = self._startup_input
+        if self.chat_log is not None:
+            if pending is not None and pending.user_event is not None:
+                self.chat_log.set_startup_progress(value)
+            elif not value:
+                self.chat_log.set_startup_progress("")
         self.refresh_footer()
+
+    def _present_pending_startup_message(
+        self, value: str, attachments: tuple[ChatAttachment, ...],
+    ) -> UserMessageEvent:
+        text = value.rstrip("\r\n")
+        if self.input is not None:
+            self.input.reset()
+        if self.attachment_bar is not None and attachments:
+            self.attachment_bar.consume_attachments({attachment.attachment_id for attachment in attachments})
+        user_event = UserMessageEvent(
+            content=text,
+            attachments=tuple(attachment.to_dict() for attachment in attachments),
+        )
+        self.history.add(user_event)
+        self._startup_input = PendingStartupInput(value, attachments, user_event)
+        return user_event
+
+    def _restore_cancelled_startup_message(self, pending: PendingStartupInput | None) -> None:
+        if pending is None:
+            return
+        if pending.user_event is not None:
+            self.history.discard(pending.user_event.event_id)
+            if self.chat_log is not None:
+                self.chat_log.discard_user_message(pending.user_event)
+        if self.input is not None:
+            self.input.value = pending.value
+        if self.attachment_bar is not None:
+            for attachment in pending.attachments:
+                self.attachment_bar.add_attachment(attachment)
 
     def _clear_startup_command(self, value: str) -> None:
         if self.input and self.input.value == value:
             self.input.reset()
 
     def _cancel_startup(self) -> None:
+        pending = self._startup_input
         self._stop_runtime_initialization()
         self._startup_input = None
         self._set_startup_status("")
+        self._restore_cancelled_startup_message(pending)
         mark_startup("runtime_ready", "cancelled")
 
     def _stop_runtime_initialization(self) -> None:
@@ -465,11 +504,15 @@ class ManaChatApp(ManaThemeApp):
         self._refresh_command_menu()
         self._refresh_runtime_labels()
         self.call_after_refresh(self._queue_outstanding_transactional_approvals)
+        pending, self._startup_input = self._startup_input, None
         self._set_startup_status("")
         mark_startup("runtime_ready")
-        pending, self._startup_input = self._startup_input, None
         if pending is not None:
-            await self._submit_chat_input(pending.value, attachments=pending.attachments)
+            await self._submit_chat_input(
+                pending.value,
+                attachments=pending.attachments,
+                user_event=pending.user_event,
+            )
 
     def _handle_computer_permission_event(self, event: Any) -> None:
         if not isinstance(event, CodingActivityEvent):
@@ -2053,6 +2096,7 @@ class ManaChatApp(ManaThemeApp):
 
     async def _submit_chat_input(
         self, value: str, *, attachments: tuple[ChatAttachment, ...] | None = None,
+        user_event: UserMessageEvent | None = None,
     ) -> None:
         # Preserve message whitespace and explicit line breaks. A final newline is
         # an editing artifact from the composer, not part of the submitted turn.
@@ -2101,6 +2145,13 @@ class ManaChatApp(ManaThemeApp):
         if pending_atts is None:
             pending_atts = tuple(self.attachment_bar.attachments) if self.attachment_bar else ()
         if not text.strip() and not pending_atts:
+            if (
+                self._runtime_factory is not None
+                and self.gateway is None
+                and self._startup_input is not None
+                and self._startup_cancel is None
+            ):
+                self._start_runtime()
             return
 
         if self._turn_in_progress and text.startswith("/"):
@@ -2193,9 +2244,9 @@ class ManaChatApp(ManaThemeApp):
                 self._clear_startup_command(value)
                 return
             if self._startup_input is None:
-                self._startup_input = PendingStartupInput(value, pending_atts)
+                self._present_pending_startup_message(value, pending_atts)
                 self._start_runtime()
-            elif self._startup_cancel is None and self._startup_input.value == value:
+            elif self._startup_cancel is None and text == self._startup_input.value.rstrip("\r\n"):
                 self._start_runtime()
             else:
                 self.notify("Your first message is still pending. Use /retry or Esc before sending another.")
@@ -2209,8 +2260,9 @@ class ManaChatApp(ManaThemeApp):
             if command_name in {"/plan", "/approve", "/accept", "/act", "/revise", "/reject"}:
                 if self.input and self.input.value == value:
                     self.input.reset()
-                turn = UserMessageEvent(content=text)
-                self.history.add(turn)
+                turn = user_event or UserMessageEvent(content=text)
+                if user_event is None:
+                    self.history.add(turn)
                 self._turn_in_progress = True
                 self._current_frontend_turn_id = turn.turn_id
                 if self.chat_log:
@@ -2262,19 +2314,20 @@ class ManaChatApp(ManaThemeApp):
             return
 
         # Clear input immediately (premium feel)
-        if self.input and self.input.value == value:
+        if self.input and (user_event is not None or self.input.value == value):
             self.input.reset()
 
         self.update_status("Thinking...")
         self.token_count += len(text.split())
 
         att_dicts = tuple(a.to_dict() for a in pending_atts)
-        if self.attachment_bar:
+        if user_event is None and self.attachment_bar:
             self.attachment_bar.consume_attachments({attachment.attachment_id for attachment in pending_atts})
 
         # Record user message first so ChatLog can paint the bubble immediately
-        user_event = UserMessageEvent(content=text, attachments=att_dicts)
-        self.history.add(user_event)
+        if user_event is None:
+            user_event = UserMessageEvent(content=text, attachments=att_dicts)
+            self.history.add(user_event)
 
         self._turn_in_progress = True
         self._current_frontend_turn_id = user_event.turn_id
