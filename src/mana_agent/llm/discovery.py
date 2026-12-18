@@ -18,9 +18,21 @@ from mana_agent.startup_timing import mark_startup, runtime_startup_cancellation
 from mana_agent.workspaces.paths import mana_home
 
 
-_REFRESH_DEADLINE_SECONDS = 10
+# Catalog HTTP reads allow 15s. Keep the shared refresh deadline above that
+# so a public models.dev download is not cancelled while it is still in budget.
+_REFRESH_DEADLINE_SECONDS = 20
+_CATALOG_HTTP_TIMEOUT_SECONDS = 15
 _public_warmups: dict[Path, Future[tuple[dict[str, Any], datetime]]] = {}
 _public_warmups_lock = Lock()
+
+
+def _refresh_timeout_error(exc: BaseException) -> TimeoutError:
+    detail = str(exc).strip()
+    if detail:
+        return TimeoutError(detail)
+    return TimeoutError(
+        f"Model metadata refresh timed out after {_REFRESH_DEADLINE_SECONDS:g} seconds"
+    )
 
 
 class ModelMetadataResolver:
@@ -50,6 +62,7 @@ class ModelDiscoveryService:
         self._refresh_lock = Lock()
         self._refreshes: dict[tuple[str, tuple[str, ...]], tuple[Future[list[ModelProfile]], float]] = {}
         self._detail_models: dict[str, set[str]] = {}
+        self.last_catalog_error = ""
 
     def bind_routing_models(self, models: list[tuple[str, str]]) -> None:
         by_provider: dict[str, set[str]] = {}
@@ -59,7 +72,7 @@ class ModelDiscoveryService:
             self._detail_models = by_provider
 
     async def refresh_metadata(self, *, provider: str, base_url: str, api_key: str,
-                               model_id: str, timeout_seconds: float = 10, default_headers: dict | None = None,
+                               model_id: str, timeout_seconds: float = _REFRESH_DEADLINE_SECONDS, default_headers: dict | None = None,
                                query_params: dict | None = None) -> list[ModelProfile]:
         """Share a bounded on-demand refresh across callers and event loops."""
         binding = self._connection_binding(provider, base_url, api_key, default_headers or {}, query_params or {})
@@ -79,9 +92,12 @@ class ModelDiscoveryService:
             else:
                 future = entry[0]
         if not owner:
-            return await asyncio.wait_for(
-                asyncio.shield(asyncio.wrap_future(future)), timeout=_REFRESH_DEADLINE_SECONDS,
-            )
+            try:
+                return await asyncio.wait_for(
+                    asyncio.shield(asyncio.wrap_future(future)), timeout=_REFRESH_DEADLINE_SECONDS,
+                )
+            except TimeoutError as exc:
+                raise _refresh_timeout_error(exc) from exc
 
         mark_startup("catalog_refresh_started")
         try:
@@ -101,11 +117,13 @@ class ModelDiscoveryService:
             mark_startup("catalog_refresh_finished", "cancelled")
             raise
         except Exception as exc:
+            if isinstance(exc, TimeoutError):
+                exc = _refresh_timeout_error(exc)
             with self._refresh_lock:
                 self._refreshes[key] = (future, monotonic() + 10)
                 future.set_exception(exc)
             mark_startup("catalog_refresh_finished", "failed")
-            raise
+            raise exc
         with self._refresh_lock:
             self._refreshes[key] = (future, monotonic() + 30)
             future.set_result(profiles)
@@ -223,7 +241,9 @@ class ModelDiscoveryService:
             _public_warmups[path] = result
 
         async def read() -> tuple[dict[str, Any], datetime]:
-            return await asyncio.wait_for(self._read_public_catalog(path), timeout=_REFRESH_DEADLINE_SECONDS - 0.25)
+            return await asyncio.wait_for(
+                self._read_public_catalog(path), timeout=_REFRESH_DEADLINE_SECONDS - 0.25,
+            )
 
         def warm() -> None:
             try:
@@ -267,11 +287,13 @@ class ModelDiscoveryService:
                 return saved["catalog"], observed_at
         # Reuse an injected transport for tests, but construct the public request
         # independently of its defaults, including auth, cookies and headers.
-        client = self.client or httpx.AsyncClient(timeout=15, follow_redirects=False)
+        client = self.client or httpx.AsyncClient(timeout=_CATALOG_HTTP_TIMEOUT_SECONDS, follow_redirects=False)
         try:
             headers = {"If-None-Match": saved["etag"]} if saved and saved.get("etag") else {}
             request = httpx.Request("GET", "https://models.dev/api.json?type=all", headers=headers,
-                                    extensions={"timeout": dict.fromkeys(("connect", "read", "write", "pool"), 15)})
+                                    extensions={"timeout": dict.fromkeys(
+                                        ("connect", "read", "write", "pool"), _CATALOG_HTTP_TIMEOUT_SECONDS,
+                                    )})
             response = await client.send(request, stream=True, auth=None, follow_redirects=False)
             try:
                 if response.status_code == 304 and saved:
@@ -309,12 +331,16 @@ class ModelDiscoveryService:
 
         try:
             if deadline is None:
-                return await read_catalog()
-            # Leave time for cancellation and merging before the outer deadline.
-            remaining = max(0, deadline - monotonic() - 0.25)
-            return await asyncio.wait_for(read_catalog(), timeout=remaining)
+                catalog = await read_catalog()
+            else:
+                # Leave time for cancellation and merging before the outer deadline.
+                remaining = max(0, deadline - monotonic() - 0.25)
+                catalog = await asyncio.wait_for(read_catalog(), timeout=remaining)
+            self.last_catalog_error = ""
+            return catalog
         except (httpx.HTTPError, ValueError, OSError, asyncio.TimeoutError) as exc:
             # A failed refresh cannot renew previously observed evidence.
+            self.last_catalog_error = str(exc).strip() or type(exc).__name__
             record_current("model.catalog.failed", {"source": "models.dev", "error_type": type(exc).__name__})
             return None, None
 

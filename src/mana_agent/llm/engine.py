@@ -432,11 +432,28 @@ class NativeLLMEngine:
                 default_headers=self.headers, query_params=self.query,
             )
             selected = self.profile(parameters)
-            status = "success" if all(selected.supports(name) for name in required) else "failed"
-            return selected
+            missing = tuple(name for name in required if not selected.supports(name))
+            if not missing:
+                status = "success"
+                return selected
+            detail = ", ".join(f"{name}={selected.fact(name).state.value}" for name in missing)
+            catalog_error = str(getattr(self.metadata_discovery, "last_catalog_error", "") or "").strip()
+            extra = " Automatic metadata refresh did not renew this evidence"
+            if catalog_error:
+                extra += f" ({catalog_error})"
+            raise CapabilityError(
+                f"{self.provider}/{self.model}: {detail}.{extra}. "
+                "Open model settings to refresh metadata, configure an override, or initiate a capability test."
+            )
         except asyncio.CancelledError:
             status = "cancelled"
             raise
+        except TimeoutError as exc:
+            detail = str(exc).strip() or "Model metadata refresh timed out"
+            raise CapabilityError(
+                f"{self.provider}/{self.model}: {detail}. "
+                "Open model settings to refresh metadata, configure an override, or initiate a capability test."
+            ) from exc
         finally:
             _emit_inference_activity("model.metadata", title=title, status=status, operation_id=operation_id,
                                      duration_ms=int((time.perf_counter() - started) * 1000), metadata=metadata)

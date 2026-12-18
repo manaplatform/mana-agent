@@ -4,6 +4,10 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
+- 2026-12-18 — Entry routing renews expired model capability evidence within a
+  deadline that covers the public catalog read, and a metadata timeout now
+  reports a concrete reason instead of a blank `Reason:` line. See the
+  [expired Luna routing refresh](docs/regressions/dynamic-capability-discovery-and-autorouter-startup.md#expired-luna-refresh-timeout-during-entry-routing).
 - 2026-12-16 — Windows Core CI. Isolate the approval-binding fixture's tool
   calls and runtime state, and verify the evaluation snapshot after moving
   its source checkout. See the focused pytest commands for

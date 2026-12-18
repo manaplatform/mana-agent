@@ -183,3 +183,38 @@ venv/bin/python -m pytest -q tests/gateway/test_entry_routing.py -k invalid_entr
 
 Restart Desktop and replay `ping` on the same configured model to verify the
 live connection.
+
+## Expired Luna refresh timeout during entry routing
+
+On 2026-12-18, a Desktop coding turn stopped at `entry_route` before any
+response. The first attempt reported
+`openai/gpt-6-luna: output_text=STALE`. The retry then failed with
+`Model decision failed: entry_route. No response was generated. Reason:`
+and no detail after the colon.
+
+`gpt-6-luna` text and token-limit evidence comes from the public models.dev
+catalog. That catalog cache had expired on 2026-12-16. OpenAI's own model
+records identify the model and do not renew those capability fields. The
+foreground metadata refresh shared a ten-second deadline, while the catalog
+HTTP read itself allowed fifteen seconds. Activity for the failed turns shows
+the capability check ending at that ten-second boundary. The retry raised
+`TimeoutError` with an empty message, and entry routing copied that empty
+string into `Reason:`.
+
+The shared refresh deadline is now twenty seconds, which covers the catalog
+HTTP timeout. A refresh timeout keeps a non-empty error. If the refresh
+returns without current evidence, routing reports the stale capability and
+that automatic renewal did not complete. Blank exception messages fall back
+to the exception type. Expired evidence is still not treated as current, and
+a timed-out catalog still cannot renew it.
+
+**Do not reintroduce** a metadata deadline shorter than the catalog HTTP
+timeout, or an entry-route failure whose `Reason:` is blank.
+
+```sh
+venv/bin/python -m pytest -q tests/llm/test_engine.py -k 'luna_entry_route_refreshes or refresh_timeout_keeps_a_reason or blank_routing_exception'
+venv/bin/python -m pytest -q tests/test_tui_startup.py -k metadata_refresh_has_a_total_deadline
+```
+
+Restart Mana and resend the original request on `openai/gpt-6-luna`. The
+agent did not run these tests or replay the live turn.

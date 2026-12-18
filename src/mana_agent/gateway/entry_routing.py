@@ -1138,14 +1138,14 @@ class EntryRouter:
                 {
                     "boundary": "entry_router",
                     "error_type": type(exc).__name__,
-                    "error": str(exc),
+                    "error": _routing_failure_reason(exc),
                     "phase": "entry_route",
                     "provider_call_executed": False,
                 },
             )
             raise EntryRoutingError(
                 "Model decision failed: entry_route. No response was generated. "
-                f"Reason: {exc}",
+                f"Reason: {_routing_failure_reason(exc)}",
                 code="context_budget_blocked",
                 phase="entry_route",
                 provider_call_executed=False,
@@ -1156,10 +1156,10 @@ class EntryRouter:
             ) from exc
 
         except Exception as exc:
-            record_current("model.call.failed", {"boundary": "entry_router", "error_type": type(exc).__name__, "error": str(exc)})
+            record_current("model.call.failed", {"boundary": "entry_router", "error_type": type(exc).__name__, "error": _routing_failure_reason(exc)})
             raise EntryRoutingError(
                 "Model decision failed: entry_route. No response was generated. "
-                f"Reason: {exc}"
+                f"Reason: {_routing_failure_reason(exc)}"
             ) from exc
 
 
@@ -1608,6 +1608,12 @@ def _extract_json(text: str) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("router output must be a JSON object")
     return payload
+
+
+def _routing_failure_reason(exc: BaseException) -> str:
+    """Keep entry-route failures actionable when the underlying exception has no message."""
+    detail = str(exc).strip()
+    return detail or type(exc).__name__
 
 
 def _invoke_routing_model(

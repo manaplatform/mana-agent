@@ -299,7 +299,7 @@ def test_metadata_refresh_has_a_total_deadline(tmp_path, monkeypatch):
                 cancelled.set()
 
         monkeypatch.setattr(service, "discover", slow_discovery)
-        with pytest.raises(asyncio.TimeoutError):
+        with pytest.raises(asyncio.TimeoutError, match="timed out after"):
             await service.refresh_metadata(
                 provider="openai", base_url="https://provider.example/v1", api_key="fixture", model_id="a",
             )

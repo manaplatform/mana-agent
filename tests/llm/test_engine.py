@@ -519,6 +519,56 @@ def test_luna_entry_route_refreshes_despite_recent_model_list(native_profile, tm
     assert settled["metadata"]["model"] == model.model
 
 
+def test_entry_route_refresh_timeout_keeps_a_reason(native_profile, tmp_path, monkeypatch):
+    from mana_agent.gateway.entry_routing import (
+        EntryRouteContext, EntryRouteRegistry, EntryRouter, EntryRoutingError, RouteAvailability, RouteRegistration,
+    )
+    from mana_agent.llm.discovery import ModelDiscoveryService
+
+    monkeypatch.setenv("MANA_HOME", str(tmp_path))
+    model = NativeLLMEngine(provider="openai", model="gpt-6-luna", api_key="fixture-key",
+                            base_url="https://provider.example/v1", endpoint="responses")
+    model.metadata_discovery = ModelDiscoveryService()
+
+    async def timed_out(**_kwargs):
+        raise TimeoutError()
+
+    monkeypatch.setattr(model.metadata_discovery, "refresh_metadata", timed_out)
+    monkeypatch.setattr(model, "profile", lambda *args, **kwargs: native_profile)
+    native_profile.facts["output_text"] = native_profile.facts["output_text"].model_copy(
+        update={"state": "STALE", "method": "expired"},
+    )
+
+    with pytest.raises(CapabilityError, match="metadata refresh timed out"):
+        model.decide_sync([UserMessage("ping")], {"type": "object"})
+
+    registry = EntryRouteRegistry()
+    registry.register(RouteRegistration(
+        "conversation", "Direct reply", lambda: RouteAvailability(available=True),
+    ))
+    router = EntryRouter(llm=model, registry=registry)
+    with pytest.raises(EntryRoutingError, match="Reason: openai/gpt-6-luna: Model metadata refresh timed out"):
+        router.route(user_prompt="ping", context=EntryRouteContext(session_id="s", conversation_id="s", turn_id="t"))
+
+
+def test_blank_routing_exception_keeps_the_exception_type():
+    from mana_agent.gateway.entry_routing import (
+        EntryRouteContext, EntryRouteRegistry, EntryRouter, EntryRoutingError, RouteAvailability, RouteRegistration,
+    )
+
+    class BlankTimeoutMock:
+        def decide_sync(self, messages, schema):
+            raise TimeoutError()
+
+    registry = EntryRouteRegistry()
+    registry.register(RouteRegistration(
+        "conversation", "Direct reply", lambda: RouteAvailability(available=True),
+    ))
+    router = EntryRouter(llm=BlankTimeoutMock(), registry=registry)
+    with pytest.raises(EntryRoutingError, match="Reason: TimeoutError"):
+        router.route(user_prompt="ping", context=EntryRouteContext(session_id="s", conversation_id="s", turn_id="t"))
+
+
 @pytest.mark.parametrize("case", ["newer_bound_cache", "expired_tools", "tools_missing_after_refresh"])
 def test_entry_route_refreshes_required_tool_calling(tmp_path, native_profile, monkeypatch, case):
     import hashlib
