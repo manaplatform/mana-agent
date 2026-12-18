@@ -4,6 +4,18 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
+### Workspace retention
+
+- 2026-12-19 — Background repository cleanup no longer deletes a checkout
+  record that was registered after the retention pass first listed
+  repositories. Ubuntu Python 3.10 CI failed
+  `test_browser_capability_manifest_uses_live_runtime_status` because
+  `repository.json` disappeared during gateway startup. Orphan cleanup now
+  refreshes live records and keeps any directory that still has
+  `repository.json`. Verify with
+  `venv/bin/python -m pytest -q tests/test_workspace_retention.py tests/gateway/test_entry_routing.py::test_browser_capability_manifest_uses_live_runtime_status tests/gateway/test_entry_routing.py::test_direct_url_is_a_browser_signal_and_executes_only_browser`.
+  See the [chat message-send latency regression](docs/regressions/chat-message-send-latency.md#background-retention-deleted-a-newly-registered-repository).
+
 ### Verification Intelligence — P1-E0
 
 - 2026-12-18 — After a later write, native coding again reserves the remaining

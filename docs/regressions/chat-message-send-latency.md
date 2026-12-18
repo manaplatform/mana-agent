@@ -31,6 +31,31 @@ unless the selected model has verified `streaming` support.
   when context tools are bound it also requires verified `tool_call_streaming`.
 - The TUI forwards those deltas into the live assistant reply.
 
+## Background retention deleted a newly registered repository
+
+On 2026-12-19, Ubuntu Python 3.10 CI failed
+`tests/gateway/test_entry_routing.py::test_browser_capability_manifest_uses_live_runtime_status`
+with `FileNotFoundError` for
+`~/.mana/repositories/<id>/repository.json` while constructing the chat
+gateway.
+
+Gateway turns now start retention on a background thread. That pass listed
+known repositories, later listed repository directories, and deleted any
+directory whose id was missing from the earlier snapshot. A checkout
+registered between those two listings lost its `repository.json`. The next
+TaskBoard open then failed while resolving the workspace for that repository.
+
+Orphan cleanup now refreshes the live repository records after listing
+directories and keeps every directory that still contains `repository.json`.
+Directories with no record can still be pruned.
+
+**Do not reintroduce** orphan deletion based only on a repository listing
+taken before the directory scan.
+
+```sh
+venv/bin/python -m pytest -q tests/test_workspace_retention.py tests/gateway/test_entry_routing.py::test_browser_capability_manifest_uses_live_runtime_status tests/gateway/test_entry_routing.py::test_direct_url_is_a_browser_signal_and_executes_only_browser
+```
+
 ## Do not reintroduce
 
 Do not run a blocking workspace retention pass on the interactive message

@@ -22,6 +22,7 @@ from mana_agent.workspaces.paths import repository_dir, workspace_dir
 from mana_agent.workspaces.retention import (
     ReferenceAwareGC,
     RetentionClass,
+    RetentionMetrics,
     RetentionPolicy,
     TombstoneRecord,
 )
@@ -199,6 +200,49 @@ def test_diagnostic_log_size_truncation(test_env: tuple[WorkspaceStore, LocalExe
     assert test_log.stat().st_size <= 150
     content = test_log.read_bytes()
     assert b"truncated by retention policy" in content
+
+
+def test_retention_keeps_repository_registered_after_stale_listing(
+    test_env: tuple[WorkspaceStore, LocalExecutionStore, ReferenceAwareGC],
+) -> None:
+    """A repository written after the first listing must survive orphan cleanup."""
+    ws_store, _exec_store, gc = test_env
+    repo = ws_store.save_repository(
+        RepositoryRecord(name="live", canonical_path=str(Path("/tmp/repo_live_retention").resolve()))
+    )
+    original = ws_store.list_repositories
+    calls = {"count": 0}
+
+    def stale_then_live() -> list[RepositoryRecord]:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return []
+        return original()
+
+    ws_store.list_repositories = stale_then_live  # type: ignore[method-assign]
+    metrics = RetentionMetrics()
+    gc.compact_repositories(
+        {"tasks": set(), "workspaces": set(), "repositories": set(), "checkpoints": set(), "executions": set()},
+        metrics,
+    )
+
+    assert (repository_dir(repo.repository_id) / "repository.json").is_file()
+    assert metrics.stale_records_pruned == 0
+
+
+def test_retention_removes_repository_directory_without_record(
+    test_env: tuple[WorkspaceStore, LocalExecutionStore, ReferenceAwareGC],
+) -> None:
+    """Orphan repository directories that never received a record can still be pruned."""
+    ws_store, _exec_store, gc = test_env
+    orphan = ws_store.home / "repositories" / "repo_orphan_cache"
+    orphan.mkdir(parents=True)
+    (orphan / "index").mkdir()
+
+    metrics = gc.run_retention_pass()
+
+    assert not orphan.exists()
+    assert metrics.stale_records_pruned >= 1
 
 
 def test_gc_idempotency_and_startup(test_env: tuple[WorkspaceStore, LocalExecutionStore, ReferenceAwareGC]) -> None:
