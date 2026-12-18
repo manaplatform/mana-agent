@@ -334,6 +334,10 @@ class DesktopRuntime:
             config = ChatGatewayConfig(session_id=params.session, model=preferred or None, pin_models=bool(preferred),
                                        memory_user_id=resolve_local_user_id())
             settings = settings or Settings(MANA_AGENT_APPROVAL_MODE=approval)
+            with self._lock:
+                if not self._catalog_warmup_started and not self._closing:
+                    self._catalog_warmup_started = True
+                    ModelDiscoveryService().warm_public_catalog()
             gateway = AgentChatGateway(self._root(params.project), config=config, settings=settings)
             gateway.create_session(frontend="desktop", session_id=params.session)
             with self._lock:

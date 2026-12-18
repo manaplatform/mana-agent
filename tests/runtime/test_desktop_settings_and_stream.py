@@ -106,6 +106,8 @@ def test_chat_model_override_uses_explicit_provider_and_reloads_shared_settings(
                                    warnings=[], execution_id=None, checkpoint_available=False, payload={})
 
     monkeypatch.setattr(desktop, "AgentChatGateway", Gateway)
+    warmups = []
+    monkeypatch.setattr(desktop.ModelDiscoveryService, "warm_public_catalog", lambda _service: warmups.append(True))
     runtime = desktop.DesktopRuntime()
     monkeypatch.setattr(runtime, "_root", lambda _project: tmp_path)
     monkeypatch.setattr(runtime, "_session", lambda _params: None)
@@ -113,8 +115,10 @@ def test_chat_model_override_uses_explicit_provider_and_reloads_shared_settings(
     with pytest.raises(ValueError, match="Choose a model"):
         runtime.execution_start(p.Start(**turn, provider="openai"))
     assert not gateways
+    assert warmups == []
 
     runtime.execution_start(p.Start(**turn))
+    assert warmups == [True]
     assert gateways[-1].config.model is None
     assert not gateways[-1].config.pin_models
     assert gateways[-1].settings.mana_ai_provider == "openrouter"

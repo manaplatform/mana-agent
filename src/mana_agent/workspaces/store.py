@@ -17,7 +17,7 @@ from mana_agent.workspaces.paths import ensure_home_layout, repository_dir, sess
 T = TypeVar("T", bound=BaseModel)
 
 
-def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+def atomic_write_json(path: Path, payload: dict[str, Any], *, indent: int | None = 2) -> None:
     from mana_agent.utils.tool_results import json_safe_tool_payload
 
     safe_payload = json_safe_tool_payload(payload)
@@ -30,7 +30,7 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
             path.parent.mkdir(parents=True, exist_ok=True)
             fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(safe_payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
+                json.dump(safe_payload, handle, ensure_ascii=False, indent=indent, sort_keys=True)
                 handle.write("\n")
                 handle.flush()
                 os.fsync(handle.fileno())

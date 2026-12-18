@@ -3086,6 +3086,9 @@ def run_chat_tui(
     When a gateway is supplied, the TUI has an explicit connection object
     to the agent runtime ("tui chat connect with gateway to agent").
     """
+    from mana_agent.llm.discovery import ModelDiscoveryService
+
+    ModelDiscoveryService().warm_public_catalog()
     app = ManaChatApp(
         history=history,
         repo_root=repo_root,

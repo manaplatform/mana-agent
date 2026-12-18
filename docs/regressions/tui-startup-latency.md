@@ -24,18 +24,22 @@ comparison showed a five-second subprocess wait on that path.
   session after the first frame. A pending message and its attachments
   survive a preparation error and can be retried or cancelled. Escape and
   quit stop a pending handoff.
-- Initializing the TUI never depends on provider connectivity. On-demand
-  metadata refresh shares work for the same authenticated connection and
-  requested model set. It requests details for those models, uses a ten-second
-  total deadline, and preserves existing capability checks and cache expiry.
-  The coding engine starts on demand, and repository preparation for coding
-  remains in the existing gateway execution path.
+- Initializing the TUI never depends on provider connectivity. Chat launch
+  starts a background public models.dev catalog read that first-turn refresh
+  can join. On-demand metadata refresh shares work for the same authenticated
+  connection and requested model set. It requests details for those models,
+  uses a twenty-second total deadline, and preserves existing capability
+  checks and cache expiry. Expired catalog evidence stays stale until that
+  refresh succeeds. The coding engine starts on demand, and repository
+  preparation for coding remains in the existing gateway execution path.
 - Setup queries GitHub CLI status when the GitHub tab opens. It can leave the
   tab while the check runs, and closing setup cancels the subprocess.
 
 **Do not reintroduce** a network request, repository scan, or optional
 integration check that the Textual startup screen must await. Keep a submitted
 draft and its attachments until the initialized gateway can accept them.
+Do not treat an expired public catalog as current capability evidence, and
+do not make composer readiness wait for the background catalog warmup.
 
 ## Gateway and setup regression fixtures
 
@@ -70,7 +74,13 @@ venv/bin/python -m pytest -q \
 Run the targeted checks:
 
 ```sh
-venv/bin/python -m pytest -q tests/test_tui_startup.py tests/test_chat_first_configuration.py tests/test_tui_auto_chat_tool_events.py tests/test_codex_tui_lifecycle.py tests/llm/test_discovery_and_probes.py tests/llm/test_engine.py tests/test_package_version.py
+venv/bin/python -m pytest -q tests/test_tui_startup.py tests/test_chat_first_configuration.py tests/test_tui_auto_chat_tool_events.py tests/test_codex_tui_lifecycle.py tests/llm/test_discovery_and_probes.py tests/llm/test_engine.py tests/llm/test_registry.py tests/test_package_version.py
+```
+
+The catalog-warmup checks are:
+
+```sh
+venv/bin/python -m pytest -q tests/test_tui_startup.py tests/llm/test_discovery_and_probes.py tests/llm/test_engine.py tests/llm/test_registry.py -k 'terminal_entry_opens_tui or warm_public_catalog or expired_public_catalog or metadata_refresh_has_a_total_deadline or luna_entry_route_refreshes or capability_cache_is_written'
 ```
 
 Run `MANA_STARTUP_TIMING=1 venv/bin/mana-agent` in a terminal, and repeat

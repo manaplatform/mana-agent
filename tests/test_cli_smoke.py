@@ -38,6 +38,10 @@ def _isolated_mana_home(tmp_path: Path, monkeypatch) -> None:
         "mana_agent.commands.chat_cli._start_background_index",
         lambda **kwargs: SimpleNamespace(is_alive=lambda: False, join=lambda *a, **k: None),
     )
+    monkeypatch.setattr(
+        "mana_agent.commands.chat_cli._warm_public_model_catalog",
+        lambda: None,
+    )
     from mana_agent.gateway.entry_routing import EntryRoutingDecision
 
     def _smoke_route(user_prompt: str, context: object) -> EntryRoutingDecision:

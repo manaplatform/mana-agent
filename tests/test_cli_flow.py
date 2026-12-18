@@ -46,6 +46,7 @@ def test_flow_command_removed(tmp_path: Path) -> None:
 
 
 def test_chat_startup_with_coding_memory_and_coding_agent_still_works(monkeypatch) -> None:
+    monkeypatch.setattr("mana_agent.commands.chat_cli._warm_public_model_catalog", lambda: None)
     monkeypatch.setattr("mana_agent.commands.cli.Settings", lambda: DummySettings())
     monkeypatch.setattr(
         "mana_agent.commands.cli.build_ask_service",

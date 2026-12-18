@@ -37,6 +37,7 @@ def test_terminal_entry_opens_tui_without_constructing_runtime(monkeypatch, argu
 
     launched = []
     checks = []
+    warmups = []
     monkeypatch.setattr(main_cli, "_is_interactive_terminal", lambda: True)
     monkeypatch.setattr(chat_cli, "_is_interactive_terminal", lambda: True)
     monkeypatch.setattr(chat_cli, "ensure_setup", lambda **kwargs: checks.append(kwargs))
@@ -44,12 +45,14 @@ def test_terminal_entry_opens_tui_without_constructing_runtime(monkeypatch, argu
     monkeypatch.setattr(WorkspaceService, "open_chat_session", unexpected)
     monkeypatch.setattr("mana_agent.memory.service.create_memory_backend", unexpected)
     monkeypatch.setattr("mana_agent.model_routing.repository.RepositoryMetadataInspector.inspect", unexpected)
+    monkeypatch.setattr(chat_cli, "_warm_public_model_catalog", lambda: warmups.append(True))
     monkeypatch.setattr("mana_agent.tui.app.run_chat_tui", lambda **kwargs: launched.append(kwargs))
     result = CliRunner().invoke(cli, arguments)
     assert result.exit_code == 0, result.exception
     assert len(checks) == 1
     assert len(launched) == 1
     assert callable(launched[0]["runtime_factory"])
+    assert warmups == [True]
 
 
 def fake_runtime(app, closed):

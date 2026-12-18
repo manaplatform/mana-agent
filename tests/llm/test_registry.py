@@ -130,3 +130,13 @@ def test_tool_choice_supports_value_truthy_and_string_overrides(tmp_path):
     assert profile2.supports_value("tool_choice", "required")
     assert not profile2.supports_value("tool_choice", "auto")
 
+
+def test_capability_cache_is_written_without_pretty_print_indent(tmp_path):
+    registry = ModelCapabilityRegistry(tmp_path / "registry.json")
+    profile = ModelProfile(provider="custom", model_id="model")
+    registry.register(profile)
+    registry.save()
+    saved = (tmp_path / "registry.json").read_text()
+    assert "\n  " not in saved
+    assert '"schema_version": 1' in saved
+

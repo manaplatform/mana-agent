@@ -88,7 +88,7 @@ class ModelCapabilityRegistry:
                     saved.observations[name] = [fact for fact in saved.observations[name] if fact.source != "override"]
                 saved = self._refresh(saved)
                 profiles.append(saved.model_dump(mode="json"))
-            atomic_write_json(self.cache_path, {"schema_version": 1, "profiles": profiles})
+            atomic_write_json(self.cache_path, {"schema_version": 1, "profiles": profiles}, indent=None)
         self.cache_path.chmod(0o600)
 
     def register(self, profile: ModelProfile, *, persist: bool = False) -> None:

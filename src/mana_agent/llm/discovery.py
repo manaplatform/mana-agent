@@ -299,7 +299,7 @@ class ModelDiscoveryService:
                 if response.status_code == 304 and saved:
                     observed_at = datetime.now(timezone.utc)
                     saved["fetched_at"] = observed_at.isoformat()
-                    atomic_write_json(path, saved)
+                    atomic_write_json(path, saved, indent=None)
                     return saved["catalog"], observed_at
                 response.raise_for_status()
                 pieces, size = [], 0
@@ -312,7 +312,7 @@ class ModelDiscoveryService:
                 if not isinstance(catalog, dict):
                     raise ValueError("Invalid models.dev catalog")
                 observed_at = datetime.now(timezone.utc)
-                atomic_write_json(path, {"fetched_at": observed_at.isoformat(), "etag": response.headers.get("etag"), "catalog": catalog})
+                atomic_write_json(path, {"fetched_at": observed_at.isoformat(), "etag": response.headers.get("etag"), "catalog": catalog}, indent=None)
                 return catalog, observed_at
             finally:
                 await response.aclose()

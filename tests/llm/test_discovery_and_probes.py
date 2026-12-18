@@ -222,3 +222,47 @@ def test_public_catalog_warmup_is_shared_with_foreground_and_survives_waiter_can
         assert reads == [tmp_path / "cache" / "models-dev.json"]
     finally:
         release.set()
+
+
+def test_expired_public_catalog_warmup_refreshes_and_foreground_joins(tmp_path, monkeypatch):
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.setenv("MANA_HOME", str(tmp_path))
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    cache_path = cache_dir / "models-dev.json"
+    cache_path.write_text(json.dumps({
+        "fetched_at": (datetime.now(timezone.utc) - timedelta(days=2)).isoformat(),
+        "etag": "\"expired\"",
+        "catalog": {"openai": {"models": {"stale-model": {"id": "stale-model"}}}},
+    }))
+    fresh = {"openai": {"models": {"gpt-6-luna": {"id": "gpt-6-luna", "limit": {"context": 1050000}}}}}
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        assert request.url.host == "models.dev"
+        assert "authorization" not in request.headers
+        return httpx.Response(200, json=fresh, headers={"etag": "\"fresh\""})
+
+    real_client = httpx.AsyncClient
+
+    def client_factory(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr("mana_agent.llm.discovery.httpx.AsyncClient", client_factory)
+    ModelDiscoveryService().warm_public_catalog()
+
+    async def execute():
+        catalog = await ModelDiscoveryService().catalog()
+        assert catalog == fresh
+        saved = json.loads(cache_path.read_text())
+        assert saved["catalog"] == fresh
+        assert saved["etag"] == "\"fresh\""
+        assert datetime.fromisoformat(saved["fetched_at"]) + timedelta(days=1) > datetime.now(timezone.utc)
+
+    asyncio.run(execute())
+    assert len(requests) == 1
+    assert "\n" not in cache_path.read_text().strip()

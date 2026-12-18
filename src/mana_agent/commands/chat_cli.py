@@ -447,6 +447,11 @@ def _render_auto_execute_pass_status(
         + (f" - {suffix}" if suffix else "")
     )
 
+def _warm_public_model_catalog() -> None:
+    """Start a background catalog read that first-turn refresh can join."""
+    from mana_agent.llm.discovery import ModelDiscoveryService
+
+    ModelDiscoveryService().warm_public_catalog()
 
 
 def _launch_interactive_chat(
@@ -461,6 +466,7 @@ def _launch_interactive_chat(
     from mana_agent.tui.app import run_chat_tui
     from mana_agent.workspaces.service import WorkspaceService
 
+    _warm_public_model_catalog()
     root = Path(root_dir).resolve() if root_dir else Path.cwd().resolve()
     if root.is_file():
         root = root.parent
@@ -928,6 +934,7 @@ def chat(
         )
         return
 
+    _warm_public_model_catalog()
     settings = _public_symbol("Settings", Settings)()
     resolved_tool_exec_backend = str(
         (tool_exec_backend or getattr(settings, "tool_exec_backend", "local")) or "local"

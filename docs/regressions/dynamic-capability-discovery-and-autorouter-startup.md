@@ -208,12 +208,22 @@ that automatic renewal did not complete. Blank exception messages fall back
 to the exception type. Expired evidence is still not treated as current, and
 a timed-out catalog still cannot renew it.
 
+On 2026-12-18, a later `ping` on the same expired Luna evidence succeeded
+after the twenty-second deadline, but the first-turn capability check still
+waited about eight seconds for a cold models.dev download. Interactive chat
+and Desktop now start that public catalog read in the background when chat
+opens. Foreground refresh joins the in-flight warmup. Composer readiness
+still does not wait for the catalog, and expired evidence remains stale
+until the refresh renews it.
+
 **Do not reintroduce** a metadata deadline shorter than the catalog HTTP
-timeout, or an entry-route failure whose `Reason:` is blank.
+timeout, an entry-route failure whose `Reason:` is blank, or a first-turn
+catalog download that chat could have started while the composer was idle.
 
 ```sh
 venv/bin/python -m pytest -q tests/llm/test_engine.py -k 'luna_entry_route_refreshes or refresh_timeout_keeps_a_reason or blank_routing_exception'
-venv/bin/python -m pytest -q tests/test_tui_startup.py -k metadata_refresh_has_a_total_deadline
+venv/bin/python -m pytest -q tests/test_tui_startup.py -k 'metadata_refresh_has_a_total_deadline or terminal_entry_opens_tui'
+venv/bin/python -m pytest -q tests/llm/test_discovery_and_probes.py -k 'warm_public_catalog or expired_public_catalog'
 ```
 
 Restart Mana and resend the original request on `openai/gpt-6-luna`. The
