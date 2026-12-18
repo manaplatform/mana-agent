@@ -129,6 +129,8 @@ def test_codex_metadata_is_durable_in_task_checkpoint_and_result(runtime):
         provider_metadata=metadata,
     )
 
+    from mana_agent.execution_supervisor.recovery_runtime import invalidate_initialization_recovery
+    invalidate_initialization_recovery(supervisor.config.root)
     restarted = ExecutionSupervisor(supervisor.config, clock=clock)
     assert restarted.store.get_task(task.task_id).provider_metadata["selected_resource"] == "codex/subscription"
     assert restarted.store.get_checkpoint(checkpoint.checkpoint_id).provider_metadata["accounting_reference"] == f"codex-accounting:{task.task_id}"
@@ -379,6 +381,8 @@ def test_restart_runs_startup_recovery_for_lost_worker(runtime):
     task = create(supervisor, tmp_path)
     running(supervisor, task)
     clock.advance(11)
+    from mana_agent.execution_supervisor.recovery_runtime import invalidate_initialization_recovery
+    invalidate_initialization_recovery(supervisor.config.root)
     restarted = ExecutionSupervisor(supervisor.config, clock=clock)
     recovered = restarted.store.get_task(task.task_id)
     assert recovered.state == ExecutionState.RETRY_SCHEDULED
@@ -388,6 +392,8 @@ def test_restart_runs_startup_recovery_for_lost_worker(runtime):
 def test_restart_after_creation_preserves_unstarted_task(runtime):
     supervisor, clock, tmp_path = runtime
     task = create(supervisor, tmp_path)
+    from mana_agent.execution_supervisor.recovery_runtime import invalidate_initialization_recovery
+    invalidate_initialization_recovery(supervisor.config.root)
     restarted = ExecutionSupervisor(supervisor.config, clock=clock)
     assert restarted.store.get_task(task.task_id).state == ExecutionState.CREATED
 
@@ -401,6 +407,8 @@ def test_restart_during_cancellation_finishes_cooperatively(runtime):
         ExecutionState.CANCELLING,
         reason="operator cancellation interrupted by process exit",
     )
+    from mana_agent.execution_supervisor.recovery_runtime import invalidate_initialization_recovery
+    invalidate_initialization_recovery(supervisor.config.root)
     restarted = ExecutionSupervisor(supervisor.config, clock=clock)
     recovered = restarted.store.get_task(task.task_id)
     assert recovered.state == ExecutionState.CANCELLED
@@ -991,6 +999,8 @@ def test_checkpoint_and_durable_result_escrow_survive_restart(runtime):
         lease_token=token,
         payload={"answer": 42},
     )
+    from mana_agent.execution_supervisor.recovery_runtime import invalidate_initialization_recovery
+    invalidate_initialization_recovery(supervisor.config.root)
     restarted = ExecutionSupervisor(supervisor.config, clock=supervisor.clock)
     escrow = restarted.store.unacknowledged_results(parent.task_id)
     assert restarted.store.get_checkpoint(checkpoint.checkpoint_id).resume_payload == {"cursor": 4}

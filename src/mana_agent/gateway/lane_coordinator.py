@@ -362,7 +362,10 @@ class LaneCoordinator:
         self.guard_path = self.state_path.with_name("lane_coordinator.lock")
         self._load()
         self._migrate_legacy_supervisor_records()
-        self.recover(supervise=self.execution_supervisor.config.startup_recovery)
+        self.recover(
+            supervise=self.execution_supervisor.config.startup_recovery,
+            initialization=True,
+        )
 
     @property
     def store(self) -> Any:
@@ -2761,10 +2764,18 @@ class LaneCoordinator:
         if child_lane == LaneId.CODING and set(self.canonical_paths(target_files)).intersection(execution.target_files):
             raise LaneCoordinatorError("overlapping coding subagent files require an isolated worktree or exclusive lock")
 
-    def recover(self, *, supervise: bool = True) -> None:
+    def recover(self, *, supervise: bool = True, initialization: bool = False) -> None:
         if supervise:
-            self.execution_supervisor.reconnect_tree()
-            self.execution_supervisor.recover()
+            already_initialized = (
+                initialization
+                and self.execution_supervisor.startup_recovery_summary is not None
+            )
+            if not already_initialized:
+                if initialization:
+                    self.execution_supervisor.ensure_startup_recovery()
+                else:
+                    self.execution_supervisor.reconnect_tree()
+                    self.execution_supervisor.recover()
         for execution in self._executions.values():
             supervised = self.execution_supervisor.store.get_task_or_none(execution.task_id)
             if supervised is None:

@@ -57,7 +57,22 @@ JSONL events are stored under:
 ```text
 ~/.mana/execution/
   tasks/ attempts/ actions/ checkpoints/ results/ artefacts/ events/ logs/
+  results_by_execution/ results_by_task/ results_by_attempt/
+  results_index_meta.json recovery_reconciliation/
 ```
+
+Execution result lookup uses those identity indexes. Index files store result
+IDs and identity fields only. Authoritative payloads remain in `results/`.
+A confirmed indexed miss does not scan unrelated result JSON. Incomplete or
+corrupt index coverage is repaired before absence is reported. Legacy stores
+migrate once; migration progress is persisted in `results_index_meta.json` so
+routine chat startup does not rescan historical payloads.
+
+Chat gateway, Fleet, and the lane coordinator share one process-scoped
+execution supervisor for the same store. Initialization recovery is
+single-flight: concurrent callers join the in-flight operation, and success is
+recorded only after recovery completes. Runtime `recover()` remains available
+after interruption, restart, checkpoint restoration, and authorized recovery.
 
 Temporary files are flushed and atomically replaced. A cross-process lock
 guards compare-and-set updates and lease acquisition on Windows, macOS, and

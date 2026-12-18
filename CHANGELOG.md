@@ -4,6 +4,22 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
+### Chat Service Startup & Recovery Optimization
+
+- 2026-12-18 — Chat startup now looks up escrow results through durable
+  identity indexes, shares one supervisor across Fleet and the lane
+  coordinator, and runs initialization recovery once per process and store.
+  On a copy of the live 941-result / 301.72 MB store, ten historical misses
+  previously took 28.568 seconds and one recover pass took 33.893 seconds.
+  After the one-time 7.726 second live-store index migration, routine store
+  open took 0.010 seconds, indexed lookup P95 was 11.455 ms with zero payload
+  inspections, live recover took 0.958 seconds, and isolated gateway
+  construction recovered once in 2.843 seconds. The ten leftover December 5
+  tasks remained waiting or retry-scheduled from inbox and ancestor evidence.
+  Verify with
+  `venv/bin/python -m pytest -q tests/execution_supervisor/test_escrow_index.py tests/execution_supervisor/test_startup_recovery_runtime.py tests/execution_supervisor/test_stale_task_reconciliation.py tests/execution_supervisor/test_result_escrow_recovery.py tests/gateway/test_chat_startup_recovery.py tests/gateway/test_lane_coordinator.py`.
+  See the [chat startup recovery regression](docs/regressions/chat-startup-recovery.md).
+
 - 2026-12-18 — Metadata refresh timeouts on Python 3.10 now keep a non-empty
   `timed out after` reason. Python 3.10 treats `asyncio.TimeoutError` as a
   separate class from builtin `TimeoutError`, so Ubuntu 3.10 CI missed the

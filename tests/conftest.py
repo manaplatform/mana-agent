@@ -329,6 +329,20 @@ def pytest_sessionstart(session: pytest.Session) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _reset_initialization_recovery_runtime() -> Iterator[None]:
+    """Keep process-scoped startup recovery from leaking across tests."""
+    from mana_agent.execution_supervisor.recovery_runtime import (
+        reset_initialization_recovery_for_tests,
+    )
+
+    reset_initialization_recovery_for_tests()
+    try:
+        yield
+    finally:
+        reset_initialization_recovery_for_tests()
+
+
+@pytest.fixture(autouse=True)
 def _isolate_approval_mode_per_test(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Ensure every test runs in default approval mode and cleans up overrides."""
     from mana_agent.approval.policy import reset_approval_mode

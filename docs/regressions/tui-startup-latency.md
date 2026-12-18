@@ -16,6 +16,11 @@ model detail requests. Fresh setup had a separate block. The configuration
 screen ran `gh auth status` while composing a hidden tab. A controlled
 comparison showed a five-second subprocess wait on that path.
 
+Chat-service startup also depends on execution recovery. Gateway construction
+shares one supervisor across Fleet and the lane coordinator, runs initialization
+recovery once per process and store, and looks up escrow results through the
+identity index. See [chat startup recovery](chat-startup-recovery.md).
+
 ## Startup contract
 
 - Interactive chat mounts and focuses the composer using local settings.

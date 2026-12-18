@@ -1333,6 +1333,15 @@ class AgentChatGateway:
             FleetStore,
         )
 
+        self._lane_coordinator = LaneCoordinator(
+            self.root,
+            contracts=self.config.lane_overrides,
+            event_sink=self._event_sink,
+            global_worker_limit=self.config.lane_global_worker_limit,
+            provider_limits=self.config.lane_provider_limits,
+            session_token_budget=self.config.lane_session_token_budget,
+            global_token_budget=self.config.lane_global_token_budget,
+        )
         self.fleet_config = FleetConfig.from_settings(self.settings)
         self.fleet_store = FleetStore(self.fleet_config.root)
         self.fleet_registry = FleetRegistry(self.fleet_store, self.fleet_config)
@@ -1341,6 +1350,7 @@ class AgentChatGateway:
             registry=self.fleet_registry,
             execution_manager=self.execution_manager,
             store=self.fleet_store,
+            execution_supervisor=self._lane_coordinator.execution_supervisor,
         )
         self._remote_job_lanes: dict[str, str] = {}
         self._pending_server_approvals: dict[str, dict[str, Any]] = {}
@@ -1353,15 +1363,6 @@ class AgentChatGateway:
         self._entry_router = entry_router or EntryRouter(
             llm=route_llm or agent_decision_llm(self.get_ask_service()),
             registry=self._entry_route_registry,
-        )
-        self._lane_coordinator = LaneCoordinator(
-            self.root,
-            contracts=self.config.lane_overrides,
-            event_sink=self._event_sink,
-            global_worker_limit=self.config.lane_global_worker_limit,
-            provider_limits=self.config.lane_provider_limits,
-            session_token_budget=self.config.lane_session_token_budget,
-            global_token_budget=self.config.lane_global_token_budget,
         )
         self._stack.context_cost_governor.set_task_budget_reconciler(
             self._recalculate_active_lane_budget
@@ -1436,6 +1437,11 @@ class AgentChatGateway:
         # frontend opens exactly one session through create_session(), and all
         # route/model/connector work reuses that identity.
         self.mode_workflow.recover_queued_responses()
+        try:
+            self.human_inbox_service.expire_due()
+            self.human_inbox_service.reconcile()
+        except Exception:
+            logger.exception("chat gateway human inbox reconciliation failed")
 
     # ------------------------------------------------------------------
     # Typed media gateway operations

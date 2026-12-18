@@ -84,6 +84,8 @@ def test_scenario_a_durable_recovery_after_caller_restart(supervisor_runtime):
     assert completed_task.state == ExecutionState.COMPLETED
 
     # Simulate restart by creating a new supervisor instance on the same store root
+    from mana_agent.execution_supervisor.recovery_runtime import invalidate_initialization_recovery
+    invalidate_initialization_recovery(supervisor.config.root)
     restarted = ExecutionSupervisor(supervisor.config, clock=clock)
 
     # Durable turn recovery lookup by authoritative execution_id
@@ -159,6 +161,8 @@ def test_scenario_c_in_memory_result_lost_gateway_recovery(supervisor_runtime):
     )
 
     # Clean supervisor instance with no in-memory cache
+    from mana_agent.execution_supervisor.recovery_runtime import invalidate_initialization_recovery
+    invalidate_initialization_recovery(supervisor.config.root)
     fresh_supervisor = ExecutionSupervisor(supervisor.config, clock=clock)
     lookup = fresh_supervisor.get_verified_execution_result(task.task_id)
     assert lookup.status == EscrowLookupStatus.FOUND

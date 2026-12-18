@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import logging
 import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -73,6 +74,7 @@ from mana_agent.execution_supervisor.models import (
 )
 from mana_agent.execution_supervisor.retry import RetryPolicy
 from mana_agent.execution_supervisor.state_machine import validate_transition
+from mana_agent.execution_supervisor.recovery_runtime import run_initialization_recovery
 from mana_agent.execution_supervisor.store import ExecutionStore, LocalExecutionStore
 from mana_agent.execution_supervisor.verifier import ArtifactVerifier
 
@@ -287,6 +289,7 @@ class ExecutionSupervisor:
             self.recovery_review_publisher._supervisor = self
         self._last_live_heartbeat: dict[str, datetime] = {}
         self.startup_recovery_summary: RecoverySummary | None = None
+        self.recovery_namespace = "execution"
         if global_memory is not None:
             self.global_memory = global_memory
         else:
@@ -300,8 +303,27 @@ class ExecutionSupervisor:
             if startup_recovery is None
             else startup_recovery
         ):
+            self.startup_recovery_summary = self.ensure_startup_recovery()
+
+    def recovery_store_root(self) -> Path:
+        return Path(getattr(self.store, "root", self.config.root)).expanduser().resolve()
+
+    def ensure_startup_recovery(self) -> RecoverySummary:
+        """Run initialization recovery once per process and recovery domain."""
+
+        def _startup() -> RecoverySummary:
             self.reconnect_tree()
-            self.startup_recovery_summary = self.recover()
+            summary = self.recover()
+            self.startup_recovery_summary = summary
+            return summary
+
+        summary = run_initialization_recovery(
+            self.recovery_store_root(),
+            _startup,
+            namespace=self.recovery_namespace,
+        )
+        self.startup_recovery_summary = summary
+        return summary
 
     def _emit(self, event_type: str, task: TaskRecord, **details: Any) -> ExecutionEvent:
         last_cp_id = task.checkpoint_id or None
@@ -3906,10 +3928,122 @@ class ExecutionSupervisor:
         self._emit("recovery_intervention_resolved", task, intervention_id=intervention_id, action=act)
         return task
 
+    def _inbox_item(self, inbox_item_id: str):
+        if not inbox_item_id:
+            return None
+        try:
+            from mana_agent.config.settings import mana_home
+            from mana_agent.human_inbox.repository import LocalInboxRepository
+            return LocalInboxRepository(mana_home() / "inbox").get_or_none(inbox_item_id)
+        except Exception:
+            return None
+
+    def _index_generation(self) -> int:
+        meta_reader = getattr(self.store, "_read_index_meta_unlocked", None)
+        if meta_reader is None:
+            return 0
+        try:
+            return int(meta_reader().get("generation") or 0)
+        except Exception:
+            return 0
+
+    def _recovery_fingerprint_payload(self, task: TaskRecord, inbox_status: str = "") -> dict[str, Any]:
+        return {
+            "task_id": task.task_id,
+            "state": task.state.value,
+            "state_version": task.state_version,
+            "attempt_id": task.attempt_id,
+            "result_id": task.result_id,
+            "retry_not_before": task.retry_not_before.isoformat() if task.retry_not_before else "",
+            "waiting_inbox_item_id": task.waiting_inbox_item_id,
+            "inbox_status": inbox_status,
+            "lease_owner": task.lease_owner,
+            "lease_expires_at": task.lease_expires_at.isoformat() if task.lease_expires_at else "",
+            "index_generation": self._index_generation(),
+        }
+
+    def _recovery_fingerprint_matches(self, task: TaskRecord, inbox_status: str = "") -> bool:
+        getter = getattr(self.store, "get_recovery_fingerprint", None)
+        if getter is None:
+            return False
+        saved = getter(task.task_id)
+        return saved == self._recovery_fingerprint_payload(task, inbox_status)
+
+    def _store_recovery_fingerprint(self, task: TaskRecord, inbox_status: str = "") -> None:
+        saver = getattr(self.store, "save_recovery_fingerprint", None)
+        if saver is None:
+            return
+        saver(task.task_id, self._recovery_fingerprint_payload(task, inbox_status))
+
+    def _reconcile_waiting_inbox_task(self, task: TaskRecord, summary: RecoverySummary) -> bool:
+        item = self._inbox_item(task.waiting_inbox_item_id)
+        inbox_status = item.status.value if item is not None else ""
+        if self._recovery_fingerprint_matches(task, inbox_status):
+            summary.unchanged.append(task.task_id)
+            return True
+        if item is None:
+            return False
+        status = item.status.value
+        if status in {"pending", "delivered"}:
+            self._store_recovery_fingerprint(task, status)
+            summary.unchanged.append(task.task_id)
+            return True
+        expiry_behavior = getattr(getattr(item, "escalation_policy", None), "expiry_behavior", None)
+        expiry_value = getattr(expiry_behavior, "value", expiry_behavior) or ""
+        resume_on_expiry = bool((item.minimal_context or {}).get("resume_on_expiry") is True)
+        if status == "expired" and resume_on_expiry and item.resume_completed_at is None and item.checkpoint_id:
+            try:
+                claim_id = item.resume_claim_id or f"resume_recovery_{task.task_id}"
+                self.resume_from_human_input(
+                    task.task_id,
+                    inbox_item_id=item.inbox_item_id,
+                    checkpoint_id=item.checkpoint_id,
+                    resume_claim_id=claim_id,
+                    structured_response={"operation": "expired"},
+                )
+                summary.recovered.append(task.task_id)
+                summary.stale_reconciled.append(task.task_id)
+                self._emit("task_recovered", self.store.get_task(task.task_id), action="resumed_after_inbox_expiry")
+                return True
+            except Exception:
+                summary.unresolved.append(task.task_id)
+                self._store_recovery_fingerprint(task, status)
+                summary.unchanged.append(task.task_id)
+                return True
+        if status == "expired" and expiry_value == "remain_blocked":
+            self._store_recovery_fingerprint(task, status)
+            summary.unchanged.append(task.task_id)
+            return True
+        if status in {"denied", "cancelled", "superseded"} or (
+            status == "expired" and expiry_value in {"cancel_branch", "deny_by_default"}
+        ):
+            self.cancel(
+                task.task_id,
+                reason=f"human inbox item {status}: {item.inbox_item_id}",
+                propagate=False,
+            )
+            summary.recovered.append(task.task_id)
+            summary.stale_reconciled.append(task.task_id)
+            return True
+        return False
+
     def recover(self) -> RecoverySummary:
         """Recover expired work deterministically; safe to invoke repeatedly."""
+        started = time.perf_counter()
         summary = RecoverySummary()
         now = self.clock()
+        try:
+            from mana_agent.observability.events import emit
+            emit(
+                "recovery.started",
+                status="started",
+                recovery_outcome="startup_or_runtime_recover",
+                recovery_strategy="supervisor.recover",
+            )
+        except Exception:
+            pass
+        if hasattr(self.store, "ensure_result_index"):
+            self.store.ensure_result_index()
         incomplete_tasks = self.store.list_tasks(incomplete_only=True)
         review_required_tasks = [
             task
@@ -3948,9 +4082,23 @@ class ExecutionSupervisor:
                 else self.store.get_result_by_execution_id(task.task_id)
             )
             if escrow_result is None:
-                task_results = self.store.results_for_task(task.task_id)
-                if task_results:
-                    escrow_result = task_results[-1]
+                lookup = (
+                    self.store.lookup_results_for_task(task.task_id)
+                    if hasattr(self.store, "lookup_results_for_task")
+                    else None
+                )
+                if lookup is not None:
+                    summary.result_records_inspected += lookup.records_inspected
+                    if lookup.results:
+                        summary.index_hits += 1
+                        escrow_result = lookup.results[-1]
+                    else:
+                        summary.index_misses += 1
+                else:
+                    task_results = self.store.results_for_task(task.task_id)
+                    summary.result_records_inspected += len(task_results)
+                    if task_results:
+                        escrow_result = task_results[-1]
 
             if escrow_result is not None:
                 if (
@@ -4046,6 +4194,9 @@ class ExecutionSupervisor:
                     self._emit("task_recovered", recovered, action="completion_reverified")
                 continue
             if task.state == ExecutionState.WAITING and task.waiting_inbox_item_id:
+                if self._reconcile_waiting_inbox_task(task, summary):
+                    continue
+                self._store_recovery_fingerprint(task)
                 summary.unchanged.append(task.task_id)
                 continue
             if task.state is ExecutionState.WAITING and task.waiting_reason == "waiting_for_batch":
@@ -4079,6 +4230,11 @@ class ExecutionSupervisor:
                 ExecutionState.WAITING,
             }
             if not active or task.lease_expires_at is None or task.lease_expires_at > now:
+                if task.state is ExecutionState.RETRY_SCHEDULED:
+                    if self._recovery_fingerprint_matches(task):
+                        summary.unchanged.append(task.task_id)
+                        continue
+                    self._store_recovery_fingerprint(task)
                 summary.unchanged.append(task.task_id)
                 continue
             attempt = self.store.get_attempt(task.attempt_id)
@@ -4308,6 +4464,39 @@ class ExecutionSupervisor:
                 if intervention not in summary.intervention_records:
                     summary.intervention_records.append(intervention)
                 continue
+        summary.duration_seconds = time.perf_counter() - started
+        remaining = [
+            task.task_id
+            for task in self.store.list_tasks(incomplete_only=True)
+        ]
+        summary.unresolved = remaining
+        try:
+            from mana_agent.observability.events import emit
+            coverage = ""
+            meta_reader = getattr(self.store, "_read_index_meta_unlocked", None)
+            if meta_reader is not None:
+                try:
+                    coverage = str(meta_reader().get("coverage") or "")
+                except Exception:
+                    coverage = "unknown"
+            emit(
+                "recovery.completed",
+                status="success",
+                duration_seconds=summary.duration_seconds,
+                recovery_outcome="startup_or_runtime_recover",
+                recovery_strategy="supervisor.recover",
+                recovery_attempt=max(1, int(summary.scanned or 1)),
+                completion_impact=(
+                    f"inspected_{summary.result_records_inspected}"
+                    f"_hits_{summary.index_hits}"
+                    f"_misses_{summary.index_misses}"
+                    f"_stale_{len(summary.stale_reconciled)}"
+                    f"_unresolved_{len(summary.unresolved)}"
+                    f"_coverage_{coverage or 'unknown'}"
+                ),
+            )
+        except Exception:
+            pass
         return summary
 
     def parent_progress(self, task_id: str, *, now: datetime | None = None) -> ParentProgress:

@@ -1125,6 +1125,9 @@ def test_lock_leases_are_shared_across_gateway_process_state(coordinator: LaneCo
         workspace_id=workspace, repository_id=repo, paths=(),
         timeout_seconds=0, lease_seconds=60,
     )
+    from mana_agent.config.settings import mana_home
+    from mana_agent.execution_supervisor.recovery_runtime import invalidate_initialization_recovery
+    invalidate_initialization_recovery(mana_home() / "execution")
     second_worker = LaneCoordinator(coordinator.root)
 
     with pytest.raises(Exception, match="Timed out"):
@@ -1586,6 +1589,9 @@ def test_restart_restores_execution_without_creating_new_identity(coordinator: L
     reservation = _reserve(coordinator, LaneId.RESEARCH, intent="persistent")
     coordinator.start(reservation)
 
+    from mana_agent.config.settings import mana_home
+    from mana_agent.execution_supervisor.recovery_runtime import invalidate_initialization_recovery
+    invalidate_initialization_recovery(mana_home() / "execution")
     restarted = LaneCoordinator(coordinator.root)
 
     restored = {item.task_id: item for item in restarted.executions}[reservation.execution.task_id]

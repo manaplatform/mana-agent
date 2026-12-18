@@ -442,6 +442,15 @@ class EscrowLookupStatus(str, Enum):
     ESCROW_NOT_CONFIGURED = "ESCROW_NOT_CONFIGURED"
 
 
+class EscrowIndexStatus(str, Enum):
+    HIT = "hit"
+    CONFIRMED_ABSENCE = "confirmed_absence"
+    INCOMPLETE_COVERAGE = "incomplete_coverage"
+    CORRUPT_INDEX = "corrupt_index"
+    MISSING_REFERENCED_RESULT = "missing_referenced_result"
+    STALE_INDEX_ENTRY = "stale_index_entry"
+
+
 class EscrowResult(StrictModel):
     schema_version: int = Field(default=2, ge=1)
     result_id: str = Field(default_factory=lambda: stable_id("result"))
@@ -517,6 +526,17 @@ class EscrowResult(StrictModel):
             if key in data and data[key]:
                 data[key] = json_safe_tool_payload(data[key])
         return data
+
+
+class EscrowIndexLookup(StrictModel):
+    status: EscrowIndexStatus
+    identity: str
+    identity_kind: str
+    results: list[EscrowResult] = Field(default_factory=list)
+    records_inspected: int = 0
+    coverage: str = ""
+    error_code: str = ""
+    error_message: str = ""
 
 
 class VerifiedExecutionResultLookup(StrictModel):
@@ -894,6 +914,12 @@ class RecoverySummary(StrictModel):
     intervention_required: list[str] = Field(default_factory=list)
     intervention_records: list[RecoveryInterventionRecord] = Field(default_factory=list)
     unchanged: list[str] = Field(default_factory=list)
+    result_records_inspected: int = 0
+    index_hits: int = 0
+    index_misses: int = 0
+    stale_reconciled: list[str] = Field(default_factory=list)
+    unresolved: list[str] = Field(default_factory=list)
+    duration_seconds: float = 0.0
 
 
 class ParentProgress(StrictModel):

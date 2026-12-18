@@ -2,7 +2,7 @@
 
 > **Scope:** Entire `manaplatform/mana-agent` repository, including CLI, TUI, Desktop, API, model routing, memory, tools, coding engines, workers, and documentation.
 >
-> **Version:** 2026-12-18 · **Rules:** 103 · **Status:** Proposed replacement, for repository review.
+> **Version:** 2026-12-18 · **Rules:** 111 · **Status:** Proposed replacement, for repository review.
 >
 > **Authority:** This file defines repository-local operating rules for AI agents. It never overrides higher-priority system instructions, explicit access controls, provider contracts, platform policies, or a user's required approval. If requirements conflict, stop the affected action and explain the conflict rather than silently bypassing it.
 
@@ -423,6 +423,30 @@ If scoring fails, times out, or lacks metadata, preserve existing authorized too
 
 ### Rule 103 — Keep algorithm phases on cumulative feature branches
 Algorithm phases must remain on cumulative feature branches until final integration is authorized. Do not merge P0 work into `main` or publish a release from an incomplete roadmap.
+
+### Rule 104 — Look up execution results by authoritative indexed identities
+Execution result lookup must use authoritative indexed identities for task, execution, attempt, workspace or recovery namespace, and result identity.
+
+### Rule 105 — Do not scan unrelated historical results during routine recovery
+Routine recovery must not scan unrelated historical execution results. An authoritative indexed miss is confirmed absence only after index coverage is complete.
+
+### Rule 106 — Share initialization recovery ownership
+Initialization recovery must use shared supervisor ownership and single-flight execution for each process and recovery domain.
+
+### Rule 107 — Keep required runtime recovery available
+Required runtime recovery must remain available after interruption, supervisor failure, process restart, checkpoint restoration, and authorized recovery operations.
+
+### Rule 108 — Reconcile stale tasks from authoritative execution evidence
+Stale tasks must be reconciled using authoritative execution evidence, inbox state, retry policy, and ownership. Age alone is not a terminal outcome.
+
+### Rule 109 — Incomplete index coverage is not confirmed absence
+Incomplete, corrupt, stale, or missing-reference index coverage must not be interpreted as confirmed absence of an execution result.
+
+### Rule 110 — Preserve recovery correctness during startup optimization
+Startup optimization must preserve recovery correctness, fail-closed behavior, and persisted task integrity.
+
+### Rule 111 — Reuse the existing execution supervisor for new recovery consumers
+New recovery consumers must reuse the existing execution supervisor architecture rather than creating a second startup recovery path.
 
 ## Minimal agent execution contract
 
