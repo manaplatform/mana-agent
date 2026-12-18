@@ -241,6 +241,8 @@ class DecisionContext:
     observations: ObservationStore | None = None
     progress_reason: str = ""
     last_progress: str = ""
+    verification_incomplete: bool = False
+    verification_risk: str = ""
 
 
 @dataclass(frozen=True)
@@ -420,6 +422,8 @@ def _diagnostic_value(name: str, context: DecisionContext) -> Signal:
             return Signal("diagnostic_value", 0.55, support=1)
     if context.recovering:
         return Signal("diagnostic_value", 0.6, support=1)
+    if context.verification_incomplete and (name in _VERIFY_TOOLS or name == "verify_coding_change"):
+        return Signal("diagnostic_value", 0.72, support=1)
     return Signal("diagnostic_value", 0.4, support=0)
 
 

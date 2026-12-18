@@ -113,3 +113,22 @@ def verification_evidence(receipts: list[dict[str, Any]], selected_commands: lis
             if command in selected and isinstance(result.get("returncode"), int):
                 observed[command] = result.get("ok") is True and result["returncode"] == 0
     return list(observed), bool(observed) and all(observed.values()) and selected.issubset(observed)
+
+
+def completion_evidence(
+    receipts: list[dict[str, Any]],
+    selected_commands: list[str],
+    *,
+    recommendation: dict[str, Any] | None = None,
+    source_versions: dict[str, str] | None = None,
+) -> tuple[list[str], bool, str]:
+    """Require current qualifying receipts and, when assessed, sufficient scope."""
+    observed, passing = verification_evidence(receipts, selected_commands)
+    if not passing:
+        return observed, False, "not_executed"
+    if recommendation is None:
+        return observed, True, "verified"
+    from mana_agent.coding.verification_intelligence import VerificationRecommendation, assess_sufficiency
+
+    sufficient, outcome, _reason = assess_sufficiency(receipts, recommendation, source_versions=source_versions)
+    return observed, sufficient, outcome

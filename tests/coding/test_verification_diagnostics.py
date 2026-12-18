@@ -20,7 +20,7 @@ def test_diagnostic_locations(argv, output, path, code):
     diagnostic = result["diagnostics"][0]
     assert diagnostic["path"] == path and diagnostic["line"] > 0
     assert diagnostic.get("code", "") == code
-    assert diagnostic["cause"] == "unconfirmed"
+    assert diagnostic["cause"] in {"unresolved", "supported_hypothesis", "environmental_blocker"}
 
 
 def test_redacted_large_output_retains_early_assertion_and_artifact():

@@ -25,7 +25,7 @@ env:
 jobs:
   contracts:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
         with:
@@ -58,6 +58,13 @@ jobs:
           python -m pytest -q tests/tool_runtime/test_utility.py tests/tool_runtime/test_runtime.py \
             tests/test_tool_policy.py \
             tests/test_tool_worker_process.py::test_run_tool_request_expands_file_system_alias
+
+      - name: Calibrate and evaluate verification intelligence
+        run: |
+          python scripts/benchmark_verification_intelligence.py --split calibration --output "$RUNNER_TEMP/p1-e0/calibration"
+          python scripts/benchmark_verification_intelligence.py --split held-out --output "$RUNNER_TEMP/p1-e0/held-out"
+          python -m pytest -q tests/coding/test_verification_intelligence.py \
+            tests/coding/test_verification_diagnostics.py tests/coding/test_adaptive_progress.py
 
       - name: Calibrate and evaluate hybrid repository retrieval
         run: |
@@ -131,6 +138,9 @@ jobs:
             ${{ runner.temp }}/p0-e3/**/*.json
             ${{ runner.temp }}/p0-e3/**/*.jsonl
             ${{ runner.temp }}/p0-e3/**/*.md
+            ${{ runner.temp }}/p1-e0/**/*.json
+            ${{ runner.temp }}/p1-e0/**/*.jsonl
+            ${{ runner.temp }}/p1-e0/**/*.md
 
   live-representative:
     if: github.event_name == 'workflow_dispatch' && inputs.run_live && github.ref_name == github.event.repository.default_branch

@@ -922,7 +922,7 @@ class ModeWorkflow:
                 "native_seen_evidence": [] if stale_reads else resume.get("native_seen_evidence", []),
                 "verification_results": [row for row in resume.get("verification_results", [])
                                          if row.get("tool") != ISOLATED_CHECK_TOOL
-                                         or row.get("result", {}).get("source_versions") == versions]}
+                                         or self._receipt_still_current(row.get("result") or {}, versions)]}
 
     @staticmethod
     def _adaptive_source_rows(result: dict):
@@ -1075,6 +1075,34 @@ class ModeWorkflow:
                 getattr(command, "setup_argv", ()), versions, input_versions, outcome["passed"], outcome["exit_code"],
                 [setup["exit_code"] for setup in outcome.get("setup_receipts", ())],
             ])
+            from mana_agent.coding.verification_intelligence import (
+                assess_sufficiency, mutations_from_receipts, recommend_verification,
+            )
+
+            recommendation = recommend_verification(
+                root, mutations_from_receipts(receipts),
+                failed_verification=receipt.get("passed") is False,
+                last_passed_targeted=receipt.get("passed") is True,
+            )
+            bound = sorted({*versions, *input_versions, *recommendation.selected_tests,
+                            *(change.path for change in recommendation.changes)})
+            sufficient, outcome_class, reason = assess_sufficiency([receipt], recommendation, source_versions=versions)
+            receipt.update({
+                "selected_tests": list(recommendation.selected_tests),
+                "bound_scope": bound,
+                "verified_scope": list(recommendation.selected_tests if receipt.get("passed") else ()),
+                "unverified_scope": [path for path in recommendation.mandatory_tests
+                                     if path not in recommendation.selected_tests or not receipt.get("passed")],
+                "coverage_limitations": list(recommendation.coverage_limitations),
+                "outcome_classification": outcome_class if receipt.get("passed") else (
+                    "blocked" if receipt.get("verification_available") is False else "failed"),
+                "verification_recommendation": recommendation.recommendation,
+                "risk_level": recommendation.risk_level,
+                "escalation": recommendation.escalation,
+                "sufficiency_reason": reason,
+                "workspace": str(root),
+            })
+            state["verification_recommendation"] = recommendation.as_dict()
             state.setdefault("verification", []).append(receipt)
             self._persist(task_id, state)
         operation.emit("tool.verification", metadata={
@@ -1123,6 +1151,17 @@ class ModeWorkflow:
                 changed.pop(os.fsdecode(path), None)
         return changed
 
+    @staticmethod
+    def _receipt_still_current(receipt, versions):
+        bound = receipt.get("bound_scope")
+        source_versions = receipt.get("source_versions") or {}
+        if bound:
+            return all(versions.get(path, source_versions.get(path)) == source_versions.get(path, versions.get(path))
+                       for path in bound if path in source_versions or path in versions)
+        return source_versions == versions or (
+            bool(source_versions) and all(versions.get(path) == digest for path, digest in source_versions.items())
+        )
+
     def _adaptive_checks(self, state, root, *, write):
         from mana_agent.coding.verification_evidence import check_identity, qualifies_for_completion
 
@@ -1139,7 +1178,7 @@ class ModeWorkflow:
                 inputs = row.get("input_versions", {})
                 for path in inputs.keys() - input_digests.keys():
                     input_digests[path] = self._file_digest(root, path)
-                current = row["source_versions"] == versions and all(input_digests[path] == digest for path, digest in inputs.items())
+                current = self._receipt_still_current(row, versions) and all(input_digests[path] == digest for path, digest in inputs.items())
                 checks[identity] = (key, current and qualifies_for_completion(row),
                                     current and qualifies_for_completion(row, require_runtime=True))
         if write and (not checks or not all(passed for _, passed, _ in checks.values())):
@@ -1148,6 +1187,19 @@ class ModeWorkflow:
                              + (f" Re-run {', '.join(missing)}." if missing else ""))
         if write and require_runtime and not any(runtime for _, _, runtime in checks.values()):
             raise ValueError("Run a check that exercises the changed runtime path. Static checks only cover syntax or types.")
+        if write:
+            from mana_agent.coding.verification_intelligence import (
+                assess_sufficiency, mutations_from_receipts, recommend_verification,
+            )
+
+            mutations = mutations_from_receipts(state.get("adaptive_file_versions") or versions)
+            recommendation = state.get("verification_recommendation")
+            if mutations:
+                recommendation = recommend_verification(root, mutations).as_dict()
+                state["verification_recommendation"] = recommendation
+            sufficient, outcome, reason = assess_sufficiency(state.get("verification", []), recommendation)
+            if not sufficient:
+                raise ValueError("Completion requires verification that covers the assessed change impact. " + reason)
 
     def _saved_investigation(self, task_id: str, child_id: str) -> tuple[TaskBoardItem, TaskRecord, SavedInvestigation] | None:
         child = self.board.store.repository.get_task_or_none(child_id) if child_id else None

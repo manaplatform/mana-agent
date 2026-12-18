@@ -114,6 +114,7 @@ class ProgrammaticExecutionState:
     errors: list[str] = field(default_factory=list)
     total_tokens: dict[str, int] = field(default_factory=dict)
     verification_results: list[dict[str, Any]] = field(default_factory=list)
+    verification_recommendation: dict[str, Any] | None = None
     executed_operations: list[dict[str, Any]] = field(default_factory=list)
     native_continuation: dict[str, Any] | None = None
     native_messages: list[dict[str, Any]] = field(default_factory=list)
@@ -1151,9 +1152,23 @@ class ProgrammaticExecutionSession:
         duration_ms = int((time.perf_counter() - t0) * 1000)
         if result.get("ok") and tool_name in {"write_file", "create_file", "edit_file", "multi_edit_file", "delete_file",
                 "apply_patch", "apply_patch_batch", "batch_apply_patches", "batch_write_files", "batch_move_files", "batch_delete_files"}:
-            self.state.verification_results.clear()
+            from mana_agent.coding.verification_intelligence import retain_unaffected_receipts
+
+            changed = [str(row.get("path") or "") for row in (result.get("mutations") or ()) if isinstance(row, dict)]
+            if arguments.get("path"):
+                changed.append(str(arguments["path"]))
+            self.state.verification_results = retain_unaffected_receipts(self.state.verification_results, changed)
         if tool_name in {"verify_project", ISOLATED_CHECK_TOOL, "run_command", "run_script_once", "shell"}:
             self.state.verification_results.append({"tool": tool_name, "arguments": arguments, "result": result})
+            if isinstance(result, dict) and result.get("verification_recommendation"):
+                self.state.verification_recommendation = {
+                    "recommendation": result.get("verification_recommendation"),
+                    "selected_tests": result.get("selected_tests") or [],
+                    "mandatory_tests": result.get("unverified_scope") or result.get("selected_tests") or [],
+                    "incomplete_coverage": bool(result.get("coverage_limitations")),
+                    "risk_level": result.get("risk_level") or "targeted",
+                    "escalation": result.get("escalation") or "none",
+                }
 
         # Track mutations and commands
         if result.get("ok"):

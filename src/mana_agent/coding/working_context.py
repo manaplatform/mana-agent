@@ -242,6 +242,15 @@ def working_context_summary(progress, execution_state) -> str:
             fields.append(f"Observed diagnostic: {diagnostic.get('message', '')[:160]}.")
             if latest.get("output_artifact_ref"):
                 fields.append(f"Retained output: {latest['output_artifact_ref']}.")
+        recommendation = latest.get("verification_recommendation") or latest.get("recommendation")
+        if isinstance(recommendation, str) and recommendation:
+            fields.append(recommendation[:240])
+        elif isinstance(recommendation, dict) and recommendation.get("recommendation"):
+            fields.append(str(recommendation["recommendation"])[:240])
+    elif execution_state.changed_files:
+        pending = getattr(execution_state, "verification_recommendation", None)
+        if isinstance(pending, dict) and pending.get("recommendation"):
+            fields.append(str(pending["recommendation"])[:240])
     if progress.recovering:
         fields.append("A bounded recovery window is active.")
     return " ".join(fields)

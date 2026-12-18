@@ -4,6 +4,19 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
+### Verification Intelligence — P1-E0
+
+- 2026-12-18 — Add impact-aware verification recommendations on the existing
+  native coding path. Mutation receipts, bounded dependency traversal, and
+  repository framework evidence select a compact relevant test set, classify
+  risk, and escalate when coverage is incomplete. Completion no longer treats
+  one unrelated passing check as full verification. Stale receipts cannot
+  establish current correctness. Verify with
+  `venv/bin/python scripts/benchmark_verification_intelligence.py --split calibration --output /tmp/p1-e0-cal`
+  and
+  `venv/bin/python -m pytest -q tests/coding/test_verification_intelligence.py tests/coding/test_verification_diagnostics.py`.
+  See [P1-E0 verification intelligence](docs/evals/p1-e0.md).
+
 ### Chat Service Startup & Recovery Optimization
 
 - 2026-12-18 — Chat startup now looks up escrow results through durable

@@ -2,7 +2,7 @@
 
 > **Scope:** Entire `manaplatform/mana-agent` repository, including CLI, TUI, Desktop, API, model routing, memory, tools, coding engines, workers, and documentation.
 >
-> **Version:** 2026-12-18 · **Rules:** 111 · **Status:** Proposed replacement, for repository review.
+> **Version:** 2026-12-18 · **Rules:** 121 · **Status:** Proposed replacement, for repository review.
 >
 > **Authority:** This file defines repository-local operating rules for AI agents. It never overrides higher-priority system instructions, explicit access controls, provider contracts, platform policies, or a user's required approval. If requirements conflict, stop the affected action and explain the conflict rather than silently bypassing it.
 
@@ -447,6 +447,36 @@ Startup optimization must preserve recovery correctness, fail-closed behavior, a
 
 ### Rule 111 — Reuse the existing execution supervisor for new recovery consumers
 New recovery consumers must reuse the existing execution supervisor architecture rather than creating a second startup recovery path.
+
+### Rule 112 — Keep verification demand-driven
+Verification remains a model-selected coding capability. Do not force investigation, implementation, debugging, retrieval, verification, patching, or reverification into a mandatory sequence, and do not require the full suite after every change.
+
+### Rule 113 — Ground test selection in repository evidence
+Select tests from mutation receipts, dependency relationships, framework configuration, and current source revisions. Filename similarity is a weak signal, not proof of coverage.
+
+### Rule 114 — Let risk and uncertainty determine verification scope
+Use actual change impact, dependency confidence, and unresolved coverage to decide whether targeted, affected-component, broad, or comprehensive checks are sufficient. Do not assign low risk merely because a diff is small.
+
+### Rule 115 — Do not treat a passing targeted test as full-suite success
+A passing selected test set does not establish that the repository or the full relevant suite is verified.
+
+### Rule 116 — Reject stale verification evidence
+Do not present results from an old source revision as evidence for a new patch. Invalidate affected receipts after relevant mutations and preserve unrelated current observations when source and dependency evidence still support them.
+
+### Rule 117 — Do not skip mandatory security checks for efficiency
+Utility, cost, or test-count reduction cannot override mandatory security, repository, or policy verification requirements.
+
+### Rule 118 — Fall back conservatively when impact coverage is incomplete
+If dependency or test mapping is incomplete, unsupported, or unresolved, recommend broader verification rather than claiming targeted coverage.
+
+### Rule 119 — Keep verification tools on centralized execution boundaries
+Test discovery, shell verification, and check execution must use the existing registry, ToolRunner admission, approvals, workspace confinement, and supervisor receipts. Do not add a second executor, registry, or verification agent.
+
+### Rule 120 — Permit a dynamic return from verification failure to debugging
+A failed check is evidence for inspection and corrective patching. Do not repeat an unchanged failing command without a justified retry, and do not weaken assertions to obtain a pass.
+
+### Rule 121 — Evaluate verification improvements against broader test execution
+Calibrate and freeze selection policy on independent fixtures, then compare selected tests with an independently executed full relevant suite. Do not generate ground-truth labels from the candidate selector, and do not claim selected tests safely replace the full suite without that evidence.
 
 ## Minimal agent execution contract
 

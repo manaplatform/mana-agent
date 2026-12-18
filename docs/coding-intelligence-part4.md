@@ -101,7 +101,7 @@ python scripts/benchmark_repository_intelligence.py --variant candidate --naviga
   --rounds 5 --approve-fixture-checks --output /tmp/mana-coding-paired.json
 python scripts/benchmark_repository_intelligence.py --variant candidate --navigation structure \
   --case ambiguous-method --rounds 5 --approve-fixture-checks --output /tmp/mana-coding-symbol.json
-python scripts/benchmark_verification_intelligence.py
+python scripts/benchmark_verification_intelligence.py --split calibration --output /tmp/p1-e0-calibration
 ```
 
 For an authorized live comparison, use the fixture runner's `--live` option,

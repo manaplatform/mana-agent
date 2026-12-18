@@ -55,8 +55,12 @@ class VerificationDiagnostic:
             self.category, self.code, path, self.test,
             " ".join(_VOLATILE.sub("#", self.message).split()),
         ])
-        return {**{key: value for key, value in asdict(self).items() if value not in (None, "")},
-                "id": identity, "cause": "unconfirmed"}
+        payload = {**{key: value for key, value in asdict(self).items() if value not in (None, "")},
+                   "id": identity, "cause": "unresolved"}
+        from mana_agent.coding.verification_intelligence import classify_diagnostic_cause
+
+        payload["cause"] = classify_diagnostic_cause(payload)
+        return payload
 
 
 def _backend(argv: tuple[str, ...]) -> str:
@@ -275,6 +279,9 @@ def command_observation(argv, output: str, *, passed: bool, exit_code: int | Non
         capture_truncated |= entry.get("length", 0) < len(output) or not entry.get("reference")
     # Preserve the compatibility preview. Structured groups carry earlier diagnostics.
     coverage = None if setup or exit_code not in {0, 1} else failure_coverage(argv, output, capture_truncated=capture_truncated)
-    return {**observation, **({"failure_coverage": coverage} if coverage else {}),
+    from mana_agent.coding.verification_intelligence import group_diagnostics
+
+    diagnostics = group_diagnostics(observation.get("diagnostics") or ())
+    return {**observation, "diagnostics": diagnostics, **({"failure_coverage": coverage} if coverage else {}),
             "output": output[-2000:], "capture_truncated": capture_truncated,
             "preview_truncated": len(output) > 2000}

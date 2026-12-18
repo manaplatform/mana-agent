@@ -442,8 +442,8 @@ and an in-memory artifact sink. The gateway integration regression tests
 actual output retention, exact approval, repair and completion.
 
 ```bash
-PYTHONPATH=/path/to/part-2/src venv/bin/python scripts/benchmark_verification_intelligence.py
-PYTHONPATH=src venv/bin/python scripts/benchmark_verification_intelligence.py
+PYTHONPATH=src venv/bin/python scripts/benchmark_verification_intelligence.py --split calibration --output /tmp/p1-e0-calibration
+PYTHONPATH=src venv/bin/python scripts/benchmark_verification_intelligence.py --split held-out --output /tmp/p1-e0-held-out
 PYTHONPATH=/path/to/part-2/src venv/bin/python scripts/benchmark_repository_intelligence.py --variant candidate --rounds 1 --output /tmp/mana-part3-reference.json
 PYTHONPATH=src venv/bin/python scripts/benchmark_repository_intelligence.py --variant candidate --rounds 1 --output /tmp/mana-part3-candidate.json
 ```

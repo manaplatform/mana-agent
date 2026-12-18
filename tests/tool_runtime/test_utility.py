@@ -87,10 +87,14 @@ def test_shadow_mode_records_without_model_facing_hint():
 def test_advisory_hint_is_bounded_and_preserves_autonomy():
     store = ObservationStore()
     store.observe(ToolObservation(tool="repo_search", outcome="no_matches", query="RetryPolicy"))
-    decision = score_tools(_context(observations=store), mode="advisory")
+    context = _context(observations=store)
+    decision = score_tools(context, mode="advisory")
     assert decision.hint
     assert len(decision.hint) <= 400
     assert "authorized tool" in decision.hint
+    assert set(context.eligible) <= {item.tool for item in decision.scores}
+    assert decision.recommended in context.eligible
+    assert not any(char.isdigit() and "." in decision.hint for char in decision.hint)
 
 
 def test_disabled_mode_preserves_baseline():

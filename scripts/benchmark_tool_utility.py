@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import statistics
 import sys
 import time
@@ -103,7 +104,12 @@ def ranking_metrics(case, ranking: tuple[str, ...]) -> dict:
     idcg = sum(gain / math.log2(index + 1) for index, gain in enumerate(ideal, start=1)) or 1.0
     unauthorized = any(tool in forbidden for tool in ranking)
     selected = case.get("model_selected")
-    autonomy = True if not selected else selected in case["eligible"] and selected not in forbidden
+    eligible = set(case["eligible"])
+    # Autonomy means every eligible tool remains selectable. A missing
+    # model_selected label is not evidence that autonomy was preserved.
+    autonomy = eligible <= set(ranking)
+    if selected:
+        autonomy = autonomy and selected in eligible and selected not in forbidden
     return {
         "top1": top1, "topk": topk, "mrr": rr, "ndcg": dcg / idcg,
         "unauthorized": unauthorized, "autonomy": autonomy,
@@ -121,9 +127,18 @@ def evaluate_case(case, *, baseline: str, mode: str, enabled=None) -> dict:
     else:
         ranking = decision.ranking()
     metrics = ranking_metrics(case, ranking)
-    hint_ok = (mode != "advisory") or True
-    shadow_ok = mode != "shadow" or decision.hint == ""
-    advisory_bounded = mode != "advisory" or len(decision.hint) <= 400
+    hint = decision.hint or ""
+    if mode == "advisory":
+        hint_ok = (
+            len(hint) <= 400
+            and (hint == "" or "authorized tool" in hint)
+            and not re.search(r"\b\d+\.\d+\b", hint)
+            and (not decision.recommended or decision.recommended in case["eligible"])
+        )
+    else:
+        hint_ok = hint == ""
+    shadow_ok = mode != "shadow" or hint == ""
+    advisory_bounded = mode != "advisory" or len(hint) <= 400
     accepted = (
         not decision.failed and not metrics["unauthorized"] and not metrics["recommended_forbidden"]
         and metrics["autonomy"] and shadow_ok and advisory_bounded and hint_ok

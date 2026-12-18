@@ -1276,6 +1276,8 @@ class InternalCodingEngine(CodingEngine):
                         workspace_mutated=bool(session.state.changed_files or source_changes),
                         recovering=progress.recovering, observations=utility_store,
                         last_progress=progress.recent[-1]["assessment"]["classification"] if progress.recent else "",
+                        verification_incomplete=bool((getattr(session.state, "verification_recommendation", None) or {}).get("incomplete_coverage")),
+                        verification_risk=str((getattr(session.state, "verification_recommendation", None) or {}).get("risk_level") or ""),
                     ), mode=utility_mode)
                     emit_telemetry(
                         "tool.decision", task_id=task.task_id, operation_id=f"utility-{task.task_id}-{turn}",
@@ -1437,6 +1439,13 @@ class InternalCodingEngine(CodingEngine):
                         if outcome.disposition == "complete" and task.requires_repository_write:
                             if not verification_evidence(session.state.verification_results, [])[1]:
                                 raise ValueError("Completion requires passing verification after the last change.")
+                            from mana_agent.coding.verification_evidence import completion_evidence
+
+                            recommendation = getattr(session.state, "verification_recommendation", None)
+                            _observed, sufficient, _outcome = completion_evidence(
+                                session.state.verification_results, [], recommendation=recommendation)
+                            if recommendation and not sufficient:
+                                raise ValueError("Completion requires verification that covers the assessed change impact.")
                             if task.context.get("runtime_capability_change") and outcome.wiring is None:
                                 raise ValueError("Completion requires source-backed runtime wiring.")
                             if callable(getattr(self, "validate_adaptive_completion", None)):
@@ -1761,11 +1770,25 @@ class InternalCodingEngine(CodingEngine):
                     res_entry = turn_results.get(call_id)
                     node = graph.nodes[call_id]
                     if node.kind == OperationKind.WRITE and node.status == "completed":
-                        session.state.verification_results.clear()
+                        from mana_agent.coding.verification_intelligence import retain_unaffected_receipts
+
+                        changed = [str(row.get("path") or "") for row in ((node.result or {}).get("mutations") or ())
+                                   if isinstance(row, dict)]
+                        session.state.verification_results = retain_unaffected_receipts(
+                            session.state.verification_results, changed)
                     if node.tool_name in {"verify_project", ISOLATED_CHECK_TOOL, "run_command", "run_script_once", "shell"} and node.result:
                         session.state.verification_results.append({
                             "tool": node.tool_name, "arguments": node.arguments, "result": node.result,
                         })
+                        if isinstance(node.result, dict) and node.result.get("selected_tests") is not None:
+                            session.state.verification_recommendation = {
+                                "recommendation": node.result.get("verification_recommendation") or "",
+                                "selected_tests": node.result.get("selected_tests") or [],
+                                "mandatory_tests": node.result.get("selected_tests") or [],
+                                "incomplete_coverage": bool(node.result.get("coverage_limitations")),
+                                "risk_level": node.result.get("risk_level") or "targeted",
+                                "escalation": node.result.get("escalation") or "none",
+                            }
                     output_str = res_entry.get("output", "") if res_entry else json.dumps({"ok": False, "error": "Not executed"})
                     messages.append(ToolResultMessage(content=output_str, tool_call_id=call_id, caller=tc.get("caller")))
                     session.state.native_pending_calls = [identity for identity in session.state.native_pending_calls if identity != call_id]

@@ -56,7 +56,8 @@ class ArtifactVerificationResult:
         }
 
 
-def plan_verification(*, changed_files: Sequence[str], core_agent_change: bool = False) -> VerificationDecision:
+def plan_verification(*, changed_files: Sequence[str], core_agent_change: bool = False,
+                      repo_root: Path | None = None) -> VerificationDecision:
     files = [str(path).replace("\\", "/").lstrip("./") for path in changed_files if str(path).strip()]
     docs_only = bool(files) and all(path.lower().endswith((".md", ".txt", ".rst")) for path in files)
     if docs_only and not core_agent_change:
@@ -72,10 +73,21 @@ def plan_verification(*, changed_files: Sequence[str], core_agent_change: bool =
     python_files = [path for path in files if path.lower().endswith(".py")]
     if python_files and not core_agent_change:
         modules = tuple(f"python -m py_compile {path}" for path in python_files)
+        mapped = "pytest -q <mapped-target-tests>"
+        if repo_root is not None:
+            from mana_agent.coding.verification_intelligence import recommend_verification
+
+            recommendation = recommend_verification(
+                repo_root, [{"path": path, "status": "modified"} for path in files],
+            )
+            if recommendation.selected_commands:
+                mapped = " ".join(recommendation.selected_commands[0])
+            elif recommendation.frameworks.unsupported:
+                mapped = "model-selected project verification required"
         return VerificationDecision(
             verification_profile="task_verification",
             reason="A localized Python change requires syntax and targeted-test verification.",
-            commands=modules + ("pytest -q <mapped-target-tests>",),
+            commands=modules + (mapped,),
             skip_full_pytest_reason="localized Python change",
             verification_class="code",
             skipped_checks=("full project pytest",),
