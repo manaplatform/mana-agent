@@ -3454,7 +3454,8 @@ async def run_isolated_verification(root: Path, command: VerificationCommand, *,
               (result.exit_code == 0 if command.expected == "pass" else
                result.exit_code > 0 and result.exit_code not in {126, 127} and command.output_marker in output))
     observed = command_observation(command.argv, output, passed=result.exit_code == 0,
-        exit_code=result.exit_code, operation=current_operation(), capture_truncated=result.capture_truncated)
+        exit_code=result.exit_code, operation=current_operation(), capture_truncated=result.capture_truncated,
+        cwd=command.cwd)
     return {"argv": list(command.argv), "cwd": command.cwd, "exit_code": result.exit_code,
             "passed": passed and observed["verification_available"], **observed,
             "environment_identity": canonical_digest(["isolated", image_lookup.stdout.strip()]),

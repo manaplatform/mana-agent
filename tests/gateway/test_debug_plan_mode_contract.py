@@ -3620,7 +3620,8 @@ def test_checkout_git_verification_is_invalid_before_docker(mode_gateway, monkey
 
 
 @pytest.mark.parametrize("setup_exit", [0, 7])
-def test_adaptive_coding_verification_runs_setup_in_the_same_snapshot(tmp_path, monkeypatch, setup_exit):
+@pytest.mark.parametrize("argv", [("ctest",), ("pytest", "-v", "test_app.py")])
+def test_adaptive_coding_verification_runs_setup_in_the_same_snapshot(tmp_path, monkeypatch, setup_exit, argv):
     import asyncio
 
     import mana_agent.execution.providers.local_docker as docker
@@ -3630,6 +3631,7 @@ def test_adaptive_coding_verification_runs_setup_in_the_same_snapshot(tmp_path, 
 
     root = tmp_path.resolve()
     (root / "app.py").write_text("source\n")
+    (root / "nested").mkdir()
     calls = []
     cleanups = []
 
@@ -3650,14 +3652,19 @@ def test_adaptive_coding_verification_runs_setup_in_the_same_snapshot(tmp_path, 
 
         async def execute(self, handle, request):
             calls.append(request.argv)
+            assert request.cwd == "nested"
             assert (handle / request.environment["TMPDIR"].removeprefix("/workspace/")).is_dir()
             if request.argv == ["make"]:
                 (handle / "build-marker").touch()
                 exit_code = setup_exit
+                stdout = ""
             else:
                 assert (handle / "build-marker").is_file()
                 exit_code = 0
-            return ExecutionResult(exit_code=exit_code, started_at=utc_now(), completed_at=utc_now(),
+                stdout = ("test_app.py::test_handler PASSED [100%]\n"
+                          "=================== 1 passed in 0.10s ===================\n"
+                          if argv[0] == "pytest" else "")
+            return ExecutionResult(exit_code=exit_code, stdout=stdout, started_at=utc_now(), completed_at=utc_now(),
                                    provider="fixture", sandbox_id="fixture")
 
         async def cleanup(self, handle):
@@ -3667,12 +3674,14 @@ def test_adaptive_coding_verification_runs_setup_in_the_same_snapshot(tmp_path, 
     monkeypatch.setattr(mode_module.subprocess, "run", run)
     monkeypatch.setattr(docker, "LocalDockerProvider", Provider)
     result = asyncio.run(mode_module.run_isolated_verification(root,
-        AdaptiveVerificationCommand(argv=("ctest",), setup_argv=(("make",),)), task_id="fixture"))
+        AdaptiveVerificationCommand(argv=argv, cwd="nested", setup_argv=(("make",),)), task_id="fixture"))
 
     assert result["passed"] is (setup_exit == 0)
     assert result["exit_code"] == (None if setup_exit else 0)
     assert result["setup_receipts"][0]["exit_code"] == setup_exit
-    assert calls == ([["make"]] if setup_exit else [["make"], ["ctest"]])
+    assert calls == ([["make"]] if setup_exit else [["make"], list(argv)])
+    if setup_exit == 0 and argv[0] == "pytest":
+        assert result["test_execution"]["complete_files"] == ["nested/test_app.py"]
     assert len(cleanups) == 1
     assert not (root / "build-marker").exists()
 

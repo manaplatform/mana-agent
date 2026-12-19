@@ -19,7 +19,8 @@ All notable repository changes should be recorded here.
 ### Verification Intelligence — P1-E0
 
 - 2026-12-19 — Derive required verification coverage from current ToolRunner
-  receipts and observed pytest file outcomes. Filtered, skipped, stale, or
+  receipts and observed pytest file outcomes, including checks in nested
+  snapshot directories. Filtered, skipped, stale, or
   unrelated checks leave the corresponding required scope open. Authorized
   full-file checks can satisfy the same requirements in different groupings.
   Finalize benchmark selection and disposition before running the independent
