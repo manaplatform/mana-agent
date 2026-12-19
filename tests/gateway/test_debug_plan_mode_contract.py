@@ -4370,6 +4370,7 @@ def test_runtime_acceptance_requires_more_than_static_checks(mode_gateway):
     ("auth-alternative", True, "verified"),
     ("missing-mapping", True, "partially_verified"),
     ("missing-dependency", False, "blocked"),
+    ("direct-blocked", False, "blocked"),
     ("static", False, "partially_verified"),
 ])
 def test_p1_e0_host_completion_with_real_verification(mode_gateway, monkeypatch, scenario, expected_success, outcome):
@@ -4400,7 +4401,7 @@ def test_p1_e0_host_completion_with_real_verification(mode_gateway, monkeypatch,
                          "\ndef test_also_ok():\n    assert answer() > 0\n")
     if scenario == "skipped":
         test_file.write_text(test_file.read_text() + "\nimport pytest\n\n@pytest.mark.skip\ndef test_required():\n    pass\n")
-    elif scenario == "missing-dependency":
+    elif scenario in {"missing-dependency", "direct-blocked"}:
         test_file.write_text("import definitely_missing_p1_fixture_dependency\n" + test_file.read_text())
     elif scenario == "missing-mapping":
         test_file.write_text("def test_other_contract():\n    assert True\n")
@@ -4446,6 +4447,10 @@ def test_p1_e0_host_completion_with_real_verification(mode_gateway, monkeypatch,
                 elif scenario == "new-conftest":
                     (root / "tests" / "conftest.py").write_text("# added after execution\n")
                 identity, name, args = "complete", CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Verified."}
+                if scenario == "direct-blocked":
+                    identity, name, args = "block", CODING_RESULT_TOOL, {
+                        "disposition": "blocked", "summary": "The pytest dependency could not be imported.",
+                    }
             else:
                 assert not expected_success
                 assert "Completion requires" in results["complete"]["error"]

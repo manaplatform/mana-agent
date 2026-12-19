@@ -559,6 +559,7 @@ class ModeWorkflow:
 
         outcome = AdaptiveCodingResult.model_validate(result["adaptive_result"])
         if outcome.disposition == "blocked":
+            self._adaptive_checks(state, root, write=write, enforce=False)
             raise RuntimeError(outcome.summary)
         if outcome.disposition == "clarify":
             self.lane.mark_blocked(child_id, reason=outcome.summary)
@@ -1164,7 +1165,7 @@ class ModeWorkflow:
             bool(source_versions) and all(versions.get(path) == digest for path, digest in source_versions.items())
         )
 
-    def _adaptive_checks(self, state, root, *, write):
+    def _adaptive_checks(self, state, root, *, write, enforce=True):
         if not write:
             return
         from mana_agent.coding.verification_evidence import qualifies_for_completion
@@ -1173,7 +1174,8 @@ class ModeWorkflow:
         )
 
         versions = state.get("adaptive_source_versions", state.get("adaptive_file_versions", {}))
-        if any(self._file_digest(root, path) != digest for path, digest in versions.items()):
+        observed_sources = {path: self._file_digest(root, path) for path in versions}
+        if enforce and observed_sources != versions:
             raise ValueError("Repository files changed. Refresh affected evidence and verify the current versions.")
         mutations = mutations_from_receipts(state.get("adaptive_file_versions") or versions)
         recommendation = recommend_verification(root, mutations).as_dict() if mutations else (
@@ -1184,10 +1186,10 @@ class ModeWorkflow:
         receipts = [row for row in state.get("verification", ()) if row.get("workspace", str(root)) == str(root)]
         inputs = set().union(*(set(row.get("input_versions") or ()) | set(row.get("source_versions") or ())
                                for row in receipts))
-        current = versions | {path: self._file_digest(root, path) for path in inputs - versions.keys()}
+        current = observed_sources | {path: self._file_digest(root, path) for path in inputs - versions.keys()}
         assessment = verification_assessment(receipts, recommendation, source_versions=current)
         state["verification_assessment"] = assessment
-        if assessment["sufficient"]:
+        if assessment["sufficient"] or not enforce:
             return
         if (state.get("runtime_capability_change") and not recommendation.get("mandatory_tests")
                 and any(qualifies_for_completion(row) for row in receipts)

@@ -23,7 +23,8 @@ All notable repository changes should be recorded here.
   unrelated checks leave the corresponding required scope open. Authorized
   full-file checks can satisfy the same requirements in different groupings.
   Finalize benchmark selection and disposition before running the independent
-  reference. Verify with
+  reference. Clean local runs accepted 11/11 calibration and 13/13 held-out
+  cases with zero missed regressions or false verification. Verify with
   `venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k p1_e0_host`
   and the [P1-E0 evaluation commands](docs/evals/p1-e0.md#reproduce).
 

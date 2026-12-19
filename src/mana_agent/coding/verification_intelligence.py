@@ -950,6 +950,8 @@ def recommend_verification(
 
 def _execution(receipt: Mapping[str, Any]) -> dict[str, Any]:
     """Summarize host-observed identities. Covered paths require bound inputs."""
+    from mana_agent.coding.verification_evidence import pytest_selects_files
+
     report = receipt.get("test_execution") or {}
     files = report.get("files") or {}
     ran = {"passed", "failed", "xpassed"}
@@ -962,8 +964,11 @@ def _execution(receipt: Mapping[str, Any]) -> dict[str, Any]:
                          or exit_code == 1 and bool(failed)) and receipt.get("verification_available") is not False
                         and receipt.get("purpose", "acceptance") == "acceptance"
                         and receipt.get("expected", "pass") == "pass")
-    verified = sorted(path for path in set(passed) & set(report.get("complete_files") or ())
-                      if command_finished and bound.get(path) not in {None, "missing", "unavailable"})
+    complete = report.get("complete_files") or ()
+    verified = []
+    if command_finished and pytest_selects_files(receipt.get("argv") or (), receipt.get("cwd", "."), complete):
+        verified = sorted(path for path in set(passed) & set(complete)
+                          if bound.get(path) not in {None, "missing", "unavailable"})
     return {"selected_tests": report.get("selected_tests") or [],
             "executed_tests": sorted(path for path, counts in files.items() if counts.keys() & ran),
             "passed_tests": sorted(path for path, counts in files.items() if counts.get("passed")),
@@ -982,10 +987,7 @@ def _is_current(receipt: Mapping[str, Any], versions: Mapping[str, str] | None) 
 def receipt_covers_tests(
     receipt: Mapping[str, Any], tests: Sequence[str], *, source_versions: Mapping[str, str] | None = None,
 ) -> bool:
-    from mana_agent.coding.verification_evidence import pytest_selects_files
-
     return (_is_current(receipt, source_versions)
-            and pytest_selects_files(receipt.get("argv") or (), receipt.get("cwd", "."), tests)
             and set(tests).issubset(_execution(receipt)["verified_scope"]))
 
 
@@ -1003,7 +1005,8 @@ def verification_assessment(
     recommended = set(scope.get("recommended_tests") or scope.get("selected_tests") or ())
     mapped_sources: dict[str, set[str]] = defaultdict(set)
     for mapping in scope.get("mappings", ()):
-        mapped_sources[mapping["test"]].add(mapping["source"])
+        if mapping["confidence"] in {"confirmed", "static", "syntactic"}:
+            mapped_sources[mapping["test"]].add(mapping["source"])
     # Broad regression requirements also exercise current task-owned inputs.
     changed_sources = {change["path"] for change in scope.get("changes", ()) if change["task_owned"]}
     observed = {key: set() for key in ("selected_tests", "executed_tests", "passed_tests", "failed_tests", "skipped_tests")}
@@ -1031,7 +1034,7 @@ def verification_assessment(
         unresolved_failure.update(failed_scope & required)
         for path in execution["verified_scope"]:
             relevant_sources = mapped_sources.get(path) or (changed_sources if path in required else set())
-            if relevant_sources <= bound_sources and receipt_covers_tests(receipt, (path,)):
+            if relevant_sources <= bound_sources:
                 covered.add(path)
                 unresolved_failure.discard(path)
         # Recognized pytest runs with missing per-test outcomes have unknown coverage.
