@@ -1160,15 +1160,8 @@ class ProgrammaticExecutionSession:
             self.state.verification_results = retain_unaffected_receipts(self.state.verification_results, changed)
         if tool_name in {"verify_project", ISOLATED_CHECK_TOOL, "run_command", "run_script_once", "shell"}:
             self.state.verification_results.append({"tool": tool_name, "arguments": arguments, "result": result})
-            if isinstance(result, dict) and result.get("verification_recommendation"):
-                self.state.verification_recommendation = {
-                    "recommendation": result.get("verification_recommendation"),
-                    "selected_tests": result.get("selected_tests") or [],
-                    "mandatory_tests": result.get("unverified_scope") or result.get("selected_tests") or [],
-                    "incomplete_coverage": bool(result.get("coverage_limitations")),
-                    "risk_level": result.get("risk_level") or "targeted",
-                    "escalation": result.get("escalation") or "none",
-                }
+            if tool_name == ISOLATED_CHECK_TOOL and result.get("verification_policy_scope"):
+                self.state.verification_recommendation = result["verification_policy_scope"]
 
         # Track mutations and commands
         if result.get("ok"):

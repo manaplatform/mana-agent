@@ -19,7 +19,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from mana_agent.compat import tomllib
 
-POLICY = "p1-e0-v1"
+POLICY = "p1-e0-v2"
 _FILE_LIMIT = 128
 _TEST_LIMIT = 64
 _CANDIDATE_LIMIT = 32
@@ -176,6 +176,8 @@ class VerificationRecommendation:
     frameworks: FrameworkDiscovery
     changes: tuple[ChangeRecord, ...]
     dependencies: tuple[DependencyLink, ...]
+    requires_runtime: bool = False
+    unresolved_requirement: bool = False
     overhead_ms: float = 0.0
     ranking: tuple[tuple[str, float], ...] = ()
 
@@ -184,10 +186,13 @@ class VerificationRecommendation:
             "policy": self.policy,
             "risk_level": self.risk_level,
             "risk_signals": list(self.risk_signals),
+            "recommended_tests": list(self.selected_tests),
             "selected_tests": list(self.selected_tests),
             "selected_commands": [list(command) for command in self.selected_commands],
             "mappings": [row.as_dict() for row in self.mappings],
             "mandatory_tests": list(self.mandatory_tests),
+            "requires_runtime": self.requires_runtime,
+            "unresolved_requirement": self.unresolved_requirement,
             "incomplete_coverage": self.incomplete_coverage,
             "coverage_limitations": list(self.coverage_limitations),
             "escalation": self.escalation,
@@ -344,13 +349,13 @@ def discover_frameworks(root: Path) -> FrameworkDiscovery:
             )
         ).lower()
         if "pytest" in tool or "pytest" in deps or (root / "pytest.ini").is_file():
-            add("pytest", ("python", "-m", "pytest", "-q"), "pyproject.toml")
+            add("pytest", ("python", "-m", "pytest", "-v"), "pyproject.toml")
         if "unittest" in deps:
             add("unittest", ("python", "-m", "unittest"), "pyproject.toml")
     if (root / "pytest.ini").is_file():
-        add("pytest", ("python", "-m", "pytest", "-q"), "pytest.ini")
+        add("pytest", ("python", "-m", "pytest", "-v"), "pytest.ini")
     if (root / "setup.cfg").is_file() and "pytest" in _read_text(root / "setup.cfg").lower():
-        add("pytest", ("python", "-m", "pytest", "-q"), "setup.cfg")
+        add("pytest", ("python", "-m", "pytest", "-v"), "setup.cfg")
     package = root / "package.json"
     if package.is_file():
         configs.append("package.json")
@@ -392,7 +397,7 @@ def discover_frameworks(root: Path) -> FrameworkDiscovery:
             text = _read_text(path).lower()
             configs.append(path.relative_to(root).as_posix())
             if "pytest" in text:
-                add("pytest", ("python", "-m", "pytest", "-q"), path.relative_to(root).as_posix())
+                add("pytest", ("python", "-m", "pytest", "-v"), path.relative_to(root).as_posix())
             if "vitest" in text:
                 add("vitest", ("npx", "vitest", "run"), path.relative_to(root).as_posix())
             if "jest" in text:
@@ -404,7 +409,7 @@ def discover_frameworks(root: Path) -> FrameworkDiscovery:
     if not frameworks:
         files, _ = enumerate_repository(root, limit=64)
         if any(path.endswith(".py") for path in files) and any(_is_test_path(path) for path in files):
-            add("pytest", ("python", "-m", "pytest", "-q"), "")
+            add("pytest", ("python", "-m", "pytest", "-v"), "")
             limitations.append("Python tests were inferred from layout; no framework config was found")
         else:
             limitations.append("No supported test framework was identified from repository evidence")
@@ -412,12 +417,11 @@ def discover_frameworks(root: Path) -> FrameworkDiscovery:
     return FrameworkDiscovery(tuple(frameworks), tuple(commands), tuple(dict.fromkeys(configs)), tuple(limitations))
 
 
-def discover_tests(root: Path, frameworks: FrameworkDiscovery | None = None) -> tuple[str, ...]:
-    files, truncated = enumerate_repository(root)
+def discover_tests(root: Path, frameworks: FrameworkDiscovery | None = None, *,
+                   limit: int = _FILE_LIMIT) -> tuple[str, ...]:
+    files, _ = enumerate_repository(root, limit=limit)
     tests = [path for path in files if _is_test_path(path)]
-    if truncated:
-        tests = tests[:_TEST_LIMIT]
-    return tuple(tests[:_TEST_LIMIT])
+    return tuple(tests[:_TEST_LIMIT] if limit == _FILE_LIMIT else tests)
 
 
 def _index_documents(root: Path, paths: Sequence[str]):
@@ -595,7 +599,7 @@ def map_tests(
                 distance = min(distance, 1)
             if historical:
                 for receipt in historical:
-                    selected = receipt.get("selected_tests") or receipt.get("inputs") or ()
+                    selected = receipt.get("verified_scope") or ()
                     if test in selected and change.path in (receipt.get("changed_files") or ()):
                         reasons.append("historical_receipt")
                         confidence = "inferred" if confidence == "unresolved" else confidence
@@ -695,7 +699,7 @@ def _command_for_tests(frameworks: FrameworkDiscovery, tests: Sequence[str]) -> 
     if "pytest" in frameworks.frameworks or "unittest" in frameworks.frameworks:
         pytest_tests = [path for path in remaining if path.endswith(".py")]
         if pytest_tests:
-            commands.append(("python", "-m", "pytest", "-q", *pytest_tests[:_SELECTED_LIMIT]))
+            commands.append(("python", "-m", "pytest", "-v", *pytest_tests[:_SELECTED_LIMIT]))
             remaining = [path for path in remaining if path not in pytest_tests]
     if "go_test" in frameworks.frameworks:
         go_tests = [path for path in remaining if path.endswith("_test.go")]
@@ -715,7 +719,7 @@ def _command_for_tests(frameworks: FrameworkDiscovery, tests: Sequence[str]) -> 
 
 def _broader_commands(frameworks: FrameworkDiscovery, level: str) -> tuple[tuple[str, ...], ...]:
     if level in {"broad", "comprehensive"}:
-        return frameworks.commands[:2] or (("python", "-m", "pytest", "-q"),)
+        return frameworks.commands[:2] or (("python", "-m", "pytest", "-v"),)
     return ()
 
 
@@ -791,8 +795,9 @@ def select_tests(
     for name in critical:
         if name not in selected:
             selected.append(name)
-    mandatory = tuple(dict.fromkeys([*critical, *[row.test for row in mappings if row.confidence in {"confirmed", "static"}]]))
-    return tuple(selected[:_SELECTED_LIMIT]), ranking, mandatory[:_SELECTED_LIMIT]
+    mandatory = tuple(dict.fromkeys([*critical, *[row.test for row in mappings
+                                                 if row.confidence in {"confirmed", "static", "syntactic"}]]))
+    return tuple(selected[:_SELECTED_LIMIT]), ranking, mandatory
 
 
 def recommend_escalation(
@@ -806,8 +811,10 @@ def recommend_escalation(
     unsupported: bool = False,
     stale: bool = False,
 ) -> str:
-    if unsupported or (incomplete and risk_level in {"broad", "comprehensive"}):
+    if unsupported:
         return "broad"
+    if risk_level in {"broad", "comprehensive"}:
+        return risk_level
     if incomplete:
         return "affected_component"
     if last_failed and risk_level == "targeted":
@@ -888,7 +895,6 @@ def recommend_verification(
     )
     if tests and (not selected or (incomplete and risk_level in {"broad", "comprehensive", "affected_component"})):
         selected = tuple(dict.fromkeys([*selected, *tests]))[:_SELECTED_LIMIT]
-        mandatory = tuple(dict.fromkeys([*mandatory, *selected]))[:_SELECTED_LIMIT]
     limitations = []
     if truncated:
         limitations.append("repository enumeration truncated")
@@ -903,9 +909,22 @@ def recommend_verification(
         incomplete = True
     mapped_sources = {row.source for row in mappings if row.confidence in {"confirmed", "static", "syntactic"}}
     owned_sources = {change.path for change in changes if change.task_owned and "source" in change.categories}
-    if owned_sources - mapped_sources:
+    unmapped = owned_sources - mapped_sources
+    if unmapped:
         incomplete = True
         limitations.append("one or more changed sources have no confident test mapping")
+    requires_runtime = bool(owned_sources or set(risk_signals).intersection({
+        "authentication_or_authorization", "database_schema", "dependency_upgrade", "shared_infrastructure",
+    }))
+    # A broad change with sparse direct evidence needs independent regression scope.
+    # A well-mapped component can use its individual required tests in any grouping.
+    needs_regression_scope = requires_runtime and (
+        incomplete or "dependency_upgrade" in risk_signals
+        or risk_level in {"broad", "comprehensive"} and len(mandatory) < 2
+    )
+    if needs_regression_scope:
+        mandatory = tuple(dict.fromkeys([*mandatory, *tests]))
+    unresolved_requirement = requires_runtime and not mandatory and not frameworks.unsupported
     escalation = recommend_escalation(
         risk_level=risk_level, incomplete=incomplete, selected=selected, mandatory=mandatory,
         last_failed=failed_verification, last_passed_targeted=last_passed_targeted,
@@ -920,6 +939,7 @@ def recommend_verification(
         incomplete_coverage=incomplete, coverage_limitations=tuple(dict.fromkeys(limitations)),
         escalation=escalation, recommendation="", frameworks=frameworks, changes=changes,
         dependencies=dependencies, overhead_ms=0.0, ranking=ranking,
+        requires_runtime=requires_runtime, unresolved_requirement=unresolved_requirement,
     )
     hint = compact_recommendation(recommendation)
     overhead = (time.perf_counter() - started) * 1000
@@ -928,29 +948,121 @@ def recommend_verification(
     )
 
 
-def receipt_covers_tests(receipt: Mapping[str, Any], tests: Sequence[str]) -> bool:
-    argv = [str(part) for part in (receipt.get("argv") or (receipt.get("result") or {}).get("argv") or ())]
-    joined = " ".join(argv)
-    if not tests:
-        return True
-    if any(token in argv for token in ("./...",".")) or argv[-2:] == ["pytest", "-q"] or argv[-1:] == ["-q"] and "pytest" in argv and not any(part.endswith(".py") for part in argv):
-        return True
-    if "cargo" in argv and "test" in argv and not any(part.endswith(".rs") for part in argv[2:]):
-        return True
-    covered = {path for path in tests if path in joined or PurePosixPath(path).name in joined}
-    selected = receipt.get("selected_tests") or (receipt.get("result") or {}).get("selected_tests") or ()
-    covered.update(path for path in selected if path in tests)
-    return set(tests) <= covered or bool(covered) and set(tests) <= set(selected or covered)
+def _execution(receipt: Mapping[str, Any]) -> dict[str, Any]:
+    """Summarize host-observed identities. Covered paths require bound inputs."""
+    report = receipt.get("test_execution") or {}
+    files = report.get("files") or {}
+    ran = {"passed", "failed", "xpassed"}
+    passed = sorted(path for path, counts in files.items() if counts.keys() == {"passed"})
+    failed = sorted(path for path, counts in files.items() if counts.keys() & {"failed", "error", "xpassed"})
+    skipped = sorted(path for path, counts in files.items() if counts.keys() & {"skipped", "xfailed"})
+    bound = (receipt.get("input_versions") or {}) | (receipt.get("source_versions") or {})
+    exit_code = receipt.get("exit_code")
+    command_finished = ((exit_code == 0 and receipt.get("passed") is True
+                         or exit_code == 1 and bool(failed)) and receipt.get("verification_available") is not False
+                        and receipt.get("purpose", "acceptance") == "acceptance"
+                        and receipt.get("expected", "pass") == "pass")
+    verified = sorted(path for path in set(passed) & set(report.get("complete_files") or ())
+                      if command_finished and bound.get(path) not in {None, "missing", "unavailable"})
+    return {"selected_tests": report.get("selected_tests") or [],
+            "executed_tests": sorted(path for path, counts in files.items() if counts.keys() & ran),
+            "passed_tests": sorted(path for path, counts in files.items() if counts.get("passed")),
+            "failed_tests": failed, "skipped_tests": skipped, "verified_scope": verified}
 
 
-def _scope(recommendation: VerificationRecommendation | Mapping[str, Any] | None) -> dict[str, Any] | None:
-    if recommendation is None:
-        return None
-    if isinstance(recommendation, VerificationRecommendation):
-        return recommendation.as_dict()
-    if isinstance(recommendation, Mapping):
-        return dict(recommendation)
-    return None
+def _is_current(receipt: Mapping[str, Any], versions: Mapping[str, str] | None) -> bool:
+    if receipt.get("freshness") == "stale" or receipt.get("outcome_classification") == "stale":
+        return False
+    if versions is None:
+        return True
+    bound = (receipt.get("source_versions") or {}) | (receipt.get("input_versions") or {})
+    return all(versions.get(path) == digest for path, digest in bound.items())
+
+
+def receipt_covers_tests(
+    receipt: Mapping[str, Any], tests: Sequence[str], *, source_versions: Mapping[str, str] | None = None,
+) -> bool:
+    from mana_agent.coding.verification_evidence import pytest_selects_files
+
+    return (_is_current(receipt, source_versions)
+            and pytest_selects_files(receipt.get("argv") or (), receipt.get("cwd", "."), tests)
+            and set(tests).issubset(_execution(receipt)["verified_scope"]))
+
+
+def verification_assessment(
+    receipts: Sequence[Mapping[str, Any]],
+    recommendation: VerificationRecommendation | Mapping[str, Any] | None,
+    *,
+    source_versions: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    from mana_agent.coding.models import ISOLATED_CHECK_TOOL
+    from mana_agent.coding.verification_evidence import check_identity, pytest_arguments, qualifies_for_completion
+
+    scope = recommendation.as_dict() if isinstance(recommendation, VerificationRecommendation) else recommendation or {}
+    required = set(scope.get("mandatory_tests") or ())
+    recommended = set(scope.get("recommended_tests") or scope.get("selected_tests") or ())
+    mapped_sources: dict[str, set[str]] = defaultdict(set)
+    for mapping in scope.get("mappings", ()):
+        mapped_sources[mapping["test"]].add(mapping["source"])
+    # Broad regression requirements also exercise current task-owned inputs.
+    changed_sources = {change["path"] for change in scope.get("changes", ()) if change["task_owned"]}
+    observed = {key: set() for key in ("selected_tests", "executed_tests", "passed_tests", "failed_tests", "skipped_tests")}
+    covered = set()
+    unresolved_failure = set()
+    passing_checks: dict[tuple, bool] = {}
+    stale = unavailable = failed = False
+    for row in receipts:
+        if "tool" in row and row["tool"] != ISOLATED_CHECK_TOOL:
+            continue
+        receipt = row.get("result", row)
+        if not isinstance(receipt, Mapping) or not receipt.get("argv"):
+            continue
+        if not _is_current(receipt, source_versions):
+            stale = True
+            continue
+        if receipt.get("purpose", "acceptance") != "acceptance" or receipt.get("expected", "pass") != "pass":
+            continue
+        execution = _execution(receipt)
+        for key, paths in observed.items():
+            paths.update(execution[key])
+        bound_sources = set(receipt.get("source_versions") or ()) | set(receipt.get("input_versions") or ())
+        failed_scope = set(execution["failed_tests"]) | set(execution["skipped_tests"])
+        covered.difference_update(failed_scope)
+        unresolved_failure.update(failed_scope & required)
+        for path in execution["verified_scope"]:
+            relevant_sources = mapped_sources.get(path) or (changed_sources if path in required else set())
+            if relevant_sources <= bound_sources and receipt_covers_tests(receipt, (path,)):
+                covered.add(path)
+                unresolved_failure.discard(path)
+        # Recognized pytest runs with missing per-test outcomes have unknown coverage.
+        # Preserve project-specific acceptance commands for tasks without named tests.
+        reported = pytest_arguments(receipt["argv"]) is None or bool(execution["verified_scope"])
+        passing_checks[check_identity(receipt)] = reported and qualifies_for_completion(
+            receipt, require_runtime=bool(scope.get("requires_runtime")))
+        unavailable |= receipt.get("verification_available") is False or receipt.get("exit_code") in {None, 126, 127}
+        failed |= receipt.get("passed") is False
+    any_pass = any(passing_checks.values())
+    missing = required - covered
+    unresolved = bool(scope.get("unresolved_requirement"))
+    sufficient = not unresolved and (not missing if required else any_pass)
+    if sufficient:
+        outcome = "partially_verified" if scope.get("incomplete_coverage") else "verified"
+        reason = "Current evidence covers required verification."
+    elif unavailable or unresolved:
+        outcome, reason = "blocked", "Required runtime verification could not be established."
+    elif stale and not (any_pass or covered or observed["executed_tests"]):
+        outcome, reason = "stale", "Verification inputs changed. Obtain current evidence for the required scope."
+    elif unresolved_failure & observed["failed_tests"] or failed and not any_pass and not covered:
+        outcome, reason = "failed", "A required check failed or lacks a passing receipt."
+    elif observed["executed_tests"] or missing or any_pass:
+        outcome, reason = "partially_verified", "Mandatory verification is missing current passing coverage."
+    else:
+        outcome, reason = "not_executed", "No current qualifying acceptance receipt."
+    return {"sufficient": sufficient, "outcome_classification": outcome, "sufficiency_reason": reason,
+            "recommended_tests": sorted(recommended), "required_tests": sorted(required),
+            **{key: sorted(paths) for key, paths in observed.items()},
+            "verified_scope": sorted(covered), "unverified_scope": sorted((required | recommended) - covered),
+            "missing_required_scope": sorted(missing)}
 
 
 def assess_sufficiency(
@@ -959,42 +1071,8 @@ def assess_sufficiency(
     *,
     source_versions: Mapping[str, str] | None = None,
 ) -> tuple[bool, str, str]:
-    """Return sufficient, outcome class, and reason. Passing one test is not full verification."""
-    from mana_agent.coding.verification_evidence import qualifies_for_completion
-
-    current = []
-    for row in receipts:
-        result = row.get("result") if isinstance(row.get("result"), dict) else row
-        if not isinstance(result, dict):
-            continue
-        if source_versions and result.get("source_versions") not in (None, source_versions) and result.get("source_versions"):
-            bound = result.get("bound_scope") or result.get("source_versions") or {}
-            if isinstance(bound, Mapping) and any(source_versions.get(path) != digest for path, digest in bound.items() if path in source_versions):
-                continue
-        current.append(result)
-    passing = [row for row in current if qualifies_for_completion({**row, "argv": row.get("argv") or [], "purpose": row.get("purpose", "acceptance")})]
-    if not passing:
-        failed = any(row.get("passed") is False for row in current)
-        return False, "failed" if failed else "not_executed", "no current qualifying acceptance receipt"
-    scope = _scope(recommendation)
-    if scope is None:
-        return True, "verified", "qualifying receipt without assessed scope"
-    if any(row.get("freshness") == "stale" or row.get("outcome_classification") == "stale" for row in current):
-        return False, "stale", "stale verification cannot establish current correctness"
-    mandatory = tuple(scope.get("mandatory_tests") or ())
-    selected = tuple(scope.get("selected_tests") or ())
-    covered = [test for test in mandatory if any(receipt_covers_tests(row, (test,)) for row in passing)]
-    missing = [test for test in mandatory if test not in covered]
-    broader = any(receipt_covers_tests(row, mandatory or selected) for row in passing)
-    if missing and not broader:
-        return False, "partially_verified", "mandatory relevant tests were not executed"
-    if scope.get("escalation") in {"broad", "comprehensive"} and not broader:
-        return False, "partially_verified", "required broader verification has not been executed"
-    if scope.get("incomplete_coverage") and scope.get("risk_level") in {"broad", "comprehensive"} and not broader:
-        return False, "partially_verified", "incomplete impact coverage requires conservative verification"
-    if scope.get("incomplete_coverage"):
-        return True, "partially_verified", "focused evidence recorded with incomplete coverage"
-    return True, "verified", "current receipts cover the assessed mandatory scope"
+    assessment = verification_assessment(receipts, recommendation, source_versions=source_versions)
+    return assessment["sufficient"], assessment["outcome_classification"], assessment["sufficiency_reason"]
 
 
 def retain_unaffected_receipts(
@@ -1011,7 +1089,6 @@ def retain_unaffected_receipts(
             bound.update(_posix(path) for path in (result.get("bound_scope") or ()))
             bound.update(_posix(path) for path in (result.get("source_versions") or {}))
             bound.update(_posix(path) for path in (result.get("input_versions") or {}))
-            bound.update(_posix(path) for path in (result.get("selected_tests") or ()))
         if not bound:
             continue
         if bound & affected:

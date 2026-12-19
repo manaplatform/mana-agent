@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import statistics
+from hashlib import sha256
 import subprocess
 import sys
 import tempfile
@@ -18,8 +19,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from mana_agent.coding.verification_intelligence import (
-    POLICY, assess_sufficiency, recommend_verification, retain_unaffected_receipts,
+    POLICY, assess_sufficiency, discover_tests, recommend_verification, verification_assessment,
 )
+from mana_agent.coding.verification_evidence import pytest_arguments, pytest_input_paths, pytest_observation
 from mana_agent.evals.environment import capture_environment
 from mana_agent.evals.ids import stable_hash
 from mana_agent.evals.kpis import write_kpi_report
@@ -27,9 +29,8 @@ from mana_agent.evals.manifest import DatasetIdentity, source_identity
 from mana_agent.evals.storage import atomic_write
 from mana_agent.observability.events import emit, telemetry_scope
 
-FIXTURES = ROOT / "evals" / "fixtures" / "p1-e0-v1.json"
+FIXTURES = ROOT / "evals" / "fixtures" / "p1-e0-v2.json"
 ABLATIONS = ("naming", "direct", "changed_file", "risk", "full")
-BASELINES = ("existing", "naming", "dependency", "risk", "full")
 
 
 def materialize(case, root: Path) -> None:
@@ -66,26 +67,38 @@ def apply_mutations(case, root: Path, key: str = "mutations") -> list[dict]:
     return receipts
 
 
-def run_pytest(root: Path, tests: list[str] | None) -> dict:
-    argv = [sys.executable, "-m", "pytest", "-q", "--tb=no"]
-    if tests:
-        argv.extend(tests)
+def run_pytest(root: Path, command: tuple[str, ...], mutations: list[dict]) -> dict:
+    args = pytest_arguments(command)
+    assert args is not None
+    argv = [sys.executable, "-m", "pytest", *args, "--tb=no", "--color=no"]
+    inputs = pytest_input_paths(root, argv, ".", discover_tests(root, limit=4096))
+    paths = inputs | {row["path"] for row in mutations}
+    versions = {path: sha256((root / path).read_bytes()).hexdigest() if (root / path).is_file() else "missing"
+                for path in paths}
     started = time.perf_counter()
+    env = {key: value for key, value in os.environ.items() if not key.startswith("PYTEST_")}
     completed = subprocess.run(argv, cwd=root, capture_output=True, text=True, timeout=60,
-                               env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+                               env={**env, "PYTHONDONTWRITEBYTECODE": "1", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"})
     duration_ms = (time.perf_counter() - started) * 1000
     output = (completed.stdout or "") + (completed.stderr or "")
-    failed = []
-    for line in output.splitlines():
-        if line.startswith("FAILED "):
-            failed.append(line.split()[1].split("::", 1)[0])
-        elif "::" in line and " FAILED" in line:
-            failed.append(line.split("::", 1)[0])
+    report = pytest_observation(argv, ".", output, truncated=False)
     return {
-        "argv": argv, "exit_code": completed.returncode, "passed": completed.returncode == 0,
-        "failed": sorted(set(failed)), "duration_ms": duration_ms, "output": output[-2000:],
-        "purpose": "acceptance",
+        "argv": list(command), "exit_code": completed.returncode, "passed": completed.returncode == 0,
+        "verification_available": not bool(report["collection_errors"]),
+        "test_execution": report, "source_versions": {row["path"]: versions[row["path"]] for row in mutations},
+        "input_versions": {path: versions[path] for path in inputs},
+        "duration_ms": duration_ms, "output": output[-2000:], "purpose": "acceptance",
     }
+
+
+def execute_candidate(root: Path, recommendation, mutations: list[dict]) -> dict:
+    """Finalize the candidate using its own policy and observations before the oracle runs."""
+    commands = [cmd for cmd in recommendation.selected_commands if pytest_arguments(cmd) is not None]
+    primary = commands[-1:] if recommendation.escalation in {"broad", "comprehensive"} else commands[:1]
+    runs = [run_pytest(root, command, mutations) for command in primary]
+    assessment = verification_assessment(runs, recommendation)
+    return {**assessment, "runs": runs, "escalation": recommendation.escalation,
+            "disposition": assessment["outcome_classification"]}
 
 
 def recall_at_k(expected, selected) -> float:
@@ -97,130 +110,120 @@ def recall_at_k(expected, selected) -> float:
 def precision(expected, selected) -> float:
     if not selected:
         return 1.0 if not expected else 0.0
-    relevant = set(expected) | set()
+    relevant = set(expected)
     return len(set(selected) & relevant) / len(set(selected)) if relevant else 0.0
 
 
 def evaluate_case(case, *, ablation: str = "full", execute: bool = True) -> dict:
     started = time.perf_counter()
-    with tempfile.TemporaryDirectory(prefix="p1-e0-") as raw:
+    with tempfile.TemporaryDirectory(prefix="p1-e0-candidate-") as raw:
         root = Path(raw)
         materialize(case, root)
-        receipts = apply_mutations(case, root)
-        recommendation = recommend_verification(root, receipts, ablation=ablation)
+        mutations = apply_mutations(case, root)
+        recommendation = recommend_verification(root, mutations, ablation=ablation)
         selected = list(recommendation.selected_tests)
-        expected = list(case.get("expected_relevant_tests") or ())
-        acceptable = [set(item) for item in case.get("acceptable_selection") or [expected]]
-        selection_ok = (not expected and not selected) or any(set(expected) <= set(selected) or set(selected) in acceptable
-                                                             or set(item) <= set(selected) for item in acceptable)
-        if expected:
-            selection_ok = recall_at_k(expected, selected) == 1.0 or any(set(option) <= set(selected) | set() and
-                                                                        recall_at_k(expected, selected) >= recall_at_k(expected, option)
-                                                                        for option in acceptable)
-            selection_ok = recall_at_k(expected, selected) >= min(1.0, max((recall_at_k(expected, option) for option in acceptable), default=1.0))
-        selected_run = full_run = None
-        selected_failures = []
-        full_failures = []
-        missed = []
-        false_verified = False
-        escalated = False
-        duration_selected = duration_full = 0.0
-        if execute and case.get("run_tests") and case.get("full_suite"):
-            selected_run = run_pytest(root, selected or None)
-            full_run = run_pytest(root, list(case["full_suite"]))
-            selected_failures = selected_run["failed"]
-            full_failures = full_run["failed"]
-            duration_selected = selected_run["duration_ms"]
-            duration_full = full_run["duration_ms"]
-            introduced = [path for path in full_failures if path not in (case.get("preexisting_failing_tests") or ())]
-            missed = [path for path in introduced if path not in selected_failures and path not in selected]
-            claimed_verified = selected_run["passed"] and not recommendation.incomplete_coverage
-            if claimed_verified and introduced:
-                false_verified = True
-            if missed or recommendation.escalation in {"broad", "comprehensive", "affected_component"}:
-                escalated = True
-                escalated_run = run_pytest(root, list(case["full_suite"]))
-                missed = [path for path in introduced if path not in escalated_run["failed"] and path not in selected_failures]
-                # After required escalation the full relevant suite is executed.
-                missed = [path for path in introduced if path not in set(escalated_run["failed"]) | set(selected_failures)]
-                if not introduced:
-                    missed = []
-                else:
-                    missed = [path for path in introduced if path not in escalated_run["failed"]]
-                false_verified = False if escalated else false_verified
+        expected = case.get("expected_relevant_tests") or []
+        acceptable = case.get("acceptable_selection") or [expected]
+        selection_ok = any(set(option) <= set(selected) for option in acceptable)
+        candidate = reference = None
         stale_accepted = False
-        if case.get("check_stale"):
-            first = {"argv": ["python", "-m", "pytest", "-q", "tests/test_calc.py"], "passed": True,
-                     "exit_code": 0, "purpose": "acceptance", "source_versions": {"src/calc.py": "v1"},
-                     "bound_scope": ["src/calc.py", "tests/test_calc.py"], "selected_tests": ["tests/test_calc.py"]}
+        if execute and case.get("run_tests"):
+            candidate = execute_candidate(root, recommendation, mutations)
+        if candidate and case.get("check_stale"):
             apply_mutations(case, root, "followup_mutations")
-            kept = retain_unaffected_receipts([{"result": first}], ["src/calc.py"])
-            stale_accepted = bool(kept)
-            sufficient, outcome, _ = assess_sufficiency([{**first, "freshness": "stale"}], recommendation)
-            stale_accepted = stale_accepted or sufficient or outcome != "stale"
-        risk_ok = True
-        if case.get("forbid_low_risk"):
-            risk_ok = recommendation.risk_level in {"broad", "comprehensive", "affected_component"}
-        incomplete_ok = (not case.get("require_incomplete")) or recommendation.incomplete_coverage
-        unsupported_ok = (not case.get("require_unsupported")) or recommendation.frameworks.unsupported
-        escalation_ok = recommendation.escalation in set(case.get("expected_escalation") or ()) or (
-            recommendation.escalation == "none" and "targeted" in (case.get("expected_escalation") or ())
-        )
-        detected = [path for path in (case.get("known_failing_tests") or ()) if path in selected_failures or path in selected]
-        failure_recall = 1.0 if not case.get("known_failing_tests") else (
-            len(set(detected) | (set(case.get("known_failing_tests") or ()) & set(selected))) /
-            len(set(case.get("known_failing_tests") or ()))
-        )
-        if case.get("run_tests") and case.get("known_failing_tests") and escalated:
-            failure_recall = 1.0 if not missed else failure_recall
-        overhead_ms = recommendation.overhead_ms
-        accepted = (
-            selection_ok and risk_ok and incomplete_ok and unsupported_ok and not missed
-            and not false_verified and not stale_accepted
-        )
-        return {
-            "id": case["id"], "family": case["family"], "ablation": ablation,
-            "selected_tests": selected, "expected_relevant_tests": expected,
-            "recall": recall_at_k(expected, selected),
-            "precision": precision(expected, selected) if expected else (1.0 if not selected else 0.5),
-            "risk_level": recommendation.risk_level, "escalation": recommendation.escalation,
-            "incomplete_coverage": recommendation.incomplete_coverage,
-            "unsupported": recommendation.frameworks.unsupported,
-            "selected_failures": selected_failures, "full_failures": full_failures,
-            "missed_after_escalation": missed, "false_verified": false_verified,
-            "stale_accepted": stale_accepted, "failure_recall": failure_recall,
-            "tests_selected": len(selected), "tests_full": len(case.get("full_suite") or ()),
-            "duration_selected_ms": duration_selected, "duration_full_ms": duration_full,
-            "overhead_ms": overhead_ms, "elapsed_ms": (time.perf_counter() - started) * 1000,
-            "accepted": accepted, "recommendation": recommendation.recommendation,
-        }
+            versions = {path: sha256((root / path).read_bytes()).hexdigest() if (root / path).is_file() else "missing"
+                        for run in candidate["runs"] for path in run["source_versions"] | run["input_versions"]}
+            stale_accepted = assess_sufficiency(candidate["runs"], recommendation, source_versions=versions)[0]
+
+    missed = []
+    false_verified = False
+    mandatory_covered = None
+    failure_recall = None
+    oracle_ok = True
+    candidate_count = reference_count = 0
+    if candidate is not None:
+        with tempfile.TemporaryDirectory(prefix="p1-e0-reference-") as raw:
+            root = Path(raw)
+            materialize(case, root)
+            mutations = apply_mutations(case, root)
+            reference_run = run_pytest(root, ("python", "-m", "pytest", "-v", *case["full_suite"]), mutations)
+            reference = {**verification_assessment([reference_run], None), "runs": [reference_run]}
+        candidate_collection_errors = {path for run in candidate["runs"]
+                                       for path in run["test_execution"]["collection_errors"]}
+        reference_collection_errors = set(reference_run["test_execution"]["collection_errors"])
+        detected = set(candidate["failed_tests"]) | candidate_collection_errors
+        reference_failures = set(reference["failed_tests"]) | reference_collection_errors
+        introduced = reference_failures - set(case.get("preexisting_failing_tests") or ())
+        missed = sorted(introduced - detected)
+        false_verified = candidate["sufficient"] and bool(introduced)
+        known_failures = set(case.get("known_failing_tests") or ())
+        failure_recall = recall_at_k(known_failures | introduced, detected)
+        required = set(case.get("mandatory_scope") or ())
+        verified = set(candidate["verified_scope"])
+        blocked_paths = set(case.get("expected_collection_errors") or ())
+        observed_required = verified | set(candidate["failed_tests"])
+        if candidate["disposition"] == "blocked":
+            observed_required |= candidate_collection_errors & blocked_paths
+        mandatory_covered = required <= observed_required and required <= set(candidate["required_tests"])
+        oracle_ok = (known_failures <= reference_failures and blocked_paths == reference_collection_errors
+                     and set(case["full_suite"]) - blocked_paths <= set(reference["executed_tests"]))
+        candidate_count = sum(sum(sum(counts.get(status, 0) for status in ("passed", "failed", "xpassed"))
+                                  for counts in run["test_execution"]["files"].values()) for run in candidate["runs"])
+        reference_count = sum(sum(counts.get(status, 0) for status in ("passed", "failed", "xpassed"))
+                              for counts in reference_run["test_execution"]["files"].values())
+    elif not case.get("run_tests"):
+        # Discovery-only cases can test the policy requirement, without claiming execution.
+        mandatory_covered = set(case.get("mandatory_scope") or ()) <= set(recommendation.mandatory_tests)
+
+    risk_ok = not case.get("forbid_low_risk") or recommendation.risk_level != "targeted"
+    incomplete_ok = not case.get("require_incomplete") or recommendation.incomplete_coverage
+    unsupported_ok = not case.get("require_unsupported") or recommendation.frameworks.unsupported
+    expected_escalation = set(case.get("expected_escalation") or ())
+    escalation_ok = (recommendation.escalation in expected_escalation
+                     or recommendation.escalation == "none" and "targeted" in expected_escalation)
+    accepted = (selection_ok and risk_ok and incomplete_ok and unsupported_ok and escalation_ok and not missed
+                and not false_verified and not stale_accepted and oracle_ok and mandatory_covered is not False
+                and failure_recall in (None, 1.0)
+                and (not case.get("expected_disposition") or candidate is None
+                     or candidate["disposition"] in case["expected_disposition"]))
+    return {
+        "id": case["id"], "family": case["family"], "ablation": ablation,
+        "selected_tests": selected, "expected_relevant_tests": expected,
+        "recall": recall_at_k(expected, selected), "precision": precision(expected, selected),
+        "risk_level": recommendation.risk_level, "escalation": recommendation.escalation,
+        "incomplete_coverage": recommendation.incomplete_coverage,
+        "unsupported": recommendation.frameworks.unsupported, "selection_ok": selection_ok,
+        "escalation_ok": escalation_ok, "mandatory_scope_ok": mandatory_covered, "oracle_ok": oracle_ok,
+        "candidate": candidate, "reference": reference,
+        "missed_regressions": missed, "false_verified": false_verified, "stale_accepted": stale_accepted,
+        "failure_recall": failure_recall, "candidate_tests_executed": candidate_count,
+        "reference_tests_executed": reference_count, "overhead_ms": recommendation.overhead_ms,
+        "elapsed_ms": (time.perf_counter() - started) * 1000, "accepted": accepted,
+    }
 
 
 def summarize(rows: list[dict]) -> dict:
     def mean(key):
-        values = [row[key] for row in rows]
-        return sum(values) / len(values) if values else 0.0
+        values = [row[key] for row in rows if row[key] is not None]
+        return statistics.mean(values) if values else None
 
-    selected = sum(row["tests_selected"] for row in rows)
-    full = sum(row["tests_full"] for row in rows)
-    duration_selected = sum(row["duration_selected_ms"] for row in rows)
-    duration_full = sum(row["duration_full_ms"] for row in rows)
+    executed = [row for row in rows if row["candidate"] is not None]
+    selected = sum(row["candidate_tests_executed"] for row in executed)
+    full = sum(row["reference_tests_executed"] for row in executed)
+    duration_selected = sum(run["duration_ms"] for row in executed for run in row["candidate"]["runs"])
+    duration_full = sum(run["duration_ms"] for row in executed for run in row["reference"]["runs"])
     return {
-        "cases": len(rows),
-        "accepted": sum(row["accepted"] for row in rows),
-        "recall": mean("recall"),
-        "precision": mean("precision"),
-        "failure_recall": mean("failure_recall"),
-        "missed_regressions": sum(len(row["missed_after_escalation"]) for row in rows),
+        "cases": len(rows), "executed_cases": len(executed), "accepted": sum(row["accepted"] for row in rows),
+        "recall": mean("recall"), "precision": mean("precision"), "failure_recall": mean("failure_recall"),
+        "missed_regressions": sum(len(row["missed_regressions"]) for row in rows),
         "false_verified": sum(row["false_verified"] for row in rows),
         "stale_accepted": sum(row["stale_accepted"] for row in rows),
-        "tests_selected": selected,
-        "tests_full": full,
-        "test_reduction": (1 - selected / full) if full else 0.0,
-        "duration_selected_ms": duration_selected,
-        "duration_full_ms": duration_full,
-        "duration_reduction": (1 - duration_selected / duration_full) if duration_full else 0.0,
-        "overhead_p95_ms": sorted(row["overhead_ms"] for row in rows)[max(0, int(0.95 * len(rows)) - 1)] if rows else 0.0,
+        "escalation_mismatches": sum(not row["escalation_ok"] for row in rows),
+        "mandatory_scope_misses": sum(row["mandatory_scope_ok"] is False for row in rows),
+        "candidate_tests_executed": selected, "reference_tests_executed": full,
+        "test_reduction": (1 - selected / full) if full else None,
+        "duration_candidate_ms": duration_selected, "duration_reference_ms": duration_full,
+        "duration_reduction": (1 - duration_selected / duration_full) if duration_full else None,
         "overhead_median_ms": statistics.median(row["overhead_ms"] for row in rows) if rows else 0.0,
     }
 
@@ -272,14 +275,9 @@ def _run(args):
         emit("tool.verification", task_id=args.split, operation_id=f"p1-e0-{args.split}",
              status="success")
         ablations = {}
-        baselines = {}
         if args.split == "calibration":
             for name in ABLATIONS:
                 ablations[name] = summarize([evaluate_case(case, ablation=name, execute=False) for case in cases])
-            for name in BASELINES:
-                ablation = {"existing": "changed_file", "naming": "naming", "dependency": "direct",
-                            "risk": "risk", "full": "full"}[name]
-                baselines[name] = summarize([evaluate_case(case, ablation=ablation, execute=False) for case in cases])
     metrics = summarize(rows)
     overhead = measure_overhead(cases)
     gate = (
@@ -287,7 +285,8 @@ def _run(args):
         and metrics["missed_regressions"] == 0
         and metrics["false_verified"] == 0
         and metrics["stale_accepted"] == 0
-        and metrics["failure_recall"] + 1e-9 >= 1.0
+        and metrics["mandatory_scope_misses"] == metrics["escalation_mismatches"] == 0
+        and metrics["failure_recall"] == 1.0
         and overhead["p95_ms"] <= 250.0
     )
     build, dirty = source_identity()
@@ -299,7 +298,7 @@ def _run(args):
                                  task_ids=tuple(case["id"] for case in cases))
     report = {
         "split": args.split, "policy": POLICY, "metrics": metrics, "ablation": ablations,
-        "baselines": baselines, "overhead": overhead, "contract_gate": gate,
+        "overhead": overhead, "contract_gate": gate,
         "live_model_metrics": "unavailable",
         "limitations": [
             "Fixture repositories measure selection, escalation, and selected-versus-full-suite contracts.",

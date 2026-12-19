@@ -48,7 +48,8 @@ REPOSITORY_INSPECTION_DESCRIPTION = (
 VERIFICATION_DESCRIPTION = (
     "Run a focused check for the changed behavior in its owning package. Broaden for shared interfaces, "
     "integration risk or required checks. Select a baseline or diagnostic when investigating. "
-    "Use literal argv, a relative cwd, and setup_argv for prerequisites."
+    "Use literal argv, a relative cwd, and setup_argv for prerequisites. For pytest file coverage, "
+    "use -v and whole-file or directory selectors so the receipt can identify individual outcomes."
 )
 
 

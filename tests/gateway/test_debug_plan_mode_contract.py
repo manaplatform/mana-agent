@@ -4352,3 +4352,139 @@ def test_runtime_acceptance_requires_more_than_static_checks(mode_gateway):
         workflow._adaptive_checks(state, gateway.root, write=True)
     state["verification"].append({**receipt, "argv": ["python", "check.py"]})
     workflow._adaptive_checks(state, gateway.root, write=True)
+
+
+@pytest.mark.parametrize(("scenario", "expected_success", "outcome"), [
+    ("localized", True, "verified"),
+    ("optional-failure", True, "verified"),
+    ("unrelated", False, "partially_verified"),
+    ("filtered", False, "partially_verified"),
+    ("excluded", False, "partially_verified"),
+    ("configuration-filter", False, "partially_verified"),
+    ("skipped", False, "partially_verified"),
+    ("wrong-cwd", False, "partially_verified"),
+    ("stale-test", False, "stale"),
+    ("stale-config", False, "stale"),
+    ("new-conftest", False, "stale"),
+    ("auth-focused", False, "partially_verified"),
+    ("auth-alternative", True, "verified"),
+    ("missing-mapping", True, "partially_verified"),
+    ("missing-dependency", False, "blocked"),
+    ("static", False, "partially_verified"),
+])
+def test_p1_e0_host_completion_with_real_verification(mode_gateway, monkeypatch, scenario, expected_success, outcome):
+    import getpass
+
+    from mana_agent.coding.facade import UnifiedCodingAgentFacade
+    from mana_agent.coding.internal_engine import InternalCodingEngine
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+    from mana_agent.human_inbox.models import ResponseSubmission
+
+    gateway, workflow = mode_gateway
+    gateway._entry_router.llm = Decisions()
+    root = gateway.root
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    entry = "auth" if scenario.startswith("auth") else "app"
+    source = root / f"{entry}.py"
+    source.write_text("def answer():\n    return 1\n")
+    config = root / "pyproject.toml"
+    config.write_text('[tool.pytest.ini_options]\npythonpath = ["."]\naddopts = "-p no:cacheprovider"\n')
+    if scenario == "configuration-filter":
+        config.write_text(config.read_text().replace('-p no:cacheprovider', '-p no:cacheprovider -k test_ok'))
+    (root / "tests").mkdir()
+    required = f"tests/test_{entry}.py"
+    test_file = root / required
+    test_file.write_text(f"from {entry} import answer\n\ndef test_ok():\n    assert answer() == 2\n"
+                         "\ndef test_also_ok():\n    assert answer() > 0\n")
+    if scenario == "skipped":
+        test_file.write_text(test_file.read_text() + "\nimport pytest\n\n@pytest.mark.skip\ndef test_required():\n    pass\n")
+    elif scenario == "missing-dependency":
+        test_file.write_text("import definitely_missing_p1_fixture_dependency\n" + test_file.read_text())
+    elif scenario == "missing-mapping":
+        test_file.write_text("def test_other_contract():\n    assert True\n")
+    for name in (f"test_{entry}_extras", f"test_{entry}_values"):
+        (root / "tests" / f"{name}.py").write_text("def test_other_contract():\n    assert True\n")
+    unrelated = "tests/test_other.py"
+    (root / unrelated).write_text(f"def test_ok():\n    assert {scenario != 'optional-failure'}\n")
+
+    extra = [required]
+    cwd = "."
+    if scenario == "unrelated":
+        extra = [unrelated]
+    elif scenario == "filtered":
+        extra = [required, "-k", "test_also_ok"]
+    elif scenario == "excluded":
+        extra = ["tests", f"--ignore={required}"]
+    elif scenario in {"auth-alternative", "missing-mapping", "optional-failure"}:
+        extra = ["."]
+    elif scenario == "wrong-cwd":
+        cwd = "other"
+        (root / cwd / "tests").mkdir(parents=True)
+        (root / cwd / required).write_text("def test_ok():\n    assert True\n")
+    argv = [sys.executable, "-m", "pytest", "-v", *extra]
+    if scenario == "static":
+        argv = [sys.executable, "-m", "compileall", source.name]
+
+    class Model:
+        turn = 0
+
+        async def generate(self, messages, *, continuation):
+            self.turn += 1
+            results = {msg.tool_call_id: json.loads(msg.content) for msg in messages if msg.role == "tool"}
+            if self.turn == 1:
+                identity, name, args = "edit", "write_file", {"path": source.name, "content": "def answer():\n    return 2\n"}
+            elif self.turn == 2:
+                identity, name, args = "check", ISOLATED_CHECK_TOOL, {"argv": argv, "cwd": cwd}
+            elif self.turn == 3:
+                assert "check" in results
+                if scenario == "stale-test":
+                    test_file.write_text(test_file.read_text() + "\n# changed after execution\n")
+                elif scenario == "stale-config":
+                    config.write_text(config.read_text() + "\n# changed after execution\n")
+                elif scenario == "new-conftest":
+                    (root / "tests" / "conftest.py").write_text("# added after execution\n")
+                identity, name, args = "complete", CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Verified."}
+            else:
+                assert not expected_success
+                assert "Completion requires" in results["complete"]["error"]
+                identity, name, args = "block", CODING_RESULT_TOOL, {
+                    "disposition": "blocked", "summary": "Required tests lack current passing coverage.",
+                }
+            if scenario == "localized" and name == ISOLATED_CHECK_TOOL:
+                return ModelResponse(tool_calls=[{"id": identity, "name": name, "args": args,
+                                                  "caller": {"type": "program", "call_id": "verification-program"}}])
+            return ModelResponse(tool_calls=[{"id": identity, "name": name, "args": args}])
+
+    gateway._coding_agent = UnifiedCodingAgentFacade(repo_root=root, default_mode="internal",
+        internal_engine=InternalCodingEngine(llm_client=Model(), programmatic_tool_calling_enabled=False))
+    result = workflow.start("session", f"Edit {source.name} and check the changed behavior", mode="auto",
+                            repair=True, workflow=workflow_choice())
+    while result.status == "input_required":
+        task_id, pending = result.data["task_id"], result.data["inbox_id"]
+        item = workflow.inbox.repository.get(pending)
+        workflow.inbox.respond(ResponseSubmission(
+            inbox_item_id=pending, operation=ResponseOperation.APPROVE, actor_id=getpass.getuser(),
+            current_action_digest=item.action_digest, idempotency_key=f"p1-e0:{pending}",
+        ))
+        result = workflow.wait_for_response(task_id, pending, timeout=10)
+    assert result.data.get("goal_satisfied") == expected_success, result.message
+    assert result.data.get("verification_assessment", {}).get("outcome_classification") == outcome, result.message
+    check, = result.data["verification"]
+    if scenario == "localized":
+        assert len(check["recommended_tests"]) == 3
+        assert check["required_tests"] == check["selected_tests"] == check["executed_tests"] == check["verified_scope"] == [required]
+        assert len(check["unverified_scope"]) == 2
+    if scenario == "optional-failure":
+        assert check["failed_tests"] == [unrelated]
+        assert required in check["verified_scope"]
+    if scenario == "wrong-cwd":
+        assert check["executed_tests"] == [f"other/{required}"]
+        assert required not in check["verified_scope"]
+    if scenario in {"filtered", "skipped", "static"}:
+        assert required not in check["verified_scope"]
+    if scenario == "skipped":
+        assert check["skipped_tests"] == [required]
+    if scenario == "auth-alternative":
+        assert len(check["verified_scope"]) > 1

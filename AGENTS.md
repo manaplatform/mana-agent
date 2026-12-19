@@ -458,7 +458,13 @@ Select tests from mutation receipts, dependency relationships, framework configu
 Use actual change impact, dependency confidence, and unresolved coverage to decide whether targeted, affected-component, broad, or comprehensive checks are sufficient. Do not assign low risk merely because a diff is small.
 
 ### Rule 115 — Do not treat a passing targeted test as full-suite success
-A passing selected test set does not establish that the repository or the full relevant suite is verified.
+Keep recommended, required, selected, executed, passed, failed, and skipped test
+identities distinct. Derive verified scope only from current host-owned
+execution evidence. Test paths, the command working directory, framework
+filters, skips, and source and configuration freshness must support that
+scope. Block completion only when required scope lacks qualifying evidence.
+Accept equivalent authorized checks when their observed coverage satisfies
+the same requirements. Report any remaining unverified scope.
 
 ### Rule 116 — Reject stale verification evidence
 Do not present results from an old source revision as evidence for a new patch. Invalidate affected receipts after relevant mutations and preserve unrelated current observations when source and dependency evidence still support them.
@@ -476,7 +482,12 @@ Test discovery, shell verification, and check execution must use the existing re
 A failed check is evidence for inspection and corrective patching. Do not repeat an unchanged failing command without a justified retry, and do not weaken assertions to obtain a pass.
 
 ### Rule 121 — Evaluate verification improvements against broader test execution
-Calibrate and freeze selection policy on independent fixtures, then compare selected tests with an independently executed full relevant suite. Do not generate ground-truth labels from the candidate selector, and do not claim selected tests safely replace the full suite without that evidence.
+Calibrate and freeze the selection policy before running held-out fixtures.
+Finalize candidate actions, escalation, and verification disposition using
+candidate evidence before executing the independent reference. Compare
+observed outcomes, including missed regressions, false verification,
+mandatory scope, and actual execution cost. Keep evaluator labels and oracle
+results out of candidate decisions.
 
 ## Minimal agent execution contract
 

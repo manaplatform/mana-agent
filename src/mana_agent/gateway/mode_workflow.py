@@ -983,7 +983,12 @@ class ModeWorkflow:
 
     def _verify_adaptive(self, task_id, child_id, root, state, command, *, approval_id=""):
         from mana_agent.coding.adaptive import AdaptiveVerificationCommand
-        from mana_agent.coding.verification_evidence import check_identity, compare_check, verification_kind
+        from mana_agent.coding.verification_evidence import (
+            check_identity, compare_check, pytest_arguments, pytest_input_paths, verification_kind,
+        )
+        from mana_agent.coding.verification_intelligence import (
+            discover_tests, mutations_from_receipts, recommend_verification, verification_assessment,
+        )
         from mana_agent.multi_agent.agents.tool_runner_agent import assert_tool_runner, current_operation
         from mana_agent.transactional_actions.adapters import _redact_argv
 
@@ -992,7 +997,17 @@ class ModeWorkflow:
         receipts = self._adaptive_mutations(child_id, root=root)
         versions = {path: self._file_digest(root, path)
                     for path in sorted(receipts.keys() | set(state.get("adaptive_read_drift_paths", ())))}
+        recommendation = recommend_verification(root, mutations_from_receipts(receipts))
         inputs = set(getattr(command, "inputs", ()))
+        inputs.update(recommendation.frameworks.config_files)
+        if pytest_arguments(command.argv) is not None:
+            tests = discover_tests(root, limit=4096)
+            inputs.update(pytest_input_paths(root, command.argv, command.cwd, tests))
+            affected_sources = {mapping.source for mapping in recommendation.mappings if mapping.test in inputs}
+            inputs.update(link.target for link in recommendation.dependencies if link.source in affected_sources
+                          and link.resolution in {"confirmed", "static", "syntactic"}
+                          and (root / link.target).is_file())
+
         for argv in (*getattr(command, "setup_argv", ()), command.argv):
             for argument in argv[1:]:
                 if not argument or argument.startswith("-"):
@@ -1075,34 +1090,21 @@ class ModeWorkflow:
                 getattr(command, "setup_argv", ()), versions, input_versions, outcome["passed"], outcome["exit_code"],
                 [setup["exit_code"] for setup in outcome.get("setup_receipts", ())],
             ])
-            from mana_agent.coding.verification_intelligence import (
-                assess_sufficiency, mutations_from_receipts, recommend_verification,
-            )
-
-            recommendation = recommend_verification(
-                root, mutations_from_receipts(receipts),
-                failed_verification=receipt.get("passed") is False,
-                last_passed_targeted=receipt.get("passed") is True,
-            )
-            bound = sorted({*versions, *input_versions, *recommendation.selected_tests,
-                            *(change.path for change in recommendation.changes)})
-            sufficient, outcome_class, reason = assess_sufficiency([receipt], recommendation, source_versions=versions)
+            scope = recommendation.as_dict()
             receipt.update({
-                "selected_tests": list(recommendation.selected_tests),
-                "bound_scope": bound,
-                "verified_scope": list(recommendation.selected_tests if receipt.get("passed") else ()),
-                "unverified_scope": [path for path in recommendation.mandatory_tests
-                                     if path not in recommendation.selected_tests or not receipt.get("passed")],
+                **verification_assessment([receipt], scope, source_versions=versions | input_versions),
+                "bound_scope": sorted(versions.keys() | input_versions.keys()),
                 "coverage_limitations": list(recommendation.coverage_limitations),
-                "outcome_classification": outcome_class if receipt.get("passed") else (
-                    "blocked" if receipt.get("verification_available") is False else "failed"),
                 "verification_recommendation": recommendation.recommendation,
+                "verification_policy_scope": {key: scope[key] for key in (
+                    "recommendation", "recommended_tests", "mandatory_tests", "risk_level", "escalation",
+                    "incomplete_coverage", "requires_runtime", "unresolved_requirement",
+                )},
                 "risk_level": recommendation.risk_level,
                 "escalation": recommendation.escalation,
-                "sufficiency_reason": reason,
                 "workspace": str(root),
             })
-            state["verification_recommendation"] = recommendation.as_dict()
+            state["verification_recommendation"] = scope
             state.setdefault("verification", []).append(receipt)
             self._persist(task_id, state)
         operation.emit("tool.verification", metadata={
@@ -1163,43 +1165,38 @@ class ModeWorkflow:
         )
 
     def _adaptive_checks(self, state, root, *, write):
-        from mana_agent.coding.verification_evidence import check_identity, qualifies_for_completion
+        if not write:
+            return
+        from mana_agent.coding.verification_evidence import qualifies_for_completion
+        from mana_agent.coding.verification_intelligence import (
+            mutations_from_receipts, recommend_verification, verification_assessment,
+        )
 
         versions = state.get("adaptive_source_versions", state.get("adaptive_file_versions", {}))
         if any(self._file_digest(root, path) != digest for path, digest in versions.items()):
             raise ValueError("Repository files changed. Refresh affected evidence and verify the current versions.")
-        checks = {}
-        require_runtime = state.get("runtime_capability_change", False)
-        input_digests = dict(versions)
-        for row in state.get("verification", []):
-            if row["expected"] == "pass" and row.get("purpose", "acceptance") == "acceptance":
-                key = check_identity(row)
-                identity = row.get("command_identity") or canonical_digest(key)
-                inputs = row.get("input_versions", {})
-                for path in inputs.keys() - input_digests.keys():
-                    input_digests[path] = self._file_digest(root, path)
-                current = self._receipt_still_current(row, versions) and all(input_digests[path] == digest for path, digest in inputs.items())
-                checks[identity] = (key, current and qualifies_for_completion(row),
-                                    current and qualifies_for_completion(row, require_runtime=True))
-        if write and (not checks or not all(passed for _, passed, _ in checks.values())):
-            missing = [f"{shlex.join(key[0])} in {key[1]}" for key, passed, _ in checks.values() if not passed]
-            raise ValueError("Completion requires passing focused verification against the current changes."
-                             + (f" Re-run {', '.join(missing)}." if missing else ""))
-        if write and require_runtime and not any(runtime for _, _, runtime in checks.values()):
+        mutations = mutations_from_receipts(state.get("adaptive_file_versions") or versions)
+        recommendation = recommend_verification(root, mutations).as_dict() if mutations else (
+            state.get("verification_recommendation") or {})
+        if state.get("runtime_capability_change"):
+            recommendation = {**recommendation, "requires_runtime": True}
+        state["verification_recommendation"] = recommendation
+        receipts = [row for row in state.get("verification", ()) if row.get("workspace", str(root)) == str(root)]
+        inputs = set().union(*(set(row.get("input_versions") or ()) | set(row.get("source_versions") or ())
+                               for row in receipts))
+        current = versions | {path: self._file_digest(root, path) for path in inputs - versions.keys()}
+        assessment = verification_assessment(receipts, recommendation, source_versions=current)
+        state["verification_assessment"] = assessment
+        if assessment["sufficient"]:
+            return
+        if (state.get("runtime_capability_change") and not recommendation.get("mandatory_tests")
+                and any(qualifies_for_completion(row) for row in receipts)
+                and not any(qualifies_for_completion(row, require_runtime=True) for row in receipts)):
             raise ValueError("Run a check that exercises the changed runtime path. Static checks only cover syntax or types.")
-        if write:
-            from mana_agent.coding.verification_intelligence import (
-                assess_sufficiency, mutations_from_receipts, recommend_verification,
-            )
-
-            mutations = mutations_from_receipts(state.get("adaptive_file_versions") or versions)
-            recommendation = state.get("verification_recommendation")
-            if mutations:
-                recommendation = recommend_verification(root, mutations).as_dict()
-                state["verification_recommendation"] = recommendation
-            sufficient, outcome, reason = assess_sufficiency(state.get("verification", []), recommendation)
-            if not sufficient:
-                raise ValueError("Completion requires verification that covers the assessed change impact. " + reason)
+        missing = assessment["missing_required_scope"]
+        detail = f" Required without passing coverage: {', '.join(missing[:8])}." if missing else ""
+        raise ValueError("Completion requires passing focused verification against the current changes. "
+                         + assessment["sufficiency_reason"] + detail)
 
     def _saved_investigation(self, task_id: str, child_id: str) -> tuple[TaskBoardItem, TaskRecord, SavedInvestigation] | None:
         child = self.board.store.repository.get_task_or_none(child_id) if child_id else None
@@ -3242,6 +3239,7 @@ class ModeWorkflow:
         data = {"task_id": task_id, "phase": state["phase"], "mode": state["mode"],
                 "mode_reason": state.get("mode_reason", ""), "changed_files": state["files_changed"],
                 "goal_satisfied": completed, "repository_observations": report,
+                **({"verification_assessment": state["verification_assessment"]} if state.get("verification_assessment") else {}),
                 "used_coding_agent": state.get("used_coding_agent", False),
                 "verification": state.get("verification", []), "strategy": state.get("strategy", state["mode"])}
         if completed:
@@ -3333,7 +3331,7 @@ async def run_checkout_verification(root: Path, command: AdaptiveVerificationCom
                 diagnostic_pass = bool(marker and marker == command.output_marker and marker in safe_output)
             return {**command_observation(argv, output, passed=exit_code == 0,
                                          exit_code=exit_code, operation=operation,
-                                         capture_truncated=capture_truncated, setup=setup),
+                                         capture_truncated=capture_truncated, setup=setup, cwd=command.cwd),
                     "expected_failure_observed": diagnostic_pass}
 
         adapter = ShellActionAdapter(

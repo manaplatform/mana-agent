@@ -1440,19 +1440,19 @@ class InternalCodingEngine(CodingEngine):
                             raise ValueError("Submit one direct terminal result by itself.")
                         outcome = AdaptiveCodingResult.model_validate(call.get("args"))
                         if outcome.disposition == "complete" and task.requires_repository_write:
-                            if not verification_evidence(session.state.verification_results, [])[1]:
-                                raise ValueError("Completion requires passing verification after the last change.")
-                            from mana_agent.coding.verification_evidence import completion_evidence
-
-                            recommendation = getattr(session.state, "verification_recommendation", None)
-                            _observed, sufficient, _outcome = completion_evidence(
-                                session.state.verification_results, [], recommendation=recommendation)
-                            if recommendation and not sufficient:
-                                raise ValueError("Completion requires verification that covers the assessed change impact.")
                             if task.context.get("runtime_capability_change") and outcome.wiring is None:
                                 raise ValueError("Completion requires source-backed runtime wiring.")
                             if callable(getattr(self, "validate_adaptive_completion", None)):
+                                # The gateway owns fresh checkout evidence and the assessed required scope.
                                 self.validate_adaptive_completion()
+                            else:
+                                from mana_agent.coding.verification_evidence import completion_evidence
+
+                                _observed, sufficient, _outcome = completion_evidence(
+                                    session.state.verification_results, [],
+                                    recommendation=session.state.verification_recommendation)
+                                if not sufficient:
+                                    raise ValueError("Completion requires passing verification that covers the assessed change impact.")
                         if (outcome.disposition == "complete" and not task.requires_repository_write
                                 and not any(row.get("ok") for row in session.state.executed_operations)):
                             raise ValueError("Complete the diagnosis using an observed tool result.")
@@ -1783,15 +1783,8 @@ class InternalCodingEngine(CodingEngine):
                         session.state.verification_results.append({
                             "tool": node.tool_name, "arguments": node.arguments, "result": node.result,
                         })
-                        if isinstance(node.result, dict) and node.result.get("selected_tests") is not None:
-                            session.state.verification_recommendation = {
-                                "recommendation": node.result.get("verification_recommendation") or "",
-                                "selected_tests": node.result.get("selected_tests") or [],
-                                "mandatory_tests": node.result.get("selected_tests") or [],
-                                "incomplete_coverage": bool(node.result.get("coverage_limitations")),
-                                "risk_level": node.result.get("risk_level") or "targeted",
-                                "escalation": node.result.get("escalation") or "none",
-                            }
+                        if node.tool_name == ISOLATED_CHECK_TOOL and node.result.get("verification_policy_scope"):
+                            session.state.verification_recommendation = node.result["verification_policy_scope"]
                     output_str = res_entry.get("output", "") if res_entry else json.dumps({"ok": False, "error": "Not executed"})
                     messages.append(ToolResultMessage(content=output_str, tool_call_id=call_id, caller=tc.get("caller")))
                     session.state.native_pending_calls = [identity for identity in session.state.native_pending_calls if identity != call_id]

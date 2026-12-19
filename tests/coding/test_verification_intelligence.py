@@ -153,7 +153,7 @@ def test_passing_one_unrelated_check_is_not_sufficient(tmp_path):
     if recommendation.mandatory_tests:
         assert sufficient is False
         assert outcome == "partially_verified"
-        assert "mandatory" in reason or "broader" in reason
+        assert "mandatory" in reason.lower() or "broader" in reason
 
 
 def test_stale_receipts_cannot_establish_current_correctness():
@@ -260,3 +260,37 @@ def test_select_tests_ablation_naming_does_not_invent_direct_imports(tmp_path):
     )
     assert isinstance(selected, tuple)
     assert ranking == tuple(sorted(ranking, key=lambda item: (-item[1], item[0])))
+
+
+def test_evaluator_does_not_rescue_a_missed_regression():
+    from scripts.benchmark_verification_intelligence import evaluate_case
+
+    case = {
+        "id": "unmapped-fixture-regression",
+        "family": "evaluator_counterexample",
+        "repository": {
+            "pyproject.toml": '[tool.pytest.ini_options]\npythonpath = ["src"]\n',
+            "src/calc.py": "def add(left, right):\n    return left + right\n",
+            "tests/test_calc.py": "from calc import add\n\ndef test_zero():\n    assert add(0, 0) == 0\n",
+            "tests/test_independent.py": (
+                "import importlib\n\ndef test_independent():\n"
+                "    operation = getattr(importlib.import_module('ca' + 'lc'), 'a' + 'dd')\n"
+                "    assert operation(2, 2) == 5\n"
+            ),
+        },
+        "mutations": [{"path": "src/calc.py", "status": "modified",
+                       "content": "def add(left, right):\n    return left + right\n"}],
+        "expected_relevant_tests": ["tests/test_calc.py"],
+        "expected_escalation": ["none"],
+        "mandatory_scope": ["tests/test_calc.py"],
+        "full_suite": ["tests/test_calc.py", "tests/test_independent.py"],
+        "known_failing_tests": ["tests/test_independent.py"],
+        "run_tests": True,
+    }
+    row = evaluate_case(case)
+    assert row["candidate"]["disposition"] == "verified"
+    assert row["escalation"] == "none"
+    assert row["missed_regressions"] == ["tests/test_independent.py"]
+    assert row["failure_recall"] == 0
+    assert row["false_verified"]
+    assert not row["accepted"]

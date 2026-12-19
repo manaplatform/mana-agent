@@ -18,6 +18,15 @@ All notable repository changes should be recorded here.
 
 ### Verification Intelligence — P1-E0
 
+- 2026-12-19 — Derive required verification coverage from current ToolRunner
+  receipts and observed pytest file outcomes. Filtered, skipped, stale, or
+  unrelated checks leave the corresponding required scope open. Authorized
+  full-file checks can satisfy the same requirements in different groupings.
+  Finalize benchmark selection and disposition before running the independent
+  reference. Verify with
+  `venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k p1_e0_host`
+  and the [P1-E0 evaluation commands](docs/evals/p1-e0.md#reproduce).
+
 - 2026-12-18 — After a later write, native coding again reserves the remaining
   tool call for a focused check even when an earlier receipt was retained.
   P1-E0 keeps receipts whose bound scope misses the new path, which previously

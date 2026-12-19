@@ -265,10 +265,18 @@ def failure_coverage(argv, output: str, *, capture_truncated: bool) -> dict | No
 
 
 def command_observation(argv, output: str, *, passed: bool, exit_code: int | None,
-                        operation=None, capture_truncated: bool = False, setup: bool = False) -> dict:
+                        operation=None, capture_truncated: bool = False, setup: bool = False, cwd: str = ".") -> dict:
     protected = getattr(operation, "protected", ())
     output = safe_text(redact_json_line(output), limit=None, protected=protected)
     observation = describe_output(argv, output, passed=passed, exit_code=exit_code, setup=setup)
+    if not setup and exit_code in {0, 1, 2}:
+        from mana_agent.coding.verification_evidence import pytest_observation
+
+        execution = pytest_observation(argv, cwd, _ANSI.sub("", output), truncated=capture_truncated)
+        if execution:
+            observation["test_execution"] = execution
+            if execution["collection_errors"]:
+                observation["verification_available"] = False
     if operation is not None and output:
         before = len(operation.references.get("verification", ()))
         operation.retain("verification", output)
