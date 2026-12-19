@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from pathlib import Path
 from typing import Any
@@ -302,3 +303,159 @@ def test_executor_signals_running_thread_and_waits_before_returning(stop_reason)
     assert json.loads(results["running"]["output"])["reconciliation_required"]
     assert not json.loads(results["pending"]["output"])["reconciliation_required"]
     assert not json.loads(results["queued"]["output"])["reconciliation_required"]
+
+
+def test_typed_edges_preserve_ordering_and_success_provenance() -> None:
+    graph = DependencyGraph.build([
+        {"id": "edit", "name": "write_file", "args": {"path": "src/a.py"}},
+        {"id": "inspect", "name": "read_file", "args": {"path": "src/a.py", "after": "edit"}},
+        {"id": "need", "name": "read_file", "args": {"path": "README.md"}, "depends_on": ["edit"]},
+    ])
+    kinds = {(edge.predecessor, edge.successor): edge for edge in graph.edges}
+    assert kinds[("edit", "inspect")].requires_success is False
+    assert kinds[("edit", "need")].kind == "success"
+    assert kinds[("edit", "need")].provenance == "explicit_depends_on"
+
+
+def test_host_read_only_command_can_overlap_independent_reads() -> None:
+    from mana_agent.multi_agent.tools.operation_policy import OperationPolicy
+
+    policy = {
+        "run_command": OperationPolicy("shell", "command"),
+        "read_file": OperationPolicy("read", "read_only"),
+    }
+    graph = DependencyGraph.build([
+        {"id": "status", "name": "run_command", "args": {"argv": ["git", "status"]}},
+        {"id": "read", "name": "read_file", "args": {"path": "README.md"}},
+    ], policies=policy)
+    assert graph.nodes["status"].read_only_effect is True
+    assert graph.nodes["status"].effect == "read_only_command"
+    assert "status" not in graph.nodes["read"].dependencies
+
+
+def test_unknown_shell_and_verification_remain_repository_scoped() -> None:
+    from mana_agent.multi_agent.tools.operation_policy import OperationPolicy
+
+    policy = {
+        "run_command": OperationPolicy("shell", "command"),
+        "write_file": OperationPolicy("write", "mutation"),
+        "verify_coding_change": OperationPolicy("test", "command"),
+        "read_file": OperationPolicy("read", "read_only"),
+    }
+    graph = DependencyGraph.build([
+        {"id": "write", "name": "write_file", "args": {"path": "src/a.py", "content": "x"}},
+        {"id": "shell", "name": "run_command", "args": {"command": "make all"}},
+        {"id": "check", "name": "verify_coding_change", "args": {"argv": ["pytest", "-q"]}},
+        {"id": "read", "name": "read_file", "args": {"path": "src/b.py"}},
+    ], policies=policy)
+    assert graph.nodes["shell"].target_paths == {"."}
+    assert graph.nodes["check"].target_paths == {"."}
+    assert "write" in graph.nodes["shell"].dependencies
+    assert "shell" in graph.nodes["check"].dependencies
+    assert graph.nodes["check"].success_dependencies
+
+
+def test_parent_child_and_case_alias_paths_conflict() -> None:
+    graph = DependencyGraph.build([
+        {"id": "dir", "name": "write_file", "args": {"path": "Src/App.py", "content": "a"}},
+        {"id": "file", "name": "write_file", "args": {"path": "src/app.py", "content": "b"}},
+        {"id": "child", "name": "read_file", "args": {"path": "src/pkg/mod.py"}},
+        {"id": "parent", "name": "write_file", "args": {"path": "src/pkg", "content": "c"}},
+    ])
+    assert "dir" in graph.nodes["file"].dependencies
+    assert "child" in graph.nodes["parent"].dependencies or "parent" in graph.nodes["child"].dependencies
+
+
+def test_local_repair_preserves_unaffected_completed_work() -> None:
+    graph = DependencyGraph.build([
+        {"id": "a", "name": "read_file", "args": {"path": "a.py"}},
+        {"id": "b", "name": "write_file", "args": {"path": "b.py", "content": "1"}},
+        {"id": "c", "name": "read_file", "args": {"path": "c.py"}},
+        {"id": "d", "name": "write_file", "args": {"path": "b.py", "content": "2"}},
+    ])
+    graph.nodes["a"].status = "completed"
+    graph.nodes["b"].status = "failed"
+    graph.nodes["c"].status = "completed"
+    report = graph.repair(failed="b", supersede_pending=True)
+    assert "a" in report["preserved"]
+    assert "c" in report["preserved"]
+    assert "d" in report["affected"]
+    assert graph.nodes["d"].status == "superseded"
+    assert graph.nodes["a"].status == "completed"
+
+
+def test_ledger_reuses_current_completed_receipt() -> None:
+    from mana_agent.coding.scheduler import SchedulingLedger
+
+    ledger = SchedulingLedger(source_revision="rev1")
+    graph = DependencyGraph.build([{"id": "r1", "name": "read_file", "args": {"path": "a.py"}}])
+    graph.nodes["r1"].status = "completed"
+    graph.nodes["r1"].result = {"ok": True, "content": "cached"}
+    ledger.record(graph.nodes["r1"], fingerprint="fp1")
+    resumed = DependencyGraph.build([{"id": "r1", "name": "read_file", "args": {"path": "a.py"}}])
+    reused = resumed.apply_ledger(ledger, {"r1": "fp1"})
+    assert reused == ["r1"]
+    results = asyncio.run(ParallelToolExecutor().execute_turn(resumed, MockDispatcher(), ledger=ledger,
+                                                             fingerprints={"r1": "fp1"}))
+    assert results["r1"]["status"] == "completed"
+
+
+def test_cache_identity_and_capacity_bounds() -> None:
+    cache = OperationReadCache(ttl_seconds=300, max_entries=2, workspace_id="ws-a", task_id="task-a")
+    cache.put("read_file", {"path": "a.py"}, {"ok": True, "n": 1}, {"a.py"})
+    cache.put("read_file", {"path": "b.py"}, {"ok": True, "n": 2}, {"b.py"})
+    cache.put("read_file", {"path": "c.py"}, {"ok": True, "n": 3}, {"c.py"})
+    assert cache.get("read_file", {"path": "a.py"}) is None
+    cache.bind(workspace_id="ws-b", task_id="task-a")
+    assert cache.get("read_file", {"path": "c.py"}) is None
+
+
+def test_critical_path_ready_policy_prefers_longer_chain() -> None:
+    dispatcher = MockDispatcher(execution_delays={"read_file": 0.01, "write_file": 0.01})
+    graph = DependencyGraph.build([
+        {"id": "short", "name": "read_file", "args": {"path": "short.py"}},
+        {"id": "long1", "name": "write_file", "args": {"path": "chain.py", "content": "1"}},
+        {"id": "long2", "name": "write_file", "args": {"path": "chain.py", "content": "2"}},
+    ])
+    started: list[str] = []
+
+    def _event(name: str, payload: dict[str, Any]) -> None:
+        if name == "tool.started":
+            started.append(payload["call_id"])
+
+    asyncio.run(ParallelToolExecutor(max_concurrency=1, ready_policy="critical_path").execute_turn(
+        graph, dispatcher, on_event=_event, ready_policy="critical_path",
+    ))
+    assert started[0] == "long1"
+    fifo_started: list[str] = []
+
+    def _fifo(name: str, payload: dict[str, Any]) -> None:
+        if name == "tool.started":
+            fifo_started.append(payload["call_id"])
+
+    asyncio.run(ParallelToolExecutor(max_concurrency=1, ready_policy="fifo").execute_turn(
+        DependencyGraph.build([
+            {"id": "short", "name": "read_file", "args": {"path": "short.py"}},
+            {"id": "long1", "name": "write_file", "args": {"path": "chain.py", "content": "1"}},
+            {"id": "long2", "name": "write_file", "args": {"path": "chain.py", "content": "2"}},
+        ]),
+        dispatcher, on_event=_fifo, ready_policy="fifo",
+    ))
+    assert fifo_started[0] == "short"
+
+
+def test_scheduling_telemetry_projection_omits_arguments() -> None:
+    from mana_agent.observability.events import EventType, project_event
+
+    event = project_event("scheduling.graph", {
+        "task_id": "task1",
+        "operation_id": "task1:schedule:1",
+        "status": "completed",
+        "scheduling": {"node_count": 3, "dependency_count": 2, "ready_policy": "critical_path", "reused_count": 1},
+        "arguments": {"path": "secret.py"},
+    })
+    assert event is not None
+    assert event.event_type == EventType.SCHEDULING_GRAPH
+    assert event.scheduling["node_count"] == 3
+    assert "secret.py" not in json.dumps(event.model_dump(mode="json"))
+

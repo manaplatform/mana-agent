@@ -2,7 +2,7 @@
 
 > **Scope:** Entire `manaplatform/mana-agent` repository, including CLI, TUI, Desktop, API, model routing, memory, tools, coding engines, workers, and documentation.
 >
-> **Version:** 2026-12-18 · **Rules:** 121 · **Status:** Proposed replacement, for repository review.
+> **Version:** 2026-12-19 · **Rules:** 131 · **Status:** Proposed replacement, for repository review.
 >
 > **Authority:** This file defines repository-local operating rules for AI agents. It never overrides higher-priority system instructions, explicit access controls, provider contracts, platform policies, or a user's required approval. If requirements conflict, stop the affected action and explain the conflict rather than silently bypassing it.
 
@@ -488,6 +488,57 @@ candidate evidence before executing the independent reference. Compare
 observed outcomes, including missed regressions, false verification,
 mandatory scope, and actual execution cost. Keep evaluator labels and oracle
 results out of candidate decisions.
+
+### Rule 122 — Derive scheduling effects from authoritative tool policies
+Scheduling effects and resource scopes must originate from registered tool
+policies and host classifiers. Model-provided declarations and command names
+alone are not proof of safe effects.
+
+### Rule 123 — Preserve explicit dependencies and success conditions
+Keep ordering dependencies distinct from success dependencies. Do not drop a
+required edge to enable parallel execution. An operation that requires a
+successful predecessor must not run after that predecessor failed.
+
+### Rule 124 — Serialize unknown resource effects
+Unknown, incomplete, Git, external, and unverified command effects require
+conservative scheduling. Incomplete repository-graph coverage is not proof of
+independence.
+
+### Rule 125 — Respect workspace and resource isolation during parallel execution
+Parallel execution must honor workspace confinement, ToolRunner locks, lane
+capacity, and shared verification resources. Do not raise default concurrency
+to improve synthetic benchmarks.
+
+### Rule 126 — Preserve valid completed work during local DAG repair
+Local repair may adjust only the affected subgraph. Keep completed operations
+whose receipts remain current. Do not invent replacement engineering actions
+without a model decision or an existing approved recovery policy.
+
+### Rule 127 — Keep scheduling subordinate to model autonomy and admission
+The scheduler coordinates already-selected operations. It may not grant
+permission, hide authorized tools, skip required verification, or replace the
+model's next action.
+
+### Rule 128 — Retain cancellation ownership until operations settle
+Cancellation must stop new dependent work and keep execution ownership until
+running operations settle. Do not release a mutating lease while a worker can
+still affect the workspace.
+
+### Rule 129 — Do not duplicate completed side effects during checkpoint recovery
+Restore validated completed receipts without replaying irreversible or
+uncertain operations. Duplicate delivery and lost responses follow existing
+reconciliation and approval policy.
+
+### Rule 130 — Do not remove verification requirements to reduce execution time
+Required verification scope remains mandatory. Recommended tests are not
+executed tests. Pending writes that affect verification inputs must settle
+before the check runs.
+
+### Rule 131 — Evaluate scheduling changes with independent execution traces
+Scheduling improvements require independently labeled fixtures and observed
+execution traces. Do not prove conflict safety solely by inspecting the
+candidate graph, and do not generate expected labels from the candidate
+scheduler.
 
 ## Minimal agent execution contract
 

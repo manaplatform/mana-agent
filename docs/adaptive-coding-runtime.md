@@ -347,10 +347,11 @@ When a model response returns multiple tool calls within a single turn, the engi
 
 1. Independent reads and searches can run concurrently. The scheduler starts at
    most the configured number of workers and unblocks dependents as their
-   prerequisites settle.
-2. The scheduler uses registered operation effects and canonical file and directory scopes. Unknown commands and Git changes conservatively claim the checkout. Parent and child paths, patch targets, and both sides of a move conflict.
+   prerequisites settle. The frozen ready-queue policy is FIFO with index
+   tie-break after P1-E1 calibration.
+2. The scheduler uses registered operation effects and canonical file and directory scopes. Host-proven read-only commands may be scheduled as reads. Unknown commands, Git changes, verification, and incomplete scopes conservatively claim the checkout. Parent and child paths, patch targets, case aliases, and both sides of a move conflict.
 3. Ordering edges allow diagnostics after a failed command. Success edges prevent an acceptance check after a failed prerequisite and preserve independent siblings. Explicit dependencies are validated before dispatch. The same prerequisites apply to approval-capable groups, which keep serial dispatch and the existing inbox suspension.
-4. Disjoint writes can be scheduled independently where the host permits it. ToolRunner retains the workspace mutation lock, so dispatch independence can still result in serialized filesystem writes.
+4. Disjoint writes can be scheduled independently where the host permits it. ToolRunner retains the workspace mutation lock, so dispatch independence can still result in serialized filesystem writes. Local graph repair preserves completed receipts whose source scope is still current and never invents replacement operations.
 5. Cancellation and the group deadline stop new dispatch, signal compatible workers and subprocesses, and wait for running threads to settle. A timed-out or cancelled wait does not prove the operation stopped without side effects. Uncertain receipts still require reconciliation.
 6. Read reuse stays versioned by the native dispatcher. Mutations invalidate
    earlier equivalent searches. The gateway rechecks source bytes at each
@@ -446,6 +447,8 @@ actual output retention, exact approval, repair and completion.
 ```bash
 PYTHONPATH=src venv/bin/python scripts/benchmark_verification_intelligence.py --split calibration --output /tmp/p1-e0-calibration
 PYTHONPATH=src venv/bin/python scripts/benchmark_verification_intelligence.py --split held-out --output /tmp/p1-e0-held-out
+PYTHONPATH=src venv/bin/python scripts/benchmark_adaptive_scheduling.py --split calibration --output /tmp/p1-e1-calibration
+PYTHONPATH=src venv/bin/python scripts/benchmark_adaptive_scheduling.py --split held-out --output /tmp/p1-e1-held-out
 PYTHONPATH=/path/to/part-2/src venv/bin/python scripts/benchmark_repository_intelligence.py --variant candidate --rounds 1 --output /tmp/mana-part3-reference.json
 PYTHONPATH=src venv/bin/python scripts/benchmark_repository_intelligence.py --variant candidate --rounds 1 --output /tmp/mana-part3-candidate.json
 ```

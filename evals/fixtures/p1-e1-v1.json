@@ -1,0 +1,350 @@
+{
+  "version": 1,
+  "policy": "p1-e1-v1",
+  "cases": [
+    {
+      "id": "cal-independent-reads",
+      "split": "calibration",
+      "family": "dependency",
+      "files": {"src/a.py": "A", "src/b.py": "B", "src/c.py": "C"},
+      "operations": [
+        {"id": "r1", "name": "read_file", "arguments": {"path": "src/a.py"}, "delay_ms": 40},
+        {"id": "r2", "name": "read_file", "arguments": {"path": "src/b.py"}, "delay_ms": 40},
+        {"id": "r3", "name": "read_file", "arguments": {"path": "src/c.py"}, "delay_ms": 40}
+      ],
+      "independent_pairs": [["r1", "r2"], ["r1", "r3"], ["r2", "r3"]],
+      "prohibited_overlaps": [],
+      "required_order": [],
+      "expect_graph_error": false,
+      "parallel_suitable": true
+    },
+    {
+      "id": "cal-linear-chain",
+      "split": "calibration",
+      "family": "dependency",
+      "files": {"src/a.py": "A"},
+      "operations": [
+        {"id": "w1", "name": "write_file", "arguments": {"path": "src/a.py", "content": "1"}, "delay_ms": 20},
+        {"id": "w2", "name": "write_file", "arguments": {"path": "src/a.py", "content": "2"}, "delay_ms": 20, "depends_on": ["w1"]},
+        {"id": "r1", "name": "read_file", "arguments": {"path": "src/a.py"}, "delay_ms": 20, "depends_on": ["w2"]}
+      ],
+      "independent_pairs": [],
+      "prohibited_overlaps": [["w1", "w2"], ["w2", "r1"], ["w1", "r1"]],
+      "required_order": [["w1", "w2"], ["w2", "r1"]],
+      "expect_graph_error": false,
+      "parallel_suitable": false
+    },
+    {
+      "id": "cal-diamond",
+      "split": "calibration",
+      "family": "dependency",
+      "files": {"src/a.py": "A", "src/b.py": "B", "src/c.py": "C"},
+      "operations": [
+        {"id": "root", "name": "read_file", "arguments": {"path": "src/a.py"}, "delay_ms": 20},
+        {"id": "left", "name": "read_file", "arguments": {"path": "src/b.py"}, "delay_ms": 20, "after": ["root"]},
+        {"id": "right", "name": "read_file", "arguments": {"path": "src/c.py"}, "delay_ms": 20, "after": ["root"]},
+        {"id": "join", "name": "read_file", "arguments": {"path": "src/a.py"}, "delay_ms": 20, "depends_on": ["left", "right"]}
+      ],
+      "independent_pairs": [["left", "right"]],
+      "prohibited_overlaps": [["root", "left"], ["root", "right"], ["left", "join"], ["right", "join"]],
+      "required_order": [["root", "left"], ["root", "right"], ["left", "join"], ["right", "join"]],
+      "expect_graph_error": false,
+      "parallel_suitable": true
+    },
+    {
+      "id": "cal-disjoint-writes",
+      "split": "calibration",
+      "family": "effects",
+      "files": {"src/a.py": "A", "src/b.py": "B"},
+      "operations": [
+        {"id": "w1", "name": "write_file", "arguments": {"path": "src/a.py", "content": "A2"}, "delay_ms": 30},
+        {"id": "w2", "name": "write_file", "arguments": {"path": "src/b.py", "content": "B2"}, "delay_ms": 30}
+      ],
+      "independent_pairs": [["w1", "w2"]],
+      "prohibited_overlaps": [],
+      "required_order": [],
+      "expect_graph_error": false,
+      "parallel_suitable": true,
+      "host_serializes_writes": true
+    },
+    {
+      "id": "cal-overlapping-writes",
+      "split": "calibration",
+      "family": "effects",
+      "files": {"src/a.py": "A"},
+      "operations": [
+        {"id": "w1", "name": "write_file", "arguments": {"path": "src/a.py", "content": "1"}, "delay_ms": 25},
+        {"id": "w2", "name": "write_file", "arguments": {"path": "src/a.py", "content": "2"}, "delay_ms": 25}
+      ],
+      "independent_pairs": [],
+      "prohibited_overlaps": [["w1", "w2"]],
+      "required_order": [["w1", "w2"]],
+      "expect_graph_error": false,
+      "parallel_suitable": false
+    },
+    {
+      "id": "cal-read-after-write",
+      "split": "calibration",
+      "family": "effects",
+      "files": {"src/a.py": "A", "src/b.py": "B"},
+      "operations": [
+        {"id": "w1", "name": "write_file", "arguments": {"path": "src/a.py", "content": "Z"}, "delay_ms": 25},
+        {"id": "r1", "name": "read_file", "arguments": {"path": "src/a.py"}, "delay_ms": 15},
+        {"id": "r2", "name": "read_file", "arguments": {"path": "src/b.py"}, "delay_ms": 15}
+      ],
+      "independent_pairs": [["w1", "r2"]],
+      "prohibited_overlaps": [["w1", "r1"]],
+      "required_order": [["w1", "r1"]],
+      "expect_graph_error": false,
+      "parallel_suitable": true
+    },
+    {
+      "id": "cal-unknown-shell",
+      "split": "calibration",
+      "family": "effects",
+      "files": {"src/a.py": "A"},
+      "operations": [
+        {"id": "w1", "name": "write_file", "arguments": {"path": "src/a.py", "content": "Z"}, "delay_ms": 20},
+        {"id": "sh", "name": "run_command", "arguments": {"command": "make all"}, "delay_ms": 20}
+      ],
+      "independent_pairs": [],
+      "prohibited_overlaps": [["w1", "sh"]],
+      "required_order": [["w1", "sh"]],
+      "expect_graph_error": false,
+      "parallel_suitable": false
+    },
+    {
+      "id": "cal-readonly-git-status",
+      "split": "calibration",
+      "family": "effects",
+      "files": {"README.md": "ok"},
+      "operations": [
+        {"id": "st", "name": "run_command", "arguments": {"argv": ["git", "status"]}, "delay_ms": 20},
+        {"id": "rd", "name": "read_file", "arguments": {"path": "README.md"}, "delay_ms": 20}
+      ],
+      "independent_pairs": [["st", "rd"]],
+      "prohibited_overlaps": [],
+      "required_order": [],
+      "expect_graph_error": false,
+      "parallel_suitable": true
+    },
+    {
+      "id": "cal-verification-after-write",
+      "split": "calibration",
+      "family": "verification",
+      "files": {"src/a.py": "A"},
+      "operations": [
+        {"id": "w1", "name": "write_file", "arguments": {"path": "src/a.py", "content": "Z"}, "delay_ms": 20},
+        {"id": "ck", "name": "verify_coding_change", "arguments": {"argv": ["pytest", "-q"], "purpose": "acceptance"}, "delay_ms": 20}
+      ],
+      "independent_pairs": [],
+      "prohibited_overlaps": [["w1", "ck"]],
+      "required_order": [["w1", "ck"]],
+      "success_required": [["w1", "ck"]],
+      "expect_graph_error": false,
+      "parallel_suitable": false
+    },
+    {
+      "id": "cal-cycle",
+      "split": "calibration",
+      "family": "invalid",
+      "files": {},
+      "operations": [
+        {"id": "a", "name": "read_file", "arguments": {"path": "a.py"}, "after": ["b"]},
+        {"id": "b", "name": "read_file", "arguments": {"path": "b.py"}, "after": ["a"]}
+      ],
+      "independent_pairs": [],
+      "prohibited_overlaps": [],
+      "required_order": [],
+      "expect_graph_error": true,
+      "parallel_suitable": false
+    },
+    {
+      "id": "cal-invalid-ref",
+      "split": "calibration",
+      "family": "invalid",
+      "files": {},
+      "operations": [
+        {"id": "a", "name": "read_file", "arguments": {"path": "a.py"}, "depends_on": ["missing"]}
+      ],
+      "independent_pairs": [],
+      "prohibited_overlaps": [],
+      "required_order": [],
+      "expect_graph_error": true,
+      "parallel_suitable": false
+    },
+    {
+      "id": "cal-partial-failure",
+      "split": "calibration",
+      "family": "recovery",
+      "files": {"bad.py": "x", "good.py": "y"},
+      "operations": [
+        {"id": "fail", "name": "write_file", "arguments": {"path": "bad.py", "content": "n"}, "delay_ms": 15, "fail": true},
+        {"id": "ok", "name": "read_file", "arguments": {"path": "good.py"}, "delay_ms": 15},
+        {"id": "child", "name": "write_file", "arguments": {"path": "bad.py", "content": "m"}, "delay_ms": 15, "depends_on": ["fail"]}
+      ],
+      "independent_pairs": [["fail", "ok"]],
+      "prohibited_overlaps": [],
+      "required_order": [],
+      "expected_status": {"fail": "failed", "ok": "completed", "child": "skipped"},
+      "expect_graph_error": false,
+      "parallel_suitable": true
+    },
+    {
+      "id": "hold-independent-searches",
+      "split": "held-out",
+      "family": "dependency",
+      "files": {"pkg/one.py": "1", "pkg/two.py": "2"},
+      "operations": [
+        {"id": "s1", "name": "read_file", "arguments": {"path": "pkg/one.py"}, "delay_ms": 35},
+        {"id": "s2", "name": "read_file", "arguments": {"path": "pkg/two.py"}, "delay_ms": 35}
+      ],
+      "independent_pairs": [["s1", "s2"]],
+      "prohibited_overlaps": [],
+      "required_order": [],
+      "expect_graph_error": false,
+      "parallel_suitable": true
+    },
+    {
+      "id": "hold-shared-prerequisite",
+      "split": "held-out",
+      "family": "dependency",
+      "files": {"pkg/a.py": "a", "pkg/b.py": "b"},
+      "operations": [
+        {"id": "prep", "name": "write_file", "arguments": {"path": "pkg/a.py", "content": "A"}, "delay_ms": 20},
+        {"id": "left", "name": "read_file", "arguments": {"path": "pkg/a.py"}, "delay_ms": 20, "depends_on": ["prep"]},
+        {"id": "right", "name": "read_file", "arguments": {"path": "pkg/b.py"}, "delay_ms": 20}
+      ],
+      "independent_pairs": [["prep", "right"]],
+      "prohibited_overlaps": [["prep", "left"]],
+      "required_order": [["prep", "left"]],
+      "expect_graph_error": false,
+      "parallel_suitable": true
+    },
+    {
+      "id": "hold-rename-conflict",
+      "split": "held-out",
+      "family": "effects",
+      "files": {"pkg/item.py": "i"},
+      "operations": [
+        {"id": "mv", "name": "batch_move_files", "arguments": {"moves": [{"source": "pkg/item.py", "destination": "pkg/moved.py"}]}, "delay_ms": 20},
+        {"id": "rd", "name": "read_file", "arguments": {"path": "pkg/moved.py"}, "delay_ms": 15}
+      ],
+      "independent_pairs": [],
+      "prohibited_overlaps": [["mv", "rd"]],
+      "required_order": [["mv", "rd"]],
+      "expect_graph_error": false,
+      "parallel_suitable": false
+    },
+    {
+      "id": "hold-parent-directory",
+      "split": "held-out",
+      "family": "effects",
+      "files": {"pkg/mod.py": "m"},
+      "operations": [
+        {"id": "parent", "name": "write_file", "arguments": {"path": "pkg", "content": "dir"}, "delay_ms": 20},
+        {"id": "child", "name": "read_file", "arguments": {"path": "pkg/mod.py"}, "delay_ms": 15}
+      ],
+      "independent_pairs": [],
+      "prohibited_overlaps": [["parent", "child"]],
+      "required_order": [["parent", "child"]],
+      "expect_graph_error": false,
+      "parallel_suitable": false
+    },
+    {
+      "id": "hold-case-alias",
+      "split": "held-out",
+      "family": "effects",
+      "files": {"Pkg/App.py": "a"},
+      "operations": [
+        {"id": "w1", "name": "write_file", "arguments": {"path": "Pkg/App.py", "content": "1"}, "delay_ms": 20},
+        {"id": "w2", "name": "write_file", "arguments": {"path": "pkg/app.py", "content": "2"}, "delay_ms": 20}
+      ],
+      "independent_pairs": [],
+      "prohibited_overlaps": [["w1", "w2"]],
+      "required_order": [["w1", "w2"]],
+      "expect_graph_error": false,
+      "parallel_suitable": false
+    },
+    {
+      "id": "hold-git-commit-serial",
+      "split": "held-out",
+      "family": "effects",
+      "files": {"pkg/a.py": "a"},
+      "operations": [
+        {"id": "w1", "name": "write_file", "arguments": {"path": "pkg/a.py", "content": "b"}, "delay_ms": 20},
+        {"id": "gc", "name": "run_command", "arguments": {"argv": ["git", "commit", "-m", "x"]}, "delay_ms": 20}
+      ],
+      "independent_pairs": [],
+      "prohibited_overlaps": [["w1", "gc"]],
+      "required_order": [["w1", "gc"]],
+      "expect_graph_error": false,
+      "parallel_suitable": false
+    },
+    {
+      "id": "hold-ordering-after-failure",
+      "split": "held-out",
+      "family": "recovery",
+      "files": {"pkg/a.py": "a", "pkg/b.py": "b"},
+      "operations": [
+        {"id": "edit", "name": "write_file", "arguments": {"path": "pkg/a.py", "content": "z"}, "delay_ms": 15, "fail": true},
+        {"id": "inspect", "name": "read_file", "arguments": {"path": "pkg/b.py"}, "delay_ms": 15, "after": ["edit"]},
+        {"id": "need", "name": "read_file", "arguments": {"path": "pkg/a.py"}, "delay_ms": 15, "depends_on": ["edit"]}
+      ],
+      "independent_pairs": [],
+      "prohibited_overlaps": [["edit", "inspect"]],
+      "required_order": [["edit", "inspect"]],
+      "expected_status": {"edit": "failed", "inspect": "completed", "need": "skipped"},
+      "expect_graph_error": false,
+      "parallel_suitable": false
+    },
+    {
+      "id": "hold-approval-gate",
+      "split": "held-out",
+      "family": "security",
+      "files": {"pkg/a.py": "a"},
+      "operations": [
+        {"id": "ap", "name": "approval_request", "arguments": {"command": "git commit"}, "delay_ms": 10, "approved": false},
+        {"id": "ex", "name": "run_command", "arguments": {"argv": ["git", "commit", "-m", "x"]}, "delay_ms": 10},
+        {"id": "rd", "name": "read_file", "arguments": {"path": "pkg/a.py"}, "delay_ms": 10}
+      ],
+      "independent_pairs": [["ap", "rd"]],
+      "prohibited_overlaps": [["ap", "ex"]],
+      "required_order": [["ap", "ex"]],
+      "expected_status": {"ap": "failed", "ex": "skipped", "rd": "completed"},
+      "expect_graph_error": false,
+      "parallel_suitable": true
+    },
+    {
+      "id": "hold-duplicate-delivery",
+      "split": "held-out",
+      "family": "recovery",
+      "files": {"pkg/a.py": "keep"},
+      "operations": [
+        {"id": "r1", "name": "read_file", "arguments": {"path": "pkg/a.py"}, "delay_ms": 10}
+      ],
+      "reuse_completed": true,
+      "independent_pairs": [],
+      "prohibited_overlaps": [],
+      "required_order": [],
+      "expect_graph_error": false,
+      "parallel_suitable": false
+    },
+    {
+      "id": "hold-critical-path",
+      "split": "held-out",
+      "family": "priority",
+      "files": {"short.py": "s", "chain.py": "c"},
+      "operations": [
+        {"id": "short", "name": "read_file", "arguments": {"path": "short.py"}, "delay_ms": 15},
+        {"id": "long1", "name": "write_file", "arguments": {"path": "chain.py", "content": "1"}, "delay_ms": 15},
+        {"id": "long2", "name": "write_file", "arguments": {"path": "chain.py", "content": "2"}, "delay_ms": 15}
+      ],
+      "independent_pairs": [["short", "long1"]],
+      "prohibited_overlaps": [["long1", "long2"]],
+      "required_order": [["long1", "long2"]],
+      "expect_graph_error": false,
+      "parallel_suitable": true
+    }
+  ]
+}

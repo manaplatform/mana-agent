@@ -4,6 +4,21 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
+### Adaptive Planning & Scheduling — P1-E1
+
+- 2026-12-19 — Extend the existing turn-local coding DAG with typed
+  dependency provenance, host-derived effect scopes, bounded local repair,
+  and assignment-scoped receipt reuse. Host-proven read-only commands can
+  overlap independent reads. Unknown shell, Git, verification, and incomplete
+  scopes remain serialized. ToolRunner keeps the exclusive workspace lock for
+  non-read-only repository work. Calibration compared FIFO, dependency-aware,
+  critical-path, and adaptive ready queues; FIFO remained the frozen default
+  because the extra signals did not improve the independent fixture set.
+  Local calibration accepted 12/12 cases and held-out accepted 10/10 with zero
+  missed conflicts or ordering violations. Verify with
+  `venv/bin/python -m pytest -q tests/test_parallel_tool_scheduler.py` and the
+  [P1-E1 evaluation commands](docs/evals/p1-e1.md#reproduce).
+
 ### Workspace retention
 
 - 2026-12-19 — Background repository cleanup no longer deletes a checkout

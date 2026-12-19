@@ -2,17 +2,24 @@
 
 Constructs an execution DAG from model-generated tool calls, prioritizes:
 - Independent reads & searches: executed in parallel.
+- Host-proven read-only commands: scheduled as reads when effects are established.
 - Non-conflicting writes: executed concurrently when targeting disjoint paths.
 - Conflicting writes: serialized in turn order.
 - Output-dependent operations: executed sequentially.
 - Tests and verification commands: executed after relevant edits finish.
 
 Features:
-- Bounded concurrency with asyncio.Semaphore.
-- In-flight deduplication of concurrent identical reads (single-flight).
-- In-memory read caching with automatic write-triggered invalidation.
+- Bounded concurrency with a ready-queue worker cap.
+- Typed dependency edges with provenance.
+- Effect scopes derived from registered tool policies and host command classification.
+- In-memory read caching with workspace/task identity, capacity bounds, and write invalidation.
 - Partial failure handling without cancelling independent branches.
+- Bounded local DAG repair that preserves current completed receipts.
 - Real-time event streaming and timeout/cancellation propagation.
+
+The scheduler coordinates already-selected operations. It does not invent tools,
+grant admission, or replace model decisions. Unknown effects remain serialized.
+ToolRunner keeps the exclusive workspace lock for non-read-only repository work.
 """
 
 from __future__ import annotations
@@ -27,12 +34,22 @@ from collections import deque
 from contextvars import ContextVar
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Sequence
+from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger(__name__)
+
+POLICY = "p1-e1-v1"
+READY_POLICIES = ("fifo", "dependency", "critical_path", "adaptive")
+# Frozen after calibration: FIFO ready order beat critical-path and adaptive
+# variants on the independent fixture set, so the simpler policy is retained.
+DEFAULT_READY_POLICY = "fifo"
+_CACHE_MAX_ENTRIES = 256
+_SHELL_TOOLS = {"run_command", "run_script_once", "shell"}
+_VERIFICATION_EXECUTABLES = {"pytest", "ruff", "mypy", "npm", "tox", "nose", "unittest"}
 
 
 class OperationKind(str, Enum):
@@ -40,6 +57,19 @@ class OperationKind(str, Enum):
     WRITE = "write"
     EXECUTE = "execute"
     OTHER = "other"
+
+
+class DependencyKind(str, Enum):
+    ORDERING = "ordering"
+    SUCCESS = "success"
+    OUTPUT = "output"
+    READ = "read"
+    MUTATION = "mutation"
+    VERIFICATION = "verification"
+    APPROVAL = "approval"
+    RESOURCE = "resource"
+    CANCELLATION = "cancellation"
+    EXTERNAL = "external"
 
 
 def classify_tool_operation(tool_name: str) -> OperationKind:
@@ -76,6 +106,71 @@ def _scope_key(path: str) -> str:
 def _paths_overlap(left: set[str], right: set[str]) -> bool:
     return any(a == "." or b == "." or a == b or a.startswith(b + "/") or b.startswith(a + "/")
                for a in left for b in right)
+
+
+def _command_tokens(arguments: dict[str, Any]) -> list[str] | str | None:
+    argv = arguments.get("argv")
+    if isinstance(argv, (list, tuple)) and argv and all(isinstance(item, str) for item in argv):
+        return list(argv)
+    for key in ("command", "cmd", "script"):
+        value = arguments.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    commands = arguments.get("commands")
+    if isinstance(commands, (list, tuple)) and commands:
+        if all(isinstance(item, str) for item in commands):
+            return " && ".join(commands)
+    return None
+
+
+def host_read_only_command(tool_name: str, arguments: dict[str, Any]) -> bool:
+    """Return True only when the host classifier proves a non-verification command is read-only."""
+    name = re.sub(r"[^a-zA-Z0-9_-]", "_", str(tool_name or "").strip())
+    if name not in _SHELL_TOOLS:
+        return False
+    tokens = _command_tokens(arguments)
+    if tokens is None:
+        return False
+    try:
+        from mana_agent.tools.shell_exec import is_read_only_command
+    except Exception:
+        return False
+    if not is_read_only_command(tokens):
+        return False
+    if isinstance(tokens, str):
+        try:
+            from mana_agent.tools.shell_exec import split_shell_command
+            parts = split_shell_command(tokens)
+        except Exception:
+            return False
+    else:
+        parts = list(tokens)
+    if not parts:
+        return False
+    executable = Path(parts[0]).name.lower()
+    # Approval policy treats some test runners as read-only. Scheduling must not.
+    if executable in _VERIFICATION_EXECUTABLES:
+        return False
+    if executable in {"python", "python3"} and not any(flag in parts for flag in ("--version", "-V", "--help", "-h")):
+        return False
+    return True
+
+
+def _resolve_scope_key(path: str, workspace_root: str | Path | None) -> str:
+    key = _scope_key(path)
+    if key == "." or workspace_root is None:
+        return key
+    try:
+        root = Path(workspace_root).resolve()
+        candidate = Path(path)
+        target = candidate if candidate.is_absolute() else (root / path)
+        if target.exists() or target.is_symlink():
+            resolved = target.resolve()
+            relative = resolved.relative_to(root)
+            return _scope_key(relative.as_posix())
+    except Exception:
+        return "."
+    return key
 
 
 _APPROVAL_TOOLS = {"approval_request", "request_user_approval", "wait_for_approval"}
@@ -193,7 +288,35 @@ def extract_target_paths(tool_name: str, arguments: dict[str, Any]) -> set[str]:
                 for match in re.finditer(r"\*\*\*\s+(?:Update File|Add File|Delete File|Move to):\s*([^\n\r]+)", p_text):
                     paths.add(_normalize_path_key(match.group(1).strip()))
 
+    if normalized in _SHELL_TOOLS and host_read_only_command(normalized, arguments):
+        tokens = _command_tokens(arguments)
+        parts = tokens if isinstance(tokens, list) else []
+        if isinstance(tokens, str):
+            try:
+                from mana_agent.tools.shell_exec import split_shell_command
+                parts = split_shell_command(tokens)
+            except Exception:
+                parts = []
+        for token in parts[1:]:
+            if token.startswith("-"):
+                continue
+            if "/" in token or token.endswith((".py", ".md", ".txt", ".toml", ".json")):
+                paths.add(_normalize_path_key(token))
+
     return {p for p in paths if p}
+
+
+def _read_like(node: "ToolOperationNode") -> bool:
+    return node.kind == OperationKind.READ or node.read_only_effect
+
+
+@dataclass(frozen=True)
+class DependencyEdge:
+    predecessor: str
+    successor: str
+    kind: str
+    requires_success: bool
+    provenance: str
 
 
 @dataclass
@@ -210,10 +333,89 @@ class ToolOperationNode:
     success_dependencies: set[str] = field(default_factory=set)
     approval_dependencies: set[str] = field(default_factory=set)
     dependents: set[str] = field(default_factory=set)
-    status: str = "pending"  # pending, running, completed, failed, skipped
+    status: str = "pending"  # pending, running, completed, failed, skipped, cancelled, superseded
     result: dict[str, Any] | None = None
     duration_ms: int = 0
     error: str | None = None
+    read_only_effect: bool = False
+    scope_complete: bool = True
+    reused: bool = False
+
+
+@dataclass
+class SchedulingLedger:
+    """Assignment-scoped receipts reused by local repair and checkpoint restore."""
+
+    policy: str = POLICY
+    source_revision: str = ""
+    completed: dict[str, dict[str, Any]] = field(default_factory=dict)
+    failed: dict[str, dict[str, Any]] = field(default_factory=dict)
+    invalidated: set[str] = field(default_factory=set)
+
+    def record(self, node: ToolOperationNode, *, fingerprint: str = "") -> None:
+        payload = {
+            "call_id": node.call_id,
+            "tool_name": node.tool_name,
+            "fingerprint": fingerprint,
+            "status": node.status,
+            "effect": node.effect,
+            "paths": sorted(node.target_paths),
+            "source_revision": self.source_revision,
+            "result": dict(node.result or {}),
+            "duration_ms": node.duration_ms,
+        }
+        if node.status == "completed":
+            self.completed[node.call_id] = payload
+            self.failed.pop(node.call_id, None)
+            self.invalidated.discard(node.call_id)
+        elif node.status in {"failed", "skipped", "cancelled"}:
+            self.failed[node.call_id] = payload
+
+    def invalidate_paths(self, paths: Iterable[str]) -> list[str]:
+        modified = {_scope_key(path) for path in paths if path}
+        dropped = []
+        for call_id, receipt in list(self.completed.items()):
+            bound = {_scope_key(path) for path in receipt.get("paths") or ()} or {"."}
+            if _paths_overlap(bound, modified or {"."}):
+                self.completed.pop(call_id, None)
+                self.invalidated.add(call_id)
+                dropped.append(call_id)
+        if modified:
+            self.source_revision = ""
+        return dropped
+
+    def reusable(self, node: ToolOperationNode, *, fingerprint: str = "") -> dict[str, Any] | None:
+        receipt = self.completed.get(node.call_id)
+        if receipt is None:
+            return None
+        if fingerprint and receipt.get("fingerprint") and receipt["fingerprint"] != fingerprint:
+            return None
+        if self.source_revision and receipt.get("source_revision") and receipt["source_revision"] != self.source_revision:
+            return None
+        if node.call_id in self.invalidated:
+            return None
+        result = receipt.get("result")
+        return dict(result) if isinstance(result, dict) else None
+
+    def checkpoint(self) -> dict[str, Any]:
+        return {
+            "policy": self.policy,
+            "source_revision": self.source_revision,
+            "completed": dict(self.completed),
+            "failed": dict(self.failed),
+            "invalidated": sorted(self.invalidated),
+        }
+
+    @classmethod
+    def restore(cls, payload: dict[str, Any] | None) -> "SchedulingLedger":
+        data = payload or {}
+        return cls(
+            policy=str(data.get("policy") or POLICY),
+            source_revision=str(data.get("source_revision") or ""),
+            completed=dict(data.get("completed") or {}),
+            failed=dict(data.get("failed") or {}),
+            invalidated=set(data.get("invalidated") or ()),
+        )
 
 
 class DependencyGraph:
@@ -222,19 +424,125 @@ class DependencyGraph:
     def __init__(self) -> None:
         self.nodes: dict[str, ToolOperationNode] = {}
         self.order: list[str] = []
+        self.edges: list[DependencyEdge] = []
+        self.policy = POLICY
 
     def add_node(self, node: ToolOperationNode) -> None:
         self.nodes[node.call_id] = node
         self.order.append(node.call_id)
 
-    def add_dependency(self, node, predecessor, *, requires_success=False):
+    def add_dependency(self, node, predecessor, *, requires_success=False, kind: str | None = None,
+                       provenance: str = "implicit"):
+        already = predecessor.call_id in node.dependencies
         node.dependencies.add(predecessor.call_id)
         predecessor.dependents.add(node.call_id)
         if requires_success:
             node.success_dependencies.add(predecessor.call_id)
+        edge_kind = kind or (DependencyKind.SUCCESS.value if requires_success else DependencyKind.ORDERING.value)
+        if already:
+            for index, edge in enumerate(self.edges):
+                if edge.predecessor == predecessor.call_id and edge.successor == node.call_id:
+                    if requires_success and not edge.requires_success:
+                        self.edges[index] = DependencyEdge(
+                            predecessor.call_id, node.call_id, DependencyKind.SUCCESS.value, True, edge.provenance,
+                        )
+                    return
+        self.edges.append(DependencyEdge(
+            predecessor.call_id, node.call_id, edge_kind, requires_success, provenance,
+        ))
+
+    def validate(self) -> None:
+        resolved: set[str] = set()
+        ready = [node for node in self.nodes.values() if not node.dependencies]
+        remaining = {node.call_id: set(node.dependencies) for node in self.nodes.values()}
+        while ready:
+            node = ready.pop()
+            resolved.add(node.call_id)
+            for child in node.dependents:
+                remaining[child].discard(node.call_id)
+                if not remaining[child]:
+                    ready.append(self.nodes[child])
+        if len(resolved) != len(self.nodes):
+            raise ValueError("Cyclic tool dependencies: " + ", ".join(cid for cid in self.order if cid not in resolved))
+
+    def critical_path_length(self, call_id: str, memo: dict[str, int] | None = None) -> int:
+        cache = memo if memo is not None else {}
+        if call_id in cache:
+            return cache[call_id]
+        node = self.nodes[call_id]
+        length = 1 + max((self.critical_path_length(child, cache) for child in node.dependents), default=0)
+        cache[call_id] = length
+        return length
+
+    def repair(
+        self,
+        *,
+        failed: str | None = None,
+        invalidated: Iterable[str] = (),
+        running: Iterable[str] = (),
+        supersede_pending: bool = False,
+    ) -> dict[str, Any]:
+        """Repair the affected subgraph without inventing replacement operations."""
+        started = time.perf_counter()
+        running_ids = set(running)
+        seeds = {item for item in invalidated if item in self.nodes}
+        if failed and failed in self.nodes:
+            seeds.add(failed)
+        affected: set[str] = set()
+        stack = list(seeds)
+        while stack:
+            call_id = stack.pop()
+            if call_id in affected:
+                continue
+            affected.add(call_id)
+            node = self.nodes[call_id]
+            if node.status == "running" or call_id in running_ids:
+                continue
+            for child in node.dependents:
+                stack.append(child)
+        preserved = []
+        superseded = []
+        for call_id, node in self.nodes.items():
+            if node.status == "completed" and call_id not in affected:
+                preserved.append(call_id)
+                continue
+            if (
+                supersede_pending
+                and call_id in affected
+                and node.status == "pending"
+                and call_id not in running_ids
+            ):
+                node.status = "superseded"
+                node.result = {
+                    "ok": False,
+                    "executed": 0,
+                    "error_code": "OPERATION_SUPERSEDED",
+                    "error": "Pending operation was superseded by local graph repair.",
+                }
+                superseded.append(call_id)
+        self.validate()
+        return {
+            "affected": sorted(affected),
+            "preserved": sorted(preserved),
+            "superseded": sorted(superseded),
+            "duration_ms": int((time.perf_counter() - started) * 1000),
+        }
+
+    def apply_ledger(self, ledger: SchedulingLedger, fingerprints: dict[str, str] | None = None) -> list[str]:
+        reused = []
+        for node in self.nodes.values():
+            receipt = ledger.reusable(node, fingerprint=(fingerprints or {}).get(node.call_id, ""))
+            if receipt is None:
+                continue
+            node.status = "completed"
+            node.result = receipt
+            node.reused = True
+            reused.append(node.call_id)
+        return reused
 
     @classmethod
-    def build(cls, tool_calls: Sequence[dict[str, Any]], *, policies=None) -> DependencyGraph:
+    def build(cls, tool_calls: Sequence[dict[str, Any]], *, policies=None,
+              workspace_root: str | Path | None = None) -> DependencyGraph:
         graph = cls()
         explicit = {}
         for idx, call in enumerate(tool_calls):
@@ -249,10 +557,19 @@ class DependencyGraph:
             kind = classify_tool_operation(name) if policies is None else {
                 "read_only": OperationKind.READ, "mutation": OperationKind.WRITE, "command": OperationKind.EXECUTE,
             }.get(getattr(policy, "effect", ""), OperationKind.OTHER)
+            read_only_command = kind == OperationKind.EXECUTE and host_read_only_command(name, arguments)
+            extracted = extract_target_paths(name, arguments)
+            targets = {_resolve_scope_key(path, workspace_root) for path in extracted} or {"."}
+            scope_complete = bool(extracted) and "." not in targets
             # Even a verifier using an isolated snapshot reads workspace source.
-            targets = {_scope_key(path) for path in extract_target_paths(name, arguments)} or {"."}
-            if kind in {OperationKind.EXECUTE, OperationKind.OTHER} or name in _CHECK_TOOLS:
+            if name in _CHECK_TOOLS or kind == OperationKind.OTHER or (
+                kind == OperationKind.EXECUTE and not read_only_command
+            ):
                 targets = {"."}
+                scope_complete = False
+            elif read_only_command and not extracted:
+                targets = {"."}
+                scope_complete = False
             effect = kind.value if kind != OperationKind.OTHER else getattr(policy, "effect", "unknown")
             if kind == OperationKind.WRITE:
                 effect = _FILE_EFFECTS.get(name, "source_mutation")
@@ -260,7 +577,15 @@ class DependencyGraph:
                 effect = "verification"
             elif kind == OperationKind.EXECUTE and getattr(policy, "capability", "") == "git_execution":
                 effect = "git_state"
-            graph.add_node(ToolOperationNode(call_id, name, arguments, caller, idx, kind, targets, effect))
+            elif read_only_command:
+                effect = "read_only_command"
+            elif getattr(policy, "effect", "") == "external":
+                effect = "external"
+            graph.add_node(ToolOperationNode(
+                call_id, name, arguments, caller, idx, kind, targets, effect,
+                read_only_effect=read_only_command or kind == OperationKind.READ,
+                scope_complete=scope_complete,
+            ))
             declared = caller if isinstance(caller, dict) else {}
             explicit[call_id] = {
                 field: call.get(field, declared.get(field, arguments.pop(field, None)))
@@ -278,17 +603,24 @@ class DependencyGraph:
                 for predecessor in ids:
                     if predecessor not in graph.nodes or predecessor == node.call_id:
                         raise ValueError(f"Unresolved {field} reference {predecessor!r} for {node.call_id}.")
-                    graph.add_dependency(node, graph.nodes[predecessor], requires_success=field == "depends_on")
+                    graph.add_dependency(
+                        node, graph.nodes[predecessor], requires_success=field == "depends_on",
+                        kind=DependencyKind.SUCCESS.value if field == "depends_on" else DependencyKind.ORDERING.value,
+                        provenance=f"explicit_{field}",
+                    )
 
         ordered = list(graph.nodes.values())
         for index, previous in enumerate(ordered):
             for current in ordered[index + 1:]:
                 if previous.tool_name in _APPROVAL_TOOLS or current.tool_name in _APPROVAL_TOOLS:
-                    if previous.tool_name in _APPROVAL_TOOLS and current.kind != OperationKind.READ:
-                        graph.add_dependency(current, previous, requires_success=True)
+                    if previous.tool_name in _APPROVAL_TOOLS and not _read_like(current):
+                        graph.add_dependency(
+                            current, previous, requires_success=True,
+                            kind=DependencyKind.APPROVAL.value, provenance="approval_gate",
+                        )
                         current.approval_dependencies.add(previous.call_id)
                     continue
-                both_read = previous.kind == current.kind == OperationKind.READ
+                both_read = _read_like(previous) and _read_like(current)
                 if not both_read and _paths_overlap(previous.target_paths, current.target_paths):
                     # A diagnostic can proceed after a failed command. An edit using
                     # the result of a preceding overlapping mutation cannot.
@@ -296,39 +628,59 @@ class DependencyGraph:
                         current.tool_name in _CHECK_TOOLS
                         and current.arguments.get("purpose", "acceptance") == "acceptance"
                         and (previous.kind == OperationKind.WRITE or previous.kind == OperationKind.OTHER
-                             or previous.kind == OperationKind.EXECUTE and previous.tool_name not in _CHECK_TOOLS)
+                             or previous.kind == OperationKind.EXECUTE and previous.tool_name not in _CHECK_TOOLS
+                             and not previous.read_only_effect)
                         or current.kind == OperationKind.WRITE and previous.kind in {OperationKind.WRITE, OperationKind.OTHER}
                     )
-                    graph.add_dependency(current, previous, requires_success=needs_success)
+                    if current.tool_name in _CHECK_TOOLS:
+                        edge_kind = DependencyKind.VERIFICATION.value
+                        provenance = "verification_after_overlap"
+                    elif previous.kind == OperationKind.WRITE or current.kind == OperationKind.WRITE:
+                        edge_kind = DependencyKind.MUTATION.value
+                        provenance = "path_overlap"
+                    elif previous.effect == "external" or current.effect == "external":
+                        edge_kind = DependencyKind.EXTERNAL.value
+                        provenance = "external_side_effect"
+                    elif not previous.scope_complete or not current.scope_complete or "." in previous.target_paths | current.target_paths:
+                        edge_kind = DependencyKind.RESOURCE.value
+                        provenance = "unknown_or_repository_scope"
+                    elif _read_like(current) and previous.kind == OperationKind.WRITE:
+                        edge_kind = DependencyKind.READ.value
+                        provenance = "read_after_write"
+                    else:
+                        edge_kind = DependencyKind.ORDERING.value
+                        provenance = "path_overlap"
+                    graph.add_dependency(
+                        current, previous, requires_success=needs_success, kind=edge_kind, provenance=provenance,
+                    )
 
-        resolved: set[str] = set()
-        ready = [node for node in ordered if not node.dependencies]
-        remaining = {node.call_id: set(node.dependencies) for node in ordered}
-        while ready:
-            node = ready.pop()
-            resolved.add(node.call_id)
-            for child in node.dependents:
-                remaining[child].remove(node.call_id)
-                if not remaining[child]:
-                    ready.append(graph.nodes[child])
-        if len(resolved) != len(ordered):
-            raise ValueError("Cyclic tool dependencies: " + ", ".join(cid for cid in graph.order if cid not in resolved))
+        graph.validate()
         return graph
 
 
 class OperationReadCache:
     """In-memory cache for immutable or version-validated file reads with automatic write invalidation."""
 
-    def __init__(self, ttl_seconds: int = 300) -> None:
+    def __init__(self, ttl_seconds: int = 300, *, max_entries: int = _CACHE_MAX_ENTRIES,
+                 workspace_id: str = "", task_id: str = "") -> None:
         self.ttl_seconds = ttl_seconds
+        self.max_entries = max(1, max_entries)
+        self.workspace_id = workspace_id
+        self.task_id = task_id
         self._cache: dict[str, tuple[float, dict[str, Any], set[str]]] = {}
+
+    def bind(self, *, workspace_id: str = "", task_id: str = "") -> None:
+        if workspace_id != self.workspace_id or task_id != self.task_id:
+            self.clear()
+        self.workspace_id = workspace_id
+        self.task_id = task_id
 
     def _make_key(self, tool_name: str, args: dict[str, Any]) -> str:
         try:
             serialized = json.dumps(args, sort_keys=True, default=str)
         except Exception:
             serialized = str(args)
-        return f"{tool_name}:{serialized}"
+        return f"{self.workspace_id}:{self.task_id}:{tool_name}:{serialized}"
 
     def get(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any] | None:
         key = self._make_key(tool_name, args)
@@ -346,6 +698,9 @@ class OperationReadCache:
             return
         key = self._make_key(tool_name, args)
         self._cache[key] = (time.time(), dict(result), set(touched_paths))
+        while len(self._cache) > self.max_entries:
+            oldest = min(self._cache, key=lambda item: self._cache[item][0])
+            self._cache.pop(oldest, None)
 
     def invalidate_paths(self, modified_paths: set[str]) -> int:
         """Invalidate any cached reads overlapping with modified paths."""
@@ -364,8 +719,35 @@ class OperationReadCache:
         self._cache.clear()
 
 
+def _select_ready(ready: list[str], graph: DependencyGraph, policy: str, ready_at: dict[str, float],
+                  utility: dict[str, float] | None = None) -> str:
+    if policy not in READY_POLICIES:
+        policy = DEFAULT_READY_POLICY
+    if policy == "fifo" or len(ready) == 1:
+        return min(ready, key=lambda cid: graph.nodes[cid].index)
+    memo: dict[str, int] = {}
+    now = time.monotonic()
+
+    def key(cid: str):
+        node = graph.nodes[cid]
+        dependents = len(node.dependents)
+        critical = graph.critical_path_length(cid, memo)
+        waited = max(0.0, now - ready_at.get(cid, now))
+        if policy == "dependency":
+            return (-dependents, node.index)
+        if policy == "critical_path":
+            return (-critical, -dependents, node.index)
+        contention = 1 if "." in node.target_paths or not node.scope_complete else 0
+        uncertainty = 1 if node.effect in {"unknown", "git_state", "external"} else 0
+        utility_score = float((utility or {}).get(cid, 0.0))
+        score = (3 * critical) + (2 * dependents) + waited + utility_score - contention - uncertainty
+        return (-score, node.index)
+
+    return min(ready, key=key)
+
+
 class ParallelToolExecutor:
-    """Executes tool dependency graphs concurrently with bounded semaphore and streaming events."""
+    """Executes tool dependency graphs concurrently with bounded workers and streaming events."""
 
     def __init__(
         self,
@@ -373,10 +755,16 @@ class ParallelToolExecutor:
         max_concurrency: int = 10,
         cache_enabled: bool = True,
         cache_ttl_seconds: int = 300,
+        ready_policy: str = DEFAULT_READY_POLICY,
+        workspace_id: str = "",
+        task_id: str = "",
     ) -> None:
         self.max_concurrency = max(1, min(max_concurrency, 32))
         self.cache_enabled = cache_enabled
-        self.cache = OperationReadCache(ttl_seconds=cache_ttl_seconds)
+        self.ready_policy = ready_policy if ready_policy in READY_POLICIES else DEFAULT_READY_POLICY
+        self.cache = OperationReadCache(
+            ttl_seconds=cache_ttl_seconds, workspace_id=workspace_id, task_id=task_id,
+        )
 
     async def execute_turn(
         self,
@@ -386,26 +774,40 @@ class ParallelToolExecutor:
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
         cancel_ev: asyncio.Event | None = None,
         timeout_seconds: float = 120.0,
+        ledger: SchedulingLedger | None = None,
+        fingerprints: dict[str, str] | None = None,
+        utility: dict[str, float] | None = None,
+        ready_policy: str | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Execute all nodes in the DependencyGraph according to dependency order and concurrency bounds."""
-        completed_nodes: set[str] = set()
+        policy = ready_policy if ready_policy in READY_POLICIES else self.ready_policy
+        reused = graph.apply_ledger(ledger, fingerprints) if ledger is not None else []
+        completed_nodes: set[str] = {cid for cid, node in graph.nodes.items() if node.status == "completed"}
         failed_nodes: set[str] = set()
-        unresolved = {cid: len(node.dependencies) for cid, node in graph.nodes.items()}
-        ready_queue = deque(cid for cid in graph.order if not unresolved[cid])
+        unresolved = {
+            cid: len([pred for pred in node.dependencies if graph.nodes[pred].status != "completed"])
+            for cid, node in graph.nodes.items()
+        }
+        ready_queue = [cid for cid in graph.order if not unresolved[cid] and graph.nodes[cid].status != "completed"]
+        ready_at = {cid: time.monotonic() for cid in ready_queue}
 
         total_nodes = len(graph.nodes)
         started = time.monotonic()
         deadline = started + timeout_seconds
         running_tasks: dict[asyncio.Task, str] = {}
         active_concurrency = 0
+        peak_concurrency = 0
+        construction_ms = 0
 
-        # Notify active parallel group started
         if on_event is not None and total_nodes > 1:
             on_event(
                 "group.started",
                 {
                     "total_operations": total_nodes,
                     "max_concurrency": self.max_concurrency,
+                    "ready_policy": policy,
+                    "dependency_count": len(graph.edges),
+                    "reused_count": len(reused),
                     "nodes": [
                         {"call_id": n.call_id, "tool_name": n.tool_name, "kind": n.kind.value, "effect": n.effect}
                         for n in graph.nodes.values()
@@ -414,14 +816,16 @@ class ParallelToolExecutor:
             )
 
         async def _run_single_node(node: ToolOperationNode) -> None:
-            nonlocal active_concurrency
+            nonlocal active_concurrency, peak_concurrency
+            if node.status == "completed" and node.reused:
+                completed_nodes.add(node.call_id)
+                return
             if cancel_ev is not None and cancel_ev.is_set():
                 node.status = "cancelled"
                 node.error = "Cancelled by user request"
                 node.result = {"ok": False, "error": node.error, "error_code": "CANCELLED"}
                 return
 
-            # Check if any dependency failed
             parent_failures = [p for p in node.success_dependencies if p not in completed_nodes]
             if parent_failures:
                 node.status = "skipped"
@@ -440,6 +844,7 @@ class ParallelToolExecutor:
                 node.result = {"ok": False, "error_code": "CANCELLED", "executed": 0}
                 return
             active_concurrency += 1
+            peak_concurrency = max(peak_concurrency, active_concurrency)
             node.status = "running"
 
             if on_event is not None:
@@ -459,11 +864,10 @@ class ParallelToolExecutor:
 
             t0 = time.perf_counter()
             try:
-                # In-flight read deduplication & caching for read operations
                 result: dict[str, Any]
                 is_cached = False
 
-                if self.cache_enabled and node.kind == OperationKind.READ and not getattr(dispatcher, "owns_read_cache", False):
+                if self.cache_enabled and _read_like(node) and node.kind == OperationKind.READ and not getattr(dispatcher, "owns_read_cache", False):
                     cached = self.cache.get(node.tool_name, node.arguments)
                     if cached is not None:
                         result = cached
@@ -472,14 +876,13 @@ class ParallelToolExecutor:
                 if is_cached:
                     result = await settled_thread(dispatcher.dispatch, node.tool_name, node.arguments, call_id=node.call_id, _cached_result=result)
                 if not is_cached:
-                    # Dispatch tool call asynchronously in worker thread
                     result = await settled_thread(dispatcher.dispatch, node.tool_name, node.arguments, call_id=node.call_id)
 
-                    # Write-invalidation or cache storage
-                    if node.kind != OperationKind.READ:
-                        # Invalidate cached reads for touched paths
+                    if node.kind != OperationKind.READ and not node.read_only_effect:
                         modified = node.target_paths | set(result.get("files_changed") or result.get("changed_files") or [])
                         self.cache.invalidate_paths(modified)
+                        if ledger is not None:
+                            ledger.invalidate_paths(modified)
                     elif (self.cache_enabled and node.kind == OperationKind.READ and result.get("ok")
                           and not getattr(dispatcher, "owns_read_cache", False)):
                         self.cache.put(node.tool_name, node.arguments, result, node.target_paths)
@@ -495,6 +898,8 @@ class ParallelToolExecutor:
                 if is_ok:
                     node.status = "completed"
                     completed_nodes.add(node.call_id)
+                    if ledger is not None:
+                        ledger.record(node, fingerprint=(fingerprints or {}).get(node.call_id, ""))
                     if on_event is not None:
                         on_event(
                             "tool.completed",
@@ -511,6 +916,8 @@ class ParallelToolExecutor:
                     node.status = "failed"
                     node.error = str(result.get("error") or result.get("message") or "Tool execution returned not ok")
                     failed_nodes.add(node.call_id)
+                    if ledger is not None:
+                        ledger.record(node, fingerprint=(fingerprints or {}).get(node.call_id, ""))
                     if on_event is not None:
                         on_event(
                             "tool.failed",
@@ -537,6 +944,8 @@ class ParallelToolExecutor:
                 node.error = str(exc)
                 node.result = {"ok": False, "error": str(exc), "error_code": "TOOL_EXCEPTION"}
                 failed_nodes.add(node.call_id)
+                if ledger is not None:
+                    ledger.record(node, fingerprint=(fingerprints or {}).get(node.call_id, ""))
                 if on_event is not None:
                     on_event(
                         "tool.failed",
@@ -562,7 +971,8 @@ class ParallelToolExecutor:
                     stop_reason = "TOOL_GROUP_TIMEOUT"
                     break
                 while ready_queue and len(running_tasks) < self.max_concurrency:
-                    ready_cid = ready_queue.popleft()
+                    ready_cid = _select_ready(ready_queue, graph, policy, ready_at, utility)
+                    ready_queue.remove(ready_cid)
                     running_tasks[asyncio.create_task(_run_single_node(graph.nodes[ready_cid]))] = ready_cid
                 waiting = set(running_tasks) | ({cancel_wait} if cancel_wait is not None else set())
                 done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED,
@@ -577,8 +987,9 @@ class ParallelToolExecutor:
                     node = graph.nodes[running_tasks.pop(finished)]
                     for child in sorted(node.dependents, key=lambda cid: graph.nodes[cid].index):
                         unresolved[child] -= 1
-                        if not unresolved[child]:
+                        if not unresolved[child] and graph.nodes[child].status == "pending":
                             ready_queue.append(child)
+                            ready_at[child] = time.monotonic()
         finally:
             if cancel_wait is not None:
                 cancel_wait.cancel()
@@ -593,7 +1004,7 @@ class ParallelToolExecutor:
                     node.result = {"ok": False, "error_code": stop_reason,
                                    "error": "Tool group stopped before a publishable result.",
                                    "reconciliation_required": uncertain}
-        # Notify parallel group finished
+        makespan_ms = int((time.monotonic() - started) * 1000)
         if on_event is not None and total_nodes > 1:
             on_event(
                 "group.completed",
@@ -601,10 +1012,14 @@ class ParallelToolExecutor:
                     "total_operations": total_nodes,
                     "completed_count": len(completed_nodes),
                     "failed_count": len(failed_nodes),
+                    "peak_concurrency": peak_concurrency,
+                    "makespan_ms": makespan_ms,
+                    "ready_policy": policy,
+                    "reused_count": len(reused),
+                    "construction_ms": construction_ms,
                 },
             )
 
-        # Build output mapping in original order
         results_map: dict[str, dict[str, Any]] = {}
         for cid in graph.order:
             node = graph.nodes[cid]
@@ -623,11 +1038,18 @@ class ParallelToolExecutor:
 
 
 __all__ = [
+    "DEFAULT_READY_POLICY",
+    "DependencyEdge",
     "DependencyGraph",
+    "DependencyKind",
     "OperationKind",
     "OperationReadCache",
+    "POLICY",
     "ParallelToolExecutor",
+    "READY_POLICIES",
+    "SchedulingLedger",
     "ToolOperationNode",
     "classify_tool_operation",
     "extract_target_paths",
+    "host_read_only_command",
 ]

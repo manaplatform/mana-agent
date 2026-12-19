@@ -183,7 +183,14 @@ class ToolExecutionDispatcher:
         self.source_output_bytes = SOURCE_OUTPUT_BYTES
         from mana_agent.coding.scheduler import OperationReadCache
 
-        self.read_cache = OperationReadCache(ttl_seconds=cache_ttl_seconds) if cache_enabled else None
+        self.read_cache = (
+            OperationReadCache(
+                ttl_seconds=cache_ttl_seconds,
+                workspace_id=str(self.repo_root),
+                task_id=task_id,
+            )
+            if cache_enabled else None
+        )
         self._read_locks: dict[str | tuple, threading.Lock] = {}
         self._structural_cache = None
         self._language_server = None

@@ -46,6 +46,8 @@ class EventType(str, Enum):
     RECOVERY_COMPLETED = "recovery.completed"
     VERIFICATION_STARTED = "verification.started"
     VERIFICATION_COMPLETED = "verification.completed"
+    SCHEDULING_GRAPH = "scheduling.graph"
+    SCHEDULING_REPAIR = "scheduling.repair"
     BUDGET_EXHAUSTED = "budget.exhausted"
 
 
@@ -118,6 +120,7 @@ class TelemetryEvent(BaseModel):
     redundancy_class: str | None = None
     evidence_gain: str | None = None
     utility_overhead_ms: float | None = Field(default=None, ge=0)
+    scheduling: dict[str, int | float | bool | str | None] | None = None
 
     @field_validator("trace_id", "span_id", "parent_span_id", "run_id", "task_id", "session_id",
                      "attempt_id", "provider", "model", "tool", "action_id", "status", "stage",
@@ -211,6 +214,18 @@ def _retrieval_measurements(value):
     fields["scope_kind"] = value.get("scope_kind") if value.get("scope_kind") in ("literal", "filtered", "repository") else None
     fields["outcome"] = value.get("outcome") if value.get("outcome") in (
         "matches", "no_matches", "partial", "stale", "failed") else None
+    return fields
+
+
+def _scheduling_measurements(value):
+    if not isinstance(value, dict):
+        return None
+    fields = {key: _number(value.get(key), integer=True) for key in (
+        "node_count", "dependency_count", "ready_queue_size", "peak_concurrency",
+        "reused_count", "invalidated_count", "makespan_ms", "repair_ms", "queue_wait_ms",
+    )}
+    fields["ready_policy"] = safe_identifier(value.get("ready_policy"))
+    fields["serialization_reason"] = safe_identifier(value.get("serialization_reason"))
     return fields
 _DIGEST = re.compile(r"^[a-f0-9]{64}$")
 
@@ -325,6 +340,8 @@ def project_event(event_type: str, payload: dict, *, defaults: dict | None = Non
         repetition_detected=fields.get("repetition_detected") if type(fields.get("repetition_detected")) is bool else None,
         regression_detected=fields.get("regression_detected") if type(fields.get("regression_detected")) is bool else None,
         retrieval=_retrieval_measurements(fields.get("retrieval")) if kind == EventType.REPOSITORY_RETRIEVAL else None,
+        scheduling=_scheduling_measurements(fields.get("scheduling"))
+        if kind in {EventType.SCHEDULING_GRAPH, EventType.SCHEDULING_REPAIR} else None,
         invocation_mode=fields.get("invocation_mode") if kind == EventType.REPOSITORY_RETRIEVAL
         and fields.get("invocation_mode") in ("direct", "programmatic", "delegated") else None,
         utility_policy=safe_identifier(fields.get("utility_policy")),

@@ -78,9 +78,11 @@ from mana_agent.coding.programmatic import (
 from mana_agent.coding.prompts import INTERNAL_CODING_SYSTEM_INSTRUCTION
 from mana_agent.coding_research_contracts import CODING_DEBUGGING_HANDOFF_INSTRUCTION, parse_debugging_envelope
 from mana_agent.coding.scheduler import (
+    DEFAULT_READY_POLICY,
     DependencyGraph,
     OperationKind,
     ParallelToolExecutor,
+    SchedulingLedger,
     classify_tool_operation,
     extract_target_paths,
     settled_thread,
@@ -215,6 +217,7 @@ class InternalCodingEngine(CodingEngine):
             max_concurrency=self.max_concurrency,
             cache_enabled=self.cache_enabled,
             cache_ttl_seconds=self.cache_ttl_seconds,
+            ready_policy=DEFAULT_READY_POLICY,
         )
 
         if global_memory is not None:
@@ -925,6 +928,7 @@ class InternalCodingEngine(CodingEngine):
         session.dispatcher.utility_mode = utility_mode
         utility_store = ObservationStore.restore(saved_native.get("native_tool_utility") or {}, binding=progress_binding)
         session.dispatcher.utility_observations = utility_store
+        scheduling_ledger = SchedulingLedger.restore(saved_native.get("native_scheduling_ledger") or {})
         last_utility = None
         if drift := saved_native.get("native_progress_drift"):
             progress.invalidate(drift)
@@ -965,6 +969,7 @@ class InternalCodingEngine(CodingEngine):
                 session.state.native_recovery = {
                     "native_adaptive_progress": progress.checkpoint(),
                     "native_tool_utility": utility_store.checkpoint(),
+                    "native_scheduling_ledger": scheduling_ledger.checkpoint(),
                     "native_action_wait": action_wait,
                     "adaptive_source_changes": source_changes,
                 }
@@ -973,7 +978,9 @@ class InternalCodingEngine(CodingEngine):
             context = {key: getattr(session.state, key) for key in (
                 "changed_files", "commands_run", "verification_results", "executed_operations",
                 "native_continuation", "native_messages", "native_pending_calls",
-            )} | session.state.native_recovery
+            )} | session.state.native_recovery | {
+                "native_scheduling_ledger": scheduling_ledger.checkpoint(),
+            }
             refreshed = save(context, poll=poll)
             if refreshed is None or refreshed is context:
                 return False
@@ -1634,7 +1641,11 @@ class InternalCodingEngine(CodingEngine):
             graph = None
             if len(tool_calls) > 1 and (adaptive_mode or parallel):
                 try:
-                    graph = DependencyGraph.build(tool_calls, policies=session.dispatcher.runner.authority.policies)
+                    graph = DependencyGraph.build(
+                        tool_calls,
+                        policies=session.dispatcher.runner.authority.policies,
+                        workspace_root=workspace.worktree_path,
+                    )
                     if not parallel and any(graph.nodes[parent].index > node.index
                                             for node in graph.nodes.values() for parent in node.dependencies):
                         raise ValueError("Place each prerequisite before its dependent in an approval-capable group.")
@@ -1746,11 +1757,46 @@ class InternalCodingEngine(CodingEngine):
                             except Exception:
                                 pass
 
+                fingerprints = {
+                    call_id: operation_fingerprint(graph.nodes[call_id].tool_name, graph.nodes[call_id].arguments)
+                    for call_id in graph.order
+                }
+                utility_scores = {}
+                if utility_mode != "disabled":
+                    try:
+                        ranked = getattr(utility_store, "scores", None)
+                        if isinstance(ranked, dict):
+                            utility_scores = {
+                                call_id: float(ranked.get(graph.nodes[call_id].tool_name, 0.0) or 0.0)
+                                for call_id in graph.order
+                            }
+                    except Exception:
+                        utility_scores = {}
+                self.executor.cache.bind(
+                    workspace_id=str(workspace.worktree_path), task_id=task.task_id,
+                )
                 turn_results = await self.executor.execute_turn(
                     graph,
                     session.dispatcher,
                     on_event=_on_parallel_event,
                     cancel_ev=cancel_ev,
+                    ledger=scheduling_ledger,
+                    fingerprints=fingerprints,
+                    utility=utility_scores or None,
+                    ready_policy=DEFAULT_READY_POLICY,
+                )
+                emit_telemetry(
+                    "scheduling.graph",
+                    task_id=task.task_id,
+                    operation_id=f"{task.task_id}:schedule:{turn}",
+                    engine="internal",
+                    status="completed",
+                    scheduling={
+                        "node_count": len(graph.nodes),
+                        "dependency_count": len(graph.edges),
+                        "ready_policy": DEFAULT_READY_POLICY,
+                        "reused_count": sum(1 for node in graph.nodes.values() if node.reused),
+                    },
                 )
                 if cancel_ev.is_set():
                     raise asyncio.CancelledError()
@@ -1772,6 +1818,18 @@ class InternalCodingEngine(CodingEngine):
                     call_id = tc.get("id") or str(tc.get("call_id") or "")
                     res_entry = turn_results.get(call_id)
                     node = graph.nodes[call_id]
+                    if node.reused and node.status == "completed":
+                        session.state.executed_operations.append({
+                            "tool": node.tool_name,
+                            "fingerprint": fingerprints.get(call_id, ""),
+                            "call_id": call_id,
+                            "arguments": node.arguments,
+                            "ok": True,
+                            "status": "success",
+                            "reused": True,
+                            "output_preview": "reused current receipt",
+                            "duration_ms": node.duration_ms,
+                        })
                     if node.kind == OperationKind.WRITE and node.status == "completed":
                         from mana_agent.coding.verification_intelligence import retain_unaffected_receipts
 
@@ -1779,6 +1837,8 @@ class InternalCodingEngine(CodingEngine):
                                    if isinstance(row, dict)]
                         session.state.verification_results = retain_unaffected_receipts(
                             session.state.verification_results, changed)
+                        scheduling_ledger.invalidate_paths(changed)
+                        scheduling_ledger.source_revision = ""
                     if node.tool_name in {"verify_project", ISOLATED_CHECK_TOOL, "run_command", "run_script_once", "shell"} and node.result:
                         session.state.verification_results.append({
                             "tool": node.tool_name, "arguments": node.arguments, "result": node.result,

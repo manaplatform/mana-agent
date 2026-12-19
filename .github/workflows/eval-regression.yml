@@ -25,7 +25,7 @@ env:
 jobs:
   contracts:
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -58,6 +58,13 @@ jobs:
           python -m pytest -q tests/tool_runtime/test_utility.py tests/tool_runtime/test_runtime.py \
             tests/test_tool_policy.py \
             tests/test_tool_worker_process.py::test_run_tool_request_expands_file_system_alias
+
+      - name: Calibrate and evaluate adaptive scheduling
+        run: |
+          python scripts/benchmark_adaptive_scheduling.py --split calibration --require-clean --output "$RUNNER_TEMP/p1-e1/calibration"
+          python scripts/benchmark_adaptive_scheduling.py --split held-out --require-clean --output "$RUNNER_TEMP/p1-e1/held-out"
+          python -m pytest -q tests/test_parallel_tool_scheduler.py tests/test_coding_benchmarks.py \
+            tests/test_internal_coding_engine_workflow.py::test_internal_coding_engine_parallel_workflow
 
       - name: Calibrate and evaluate verification intelligence
         run: |
@@ -145,6 +152,9 @@ jobs:
             ${{ runner.temp }}/p1-e0/**/*.json
             ${{ runner.temp }}/p1-e0/**/*.jsonl
             ${{ runner.temp }}/p1-e0/**/*.md
+            ${{ runner.temp }}/p1-e1/**/*.json
+            ${{ runner.temp }}/p1-e1/**/*.jsonl
+            ${{ runner.temp }}/p1-e1/**/*.md
 
   live-representative:
     if: github.event_name == 'workflow_dispatch' && inputs.run_live && github.ref_name == github.event.repository.default_branch
