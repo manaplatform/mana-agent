@@ -101,12 +101,15 @@ def test_invalid_main_decision_stops_without_another_coding_attempt(coding_resea
 @pytest.mark.parametrize("receipt_matches", [True, False])
 def test_retry_of_failed_native_handoff_requires_exact_missing_reply(coding_research_case, tmp_path, monkeypatch, receipt_matches):
     from mana_agent.execution.continuation_decision import ContinuationDecision
-    from mana_agent.execution_supervisor.models import ExecutionState, RecoveryAction, RecoveryDecision, RetryCategory
+    from mana_agent.execution_supervisor.models import (
+        ExecutionState, RecoveryAction, RecoveryDecision, RetryCategory, SideEffectClassification,
+    )
     from mana_agent.llm.engine import _conversation_fingerprint
     from mana_agent.llm.messages import AssistantMessage, UserMessage, messages_from_records
     from mana_agent.llm.types import ContinuationState
 
     c = coding_research_case
+    c.supervisor.store.update_task(c.item.task_id, lambda task: setattr(task, "side_effect_classification", SideEffectClassification.READ_ONLY))
     reply = json.dumps({"summary": "Need upstream evidence", "debugging_report": c.report})
     saved_reply = reply if receipt_matches else reply.replace("Need upstream evidence", "Need another source")
     history = [UserMessage(c.goal), AssistantMessage(reply)]

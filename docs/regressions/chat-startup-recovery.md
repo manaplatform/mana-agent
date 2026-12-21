@@ -49,6 +49,27 @@ can recover the newer delivered report and pending decision from that checkpoint
 after checking the task, attempt, workspace, and backend. It reuses the recorded
 delivery instead of invoking that coding continuation again.
 
+### A stale scheduler runtime could still retire a Desktop lease
+
+After Desktop restarted on the corrected Core, the same task lost its lease
+again. macOS recorded the local scheduler process exiting at 23:02:46 local
+time, 155 ms after the stale recovery event. It ran Core 0.16.1 from the
+scheduler snapshot under `~/.mana/automations/runtime`. That process opened the
+same execution store as Desktop and could apply the original escrow bug even
+while waiting for an automation to become due.
+
+An idle scheduler poll now returns before initializing the execution
+supervisor. A due run still claims its automation lease and uses the current
+supervisor. Existing local scheduler snapshots need to be refreshed when Core
+changes shared recovery behavior. Refresh the executable snapshot without
+changing schedule definitions or task records, and retain the prior runtime
+for rollback.
+
+An isolated replay used the incident's attempt identities and old failure
+receipt. The old scheduler snapshot cleared the active lease. The refreshed
+snapshot preserved the lease and left the retry running. The installed local
+scheduler then completed its next idle poll with its original schedule.
+
 ## Do not reintroduce
 
 Do not scan unrelated historical execution-result JSON during routine recovery
@@ -58,6 +79,7 @@ supervisor for the same chat recovery domain. Do not skip initialization
 recovery with a boolean flag before the first successful recovery completes.
 Keep earlier attempt receipts available for audit while fencing task repair to
 the active attempt.
+Keep idle scheduler polls from starting execution-store recovery.
 
 ## Measured results
 

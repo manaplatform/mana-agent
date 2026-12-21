@@ -99,11 +99,14 @@ def test_retry_preserves_newer_debugging_checkpoint_after_stale_escrow(coding_re
     from mana_agent.batch.policy import BatchPending, PendingBatchOperation
     from mana_agent.coding.research import CodingResearchRuntime
     from mana_agent.execution.continuation_evaluator import ContinuationEvaluator
-    from mana_agent.execution_supervisor.models import ExecutionState, RecoveryAction, RecoveryDecision, RetryCategory
+    from mana_agent.execution_supervisor.models import (
+        ExecutionState, RecoveryAction, RecoveryDecision, RetryCategory, SideEffectClassification,
+    )
 
     c = coding_research_case
     supervisor = c.supervisor
     task_id = c.item.task_id
+    supervisor.store.update_task(task_id, lambda task: setattr(task, "side_effect_classification", SideEffectClassification.READ_ONLY))
     monkeypatch.setattr(supervisor.retry_policy, "backoff_seconds", lambda *_: 0)
 
     def retry():

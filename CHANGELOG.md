@@ -6,6 +6,12 @@ All notable repository changes should be recorded here.
 
 ### Execution recovery
 
+- 2026-12-21 — Return from idle scheduler polls before opening the execution
+  supervisor. An older scheduler snapshot was still applying stale receipts
+  to live Desktop attempts after Desktop had been updated. Verify with
+  `venv/bin/python -m pytest -q tests/test_automation_service.py -k not_due_scheduler_poll`.
+  See the [scheduler runtime regression](docs/regressions/chat-startup-recovery.md#a-stale-scheduler-runtime-could-still-retire-a-desktop-lease).
+
 - 2026-12-21 — Fence escrow recovery and publication by attempt. A prior
   failure can no longer clear an active retry's lease. Retain results for each
   attempt and reuse the newer delivered debugging checkpoint when recovering a

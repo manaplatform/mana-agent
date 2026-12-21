@@ -1253,12 +1253,14 @@ def execute_automation(
     job_executor: Callable[[AutomationDefinition, Path], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     automation = get_automation(root, automation_id)
+    now = now_utc()
+    if not force and (not automation.enabled or automation.next_run_at is None or automation.next_run_at > now):
+        return {"ok": True, "executed": False, "reason": "not_due_or_already_claimed", "automation_id": automation_id}
     if (
         not force
         and automation.next_run_at is not None
-        and automation.next_run_at <= now_utc()
         and automation.misfire_policy.mode == "skip"
-        and (now_utc() - automation.next_run_at).total_seconds()
+        and (now - automation.next_run_at).total_seconds()
         > automation.misfire_policy.grace_seconds
     ):
         skipped = _acquire_lease(root, automation, force=False)
