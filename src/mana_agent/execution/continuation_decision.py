@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 from pydantic import Field, model_validator
 
 from mana_agent.execution_supervisor.models import StrictModel, stable_id
@@ -137,3 +137,14 @@ class CodingContinuationDecision(ContinuationDecision):
                     pass
             return payload
         return data
+
+
+class DebuggingHandoffDecision(CodingContinuationDecision):
+    """Select the next action while the coding agent's report is unresolved."""
+
+    action: Literal[
+        ContinuationAction.CONTINUE,
+        ContinuationAction.REPLAN,
+        ContinuationAction.WAIT_FOR_USER,
+        ContinuationAction.BLOCKED,
+    ]

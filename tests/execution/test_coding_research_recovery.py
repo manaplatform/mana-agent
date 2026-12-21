@@ -98,11 +98,32 @@ def test_pending_model_request_is_exactly_restored(coding_research_case):
     runtime = c.runtime()
     with pytest.raises(BatchPending):
         runtime.decide(goal=c.goal, result=c.result)
-    first_request = c.model.calls[0][-1].content
     c.model.responses = [c.decision()]
     c.runtime().decide(goal=c.goal, result=c.result)
-    assert c.model.calls[1][-1].content == first_request
+    assert [message.content for message in c.model.calls[1]] == [message.content for message in c.model.calls[0]]
     assert c.supervisor.get_task(c.item.task_id).provider_metadata["coding_research"]["decisions_used"] == 1
+
+
+def test_legacy_pending_model_request_still_cannot_finalize_unresolved_report(coding_research_case):
+    c = coding_research_case
+    runtime = c.runtime()
+    runtime.state["pending_evaluation"] = {
+        "task_id": c.item.task_id,
+        "user_goal": c.goal,
+        "step_output": c.result,
+        "completed_steps": [],
+        "metrics": {"coding_research": 1},
+        "coding_context": runtime.context(c.result),
+    }
+    runtime.state["decisions_used"] = 1
+    runtime._save("coding_research_before_decision", model_call=True)
+
+    c.model.responses = [c.decision("FINALIZE")]
+    resumed = c.runtime()
+    with pytest.raises(CodingResearchError, match="cannot FINALIZE"):
+        resumed.decide(goal=c.goal, result=c.result)
+    assert c.supervisor.get_task(c.item.task_id).autonomous_model_turns == 1
+    assert not resumed.state["delivery"]
 
 
 def test_cancel_during_search_discards_late_evidence(coding_research_case):

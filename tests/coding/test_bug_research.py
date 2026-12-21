@@ -13,7 +13,11 @@ from mana_agent.coding.models import CodingTask, WorkspaceContext
 from mana_agent.coding.programmatic import ToolExecutionDispatcher, operation_fingerprint
 from mana_agent.coding.research import CodingResearchError, sanitize_public_query
 from mana_agent.coding_research_contracts import parse_debugging_envelope
-from mana_agent.execution.continuation_decision import CodingContinuationDecision, ContinuationDecision
+from mana_agent.execution.continuation_decision import (
+    CodingContinuationDecision,
+    ContinuationDecision,
+    ContinuationDecisionError,
+)
 from mana_agent.execution.continuation_evaluator import _coerce_continuation_decision
 from mana_agent.integrations.codex.result_parser import parse_codex_result
 from mana_agent.search.github_provider import GitHubSearchProvider
@@ -83,9 +87,13 @@ def test_research_plan_cannot_attach_to_finalize(coding_research_case):
 
 def test_unresolved_report_cannot_finalize(coding_research_case):
     c = coding_research_case
-    c.model.responses = [c.decision("FINALIZE")]
-    with pytest.raises(CodingResearchError, match="cannot FINALIZE"):
-        c.runtime().decide(goal=c.goal, result=c.result)
+    c.model.responses = [c.decision("FINALIZE", verification_passed=True)]
+    runtime = c.runtime()
+    with pytest.raises(ContinuationDecisionError, match="action"):
+        runtime.decide(goal=c.goal, result=c.result)
+    assert len(c.model.calls) == 1
+    assert not c.router.calls
+    assert not runtime.state["delivery"]
 
 
 def test_identical_search_reuses_task_cache(coding_research_case):

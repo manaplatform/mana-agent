@@ -34,6 +34,14 @@ Main Model clarification requests use the existing durable human inbox, with a b
 
 Research events use `investigation.coding_research.*` and appear in the existing Coding Activity box on CLI/TUI/former web client surfaces. Public events contain concise phase/status information; private reasoning, raw model payloads and queries are not streamed as chat cards.
 
+## Premature finalization of a debugging handoff
+
+On 2026-12-21, a coding turn stopped with `An unresolved debugging report cannot FINALIZE the task`. After either backend returned a pending debugging report, the Main Model received the ordinary coding decision schema, which included `FINALIZE`. A response could pass schema validation and then hit the research runtime's unresolved-report guard. The previous regression test covered that rejection only.
+
+New requests with a debugging report use `DebuggingHandoffDecision`. The Main Model can continue, replan, ask for necessary input, or report a blocker. Its instructions explicitly require a fresh coding result before evaluating completion. The ordinary decision schema is available once the backend returns a result without the report, and the existing integration and verification gates apply. Pending requests saved before this change retain their original prompt and schema so Batch can consume the exact request already submitted. The runtime guard still rejects premature finalization of those requests.
+
+The gateway regression checks the action schema before and after resuming both backends on the original task. The recovery regression covers the finalization guard for a previously saved request. These checks remain user-owned.
+
 ## Configuration and limits
 
 Persist these settings in `~/.mana/config.toml` through the established configuration precedence:
@@ -49,6 +57,7 @@ Each model-selected round permits up to three searches and three source inspecti
 ## Do not reintroduce
 
 - Never use a keyword match, failure counter or missing model output to choose research.
+- Keep `FINALIZE` out of the decision schema for a new unresolved debugging handoff.
 - Never allow a debugging report or a research recommendation to satisfy mutation, integration, review or verification requirements.
 - Never invoke the generic search decision fallback or confidence-only cross-task cache for coding research.
 - Never transmit raw repository code, credentials, private paths or internal host information as a search query.

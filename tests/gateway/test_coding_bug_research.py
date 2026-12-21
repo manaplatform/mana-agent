@@ -8,6 +8,7 @@ import pytest
 from mana_agent.chat.activity import project_activity
 from mana_agent.chat.execution_trace import ExecutionTrace, classify_activity_category
 from mana_agent.execution.autonomous_controller import AutonomousExecutionController
+from mana_agent.execution.continuation_decision import CodingContinuationDecision
 from mana_agent.execution.continuation_evaluator import ContinuationEvaluator
 from mana_agent.gateway.config import ChatGatewayConfig
 from mana_agent.gateway.turn_engine import process_chat_turn
@@ -33,8 +34,17 @@ def run_turn(case, agent, **overrides):
 
 
 @pytest.mark.parametrize("backend", ["internal", "external"])
-def test_research_returns_to_same_task_backend_and_thread(coding_research_case, tmp_path, backend):
+def test_research_returns_to_same_task_backend_and_thread(coding_research_case, tmp_path, backend, monkeypatch):
     c = coding_research_case
+    schemas = []
+    decide_sync = c.model.decide_sync
+
+    def record_schema(messages, schema, **kwargs):
+        schemas.append(schema)
+        return decide_sync(messages, schema, **kwargs)
+
+    monkeypatch.setattr(c.model, "decide_sync", record_schema)
+
     class Agent:
         supports_gateway_task_identity = True
         active_engine_mode = backend
@@ -57,11 +67,18 @@ def test_research_returns_to_same_task_backend_and_thread(coding_research_case, 
         "summary": "Inspect the migration guide and match widget 2.0", "source_urls": ["https://docs.example.org/migration"], "applicability": "uncertain"}),
         c.decision("FINALIZE")]
     result = run_turn(c, agent)
+    assert len(schemas) == 3
+    for schema in schemas[:2]:
+        assert set(schema.model_json_schema()["properties"]["action"]["enum"]) == {
+            "CONTINUE", "REPLAN", "WAIT_FOR_USER", "BLOCKED",
+        }
+    assert schemas[2] is CodingContinuationDecision
     assert len(agent.calls) == 2
     assert agent.calls[1][1]["coding_continuation_id"].startswith("research-")
     assert len(c.router.calls) == 1
     assert agent.resume_thread_id == "original-thread"
-    assert result.used_coding_agent
+    assert result.used_coding_agent and not result.error
+    assert result.answer == "Applied researched fix"
 
 
 def test_invalid_main_decision_stops_without_another_coding_attempt(coding_research_case, tmp_path):

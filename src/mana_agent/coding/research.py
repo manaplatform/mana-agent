@@ -322,6 +322,10 @@ class CodingResearchRuntime:
                 if self.taskboard is not None:
                     evaluation["taskboard_progress"] = self.taskboard.get_progress(root_task_id=task.root_task_id or self.task_id)
                 evaluation["independent_verification_status"] = task.verification_status.value
+                if result.get("debugging_report"):
+                    # Persist the schema choice with the request. Older pending Batch requests
+                    # keep their original prompt and schema so recovery can consume their receipt.
+                    evaluation["debugging_handoff"] = True
                 self.state["pending_evaluation"] = self._safe_context(evaluation)
                 evaluation = self.state["pending_evaluation"]
                 self._save("coding_research_before_decision", model_call=True)

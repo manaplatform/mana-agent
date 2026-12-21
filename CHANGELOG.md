@@ -4,6 +4,16 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
+### Coding research
+
+- 2026-12-21 — Limit the Main Model's available decisions while a debugging
+  report is unresolved so the coding workflow can continue or report what it
+  needs. Apply the existing completion checks when coding returns a result
+  without a debugging report. Preserve the request identity for pending Batch
+  decisions. Verify with
+  `venv/bin/python -m pytest -q tests/coding/test_bug_research.py tests/gateway/test_coding_bug_research.py tests/execution/test_coding_research_recovery.py`.
+  See the [debugging handoff regression](docs/regressions/coding-bug-research.md#premature-finalization-of-a-debugging-handoff).
+
 ### Adaptive Planning & Scheduling — P1-E1
 
 - 2026-12-19 — Extend the existing turn-local coding DAG with typed
