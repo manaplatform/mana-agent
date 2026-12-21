@@ -95,6 +95,63 @@ def test_failed_coding_delivery_retains_redacted_errors(coding_research_case):
     assert result["errors"] == ["Continuation history changed", "authorization=[REDACTED]"]
 
 
+def test_retry_preserves_newer_debugging_checkpoint_after_stale_escrow(coding_research_case, tmp_path, monkeypatch):
+    from mana_agent.batch.policy import BatchPending, PendingBatchOperation
+    from mana_agent.coding.research import CodingResearchRuntime
+    from mana_agent.execution.continuation_evaluator import ContinuationEvaluator
+    from mana_agent.execution_supervisor.models import ExecutionState, RecoveryAction, RecoveryDecision, RetryCategory
+
+    c = coding_research_case
+    supervisor = c.supervisor
+    task_id = c.item.task_id
+    monkeypatch.setattr(supervisor.retry_policy, "backoff_seconds", lambda *_: 0)
+
+    def retry():
+        supervisor.transition(task_id, ExecutionState.FAILED, reason="Internal execution failed")
+        supervisor.retry(task_id, RecoveryDecision(
+            decision_id=f"retry-{supervisor.get_task(task_id).attempt_generation}", task_id=task_id,
+            action=RecoveryAction.RETRY, retry_category=RetryCategory.MODEL,
+            reason="Authorized retry", same_task_retry_authorized=True, safe_to_continue=True,
+        ))
+        supervisor.release_retry(task_id)
+        attempt, lease = supervisor.acquire_lease(task_id, owner="retry-worker")
+        supervisor.start(task_id, attempt_id=attempt.attempt_id, lease_token=lease)
+        return CodingResearchRuntime(
+            task_id=task_id, root=tmp_path, supervisor=supervisor, taskboard=c.board,
+            attempt_id=attempt.attempt_id, lease_token=lease, evaluator=ContinuationEvaluator(c.model),
+            authorize=lambda _: None, settings=c.settings, router=c.router, backend="internal",
+        )
+
+    first = c.runtime(backend="internal")
+    first.state["workspace_path"] = str(tmp_path.resolve())
+    decision = ContinuationDecision.model_validate(c.decision())
+    first_ticket = first.prepare_delivery(decision, c.result)["continuation_id"]
+    first.begin_delivery(first_ticket)
+    first.acknowledge_delivery(first_ticket, {"status": "failed", "backend": "internal"})
+    old_metadata = deepcopy(first.state)
+
+    second = retry()
+    next_decision = ContinuationDecision.model_validate(c.decision(decision_id="second-delivery"))
+    second_ticket = second.prepare_delivery(next_decision, c.result)["continuation_id"]
+    second.begin_delivery(second_ticket)
+    second.acknowledge_delivery(second_ticket, c.result)
+    c.model.responses = [BatchPending(PendingBatchOperation(
+        operation_id="pending-research", batch_id="batch", task_id=task_id, phase="research",
+    ))]
+    with pytest.raises(BatchPending):
+        second.decide(goal=c.goal, result=c.result)
+    supervisor.store.update_task(task_id, lambda task: task.provider_metadata.update(coding_research=old_metadata))
+
+    third = retry()
+    delivery = third.restore_delivery()
+    assert delivery["continuation_id"] == second_ticket
+    settled = third.begin_delivery(second_ticket)
+    assert settled["debugging_report"] == c.report
+    c.model.responses = [c.decision(remaining_work="Continue the newer investigation")]
+    assert third.decide(goal=c.goal, result=settled).remaining_work == "Continue the newer investigation"
+    assert [message.content for message in c.model.calls[0]] == [message.content for message in c.model.calls[1]]
+
+
 def test_batch_suspension_reuses_same_continuation_ticket(coding_research_case):
     c = coding_research_case
     runtime = c.runtime()

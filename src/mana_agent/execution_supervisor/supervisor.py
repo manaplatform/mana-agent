@@ -749,15 +749,10 @@ class ExecutionSupervisor:
                     task.waiting_inbox_item_id = ""
                     task.waiting_reason = ""
                     task.human_wait_started_at = None
-                existing_res = (
-                    self.store.get_result(task.result_id)
-                    if task.result_id
-                    else self.store.get_result_by_execution_id(task.task_id)
-                )
+                existing_res = self._escrow_for_attempt(task)
                 if existing_res is not None:
-                    if not task.result_id:
-                        task.result_id = existing_res.result_id
-                elif target != ExecutionState.COMPLETED and not task.result_id:
+                    task.result_id = existing_res.result_id
+                elif target != ExecutionState.COMPLETED:
                     result_kind = (
                         "terminal_failure"
                         if target in {
@@ -910,11 +905,7 @@ class ExecutionSupervisor:
     ) -> EscrowResult:
         """Persist a terminal outcome or resumable wait in durable result escrow."""
         task = self.store.get_task(task_id)
-        existing_result = (
-            self.store.get_result(task.result_id)
-            if task.result_id
-            else self.store.get_result_by_execution_id(task.task_id)
-        )
+        existing_result = self._escrow_for_attempt(task)
         if existing_result is not None:
             changed = False
             if (
@@ -951,7 +942,7 @@ class ExecutionSupervisor:
                 def link_existing(curr: TaskRecord) -> None:
                     curr.result_id = existing_result.result_id
                     curr.updated_at = self.clock()
-                self.store.update_task(task.task_id, link_existing)
+                self._apply_escrow_update(task, link_existing)
             return existing_result
 
         result_kind = (
@@ -1031,13 +1022,13 @@ class ExecutionSupervisor:
             created_at=self.clock(),
             completed_at=self.clock() if state in TERMINAL_STATES else None,
         )
-        if not task.result_id:
+        self.store.save_result(result)
+        if task.result_id != result.result_id:
             def link_res(curr: TaskRecord) -> None:
                 curr.result_id = result.result_id
                 curr.updated_at = self.clock()
 
-            self.store.update_task(task.task_id, link_res)
-        self.store.save_result(result)
+            self._apply_escrow_update(task, link_res)
         self._emit("result_stored", task, result_id=result.result_id, status=status.value)
         return result
 
@@ -1185,6 +1176,10 @@ class ExecutionSupervisor:
             task.attempt_id = attempt.attempt_id
             task.attempt_generation = attempt.generation
             task.attempt_ids.append(attempt.attempt_id)
+            task.result_id = ""
+            task.finished_at = None
+            task.failure_reason = ""
+            task.verification_status = VerificationStatus.PENDING
             task.assigned_worker = worker
             task.lease_owner = owner
             task.lease_token = _token_hash(lease_token)
@@ -2517,9 +2512,10 @@ class ExecutionSupervisor:
         task = self.store.get_task_or_none(exec_id)
 
         try:
-            result = self.store.get_result_by_execution_id(exec_id)
-            if result is None and task is not None and task.result_id:
-                result = self.store.get_result(task.result_id)
+            result = (
+                self._escrow_for_attempt(task) if task is not None
+                else self.store.get_result_by_execution_id(exec_id)
+            )
         except EscrowCorruptError as exc:
             return VerifiedExecutionResultLookup(
                 status=EscrowLookupStatus.CORRUPT,
@@ -2616,7 +2612,16 @@ class ExecutionSupervisor:
                             current.provider_metadata = {**current.provider_metadata, **result.provider_metadata}
                         current.updated_at = self.clock()
                     try:
-                        task, _ = self.store.update_task(task.task_id, repair_task)
+                        repaired = self._apply_escrow_update(task, repair_task)
+                        if repaired is None:
+                            return VerifiedExecutionResultLookup(
+                                status=EscrowLookupStatus.EXECUTION_STILL_RUNNING,
+                                execution_id=exec_id,
+                                task=self.store.get_task(task.task_id),
+                                error_code="EXECUTION_STILL_RUNNING",
+                                error_message="Execution changed during result lookup",
+                            )
+                        task = repaired
                         if task.attempt_id:
                             attempt = self.store.get_attempt(task.attempt_id)
                             if attempt is not None:
@@ -3232,11 +3237,7 @@ class ExecutionSupervisor:
                 )
 
             # Check if a durable terminal result exists in escrow
-            escrow_res = (
-                self.store.get_result(task_rec.result_id)
-                if task_rec.result_id
-                else self.store.get_result_by_execution_id(task_id)
-            )
+            escrow_res = self._escrow_for_attempt(task_rec)
             if escrow_res is not None and (
                 escrow_res.supervisor_state in {s.value for s in TERMINAL_STATES}
                 or escrow_res.status == EscrowStatus.ACKNOWLEDGED
@@ -3570,13 +3571,12 @@ class ExecutionSupervisor:
         if task.wall_clock_deadline_exceeded(now) and not human_wait_in_tree:
             return LostLeaseOutcome.DEADLINE_EXPIRED, {"reason": "task wall-clock deadline exceeded during recovery"}
 
-        results = self.store.results_for_task(task.task_id)
-        if results and any(
-            r.status in {EscrowStatus.AVAILABLE, EscrowStatus.DELIVERED, EscrowStatus.ACKNOWLEDGED}
-            or r.supervisor_state == ExecutionState.COMPLETED.value
-            for r in results
+        result = self._escrow_for_attempt(task)
+        if result is not None and (
+            result.status in {EscrowStatus.AVAILABLE, EscrowStatus.DELIVERED, EscrowStatus.ACKNOWLEDGED}
+            or result.supervisor_state == ExecutionState.COMPLETED.value
         ):
-            return LostLeaseOutcome.DURABLE_RESULT_AVAILABLE, {"result": results[-1]}
+            return LostLeaseOutcome.DURABLE_RESULT_AVAILABLE, {"result": result}
 
         if task.retry_budget.remaining(RetryCategory.LEASE_LOSS, task.retry_usage) <= 0:
             return LostLeaseOutcome.RETRY_BUDGET_EXHAUSTED, {"reason": "lease_loss retry budget is exhausted"}
@@ -4027,6 +4027,46 @@ class ExecutionSupervisor:
             return True
         return False
 
+    def _escrow_for_attempt(self, task: TaskRecord, *, summary: RecoverySummary | None = None) -> EscrowResult | None:
+        def matches(result: EscrowResult) -> bool:
+            return (
+                result.task_id == task.task_id
+                and result.attempt_id == task.attempt_id
+                and (not task.attempt_id or result.attempt_generation == task.attempt_generation)
+                and result.status != EscrowStatus.REJECTED
+            )
+
+        # A scheduled retry can retain the old attempt ID until another worker claims it.
+        if task.retry_count and task.state in {ExecutionState.RETRY_SCHEDULED, ExecutionState.REPLANNING, ExecutionState.QUEUED}:
+            return None
+        linked = self.store.get_result(task.result_id) if task.result_id else None
+        if linked is not None and matches(linked):
+            return linked
+        lookup_by_attempt = getattr(self.store, "lookup_results_for_attempt", None)
+        lookup_by_task = getattr(self.store, "lookup_results_for_task", None)
+        if task.attempt_id and callable(lookup_by_attempt):
+            lookup = lookup_by_attempt(task.attempt_id)
+        elif callable(lookup_by_task):
+            lookup = lookup_by_task(task.task_id)
+        else:
+            return next((result for result in reversed(self.store.results_for_task(task.task_id)) if matches(result)), None)
+        result = next((item for item in reversed(lookup.results) if matches(item)), None)
+        if summary is not None:
+            summary.result_records_inspected += lookup.records_inspected
+            if result is None:
+                summary.index_misses += 1
+            else:
+                summary.index_hits += 1
+        return result
+
+    def _apply_escrow_update(self, task: TaskRecord, update: Callable[[TaskRecord], None]) -> TaskRecord | None:
+        candidate = task.model_copy(deep=True)
+        update(candidate)
+        try:
+            return self.store.compare_and_set(candidate, task.state_version)
+        except ConcurrentUpdateError:
+            return None
+
     def recover(self) -> RecoverySummary:
         """Recover expired work deterministically; safe to invoke repeatedly."""
         started = time.perf_counter()
@@ -4076,29 +4116,7 @@ class ExecutionSupervisor:
                         checkpoint_id=latest.checkpoint_id,
                         action="relinked_after_interrupted_atomic_write",
                     )
-            escrow_result = (
-                self.store.get_result(task.result_id)
-                if task.result_id
-                else self.store.get_result_by_execution_id(task.task_id)
-            )
-            if escrow_result is None:
-                lookup = (
-                    self.store.lookup_results_for_task(task.task_id)
-                    if hasattr(self.store, "lookup_results_for_task")
-                    else None
-                )
-                if lookup is not None:
-                    summary.result_records_inspected += lookup.records_inspected
-                    if lookup.results:
-                        summary.index_hits += 1
-                        escrow_result = lookup.results[-1]
-                    else:
-                        summary.index_misses += 1
-                else:
-                    task_results = self.store.results_for_task(task.task_id)
-                    summary.result_records_inspected += len(task_results)
-                    if task_results:
-                        escrow_result = task_results[-1]
+            escrow_result = self._escrow_for_attempt(task, summary=summary)
 
             if escrow_result is not None:
                 if (
@@ -4119,7 +4137,11 @@ class ExecutionSupervisor:
                         if escrow_result.provider_metadata:
                             current.provider_metadata = {**current.provider_metadata, **escrow_result.provider_metadata}
                         current.updated_at = now
-                    task, _ = self.store.update_task(task.task_id, repair_completed)
+                    repaired = self._apply_escrow_update(task, repair_completed)
+                    if repaired is None:
+                        summary.unchanged.append(task.task_id)
+                        continue
+                    task = repaired
                     if task.attempt_id:
                         attempt = self.store.get_attempt(task.attempt_id)
                         if attempt:
@@ -4148,7 +4170,11 @@ class ExecutionSupervisor:
                         if escrow_result.provider_metadata:
                             current.provider_metadata = {**current.provider_metadata, **escrow_result.provider_metadata}
                         current.updated_at = now
-                    task, _ = self.store.update_task(task.task_id, repair_term)
+                    repaired = self._apply_escrow_update(task, repair_term)
+                    if repaired is None:
+                        summary.unchanged.append(task.task_id)
+                        continue
+                    task = repaired
                     if task.attempt_id:
                         attempt = self.store.get_attempt(task.attempt_id)
                         if attempt:
@@ -4172,7 +4198,11 @@ class ExecutionSupervisor:
                         current.result_id = escrow_result.result_id
                         current.state = ExecutionState.COMPLETED_PENDING_VERIFICATION
                         current.updated_at = now
-                    task, _ = self.store.update_task(task.task_id, relink_result)
+                    repaired = self._apply_escrow_update(task, relink_result)
+                    if repaired is None:
+                        summary.unchanged.append(task.task_id)
+                        continue
+                    task = repaired
                     try:
                         recovered = self.verify_completion(task.task_id)
                         summary.recovered.append(task.task_id)
@@ -4290,7 +4320,11 @@ class ExecutionSupervisor:
                         def set_result(current: TaskRecord) -> None:
                             current.result_id = result.result_id
                             current.updated_at = now
-                        task, _ = self.store.update_task(task.task_id, set_result)
+                        repaired = self._apply_escrow_update(task, set_result)
+                        if repaired is None:
+                            summary.unchanged.append(task.task_id)
+                            continue
+                        task = repaired
                     if (
                         result.supervisor_state == ExecutionState.COMPLETED.value
                         or result.verification_status == VerificationStatus.PASSED
@@ -4305,7 +4339,11 @@ class ExecutionSupervisor:
                             current.lease_token = ""
                             current.lease_expires_at = None
                             current.updated_at = now
-                        task, _ = self.store.update_task(task.task_id, finish_recovered)
+                        repaired = self._apply_escrow_update(task, finish_recovered)
+                        if repaired is None:
+                            summary.unchanged.append(task.task_id)
+                            continue
+                        task = repaired
                         summary.recovered.append(task.task_id)
                         self._emit("task_recovered", task, action="durable_result_consumed")
                     elif result.supervisor_state in {s.value for s in TERMINAL_STATES}:
@@ -4318,14 +4356,22 @@ class ExecutionSupervisor:
                             current.lease_token = ""
                             current.lease_expires_at = None
                             current.updated_at = now
-                        task, _ = self.store.update_task(task.task_id, term_recovered)
+                        repaired = self._apply_escrow_update(task, term_recovered)
+                        if repaired is None:
+                            summary.unchanged.append(task.task_id)
+                            continue
+                        task = repaired
                         summary.recovered.append(task.task_id)
                         self._emit("task_recovered", task, action="durable_result_consumed")
                     else:
                         def prep_verify(current: TaskRecord) -> None:
                             current.state = ExecutionState.COMPLETED_PENDING_VERIFICATION
                             current.updated_at = now
-                        task, _ = self.store.update_task(task.task_id, prep_verify)
+                        repaired = self._apply_escrow_update(task, prep_verify)
+                        if repaired is None:
+                            summary.unchanged.append(task.task_id)
+                            continue
+                        task = repaired
                         try:
                             recovered = self.verify_completion(task.task_id)
                             summary.recovered.append(task.task_id)

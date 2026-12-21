@@ -28,6 +28,27 @@ expired, and left `retry_scheduled` parents unchanged after backoff.
   legitimate scheduled retries stay recoverable. Unchanged evidence is
   fingerprinted so later startups do not repeat the same inspection work.
 
+## Historical escrow retired an active retry
+
+On 2026-12-21, a coding retry acquired a generation-three lease, resumed the
+native agent, and checkpointed a new debugging report. Recovery then applied a
+generation-one failure indexed under the same task. It marked generation three
+failed and cleared its lease before the expiry. The active worker surfaced
+`LEASE_LOST_DURING_EXECUTION` at its next fenced boundary.
+
+The supervisor now looks up escrow by task, attempt ID, and generation before
+using it for recovery, result lookup, checkpoint eligibility, or terminal
+publication. Recovery compares the task version before applying a result. Each
+attempt keeps its own receipt, and the execution index retains the receipt
+history. Conflicting writes within one attempt still fail. Older records
+without attempt IDs remain readable for tasks without an attempt ID.
+
+The affected task retained a later research checkpoint even after the old
+receipt overwrote its provider metadata. On an authorized retry, coding research
+can recover the newer delivered report and pending decision from that checkpoint
+after checking the task, attempt, workspace, and backend. It reuses the recorded
+delivery instead of invoking that coding continuation again.
+
 ## Do not reintroduce
 
 Do not scan unrelated historical execution-result JSON during routine recovery
@@ -35,6 +56,8 @@ or after an authoritative indexed miss. Do not treat incomplete index coverage
 as proof that a result does not exist. Do not construct a second startup
 supervisor for the same chat recovery domain. Do not skip initialization
 recovery with a boolean flag before the first successful recovery completes.
+Keep earlier attempt receipts available for audit while fencing task repair to
+the active attempt.
 
 ## Measured results
 

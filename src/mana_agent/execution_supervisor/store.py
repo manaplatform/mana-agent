@@ -527,6 +527,7 @@ class LocalExecutionStore:
                             existing.result_id == result.result_id
                             and (existing.execution_id == result.execution_id or existing.task_id == result.task_id)
                             and existing.attempt_id == result.attempt_id
+                            and existing.attempt_generation == result.attempt_generation
                         ):
                             if existing.payload != result.payload and existing.result_kind == result.result_kind:
                                 raise EscrowConflictError(
@@ -541,26 +542,22 @@ class LocalExecutionStore:
 
             if exec_path.is_file() and not result_path.is_file():
                 try:
-                    idx = json.loads(exec_path.read_text(encoding="utf-8"))
-                    existing_result_id = idx.get("result_id")
-                    if existing_result_id and existing_result_id != result.result_id:
-                        try:
-                            existing_res = self.get_result(existing_result_id)
-                        except (EscrowCorruptError, EscrowIncompatibleVersionError):
-                            existing_res = None
-                        if (
-                            existing_res is not None
-                            and existing_res.attempt_id == result.attempt_id
-                            and existing_res.payload == result.payload
-                            and existing_res.result_kind == result.result_kind
-                        ):
-                            # Idempotent reconciliation of identical logical result from concurrent writer race
-                            return
-                        raise EscrowConflictError(
-                            f"Conflicting result write for execution {exec_id} (existing result_id={existing_result_id})"
-                        )
+                    ids = result_ids_from_index(json.loads(exec_path.read_text(encoding="utf-8")))
                 except (json.JSONDecodeError, OSError):
-                    pass
+                    ids = []
+                if ids:
+                    existing, missing, _ = self._load_indexed_results(ids)
+                    same_attempt = next((row for row in existing if row.attempt_id == result.attempt_id
+                                         and row.attempt_generation == result.attempt_generation), None)
+                    if (same_attempt is not None and same_attempt.task_id == result.task_id
+                            and same_attempt.payload == result.payload and same_attempt.result_kind == result.result_kind):
+                        return
+                    task = self.get_task_or_none(result.task_id)
+                    if (missing is not None or not result.attempt_id or task is None
+                            or (task.attempt_id, task.attempt_generation) != (result.attempt_id, result.attempt_generation)
+                            or any(row.task_id != result.task_id or row.attempt_generation >= result.attempt_generation
+                                   for row in existing)):
+                        raise EscrowConflictError(f"Conflicting result write for execution {exec_id}")
 
             previous = None
             if result_path.is_file():
@@ -637,7 +634,7 @@ class LocalExecutionStore:
 
     def get_result_by_execution_id(self, execution_id: str) -> EscrowResult | None:
         lookup = self.lookup_results_for_execution(execution_id)
-        return lookup.results[-1] if lookup.results else None
+        return max(lookup.results, key=lambda item: (item.attempt_generation, item.created_at, item.result_id), default=None)
 
     def results_for_task(self, task_id: str) -> list[EscrowResult]:
         return self.lookup_results_for_task(task_id).results
@@ -910,15 +907,7 @@ class LocalExecutionStore:
     def _unindex_result_unlocked(self, result: EscrowResult) -> None:
         record = identity_record(result, workspace_id=self._workspace_for_result(result))
         execution_id = record["execution_id"]
-        if execution_id:
-            exec_path = index_path(self.root, "results_by_execution", execution_id)
-            if exec_path.is_file():
-                try:
-                    payload = load_json(exec_path)
-                except EscrowIndexError:
-                    payload = {}
-                if payload.get("result_id") == result.result_id:
-                    exec_path.unlink(missing_ok=True)
+        self._remove_result_id_from_index_unlocked("results_by_execution", execution_id, result.result_id)
         self._remove_result_id_from_index_unlocked("results_by_task", result.task_id, result.result_id)
         if result.attempt_id:
             self._remove_result_id_from_index_unlocked("results_by_attempt", result.attempt_id, result.result_id)
@@ -934,8 +923,7 @@ class LocalExecutionStore:
     def _index_result_unlocked(self, result: EscrowResult, *, update_meta: bool = True) -> None:
         record = identity_record(result, workspace_id=self._workspace_for_result(result))
         execution_id = record["execution_id"]
-        if execution_id:
-            self._atomic_write(index_path(self.root, "results_by_execution", execution_id), record)
+        self._write_multi_index_unlocked("results_by_execution", execution_id, record)
         self._write_multi_index_unlocked("results_by_task", result.task_id, record)
         if result.attempt_id:
             self._write_multi_index_unlocked("results_by_attempt", result.attempt_id, record)

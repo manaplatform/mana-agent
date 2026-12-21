@@ -19,7 +19,10 @@ from mana_agent.execution_supervisor.models import (
     EscrowResult,
     EscrowStatus,
     ExecutionState,
+    RecoveryAction,
+    RecoveryDecision,
     ResultAcknowledgement,
+    RetryCategory,
     SideEffectClassification,
     TaskRecord,
     VerificationReport,
@@ -668,6 +671,46 @@ def test_scenario_p_terminal_failure_crash_repaired_from_escrow(tmp_path):
     assert recovered_task.state == ExecutionState.FAILED
     assert recovered_task.result_id == "res_fail_001"
     assert recovered_task.failure_reason == "unrecoverable sandbox error"
+
+
+@pytest.mark.parametrize("retry_succeeds", [True, False])
+def test_retry_escrow_is_fenced_to_its_attempt(supervisor_runtime, retry_succeeds):
+    supervisor, clock, tmp_path = supervisor_runtime
+    task, first_attempt, _ = _start_task(supervisor, tmp_path)
+    failed = supervisor.transition(task.task_id, ExecutionState.FAILED, reason="First attempt failed")
+    first_result = supervisor.store.get_result(failed.result_id)
+    assert first_result.attempt_id == first_attempt
+    supervisor.retry(task.task_id, RecoveryDecision(
+        decision_id="test-retry", task_id=task.task_id, action=RecoveryAction.RETRY,
+        retry_category=RetryCategory.MODEL, reason="Authorized retry", same_task_retry_authorized=True,
+        safe_to_continue=True,
+    ))
+    supervisor.recover()
+    assert supervisor.store.get_task(task.task_id).state == ExecutionState.RETRY_SCHEDULED
+    clock.advance(2)
+    supervisor.release_retry(task.task_id)
+    attempt, token = supervisor.acquire_lease(task.task_id, owner="retry-worker")
+    supervisor.start(task.task_id, attempt_id=attempt.attempt_id, lease_token=token)
+
+    # Existing stores may still have the historical result linked on the active task.
+    supervisor.store.update_task(task.task_id, lambda current: setattr(current, "result_id", first_result.result_id))
+    assert supervisor.get_verified_execution_result(task.task_id).status == EscrowLookupStatus.EXECUTION_STILL_RUNNING
+    assert task.task_id not in supervisor.recover().recovered
+    current = supervisor.store.get_task(task.task_id)
+    assert current.state == ExecutionState.RUNNING
+    assert current.lease_expires_at == attempt.lease_expires_at
+
+    if retry_succeeds:
+        supervisor.submit_result(task.task_id, attempt_id=attempt.attempt_id, lease_token=token,
+                                 payload={"chat_result": {"answer": "Retry succeeded", "mode": "chat"}})
+    else:
+        supervisor.transition(task.task_id, ExecutionState.FAILED, reason="Retry also failed")
+    supervisor.store.save_result(first_result)
+    final = supervisor.get_verified_execution_result(task.task_id)
+    assert final.result.attempt_id == attempt.attempt_id
+    assert final.is_verified == retry_succeeds
+    assert supervisor.store.get_result(first_result.result_id).attempt_id == first_attempt
+    assert supervisor.store.get_result_by_execution_id(task.task_id).result_id == final.result.result_id
 
 
 def test_scenario_q_concurrent_writers_and_conflicting_write_race(supervisor_runtime):

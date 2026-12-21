@@ -116,8 +116,9 @@ class CodingResearchRuntime:
         self.backend = backend
         self.max_tool_calls, self.max_model_turns = max_tool_calls, max_model_turns
         self.max_no_progress_cycles = max_no_progress_cycles
-        self._generation = self._authority().attempt_generation
-        saved = self._authority().provider_metadata.get("coding_research", {})
+        task = self._authority()
+        self._generation = task.attempt_generation
+        saved = self._loaded_research_state(task)
         self.state = deepcopy(saved) if saved else {
             "schema_version": 1, "searches_used": 0, "rounds_used": 0, "decisions_used": 0,
             "max_searches": self.settings.mana_coding_research_max_searches,
@@ -133,6 +134,32 @@ class CodingResearchRuntime:
         if saved.get("workspace_path"):
             self.root = Path(saved["workspace_path"]).resolve()
         self.assert_backend(backend)
+
+    def _loaded_research_state(self, task: Any) -> dict[str, Any]:
+        saved = task.provider_metadata.get("coding_research", {})
+        delivery = saved.get("delivery") or {}
+        if ((delivery.get("result") or {}).get("status") != "failed"
+                or not task.retry_usage.get("model", 0) or not task.checkpoint_id):
+            return saved
+        checkpoint = self.supervisor.store.get_checkpoint(task.checkpoint_id)
+        if (checkpoint is None or checkpoint.task_id != self.task_id
+                or checkpoint.resume_cursor != "coding_research_before_decision"
+                or checkpoint.attempt_id not in task.attempt_ids):
+            return saved
+        # Older recovery could overwrite provider metadata with an earlier failed
+        # result. A newer delivered report and its saved decision request need no tool replay.
+        latest = checkpoint.resume_payload.get("coding_research") or {}
+        newer = latest.get("delivery") or {}
+        if (newer.get("status") == "delivered" and newer.get("attempt_id") == checkpoint.attempt_id
+                and delivery.get("attempt_generation", 0) < newer.get("attempt_generation", 0) < self._generation
+                and (newer.get("result") or {}).get("debugging_report")
+                and (latest.get("pending_evaluation") or {}).get("task_id") == self.task_id
+                and latest.get("workspace_path") == saved.get("workspace_path")
+                and latest.get("backend") == saved.get("backend")):
+            attempt = self.supervisor.store.get_attempt(checkpoint.attempt_id)
+            if attempt is not None and attempt.task_id == self.task_id and attempt.generation == newer["attempt_generation"]:
+                return latest
+        return saved
 
     def assert_backend(self, backend: str) -> None:
         selected = "external" if backend == "codex" else backend

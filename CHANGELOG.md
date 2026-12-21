@@ -4,6 +4,15 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
+### Execution recovery
+
+- 2026-12-21 — Fence escrow recovery and publication by attempt. A prior
+  failure can no longer clear an active retry's lease. Retain results for each
+  attempt and reuse the newer delivered debugging checkpoint when recovering a
+  task affected by the old behavior. Verify with
+  `venv/bin/python -m pytest -q tests/execution_supervisor/test_result_escrow_recovery.py tests/execution/test_coding_research_recovery.py -k 'retry_escrow_is_fenced or newer_debugging_checkpoint'`.
+  See the [lease recovery regression](docs/regressions/chat-startup-recovery.md#historical-escrow-retired-an-active-retry).
+
 ### Coding research
 
 - 2026-12-21 — Recover an already-failed native debugging handoff on an
