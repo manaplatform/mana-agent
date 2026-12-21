@@ -4,6 +4,15 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
+### Verification intelligence
+
+- 2026-12-21 — Keep Python test package initializers and `conftest.py` in
+  verification input fingerprints while requiring outcomes from runnable test
+  modules. This resolves the order demo completion block after all 15 cases
+  passed. Verify with
+  `venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k p1_e0_host_completion`.
+  See [P1-E0 verification intelligence](docs/evals/p1-e0.md#correctness-stabilization).
+
 ### Execution recovery
 
 - 2026-12-21 — Return from idle scheduler polls before opening the execution

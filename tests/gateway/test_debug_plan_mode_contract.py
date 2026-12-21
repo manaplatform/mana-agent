@@ -4375,6 +4375,7 @@ def test_runtime_acceptance_requires_more_than_static_checks(mode_gateway):
     ("stale-test", False, "stale"),
     ("stale-config", False, "stale"),
     ("new-conftest", False, "stale"),
+    ("new-test-package-initializer", False, "stale"),
     ("auth-focused", False, "partially_verified"),
     ("auth-alternative", True, "verified"),
     ("missing-mapping", True, "partially_verified"),
@@ -4414,6 +4415,8 @@ def test_p1_e0_host_completion_with_real_verification(mode_gateway, monkeypatch,
         test_file.write_text("import definitely_missing_p1_fixture_dependency\n" + test_file.read_text())
     elif scenario == "missing-mapping":
         test_file.write_text("def test_other_contract():\n    assert True\n")
+        (root / "tests" / "__init__.py").write_text("")
+        (root / "tests" / "conftest.py").write_text("# Test support\n")
     for name in (f"test_{entry}_extras", f"test_{entry}_values"):
         (root / "tests" / f"{name}.py").write_text("def test_other_contract():\n    assert True\n")
     unrelated = "tests/test_other.py"
@@ -4455,6 +4458,8 @@ def test_p1_e0_host_completion_with_real_verification(mode_gateway, monkeypatch,
                     config.write_text(config.read_text() + "\n# changed after execution\n")
                 elif scenario == "new-conftest":
                     (root / "tests" / "conftest.py").write_text("# added after execution\n")
+                elif scenario == "new-test-package-initializer":
+                    (root / "tests" / "__init__.py").write_text("")
                 identity, name, args = "complete", CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Verified."}
                 if scenario == "direct-blocked":
                     identity, name, args = "block", CODING_RESULT_TOOL, {
@@ -4493,6 +4498,11 @@ def test_p1_e0_host_completion_with_real_verification(mode_gateway, monkeypatch,
     if scenario == "optional-failure":
         assert check["failed_tests"] == [unrelated]
         assert required in check["verified_scope"]
+    if scenario == "missing-mapping":
+        support = {"tests/__init__.py", "tests/conftest.py"}
+        assert support <= check["input_versions"].keys()
+        assert support.isdisjoint(check["required_tests"])
+        assert set(check["required_tests"]) == set(check["verified_scope"])
     if scenario == "wrong-cwd":
         assert check["executed_tests"] == [f"other/{required}"]
         assert required not in check["verified_scope"]

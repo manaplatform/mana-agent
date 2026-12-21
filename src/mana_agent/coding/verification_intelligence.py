@@ -241,6 +241,10 @@ def _is_test_path(path: str) -> bool:
     )
 
 
+def _is_runnable_test_path(path: str) -> bool:
+    return _is_test_path(path) and PurePosixPath(path).name not in {"__init__.py", "conftest.py"}
+
+
 def classify_changes(
     mutations: Sequence[Mapping[str, Any]] | Mapping[str, str],
     *,
@@ -408,7 +412,7 @@ def discover_frameworks(root: Path) -> FrameworkDiscovery:
                 add("cargo_test", ("cargo", "test"), path.relative_to(root).as_posix())
     if not frameworks:
         files, _ = enumerate_repository(root, limit=64)
-        if any(path.endswith(".py") for path in files) and any(_is_test_path(path) for path in files):
+        if any(path.endswith(".py") and _is_runnable_test_path(path) for path in files):
             add("pytest", ("python", "-m", "pytest", "-v"), "")
             limitations.append("Python tests were inferred from layout; no framework config was found")
         else:
@@ -420,7 +424,7 @@ def discover_frameworks(root: Path) -> FrameworkDiscovery:
 def discover_tests(root: Path, frameworks: FrameworkDiscovery | None = None, *,
                    limit: int = _FILE_LIMIT) -> tuple[str, ...]:
     files, _ = enumerate_repository(root, limit=limit)
-    tests = [path for path in files if _is_test_path(path)]
+    tests = [path for path in files if _is_runnable_test_path(path)]
     return tuple(tests[:_TEST_LIMIT] if limit == _FILE_LIMIT else tests)
 
 

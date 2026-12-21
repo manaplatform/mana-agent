@@ -70,9 +70,9 @@ def pytest_input_paths(root: Path, argv: Sequence[str], cwd: str, tests: Sequenc
     directories = {PurePosixPath(cwd)}
     for path in inputs:
         directories.add(PurePosixPath(path).parent)
-    # Missing files are bound too so that a new conftest or config invalidates evidence.
+    # A new package initializer, fixture configuration or pytest config can change collection.
     ancestors = {parent for path in directories for parent in (path, *path.parents)}
-    inputs.update((path / name).as_posix() for path in ancestors for name in (*_PYTEST_CONFIG, "conftest.py")
+    inputs.update((path / name).as_posix() for path in ancestors for name in (*_PYTEST_CONFIG, "conftest.py", "__init__.py")
                   if (root / path).is_dir())
     return inputs
 
