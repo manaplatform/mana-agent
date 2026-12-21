@@ -1436,6 +1436,14 @@ class InternalCodingEngine(CodingEngine):
                 continue
 
             tool_calls = raw_tool_calls
+            if not tool_calls and continuation is not None:
+                # The receipt covers the assistant reply too, including a text-only
+                # debugging report that will resume through the research handoff.
+                messages.append(
+                    getattr(response, "message", None)
+                    or AssistantMessage(content=getattr(response, "content", "") or "")
+                )
+                session.state.native_messages = [message.model_dump(mode="json") for message in messages]
             if adaptive_mode:
                 if no_progress_result_required and any(call.get("name") != CODING_RESULT_TOOL for call in tool_calls):
                     raise RuntimeError("Coding stopped after repeated actions. The model did not report a blocker.")
@@ -1485,13 +1493,6 @@ class InternalCodingEngine(CodingEngine):
                         turn += 1
                         continue
                 if not tool_calls:
-                    if continuation is not None:
-                        # The provider's continuation fingerprint includes its assistant reply.
-                        messages.append(
-                            getattr(response, "message", None)
-                            or AssistantMessage(content=getattr(response, "content", "") or "")
-                        )
-                        session.state.native_messages = [message.model_dump(mode="json") for message in messages]
                     detail = f"The coding model must select an action or call {CODING_RESULT_TOOL}."
                     if missing_action_corrected:
                         raise StructuredOutputError(f"{detail} The model still returned no tool call after one correction.")

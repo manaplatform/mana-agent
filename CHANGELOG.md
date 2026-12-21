@@ -6,6 +6,13 @@ All notable repository changes should be recorded here.
 
 ### Coding research
 
+- 2026-12-21 — Save the final native assistant reply with its provider
+  continuation so a text-only debugging report can resume after the Main
+  Model chooses `CONTINUE`. Keep sanitized backend errors in the delivery
+  receipt. Verify with
+  `venv/bin/python -m pytest -q tests/coding/test_bug_research.py::test_native_research_handoff_resumes_provider_accepted_history tests/execution/test_coding_research_recovery.py::test_failed_coding_delivery_retains_redacted_errors`.
+  See the [native resume regression](docs/regressions/coding-bug-research.md#native-resume-after-a-text-only-report).
+
 - 2026-12-21 — Limit the Main Model's available decisions while a debugging
   report is unresolved so the coding workflow can continue or report what it
   needs. Apply the existing completion checks when coding returns a result

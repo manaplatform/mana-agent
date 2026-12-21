@@ -229,6 +229,54 @@ def test_both_backends_yield_pending_reports(coding_research_case, tmp_path):
     assert "mutation_required_but_no_mutation_tool_attempted" not in external.errors
 
 
+def test_native_research_handoff_resumes_provider_accepted_history(coding_research_case, tmp_path):
+    from mana_agent.llm.engine import _conversation_fingerprint
+    from mana_agent.llm.types import ContinuationState, ModelResponse
+
+    c = coding_research_case
+    envelope = json.dumps({"summary": "Need upstream evidence", "debugging_report": c.report}, indent=2)
+
+    class Model:
+        async def generate(self, messages, *, continuation):
+            if continuation is None:
+                response = ModelResponse(content=envelope)
+                response.continuation = ContinuationState(
+                    provider="openai", model="fixture", endpoint="responses",
+                    response_id="research-handoff", message_count=len(messages) + 1,
+                    message_fingerprint=_conversation_fingerprint([*messages, response.message]),
+                )
+                return response
+            receipt = ContinuationState.model_validate(continuation)
+            prefix = messages[:receipt.message_count]
+            assert _conversation_fingerprint(prefix) == receipt.message_fingerprint
+            assert prefix[-1].role == "assistant" and prefix[-1].content == envelope
+            assert "Inspect installed documentation" in messages[-1].content
+            return ModelResponse(content="Observed the installed initializer signature.")
+
+    workspace = WorkspaceContext(repository_path=tmp_path, worktree_path=tmp_path, sandbox="readOnly")
+    task = CodingTask(task_id=c.item.task_id, goal=c.goal, requires_repository_write=False)
+    engine = InternalCodingEngine(llm_client=Model())
+    handoff = asyncio.run(engine.execute(task, workspace))
+    assert handoff.status == "waiting", handoff.errors
+
+    runtime = c.runtime()
+    result = handoff.model_dump(mode="json")
+    c.model.responses = [c.decision(remaining_work="Inspect installed documentation")]
+    decision = runtime.decide(goal=c.goal, result=result)
+    delivery = runtime.prepare_delivery(decision, result)
+    resumed = c.runtime()
+    assert resumed.begin_delivery(delivery["continuation_id"]) is None
+    saved_context = resumed.state["delivery"]["context"]
+    continued = task.model_copy(update={"context": {
+        "coding_continuation_id": delivery["continuation_id"],
+        "coding_research_context": saved_context,
+        "coding_resume_context": saved_context["continuation_context"],
+    }})
+    outcome = asyncio.run(engine.execute(continued, workspace))
+    assert outcome.status == "completed", outcome.errors
+    assert outcome.summary == "Observed the installed initializer signature."
+
+
 def test_malformed_reports_fail_without_becoming_success():
     with pytest.raises((ValueError, ValidationError)):
         parse_debugging_envelope('{"debugging_report":{"unresolved_error":"missing evidence"}}')

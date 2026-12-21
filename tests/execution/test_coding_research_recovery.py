@@ -79,6 +79,22 @@ def test_delivered_coding_result_reuses_receipt_without_reexecuting(coding_resea
     assert c.supervisor.get_task(c.item.task_id).state.value == "running"
 
 
+def test_failed_coding_delivery_retains_redacted_errors(coding_research_case):
+    c = coding_research_case
+    runtime = c.runtime()
+    decision = ContinuationDecision.model_validate(c.decision())
+    ticket = runtime.prepare_delivery(decision, c.result)["continuation_id"]
+    runtime.begin_delivery(ticket)
+    runtime.acknowledge_delivery(ticket, {
+        "status": "failed",
+        "error_code": "INTERNAL_EXECUTION_FAILED",
+        "errors": ["Continuation history changed", "authorization=mock-credential"],
+    })
+    result = c.runtime().begin_delivery(ticket)
+    assert result["error_code"] == "INTERNAL_EXECUTION_FAILED"
+    assert result["errors"] == ["Continuation history changed", "authorization=[REDACTED]"]
+
+
 def test_batch_suspension_reuses_same_continuation_ticket(coding_research_case):
     c = coding_research_case
     runtime = c.runtime()

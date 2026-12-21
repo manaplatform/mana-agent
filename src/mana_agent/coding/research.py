@@ -586,7 +586,7 @@ class CodingResearchRuntime:
             raise CodingResearchError("Coding continuation receipt does not match its delivery")
         delivery.update(status="suspended" if result.get("pending_operation") else "delivered", result={k: result.get(k) for k in (
             "status", "answer", "changed_files", "commands_run", "debugging_report", "continuation_context", "thread_id", "turn_id", "tests_run", "tests_passed", "backend"
-        ) + ("pending_operation", "human_input", "error_code", "warnings", "workspace_path", "flow_id")})
+        ) + ("pending_operation", "human_input", "error_code", "errors", "warnings", "workspace_path", "flow_id")})
         delivery["result"] = self._safe_context(delivery["result"])
         self.state["coding_result"] = delivery["result"]
         self._save("coding_research_delivered")

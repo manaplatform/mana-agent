@@ -42,6 +42,12 @@ New requests with a debugging report use `DebuggingHandoffDecision`. The Main Mo
 
 The gateway regression checks the action schema before and after resuming both backends on the original task. The recovery regression covers the finalization guard for a previously saved request. These checks remain user-owned.
 
+## Native resume after a text-only report
+
+On 2026-12-21, a follow-up run reached `CONTINUE` and then surfaced `INTERNAL_EXECUTION_FAILED`. Its saved provider receipt covered 13 messages, but the history handed back to the native engine contained only 12. Appending the assistant reply from the receipt reproduced the exact accepted message fingerprint. The ordinary text-only exit saved the provider receipt and returned the parsed report without saving the reply that the receipt covered. The new handoff guidance then occupied the missing reply's position in the saved prefix, so the inference engine rejected the resume before another provider request.
+
+The native model loop now saves the assistant reply with its continuation before leaving the text-only branch. Research delivery keeps the sanitized failure details in its receipt for future diagnosis. The regression exercises a native handoff, the saved research delivery, and resumed inference with the original fingerprint. An earlier failed execution remains in its recorded terminal state.
+
 ## Configuration and limits
 
 Persist these settings in `~/.mana/config.toml` through the established configuration precedence:
@@ -58,6 +64,7 @@ Each model-selected round permits up to three searches and three source inspecti
 
 - Never use a keyword match, failure counter or missing model output to choose research.
 - Keep `FINALIZE` out of the decision schema for a new unresolved debugging handoff.
+- Persist the exact assistant reply before handing off a native continuation that covers it.
 - Never allow a debugging report or a research recommendation to satisfy mutation, integration, review or verification requirements.
 - Never invoke the generic search decision fallback or confidence-only cross-task cache for coding research.
 - Never transmit raw repository code, credentials, private paths or internal host information as a search query.
