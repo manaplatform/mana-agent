@@ -591,6 +591,76 @@ class CodingResearchRuntime:
         self.state["coding_result"] = delivery["result"]
         self._save("coding_research_delivered")
 
+    def restore_delivery(self) -> dict[str, Any] | None:
+        """Recover a delivery under the active attempt before dispatch."""
+        task = self._authority()
+        delivery = self.state["delivery"]
+        if not delivery:
+            return None
+        result = delivery.get("result") or {}
+        if (delivery["status"] == "delivered" and result.get("status") == "failed"
+                and result.get("backend") == "internal" and result.get("error_code") == "INTERNAL_EXECUTION_FAILED"
+                and task.retry_usage.get("model", 0) and not task.irreversible_side_effect_started
+                and delivery["attempt_generation"] < self._generation):
+            original = self.supervisor.store.get_attempt(delivery["attempt_id"])
+            if (original is not None and original.task_id == self.task_id and original.state == "failed"
+                    and original.failure_reason == result["error_code"]
+                    and original.generation == delivery["attempt_generation"]):
+                restored = self._restore_debugging_reply(delivery)
+                if restored is not None:
+                    context = {**delivery["context"], "continuation_context": restored}
+                    ticket = f"research-{_hash([delivery['id'], self.attempt_id])}"
+                    delivery = {"id": ticket, "status": "pending", "context": context,
+                                "attempt_id": self.attempt_id, "attempt_generation": self._generation}
+                    self.state["delivery"] = delivery
+                    self.state["continuation_context"] = context
+                    self._save("coding_research_retry_restored_reply")
+                    self._event("resume", "Restored the saved debugging reply for retry", operation_id=ticket)
+        return {"continuation_id": delivery["id"], "context": delivery["context"]}
+
+    @staticmethod
+    def _restore_debugging_reply(delivery: dict[str, Any]) -> dict[str, Any] | None:
+        """Repair only the legacy missing reply proven by a stateless Responses receipt."""
+        from mana_agent.coding_research_contracts import parse_debugging_envelope
+        from mana_agent.llm.engine import _conversation_fingerprint
+        from mana_agent.llm.messages import AssistantMessage, messages_from_records, validate_conversation
+        from mana_agent.llm.types import ContinuationState
+
+        saved = delivery["context"]["continuation_context"]
+        failed = delivery["result"].get("continuation_context") or {}
+        if (failed.get("coding_continuation_id") != delivery["id"] or failed.get("native_messages") != []
+                or failed.get("native_continuation") is not None or failed.get("native_pending_calls") != []
+                or saved.get("native_pending_calls")):
+            return None
+        for key in ("executed_operations", "changed_files", "commands_run", "verification_results"):
+            if key not in failed or failed[key] != saved.get(key):
+                return None
+
+        try:
+            receipt = ContinuationState.model_validate(saved.get("native_continuation"))
+            history = messages_from_records(saved.get("native_messages") or [])
+            if ((receipt.endpoint, receipt.mode) != ("responses", "stateless")
+                    or receipt.message_count != len(history) + 1 or not receipt.items):
+                return None
+            item = receipt.items[-1]
+            if (item.get("type"), item.get("role")) != ("message", "assistant"):
+                return None
+            parts = item.get("content") or []
+            if any(not isinstance(part, dict) or part.get("type") != "output_text"
+                   or not isinstance(part.get("text"), str) for part in parts):
+                return None
+            content = "".join(part["text"] for part in parts)
+            _, report = parse_debugging_envelope(content)
+            if report is None:
+                return None
+            history.append(AssistantMessage(content=content))
+            validate_conversation(history)
+        except (TypeError, ValueError):
+            return None
+        if _conversation_fingerprint(history) != receipt.message_fingerprint:
+            return None
+        return {**saved, "native_messages": [message.model_dump(mode="json") for message in history]}
+
     def begin_delivery(self, ticket: str) -> dict[str, Any] | None:
         self._authority()
         delivery = self.state["delivery"]

@@ -1,6 +1,7 @@
 """Production coding adapter delivery, steering and Activity regression coverage."""
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -95,6 +96,72 @@ def test_invalid_main_decision_stops_without_another_coding_attempt(coding_resea
     assert result.error_code == "CODING_RESEARCH_DECISION_INVALID"
     assert result.retry_possible is False
     assert result.payload["pending_required_work"]
+
+
+@pytest.mark.parametrize("receipt_matches", [True, False])
+def test_retry_of_failed_native_handoff_requires_exact_missing_reply(coding_research_case, tmp_path, monkeypatch, receipt_matches):
+    from mana_agent.execution.continuation_decision import ContinuationDecision
+    from mana_agent.execution_supervisor.models import ExecutionState, RecoveryAction, RecoveryDecision, RetryCategory
+    from mana_agent.llm.engine import _conversation_fingerprint
+    from mana_agent.llm.messages import AssistantMessage, UserMessage, messages_from_records
+    from mana_agent.llm.types import ContinuationState
+
+    c = coding_research_case
+    reply = json.dumps({"summary": "Need upstream evidence", "debugging_report": c.report})
+    saved_reply = reply if receipt_matches else reply.replace("Need upstream evidence", "Need another source")
+    history = [UserMessage(c.goal), AssistantMessage(reply)]
+    receipt = ContinuationState(
+        provider="openai", model="fixture", endpoint="responses", message_count=len(history),
+        message_fingerprint=_conversation_fingerprint(history),
+        items=[{"type": "message", "role": "assistant", "content": [
+            {"type": "output_text", "text": saved_reply},
+        ]}],
+    )
+    preserved = {"executed_operations": [], "changed_files": [], "commands_run": [], "verification_results": []}
+    saved = {**preserved, "native_messages": [history[0].model_dump(mode="json")],
+             "native_continuation": receipt.model_dump(mode="json"), "native_pending_calls": []}
+    runtime = c.runtime()
+    decision = ContinuationDecision.model_validate(c.decision(remaining_work="Continue the existing investigation"))
+    delivery = runtime.prepare_delivery(decision, {**c.result, "continuation_context": saved})
+    ticket = delivery["continuation_id"]
+    runtime.begin_delivery(ticket)
+    runtime.acknowledge_delivery(ticket, {
+        "status": "failed", "backend": "internal", "error_code": "INTERNAL_EXECUTION_FAILED",
+        "continuation_context": {**preserved, "coding_continuation_id": ticket,
+                                 "native_messages": [], "native_continuation": None, "native_pending_calls": []},
+    })
+    c.supervisor.transition(c.item.task_id, ExecutionState.FAILED, reason="INTERNAL_EXECUTION_FAILED")
+    monkeypatch.setattr(c.supervisor.retry_policy, "backoff_seconds", lambda *_: 0)
+    c.supervisor.retry(c.item.task_id, RecoveryDecision(
+        decision_id="retry-debugging-handoff", task_id=c.item.task_id,
+        action=RecoveryAction.RETRY, retry_category=RetryCategory.MODEL,
+        reason="Operator retry", same_task_retry_authorized=True, safe_to_continue=True,
+    ))
+    c.supervisor.release_retry(c.item.task_id)
+    c.task, c.lease = c.supervisor.acquire_lease(c.item.task_id, owner="retry-worker")
+    c.supervisor.start(c.item.task_id, attempt_id=c.task.attempt_id, lease_token=c.lease)
+
+    dispatched = []
+
+    def generate(request, **kwargs):
+        dispatched.append(kwargs["coding_continuation_id"])
+        context = kwargs["coding_resume_context"]
+        assert _conversation_fingerprint(messages_from_records(context["native_messages"])) == receipt.message_fingerprint
+        assert context["executed_operations"] == saved["executed_operations"]
+        assert kwargs["gateway_task_id"] == c.item.task_id
+        return {"status": "completed", "answer": "Resumed debugging"}
+
+    agent = SimpleNamespace(working_directory=tmp_path, active_engine_mode="internal",
+                            supports_gateway_task_identity=True, generate=generate)
+    c.model.responses = [c.decision("FINALIZE")]
+    result = run_turn(c, agent)
+    if receipt_matches:
+        new_ticket, = dispatched
+        assert new_ticket != ticket
+        assert result.answer == "Resumed debugging" and not result.error
+    else:
+        assert not dispatched
+        assert result.error_code == "INTERNAL_EXECUTION_FAILED"
 
 
 def test_live_steering_is_consumed_before_coding_resumes(coding_research_case, tmp_path):

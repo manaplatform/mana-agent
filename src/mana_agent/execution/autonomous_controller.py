@@ -510,9 +510,9 @@ class AutonomousExecutionController:
                 authorize=ctx.get("coding_research_authorizer"),
             )
             ctx["_coding_research_runtime"] = coding_runtime
-            saved_delivery = coding_runtime.state.get("delivery")
+            saved_delivery = coding_runtime.restore_delivery()
             if saved_delivery:
-                ctx["_coding_research_delivery"] = {"continuation_id": saved_delivery["id"], "context": saved_delivery["context"]}
+                ctx["_coding_research_delivery"] = saved_delivery
                 ctx["coding_research_context"] = saved_delivery["context"]
             else:
                 ctx["_coding_research_recovered_result"] = coding_runtime.state.get("coding_result")

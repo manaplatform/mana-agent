@@ -6,6 +6,13 @@ All notable repository changes should be recorded here.
 
 ### Coding research
 
+- 2026-12-21 — Recover an already-failed native debugging handoff on an
+  authorized same-task retry when its stateless provider receipt proves the
+  missing assistant reply. Bind the repaired delivery to the retry attempt
+  before dispatch. Verify with
+  `venv/bin/python -m pytest -q tests/gateway/test_coding_bug_research.py -k retry_of_failed_native_handoff`
+  and see the [native resume regression](docs/regressions/coding-bug-research.md#native-resume-after-a-text-only-report).
+
 - 2026-12-21 — Save the final native assistant reply with its provider
   continuation so a text-only debugging report can resume after the Main
   Model chooses `CONTINUE`. Keep sanitized backend errors in the delivery

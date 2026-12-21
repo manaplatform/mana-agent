@@ -48,6 +48,8 @@ On 2026-12-21, a follow-up run reached `CONTINUE` and then surfaced `INTERNAL_EX
 
 The native model loop now saves the assistant reply with its continuation before leaving the text-only branch. Research delivery keeps the sanitized failure details in its receipt for future diagnosis. The regression exercises a native handoff, the saved research delivery, and resumed inference with the original fingerprint. An earlier failed execution remains in its recorded terminal state.
 
+An authorized retry of the original failed run acquired a new lease and returned the previous delivery's failure in about 200 ms. The gateway treated the delivered failure as the new attempt's result. For this legacy checkpoint, the recovery path now correlates the failure to its original attempt, checks that no new operation receipts were recorded, and restores the reply from the stateless Responses receipt only if the entire accepted history matches its fingerprint. The replacement delivery is saved under the new attempt before dispatch. A changed fingerprint, an unresolved tool call, or an uncertain operation outcome gives no authority to replay the delivery.
+
 ## Configuration and limits
 
 Persist these settings in `~/.mana/config.toml` through the established configuration precedence:
