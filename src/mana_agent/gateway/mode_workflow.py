@@ -591,10 +591,24 @@ class ModeWorkflow:
             context = state.get("adaptive_continuation", {})
             completed = {row["call_id"] for row in context.get("executed_operations", [])}
             actions = self.lane.execution_supervisor.store.actions_for_task(child.task_id)
-            if any(action.verification_state.get("operation_attempt_id") not in completed or action.request_state in {
+            unsettled = next((action for action in actions if action.request_state in {
                 ActionRequestState.PREPARED, ActionRequestState.STARTED, ActionRequestState.OUTCOME_UNKNOWN,
-            } for action in actions):
-                raise PermissionError("Reconcile the coding action receipts before resuming this checkout.")
+            }), None)
+            if unsettled is not None:
+                detail = unsettled.verification_state
+                reason = f"{unsettled.tool_name} action {unsettled.action_id} is {unsettled.request_state.value}"
+                if detail.get("status") == "timed_out":
+                    reason += " after a tool timeout"
+                if detail.get("checkout_observation_complete") is True:
+                    reason += " (checkout effects captured)"
+                raise PermissionError(f"Reconcile the coding action receipts before resuming this checkout. {reason}.")
+            missing = next((action for action in actions
+                            if action.verification_state.get("operation_attempt_id") not in completed), None)
+            if missing is not None:
+                raise PermissionError(
+                    f"The coding checkpoint has no saved result for {missing.tool_name} action {missing.action_id}. "
+                    "Reconcile the checkpoint with its durable receipt before resuming."
+                )
             if action_response is not None:
                 if saved.state != ExecutionState.QUEUED:
                     raise PermissionError("The action response has no queued coding checkpoint.")
@@ -1128,7 +1142,12 @@ class ModeWorkflow:
         command_tools = SHELL_TOOL_NAMES | {ISOLATED_CHECK_TOOL}
         for receipt in ToolQueueStore(self.board.store.db).operation_receipts(child_id):
             paths = command_paths if receipt.get("tool_name") in command_tools else explicit_paths
-            for mutation in receipt.get("mutations", []):
+            mutations = receipt.get("mutations", [])
+            if receipt.get("status") == "timed_out" and any(mutation["status"] == "unknown" for mutation in mutations):
+                operation_id = safe_text(str(receipt.get("operation_id") or ""), limit=160)
+                raise PermissionError(f"Checkout observation was incomplete after coding operation {operation_id} "
+                                      "timed out. Review its action receipt and checkout before resuming.")
+            for mutation in mutations:
                 # Older receipts used the host's path separator.
                 path = mutation["path"].replace(os.sep, "/")
                 if mutation["status"] == "unknown":

@@ -291,6 +291,61 @@ def test_timeout_and_cancellation_keep_partial_output(tmp_path):
         invoke(cancelled, {}, lambda args: {"ok": True})
 
 
+@pytest.mark.parametrize("changes_source", [False, True])
+def test_command_deadline_preserves_checkout_observation(tmp_path, changes_source):
+    source = tmp_path / "app.py"
+    source.write_text("original", encoding="utf-8")
+    unchanged = tmp_path / "keep.py"
+    unchanged.write_text("keep", encoding="utf-8")
+    runner = make_runner(tmp_path, effect="command")
+    request = runner.request("selected", {}, call_id="checkout-timeout", decision_id="inspect", timeout_seconds=1)
+
+    def execute(_arguments):
+        # The worker must still observe the checkout after the process closes
+        # its streams and waits past the operation deadline.
+        script = "import os,time\n"
+        if changes_source:
+            script += "from pathlib import Path\nPath('app.py').write_text('changed')\n"
+        script += "print('started', flush=True)\nos.close(1)\nos.close(2)\ntime.sleep(2)\n"
+        return {"ok": True, "stdout": run_streaming_process([sys.executable, "-c", script], cwd=tmp_path).stdout}
+
+    result = runner.execute(request, execute)
+    assert result.status == "timed_out"
+    assert "started" in result.result["stdout"]
+    if changes_source:
+        mutation, = result.mutations
+        assert (mutation.path, mutation.status) == ("app.py", "partial")
+        assert source.read_text() == "changed"
+    else:
+        assert not result.mutations
+        assert source.read_text() == "original"
+
+
+def test_baseline_timeout_does_not_leave_started_action(supervised_tools, monkeypatch):
+    from mana_agent.multi_agent.agents import tool_runner_agent
+
+    root, supervisor, _parent, child = supervised_tools
+    def expired(*_args, **_kwargs):
+        raise TimeoutError("Baseline observation expired")
+
+    with activity_scope(child):
+        dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=root, task_id=child.task_id)
+        arguments = {"path": "app.py", "old_string": "original", "new_string": "updated"}
+        with monkeypatch.context() as patch:
+            patch.setattr(tool_runner_agent, "_snapshot", expired)
+            result = dispatcher.dispatch("edit_file", arguments, call_id="first-edit")
+        assert result["ok"] is False
+        assert "Baseline observation expired" in result["error"]
+        assert not supervisor.store.actions_for_task(child.task_id)
+        assert (root / "app.py").read_text() == "original\n"
+        result = dispatcher.dispatch("edit_file", arguments, call_id="second-edit")
+
+    assert result["ok"] is True
+    action, = supervisor.store.actions_for_task(child.task_id)
+    assert action.request_state is ActionRequestState.SUCCEEDED
+    assert (root / "app.py").read_text() == "updated\n"
+
+
 def test_unknown_custom_tools_have_no_implicit_capability(tmp_path):
     calls = []
     dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=tmp_path, task_id="custom",

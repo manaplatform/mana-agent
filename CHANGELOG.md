@@ -6,6 +6,14 @@ All notable repository changes should be recorded here.
 
 ### Adaptive coding
 
+- 2026-12-24 — Preserve checkout observations after a command timeout, record
+  baseline timeouts before any action starts, and identify the blocking action
+  when a checkpoint cannot resume. Enforce the process deadline even when the
+  subprocess closes both output streams. Verify with
+  `venv/bin/python -m pytest -q tests/coding/test_tool_runner_execution.py`
+  and `venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'baseline_timeout or timed_out_receipt or deadline_stops_checkpointing_without_retry'`.
+  See [checkout receipts after a command timeout](docs/regressions/hierarchical-tool-execution.md#checkout-receipts-after-a-command-timeout).
+
 - 2026-12-24 — Keep accounting renewal available after allowance-related
   recovery stalls with unused progress credit. Guide the model to request
   renewal when it needs capacity, and resume work after an interrupted grant

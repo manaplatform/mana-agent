@@ -34,11 +34,11 @@ _SKIP_DIRS = {
 }
 
 
-def checkout_file_candidates(repo_root: Path) -> list[str]:
+def checkout_file_candidates(repo_root: Path, *, timeout: float = 15) -> list[str]:
     """List tracked and non-ignored candidate files in the checkout."""
     result = subprocess.run(
         ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
-        cwd=repo_root, check=True, stdout=subprocess.PIPE, timeout=15,
+        cwd=repo_root, check=True, stdout=subprocess.PIPE, timeout=timeout,
     )
     return list(dict.fromkeys(os.fsdecode(name) for name in result.stdout.split(b"\0") if name))
 

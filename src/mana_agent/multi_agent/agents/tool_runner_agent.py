@@ -12,6 +12,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 import difflib
 import copy
 import hashlib
@@ -20,6 +21,7 @@ import logging
 import os
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
+import subprocess
 import threading
 import time
 from typing import Any
@@ -46,6 +48,7 @@ _LOCKS = LockTable()
 _ACTIVE: ContextVar["RunningOperation | None"] = ContextVar("mana_running_operation", default=None)
 _SEAL = object()
 _MAX_MUTATION_HASH_BYTES = 100 * 1024 * 1024
+_POST_COMMAND_OBSERVATION_SECONDS = 5.0
 
 
 class ExecutionAuthorityError(PermissionError):
@@ -299,20 +302,21 @@ class RunningOperation:
             "provenance": "native_tool_runner", "streaming": True,
             "delegation_path": [self.request.requested_by_agent_id, self.request.agent_id]}, self.protected)
 
-    def check_active(self) -> None:
+    def check_active(self, *, observation_deadline: datetime | None = None) -> None:
         from mana_agent.coding.scheduler import dispatch_stopping
 
         if self.authority.cancel() or dispatch_stopping():
             raise InterruptedError("Execution cancelled by its owner")
-        if self.request.deadline and datetime.now(timezone.utc) >= self.request.deadline:
+        deadline = observation_deadline or self.request.deadline
+        if deadline and datetime.now(timezone.utc) >= deadline:
             raise TimeoutError("Execution deadline expired")
 
-    def validate_live(self) -> None:
+    def validate_live(self, *, observation_deadline: datetime | None = None) -> None:
         registry = self.authority.registry
         owner, worker = registry.agents.get(self.authority.actor_id), registry.agents.get(self.authority.worker_id)
         if owner is None or worker is None or owner.role != self.authority.actor_role or worker.role != AgentRole.TOOL_WORKER or owner.state == AgentState.DONE or worker.state == AgentState.DONE or worker.parent_agent_id != owner.agent_id:
             raise ExecutionAuthorityError("Execution owner or ToolRunner registration was revoked")
-        self.check_active()
+        self.check_active(observation_deadline=observation_deadline)
         if self.authority.taskboard is not None and hasattr(self.authority.taskboard, "store"):
             from mana_agent.repository_evidence.tasks import validate_assignment
             validate_assignment(self.authority.taskboard, self.request.task_id,
@@ -623,9 +627,24 @@ class ToolRunnerAgent:
     def _execute(self, operation: RunningOperation, implementation, policy, fingerprint: str) -> ToolOperationResult:
         from mana_agent.execution_supervisor.models import ActionRequestState, SideEffectClassification
         request, context = operation.request, self.authority.activity
+        observe_mutations = policy.effect == "mutation" or (
+            policy.effect == "command" and not _is_read_only_observation(request.tool_name, request.arguments)
+        )
+        root = Path(request.workspace_root)
+        source_candidates = policy.repository and policy.effect == "command" and (root / ".git").exists()
+        before = FileSnapshot()
+        baseline_error = None
+        try:
+            if observe_mutations:
+                before = _snapshot(root, request.arguments, self.capture_limit,
+                                   source_candidates=source_candidates,
+                                   check_active=operation.check_active, discovery_deadline=request.deadline)
+            operation.validate_live()
+        except (TimeoutError, subprocess.TimeoutExpired) as exc:
+            baseline_error = TimeoutError(f"Tool did not execute: {exc}")
         supervisor = getattr(context, "supervisor", None)
         action = None
-        if supervisor is not None and policy.effect != "read_only":
+        if supervisor is not None and policy.effect != "read_only" and baseline_error is None:
             attempt_id = request.attempt_id
             lease_token = context.lease_token
             coordinator = getattr(context, "coordinator", None)
@@ -658,16 +677,6 @@ class ToolRunnerAgent:
                 lease_token=lease_token, tool_name=request.tool_name,
                 action_fingerprint=fingerprint, classification=classification,
                 idempotency_key=request.tool_call_id)
-            supervisor.update_action(action.action_id, request_state=ActionRequestState.STARTED,
-                attempt_id=attempt_id, lease_token=lease_token)
-        observe_mutations = policy.effect == "mutation" or (
-            policy.effect == "command" and not _is_read_only_observation(request.tool_name, request.arguments)
-        )
-        root = Path(request.workspace_root)
-        source_candidates = policy.repository and policy.effect == "command" and (root / ".git").exists()
-        before = _snapshot(root, request.arguments, self.capture_limit,
-                           source_candidates=source_candidates,
-                           check_active=operation.check_active) if observe_mutations else FileSnapshot()
         queue_store = None
         operation_key = ""
         if self.authority.taskboard is not None and hasattr(self.authority.taskboard, "store"):
@@ -675,10 +684,18 @@ class ToolRunnerAgent:
             queue_store = ToolQueueStore(self.authority.taskboard.store.db)
             with context.publication() if context else nullcontext():
                 operation_key = queue_store.begin_operation(request)
-        operation.emit("tool.started")
         raw: dict[str, Any]
+        execution_started = False
         try:
+            if baseline_error is not None:
+                raise baseline_error
             operation.validate_live()
+            if action is not None:
+                supervisor.update_action(action.action_id, request_state=ActionRequestState.STARTED,
+                    attempt_id=attempt_id, lease_token=lease_token)
+            operation.emit("tool.started")
+            operation.check_active()
+            execution_started = True
             raw = implementation(copy.deepcopy(request.arguments))
             if not observe_mutations:
                 operation.check_active()
@@ -704,24 +721,37 @@ class ToolRunnerAgent:
             raw = {"ok": False, "error": str(exc), status: True,
                    "stdout": getattr(exc, "stdout", ""), "stderr": getattr(exc, "stderr", "")}
         except Exception as exc:
-            import subprocess
             status = "interrupted" if getattr(exc, "outcome_unknown", False) else "timed_out" if isinstance(exc, subprocess.TimeoutExpired) else "failed"
             raw = {"ok": False, "error": safe_text(str(exc), protected=operation.protected), "error_code": type(exc).__name__,
                    "stdout": str(getattr(exc, "stdout", "") or ""), "stderr": str(getattr(exc, "stderr", "") or "")}
         after = FileSnapshot()
-        if observe_mutations:
+        if observe_mutations and execution_started:
+            observation_deadline = request.deadline
+            if policy.effect == "command":
+                # A returned command cannot consume the time needed to observe its effects.
+                # Keep the same workspace lock, task deadline, lease and cancellation checks.
+                recovery_deadline = datetime.now(timezone.utc) + timedelta(seconds=_POST_COMMAND_OBSERVATION_SECONDS)
+                observation_deadline = max(observation_deadline, recovery_deadline) if observation_deadline else recovery_deadline
+            check_observation = partial(operation.check_active, observation_deadline=observation_deadline)
             try:
+                operation.validate_live(observation_deadline=observation_deadline)
                 after = _snapshot(root, request.arguments, self.capture_limit,
                                   source_candidates=source_candidates, previous_paths=before,
-                                  check_active=operation.check_active)
-            except (InterruptedError, TimeoutError) as exc:
+                                  check_active=check_observation, discovery_deadline=observation_deadline)
+                operation.validate_live(observation_deadline=observation_deadline)
+            except (InterruptedError, TimeoutError, subprocess.TimeoutExpired) as exc:
                 # Preserve the command result without claiming its writes were observed.
                 after.complete = False
                 status = "cancelled" if isinstance(exc, InterruptedError) else "timed_out"
                 raw["ok"] = False
                 raw[status] = True
                 raw.setdefault("error", str(exc))
-        mutations = _mutations(before, after, partial=status != "success")
+            except (OSError, subprocess.CalledProcessError) as exc:
+                after.complete = False
+                status = "interrupted"
+                raw.update(ok=False, error_code="RECOVERY_RECONCILIATION_REQUIRED")
+                raw.setdefault("error", f"Checkout observation failed: {exc}")
+        mutations = _mutations(before, after, partial=status != "success") if execution_started else []
         if (request.tool_name in {"apply_patch", "apply_patch_batch", "batch_apply_patches"}
                 and isinstance(raw.get("files_changed"), list) and isinstance(raw.get("verification"), dict)):
             applied = set(raw["files_changed"])
@@ -774,10 +804,17 @@ class ToolRunnerAgent:
         if action is not None and (status != "waiting_approval" or deferred_approval):
             action_state = ActionRequestState.FAILED
             verification_state: dict[str, Any] = {"operation_attempt_id": request.operation_attempt_id, "status": status}
-            if status == "success":
+            if not execution_started:
+                action_state = ActionRequestState.RECONCILED
+                verification_state["execution_started"] = False
+            elif status == "success":
                 action_state = ActionRequestState.SUCCEEDED
             elif status in {"cancelled", "timed_out", "interrupted"} or mutations:
                 action_state = ActionRequestState.OUTCOME_UNKNOWN
+                if policy.effect == "command" and observe_mutations:
+                    verification_state["checkout_observation_complete"] = (
+                        before.complete and after.complete and not any(item.status == "unknown" for item in mutations)
+                    )
             elif deferred_approval:
                 action_state = ActionRequestState.RECONCILED
                 verification_state.update(execution_started=False, approval_inbox_id=raw["inbox_item_id"])
@@ -916,7 +953,8 @@ def _file_version(path: Path, size: int, *, capture_content: bool,
 
 
 def _snapshot(root: Path, arguments: dict[str, Any], limit: int, *, source_candidates: bool = False,
-              previous_paths: Collection[str] = (), check_active: Callable[[], None] | None = None) -> FileSnapshot:
+              previous_paths: Collection[str] = (), check_active: Callable[[], None] | None = None,
+              discovery_deadline: datetime | None = None) -> FileSnapshot:
     """Bounded observation within the worker lock; never execute another tool."""
     import os
     if check_active is not None:
@@ -947,7 +985,12 @@ def _snapshot(root: Path, arguments: dict[str, Any], limit: int, *, source_candi
     if source_listing:
         from mana_agent.tools.repository import checkout_file_candidates
 
-        paths.update(checkout_file_candidates(root))
+        listing_timeout = 15.0
+        if discovery_deadline is not None:
+            listing_timeout = min(listing_timeout, (discovery_deadline - datetime.now(timezone.utc)).total_seconds())
+            if listing_timeout <= 0:
+                raise TimeoutError("Checkout observation deadline expired")
+        paths.update(checkout_file_candidates(root, timeout=listing_timeout))
         # The command can change Git's index or ignore rules without deleting a file.
         paths.update(previous_paths)
     if not paths and not source_candidates:

@@ -100,6 +100,41 @@ file details have provider provenance. A separately observed workspace diff is
 scoped to the entire turn, not one Codex operation. No Mana Decisions call is
 inserted into Codex's inner tool loop.
 
+### Checkout receipts after a command timeout
+
+A December 24 coding session timed out while starting a localhost HTTP test
+fixture. The ToolRunner used the expired command deadline for its checkout
+observation and recorded 419 unknown file states. The gateway surfaced the
+first file alphabetically and then reported a generic receipt warning on
+resume. A later read-only comparison matched the pre-command SHA-256 for all
+419 files and found the same candidate set. That comparison established the
+checkout state. The transaction retained a timeout and the saved task reached
+its execution deadline.
+
+ToolRunner now takes the baseline before preparing the supervisor action. A
+baseline timeout produces a tool failure with no started action. After a
+command returns, the worker retains the workspace lock and allows up to five
+additional seconds for observation if the original tool deadline is near or
+expired. The supervisor lease, task deadline, and cancellation still apply.
+The process runner checks the deadline until the subprocess exits, including
+when both output streams have closed.
+
+The command receipt records whether checkout observation covered the affected
+files. Observed changes from a failed command retain partial status. Actions
+with uncertain effects still require reconciliation before resuming. The
+gateway identifies the blocking action or the settled result missing from the
+checkpoint. Existing receipts retain their original evidence and task limits.
+
+The regressions cover unchanged and partially changed checkouts after timeout,
+cancellation during observation, and a coding assignment that recovers from a
+baseline timeout and reaches supervisor-verified completion. Run the focused
+checks with:
+
+```sh
+venv/bin/python -m pytest -q tests/coding/test_tool_runner_execution.py
+venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'baseline_timeout or timed_out_receipt or deadline_stops_checkpointing_without_retry'
+```
+
 ### Workspace snapshot signature
 
 After checkout verification added the keyword-only `source_candidates` option

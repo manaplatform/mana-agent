@@ -330,6 +330,33 @@ def test_adaptive_coding_reconciles_legacy_mutation_paths(mode_gateway, monkeypa
     }
 
 
+def test_adaptive_coding_identifies_timed_out_receipt_before_resuming(mode_gateway, monkeypatch):
+    from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+    gateway, workflow = mode_gateway
+    child = SimpleNamespace(task_id="coding-child")
+    receipt = {
+        "tool_name": "run_command", "operation_id": "command-call", "status": "timed_out",
+        "mutations": [{"path": "app.py", "status": "unknown"}],
+    }
+    monkeypatch.setattr(ToolQueueStore, "operation_receipts", lambda _store, _task_id: [receipt])
+    with pytest.raises(PermissionError, match="Checkout observation was incomplete after coding operation command-call"):
+        workflow._adaptive_mutations(child.task_id, root=gateway.root)
+
+    action = SimpleNamespace(action_id="action-timeout", tool_name="run_command",
+                             request_state=ActionRequestState.OUTCOME_UNKNOWN,
+                             verification_state={"operation_attempt_id": "command-call", "status": "timed_out",
+                                                 "checkout_observation_complete": True})
+    monkeypatch.setattr(workflow.lane.execution_supervisor.store, "actions_for_task", lambda _task_id: [action])
+    match = "run_command action action-timeout is outcome_unknown after a tool timeout"
+    with pytest.raises(PermissionError, match=match):
+        workflow._start_adaptive_child(None, child, object(), {}, gateway.root, True)
+
+    action.request_state = ActionRequestState.RECONCILED
+    with pytest.raises(PermissionError, match="checkpoint has no saved result for run_command action action-timeout"):
+        workflow._start_adaptive_child(None, child, object(), {}, gateway.root, True)
+
+
 def test_adaptive_coding_filters_ignored_command_artifacts(mode_gateway, monkeypatch):
     from mana_agent.repository_evidence.tool_queue import ToolQueueStore
 
@@ -1145,6 +1172,63 @@ def test_adaptive_coding_resumes_after_a_model_wait_failure(mode_gateway, monkey
     assert resumed.data["changed_files"] == ([] if external_edit else ["app.py"])
     assert len(workflow.board.list_tasks(parent_task_id=task_id)) == 1
     assert resumed.data["verification"][0]["attempt_id"] != initial_attempt
+
+
+def test_adaptive_coding_continues_after_baseline_timeout(mode_gateway, monkeypatch):
+    from mana_agent.coding.facade import UnifiedCodingAgentFacade
+    from mana_agent.coding.internal_engine import InternalCodingEngine
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+    from mana_agent.multi_agent.agents import tool_runner_agent
+
+    gateway, workflow = mode_gateway
+    gateway._entry_router.llm = Decisions()
+    app = gateway.root / "app.py"
+    snapshot = tool_runner_agent._snapshot
+    expired = False
+
+    def timeout_first_edit(root, arguments, limit, **kwargs):
+        nonlocal expired
+        if arguments.get("path") == "app.py" and not expired:
+            expired = True
+            raise TimeoutError("Baseline observation expired")
+        return snapshot(root, arguments, limit, **kwargs)
+
+    write = ("write_file", {"path": "app.py", "content": "fixed\n"})
+    selections = iter([
+        ("read", "read_file", {"path": "app.py", "evidence_need": "Confirm the handler before editing."}),
+        ("first-edit", *write),
+        ("second-edit", *write),
+        ("check", ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
+        ("result", CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Fixed and checked."}),
+    ])
+
+    class Model:
+        async def generate(self, messages, *, continuation):
+            identity, tool, arguments = next(selections)
+            if identity == "second-edit":
+                outputs = {message.tool_call_id: json.loads(message.content)
+                           for message in messages if message.role == "tool"}
+                assert "Tool did not execute" in outputs["first-edit"]["error"]
+                assert app.read_text() == "before\n"
+            return SimpleNamespace(tool_calls=[{"id": identity, "name": tool, "args": arguments}])
+
+    async def verify(root, command, *, task_id):
+        assert (root / "app.py").read_text() == "fixed\n"
+        return {"passed": True, "exit_code": 0, "output": "passed"}
+
+    monkeypatch.setattr(tool_runner_agent, "_snapshot", timeout_first_edit)
+    monkeypatch.setattr("mana_agent.gateway.mode_workflow.run_checkout_verification", verify)
+    gateway._coding_agent = UnifiedCodingAgentFacade(repo_root=gateway.root, default_mode="internal",
+        internal_engine=InternalCodingEngine(llm_client=Model(), programmatic_tool_calling_enabled=False))
+    result = workflow.start("session", "Fix app.py", mode="debug", repair=True, workflow=workflow_choice(mode="debug"))
+
+    assert result.status == "success", result.message
+    assert result.data["goal_satisfied"] is True
+    child, = workflow.board.list_tasks(parent_task_id=result.data["task_id"])
+    supervisor = workflow.lane.execution_supervisor
+    actions = supervisor.store.actions_for_task(child.task_id)
+    assert {action.verification_state["operation_attempt_id"] for action in actions} == {"second-edit", "check"}
+    assert supervisor.get_task(child.task_id).state is ExecutionState.COMPLETED
 
 
 def test_adaptive_coding_deadline_stops_checkpointing_without_retry(mode_gateway, monkeypatch):

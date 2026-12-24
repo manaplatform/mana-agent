@@ -166,7 +166,8 @@ def _run_process(argv, *, cwd=None, env=None, timeout=None, input=None,
             if operation:
                 operation.trace_complete = False
     try:
-        while len(ended) < 2:
+        # A command can close both streams and continue running.
+        while len(ended) < 2 or process.poll() is None:
             if termination is None:
                 try:
                     if operation:
