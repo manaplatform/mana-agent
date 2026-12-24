@@ -460,13 +460,15 @@ def test_adaptive_coding_reconciles_workspace_drift_before_dispatch(mode_gateway
 
 
 @pytest.mark.parametrize("rejected_kind", [
-    "oversized_group", "invalid_evidence_need", "unoffered_tool", "unscoped_search", "shell_schema",
+    "oversized_group", "invalid_evidence_need", "unoffered_tool", "unscoped_search", "shell_schema", "malformed_chat_json",
 ])
 def test_adaptive_coding_preserves_patch_budget_after_evidence_rejection(mode_gateway, monkeypatch, rejected_kind):
     from mana_agent.coding.facade import UnifiedCodingAgentFacade
     from mana_agent.coding.internal_engine import InternalCodingEngine
     from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
     from mana_agent.llm.errors import InvalidResponseError
+    from mana_agent.llm.providers.openai import OpenAIProvider
+    from mana_agent.llm.types import InferenceRequest
 
     gateway, workflow = mode_gateway
     gateway._entry_router.llm = Decisions()
@@ -528,6 +530,22 @@ def test_adaptive_coding_preserves_patch_budget_after_evidence_rejection(mode_ga
                     self.turn += 1
                     raise InvalidResponseError("Invalid shell arguments", public_detail="Shell arguments failed validation.",
                                                reason_code="tool_arguments_invalid")
+                if rejected_kind == "malformed_chat_json":
+                    self.turn += 1
+                    adapter = OpenAIProvider(provider="openrouter", api_key="test", base_url="https://example.org",
+                                             endpoint="chat_completions")
+                    calls = [
+                        {"id": "rejected-write", "function": {
+                            "name": "write_file", "arguments": '{"path":"app.py","content":"rejected edit"}',
+                        }},
+                        {"id": "bad-json", "function": {
+                            "name": "repo_search", "arguments": '{"query": fixture-private-input}',
+                        }},
+                    ]
+                    reply = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": calls}}]}
+                    request = InferenceRequest(provider="openrouter", model="test", messages=messages,
+                                               tools=[{"name": name} for name in self.offered])
+                    return adapter.normalize(reply, request)
             elif self.turn == 2:
                 outputs = {message.tool_call_id: json.loads(message.content) for message in messages if message.role == "tool"}
                 assert outputs["initial-read"]["content"] == "before\n"
@@ -537,6 +555,12 @@ def test_adaptive_coding_preserves_patch_budget_after_evidence_rejection(mode_ga
                     assert any("Shell arguments failed validation." in message.content and
                                "arguments declared in each offered tool schema" in message.content
                                for message in messages[-2:])
+                if rejected_kind == "malformed_chat_json":
+                    assert (gateway.root / "app.py").read_text() == "before\n"
+                    assert set(outputs) == {"initial-read"}
+                    assert any("Tool arguments for repo_search must be a valid JSON object" in message.content
+                               for message in messages[-2:])
+                    assert all("fixture-private-input" not in message.content for message in messages[-2:])
                 for rejected_call in rejected:
                     error = outputs[rejected_call["id"]]
                     assert error["error_code"] == expected_error

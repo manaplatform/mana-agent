@@ -224,6 +224,67 @@ def test_chat_stream_reassembles_arguments_and_reports_usage():
     assert stream.closed
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(("name", "arguments", "diagnostic"), [
+    ("echo", '{"value": fixture-private-input}', "Tool arguments for echo"),
+    ("fixture-private-tool", "[]", "Tool arguments"),
+])
+def test_chat_rejects_invalid_tool_argument_json(stream, name, arguments, diagnostic):
+    selected = request(tools=[{"name": "echo", "parameters": {"type": "object"}}])
+    function = {"name": name, "arguments": arguments}
+    counts = {"prompt_tokens": 2, "completion_tokens": 3, "cost": 0.01}
+
+    class Stream:
+        closed = False
+
+        async def __aiter__(self):
+            yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call-1", "function": {
+                "name": name, "arguments": arguments[:1],
+            }}]}}]}
+            yield {"choices": [{"finish_reason": "tool_calls", "delta": {"tool_calls": [{
+                "index": 0, "function": {"arguments": arguments[1:]},
+            }]}}]}
+            yield {"choices": [], "usage": counts}
+
+        async def close(self):
+            self.closed = True
+
+    events = []
+    chunks = Stream()
+
+    async def create(**body):
+        if stream:
+            return chunks
+        return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+            {"id": "call-1", "function": function},
+        ]}}], "usage": counts}
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    adapter = OpenAIProvider(provider="openrouter", api_key="test", base_url="https://example.org",
+                             endpoint="chat_completions", client=client)
+
+    async def invoke():
+        if stream:
+            async for event in adapter.stream(selected):
+                events.append(event.type)
+        else:
+            await adapter.generate(selected)
+
+    with pytest.raises(StructuredOutputError, match=f"{diagnostic} must be a valid JSON object") as error:
+        asyncio.run(invoke())
+
+    assert error.value.reason_code == "tool_arguments_invalid"
+    assert error.value.response_accepted is True
+    assert error.value.provider_usage["total_tokens"] == 5
+    assert error.value.provider_usage["billed_cost_usd"] == 0.01
+    assert error.value.public_detail == str(error.value)
+    assert "fixture-private" not in str(error.value)
+    assert error.value.__cause__ is None and error.value.__context__ is None
+    if stream:
+        assert events == ["tool.arguments.delta", "tool.arguments.delta"]
+        assert chunks.closed
+
+
 def test_anthropic_stream_preserves_tool_arguments_and_public_text():
     class Stream:
         closed = False

@@ -50,6 +50,24 @@ def usage(value: Any) -> Usage:
     )
 
 
+def _chat_tool_call(call_id: str, function: dict[str, Any], request: InferenceRequest) -> ToolCall:
+    name = function["name"]
+    arguments = function.get("arguments")
+    try:
+        args = json.loads(arguments) if isinstance(arguments, str) else None
+    except (ValueError, RecursionError):
+        args = None
+    if not isinstance(args, dict):
+        # Only name a tool supplied by the host. Keep rejected input out of diagnostics.
+        offered_name = next((tool["name"] for tool in request.tools if tool.get("name") == name), "")
+        subject = f"Tool arguments for {offered_name}" if offered_name else "Tool arguments"
+        detail = f"{subject} must be a valid JSON object. No tool in that reply ran."
+        error = StructuredOutputError(detail, public_detail=detail, reason_code="tool_arguments_invalid")
+        error.tool_name = offered_name
+        raise error
+    return ToolCall(id=call_id, name=name, args=args)
+
+
 def strict_schema(schema: dict[str, Any], *, claude_compatible: bool = False) -> dict[str, Any]:
     """Create the provider's strict schema without changing application validation."""
     if isinstance(schema, list):
@@ -312,7 +330,7 @@ class OpenAIProvider:
         if finish_reason in _CHAT_STOP_DETAILS:
             raise InvalidResponseError(f"Incomplete provider response: {finish_reason}",
                                        public_detail=_CHAT_STOP_DETAILS[finish_reason])
-        calls = [ToolCall(id=call["id"], name=call["function"]["name"], args=json.loads(call["function"]["arguments"])) for call in message.get("tool_calls") or []]
+        calls = [_chat_tool_call(call["id"], call["function"], request) for call in message.get("tool_calls") or []]
         content = message.get("content") or ""
         if isinstance(content, str) and not request.response_schema:
             content = _strip_thinking_tags(content)
@@ -432,9 +450,15 @@ class OpenAIProvider:
                         f"Incomplete Chat Completions stream: {final_reason}",
                         public_detail=_CHAT_STOP_DETAILS.get(final_reason, ""),
                     )
+                response_usage = usage(final_usage)
+                try:
+                    tool_calls = [_chat_tool_call(item["id"], item, request) for _, item in sorted(calls.items())]
+                except StructuredOutputError as exc:
+                    exc.provider_usage = response_usage.model_dump()
+                    exc.response_accepted = True
+                    raise
                 response = ModelResponse(provider=request.provider, model=request.model, content="".join(texts),
-                    tool_calls=[ToolCall(id=item["id"], name=item["name"], args=json.loads(item["arguments"])) for _, item in sorted(calls.items())],
-                    usage=usage(final_usage), finish_reason=final_reason)
+                    tool_calls=tool_calls, usage=response_usage, finish_reason=final_reason)
                 if request.response_schema:
                     response.content = decode_structured(response.content, request.response_schema)
                 else:

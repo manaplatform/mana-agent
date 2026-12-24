@@ -6,6 +6,14 @@ All notable repository changes should be recorded here.
 
 ### Adaptive coding
 
+- 2026-12-24 — Reject malformed Chat Completions tool arguments as a typed
+  validation error, allowing adaptive Coding to request a corrected reply
+  within its existing allowance. Retain provider usage and reject the whole
+  batch before dispatch. Verify with
+  `venv/bin/python -m pytest -q tests/llm/test_providers.py -k 'chat_rejects_invalid_tool_argument_json or chat_stream_reassembles_arguments'`
+  and `venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k malformed_chat_json`.
+  See [malformed Chat Completions tool arguments](docs/regressions/unified-adaptive-coding.md#malformed-chat-completions-tool-arguments).
+
 - 2026-12-24 — Preserve checkout observations after a command timeout, record
   baseline timeouts before any action starts, and identify the blocking action
   when a checkpoint cannot resume. Enforce the process deadline even when the

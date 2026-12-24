@@ -769,6 +769,41 @@ python -m pytest -q tests/llm/test_engine.py -k 'native_shell_schema or unregist
 python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k preserves_patch_budget_after_evidence_rejection
 ```
 
+## Malformed Chat Completions tool arguments
+
+On December 24, 2026, the Internal Coding attempt `task_20261224_000020`
+stopped in the NetPeek workspace while using OpenRouter Chat Completions. The
+session journal recorded two earlier argument schema rejections that Coding
+could correct. The final response raised `JSONDecodeError` in the adapter,
+and the user saw the decoder's line and column while the task waited with
+verification pending.
+
+The adapter decoded the function's argument string before the engine could
+validate the registered tool schema. Invalid JSON escaped as a decoder
+exception, and well-formed JSON with a non-object root failed when constructing
+the tool call. The existing correction path covered typed schema rejections
+after decoding had succeeded.
+
+The Chat Completions adapter now reports either argument failure as
+`tool_arguments_invalid` for both non-streamed and completed streamed replies.
+The rejection includes available provider usage and a safe diagnostic. Adaptive
+Coding uses its existing selection correction path with the same assignment,
+prior observations, and remaining model allowance. The next model reply still
+has to pass tool schema validation and action authorization before dispatch.
+This change requires no stored state or configuration migration.
+
+**Do not reintroduce** dispatch of any sibling call from a reply containing
+malformed arguments, or replay rejected arguments in a correction request.
+
+The regression cases are pending execution. They cover provider usage and
+stream completion, and a corrected assignment that keeps its prior read,
+rejects a sibling write, and completes the intended edit and focused check.
+
+```sh
+venv/bin/python -m pytest -q tests/llm/test_providers.py -k 'chat_rejects_invalid_tool_argument_json or chat_stream_reassembles_arguments'
+venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k malformed_chat_json
+```
+
 ## Workspace changes after a tool receipt
 
 On November 25, 2026, a realtime Internal coding task in `mana-agent-test`
