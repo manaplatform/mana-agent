@@ -96,8 +96,12 @@ def decode_structured(content: str, schema: dict[str, Any] | None) -> str:
         raise StructuredOutputError("The provider response was not valid JSON for the requested schema.") from exc
     wire_schema = strict_schema(schema)
     try:
-        validate_arguments(value, wire_schema)
-    except (ValueError, TypeError) as exc:
+        validate_arguments(value, wire_schema, redact_keys=True)
+    except ValueError as exc:
+        # The validator reports schema paths and constraints, never response values.
+        detail = f"The provider returned JSON that did not match the requested structured-output schema. {str(exc)[:300]}"
+        raise StructuredOutputError(detail, public_detail=detail) from exc
+    except TypeError as exc:
         raise StructuredOutputError("The provider returned JSON that did not match the requested structured-output schema.") from exc
     def restore(item, shape):
         if "$ref" in shape:

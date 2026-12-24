@@ -4,6 +4,15 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
+### Entry routing
+
+- 2026-12-24 — Use the validated `record_decision` function for complex
+  QwenCloud Token Plan Chat Completions decisions. Report the rejected schema
+  path and constraint for native JSON responses without exposing model data.
+  Verify with
+  `venv/bin/python -m pytest -q tests/llm/test_engine.py tests/llm/test_providers.py -k 'qwen_token_plan_entry_route or structured_output_error_reports_schema_path'`.
+  See [QwenCloud Token Plan entry routing](docs/regressions/debug-plan-execution-contract.md#qwencloud-token-plan-entry-routing).
+
 ### Model discovery
 
 - 2026-12-24 — Show documented QwenCloud Token Plan text models in Configure

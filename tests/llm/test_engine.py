@@ -1274,6 +1274,84 @@ def test_anthropic_mode_decision_uses_messages_and_preserves_validation(tmp_path
     assert requests[0]["extra_body"] == requests[1]["extra_body"]
 
 
+@pytest.mark.parametrize("corrected", [True, False])
+def test_qwen_token_plan_entry_route_uses_one_decision_tool(native_profile, monkeypatch, corrected):
+    import json
+
+    from mana_agent.config.model_catalog import QWEN_TOKEN_PLAN_BASE_URL
+    from mana_agent.gateway.entry_routing import EntryRoutingOutput, _invoke_routing_model
+    from mana_agent.llm.errors import StructuredOutputError
+    from mana_agent.llm.providers.openai import OpenAIProvider
+
+    # Even when native JSON Schema is advertised, use the client tool for routing.
+    native_profile.facts.pop("tool_choice")
+    bodies = []
+
+    class Client:
+        async def create(self, **body):
+            bodies.append(body)
+            args = {"route": "coding", "confidence": 0.9, "reason": "Investigate and fix the failure."}
+            if corrected and len(bodies) == 2:
+                args.update(
+                    required_sources=["repository"], source_message_ids=["user-1"],
+                    runtime_capability_change=False,
+                    coding_workflow={
+                        "mode": "debug", "objective": "Repair missing output",
+                        "reason": "The user reported a failure.", "investigation_scope": "Output handling",
+                        "expected_result": "The command displays the result.",
+                        "risk_and_uncertainty": "The cause is unknown.",
+                        "verification_requirements": ["Reproduce the failure and verify the repair."],
+                        "requested_effect": "write",
+                    },
+                )
+            return {"choices": [{"finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": None,
+                "tool_calls": [{"id": "decision", "type": "function", "function": {
+                    "name": "record_decision", "arguments": json.dumps(args),
+                }}],
+            }}]}
+
+    client = Client()
+    client.chat = client
+    client.completions = client
+    connection = dict(
+        provider="openrouter", base_url=QWEN_TOKEN_PLAN_BASE_URL, api_key="fixture-key",
+        endpoint="chat_completions",
+    )
+    model = NativeLLMEngine(
+        model="deepseek-v4.1-flash", adapter=OpenAIProvider(**connection, client=client), **connection,
+    )
+    monkeypatch.setattr(model, "profile", lambda *args, **kwargs: native_profile)
+    messages = [UserMessage("Investigate missing output and fix it.")]
+    if corrected:
+        decision, _ = _invoke_routing_model(model, messages)
+        assert decision.route == "coding"
+        assert decision.coding_workflow.mode == "debug"
+    else:
+        with pytest.raises(StructuredOutputError, match="still invalid after one correction.*required_sources"):
+            _invoke_routing_model(model, messages)
+    assert len(bodies) == 2
+    for body in bodies:
+        assert "response_format" not in body
+        assert "tool_choice" not in body
+        tool, = body["tools"]
+        assert tool["function"]["name"] == "record_decision"
+        assert tool["function"]["parameters"] == EntryRoutingOutput.model_json_schema()
+    assert "missing required_sources" in bodies[1]["messages"][-1]["content"]
+
+
+def test_qwen_token_plan_entry_route_requires_tool_evidence(native_profile, monkeypatch):
+    from mana_agent.config.model_catalog import QWEN_TOKEN_PLAN_BASE_URL
+    from mana_agent.gateway.entry_routing import _invoke_routing_model
+
+    native_profile.facts.pop("tool_calling")
+    model = engine(native_profile, monkeypatch, object())
+    model.base_url = QWEN_TOKEN_PLAN_BASE_URL
+    model.endpoint = "chat_completions"
+    with pytest.raises(CapabilityError, match="tool_calling"):
+        _invoke_routing_model(model, [UserMessage("Hello")])
+
+
 @pytest.mark.parametrize("status", [200, 400])
 @pytest.mark.parametrize("entry_route", [False, True])
 def test_openrouter_claude_uses_messages_decision_tool(tmp_path, native_profile, monkeypatch, status, entry_route):

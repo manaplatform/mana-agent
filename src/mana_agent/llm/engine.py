@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator, Callable
 from threading import Event
 from typing import Any
 from pydantic import BaseModel, ValidationError
+from mana_agent.config.model_catalog import is_qwen_token_plan
 from mana_agent.llm.capabilities import ModelProfile
 from mana_agent.observability.events import emit
 from mana_agent.llm.errors import (
@@ -530,10 +531,12 @@ class NativeLLMEngine:
         from mana_agent.multi_agent.tools.operation_policy import validate_arguments
 
         require_native = options.pop("require_native_structured_output", False)
-        # Use Claude's ordinary client tool for composite workflow decisions.
-        # Local validation retains the full contract without compiling a provider grammar.
-        use_tool = (complex_schema and not require_native and self.provider == "openrouter"
-                    and self.endpoint == "anthropic_messages")
+        # Select the client function before inference for complex decisions.
+        # The full application schema still gates dispatch on both transports.
+        use_tool = complex_schema and not require_native and (
+            (self.provider == "openrouter" and self.endpoint == "anthropic_messages")
+            or (self.endpoint == "chat_completions" and is_qwen_token_plan(self.provider, self.base_url))
+        )
         required = ("native_structured_output",) if require_native else ("tool_calling",) if use_tool else ()
         # Refresh capability evidence before choosing or validating the request format.
         prof = await self._refresh_metadata(options.get("parameters"), required_capabilities=required)

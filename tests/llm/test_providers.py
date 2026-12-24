@@ -174,6 +174,19 @@ def test_openrouter_reports_invalid_structured_output_without_exposing_response(
     assert "fixture-sensitive-output" not in str(error.value)
 
 
+def test_structured_output_error_reports_schema_path_without_rejected_data():
+    from mana_agent.llm.providers.openai import decode_structured
+
+    schema = {"type": "object", "properties": {"required_sources": {"type": "array", "minItems": 1}}}
+    with pytest.raises(StructuredOutputError, match="arguments.required_sources: outside registered array bounds") as error:
+        decode_structured('{"required_sources":[]}', schema)
+    assert error.value.public_detail == str(error.value)
+    with pytest.raises(StructuredOutputError) as error:
+        decode_structured('{"required_sources":["private-value"],"private-key":"private-value"}', schema)
+    assert "private" not in error.value.public_detail
+    assert "private" not in str(error.value)
+
+
 def test_anthropic_maps_native_tools_system_and_schema():
     adapter = AnthropicProvider(provider="anthropic", api_key="test", base_url="https://example.org", endpoint="anthropic_messages")
     selected = request(parameters={"max_output_tokens": 128}, tools=[{"name": "echo", "parameters": {"type": "object"}}], response_schema={"type": "object"})
