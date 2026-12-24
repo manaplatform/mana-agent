@@ -901,6 +901,103 @@ def test_adaptive_coding_renews_through_accounting_on_the_same_assignment(mode_g
     assert seen_checks == [child.task_id] * (2 if authorized else 1)
 
 
+@pytest.mark.parametrize("interruption", [None, "before_grant", "after_grant"])
+def test_adaptive_coding_renews_after_allowance_stall(mode_gateway, monkeypatch, interruption):
+    from mana_agent.coding.adaptive import BUDGET_RENEWAL_TOOL
+    from mana_agent.coding.facade import UnifiedCodingAgentFacade
+    from mana_agent.coding.internal_engine import InternalCodingEngine
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+    from mana_agent.config.autonomous_config import AutoRenewConfig
+    from mana_agent.llm.errors import InvalidResponseError
+
+    gateway, workflow = mode_gateway
+    gateway._entry_router.llm = Decisions()
+    controller = gateway._autonomous_controller
+    controller.config = AutonomousExecutionConfig(max_tool_calls=3, max_model_turns=9, max_no_progress_cycles=1,
+        auto_renew=AutoRenewConfig(renew_tool_calls=2, renew_model_turns=3, max_auto_renewals=1))
+    requests, checks = [], []
+
+    def account(**request):
+        requests.append(request)
+        return True, "Authorized."
+
+    async def check(root, command, *, task_id):
+        checks.append((task_id, command.purpose, (root / "app.py").read_text()))
+        return {"passed": True, "exit_code": 0, "output": "passed"}
+
+    controller.accounting_service = SimpleNamespace(validate_autonomous_renewal=account)
+    monkeypatch.setattr("mana_agent.gateway.mode_workflow.run_checkout_verification", check)
+    if interruption == "after_grant":
+        renew = workflow._renew_adaptive_budget
+
+        def interrupt_after_grant(*args, **kwargs):
+            grant = renew(*args, **kwargs)
+            assert grant["ok"], grant
+            raise TimeoutError("Interrupted after durable accounting grant")
+
+        monkeypatch.setattr(workflow, "_renew_adaptive_budget", interrupt_after_grant)
+
+    baseline = (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"], "purpose": "baseline"})
+    renewal = (BUDGET_RENEWAL_TOOL, {"reason": "The baseline passed. Extend the allowance to repair and check app.py."})
+    selections = [baseline, "unoffered", "unoffered", "unoffered"]
+    if interruption == "before_grant":
+        selections.append("interrupt")
+    selections.extend([renewal, ("write_file", {"path": "app.py", "content": "fixed\n"}),
+                       (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
+                       (CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Fixed and checked."})])
+
+    class Model:
+        turn = 0
+
+        def with_tools(self, tools):
+            self.offered = {tool["function"]["name"] for tool in tools}
+            return self
+
+        async def generate(self, messages, *, continuation):
+            selection = selections[self.turn]
+            self.turn += 1
+            if selection == "interrupt":
+                raise TimeoutError("Interrupted with a saved stall checkpoint")
+            if selection == "unoffered":
+                assert "run_command" not in self.offered
+                assert any(BUDGET_RENEWAL_TOOL in message.content and "allowance" in message.content
+                           for message in messages if message.role == "user")
+                if self.turn > 2:
+                    assert any("No tool ran" in message.content and BUDGET_RENEWAL_TOOL in message.content
+                               for message in messages[-3:])
+                raise InvalidResponseError("Unregistered tool", reason_code="tool_not_offered")
+            tool, args = selection
+            if tool == BUDGET_RENEWAL_TOOL:
+                assert self.offered == {CODING_RESULT_TOOL, BUDGET_RENEWAL_TOOL}
+                assert (gateway.root / "app.py").read_text() == "before\n"
+            assert tool in self.offered
+            return SimpleNamespace(tool_calls=[{"id": f"budget-stall-{self.turn}", "name": tool, "args": args}])
+
+    model = Model()
+    gateway._coding_agent = UnifiedCodingAgentFacade(repo_root=gateway.root, default_mode="internal",
+        internal_engine=InternalCodingEngine(llm_client=model, max_tool_calls=3, programmatic_tool_calling_enabled=False))
+    result = workflow.start("session", "Repair app.py after establishing a baseline", mode="debug", repair=True,
+                            workflow=workflow_choice(mode="debug"))
+    task_id = result.data["task_id"]
+    if interruption:
+        assert result.status == "error", result.message
+        saved = workflow.board.get_task(task_id).mode_workflow
+        assert saved["adaptive_continuation"]["native_adaptive_progress"]["exhausted"]
+        assert len(saved.get("adaptive_budget_renewals", [])) == int(interruption == "after_grant")
+        result = workflow.retry(task_id)
+
+    assert result.status == "success", result.message
+    assert model.turn == len(selections)
+    assert result.data["changed_files"] == ["app.py"]
+    parent = workflow.board.get_task(task_id)
+    child, = workflow.board.list_tasks(parent_task_id=task_id)
+    assert parent.mode_workflow["tool_operations"] == 3
+    assert len(parent.mode_workflow["adaptive_budget_renewals"]) == 1
+    request, = requests
+    assert request["respect_budget"] and request["task_budget_remaining"] > 0
+    assert checks == [(child.task_id, "baseline", "before\n"), (child.task_id, "acceptance", "fixed\n")]
+
+
 @pytest.mark.parametrize("repairs_until_success", [4, None], ids=["success", "repeat"])
 def test_adaptive_checkout_build_renews_or_alarms_on_repeat(mode_gateway, monkeypatch, repairs_until_success):
     from mana_agent.coding.adaptive import BUDGET_RENEWAL_TOOL

@@ -418,6 +418,39 @@ share one isolated snapshot. A failed setup leaves the final command unrun.
 tool selections, or mixed edit and verification scripts in the isolated
 checker. Keep approved mutations and check receipts on the same assignment.
 
+## Allowance corrections hid an available renewal
+
+On December 24, realtime DEBUG child `task_20261224_000012` used 48 of 50
+tool calls while investigating a NetPeek report. A passing baseline had
+already earned renewal credit. The last two calls were reserved for an edit
+and its check. The provider returned nine `tool_not_offered` responses after
+that boundary. The saved progress was exhausted, with credit still set and
+zero applied grants. Two follow-ups resumed the assignment and returned a
+blocked report. A later TUI quit cancelled the task.
+
+The [native loop](../../src/mana_agent/coding/internal_engine.py) advertised
+renewal in the result tool description but gave only a generic correction for
+an unavailable selection. Repeated selection rejections then triggered a
+result-only state that removed the renewal tool. The checkpoint restored the
+same state on retry. The incident contains no accounting rejection.
+
+The native loop now gives explicit renewal guidance when optional capacity
+runs out and in corrections while renewal is offered. At the allowance
+boundary, recovery keeps renewal available when it has unused progress
+credit. A model-selected grant clears the stall and consumes that credit.
+The [gateway](../../src/mana_agent/gateway/mode_workflow.py) supplies the latest
+durable grant on resume so an interrupted worker can recover without applying
+the same grant twice. Accounting, lease, operation authorization, and
+verification still control execution and completion.
+
+The regression covers continued work on the same assignment and interruption
+on either side of grant persistence. The agent did not run it or replay the
+live task.
+
+```sh
+venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'renews_after_allowance_stall or renews_through_accounting or renews_or_alarms_on_repeat'
+```
+
 ## Retained receipts after a later write
 
 On December 18, Ubuntu CI failed

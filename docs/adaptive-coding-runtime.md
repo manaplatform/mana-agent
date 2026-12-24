@@ -86,8 +86,10 @@ corroborated ineffective results. The model receives a bounded recovery
 window with the retained observations and guidance. Useful new evidence
 clears that window. Pending approvals, timeouts, mismatched environments, and
 inconclusive results leave the execution and budget authorities in charge.
-Exhausting recovery leaves the existing typed result available for a verified
-outcome or a concrete blocker. [Scoring, regression fixtures, and rollout evidence](evals/p0-e1.md)
+Exhausting recovery leaves the typed result available for a verified outcome
+or a concrete blocker. At an allowance boundary, retained receipt-backed
+progress can also support an accounting renewal. A grant reopens action
+selection on the same assignment. [Scoring, regression fixtures, and rollout evidence](evals/p0-e1.md)
 
 Failures include stable tool error codes and recovery guidance. A correction
 is keyed to the normalized operation and relevant observed source version.
@@ -105,13 +107,17 @@ for window capacity, the loop can compact large, unaccepted source results
 with their evidence references and retry once. The provider-accepted prefix
 and tool-call correlation stay intact.
 
-Current budget guidance lives in the offered result tool description. The
-loop reserves a final result turn and enough capacity for required
+The offered result tool describes the remaining allowance. When renewal is
+available and the optional allowance runs out, the model also receives a
+direct instruction to request renewal if it needs capacity to proceed. A
+rejected selection names that option while it is offered. The loop reserves
+a final result turn and enough capacity for required
 verification. After a later write, that reserve still covers a focused check
 even when an earlier receipt was retained. It can spend remaining capacity
 on a focused diagnostic and group the repair with its check. Accounting-backed
 renewal is offered at configured headroom. Authorized grants and consumed
-calls survive resume.
+calls survive resume, including an interruption after grant persistence and
+before the tool result is checkpointed.
 When policy requires progress, eligibility needs a new observed mutation or
 verification outcome. Further grants also require new receipt-backed progress.
 

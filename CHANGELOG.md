@@ -4,6 +4,15 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
+### Adaptive coding
+
+- 2026-12-24 — Keep accounting renewal available after allowance-related
+  recovery stalls with unused progress credit. Guide the model to request
+  renewal when it needs capacity, and resume work after an interrupted grant
+  without applying it twice. Verify with
+  `venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'renews_after_allowance_stall or renews_through_accounting or renews_or_alarms_on_repeat'`.
+  See [allowance recovery](docs/regressions/unified-adaptive-coding.md#allowance-corrections-hid-an-available-renewal).
+
 ### Entry routing
 
 - 2026-12-24 — Use the validated `record_decision` function for complex

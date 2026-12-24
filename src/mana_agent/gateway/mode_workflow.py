@@ -740,12 +740,15 @@ class ModeWorkflow:
         verify.tool_contract = verify.tool_registration.contract()
         controller = self.gateway._autonomous_controller
         renewal = controller.config.auto_renew
+        grants = state.get("adaptive_budget_renewals", [])
         accounting_runtime = {}
         if write:
+            if grants:
+                resume = {**resume, "adaptive_latest_budget_grant": grants[-1]["decision_id"]}
             accounting_runtime = {"adaptive_tool_calls_used": state.get("tool_operations", len(state["evidence"])),
                                   "adaptive_tool_calls_added": self._renewed_budget(state, "tool_calls")}
         if (write and renewal.enabled and renewal.strategy == "accounting_based" and controller.accounting_service is not None
-                and renewal.adaptive_renewals_remaining(len(state.get("adaptive_budget_renewals", []))) != 0):
+                and renewal.adaptive_renewals_remaining(len(grants)) != 0):
             accounting_runtime.update(
                 renew_coding_budget=lambda decision_id, reason, observed: self._renew_adaptive_budget(
                     task_id, child_id, state, decision_id, reason, observed=observed),

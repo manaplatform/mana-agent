@@ -260,6 +260,7 @@ class AdaptiveProgress:
     renewal_waiting: bool = False
     renewal_credit: bool = False
     renewal_disabled: bool = False
+    last_budget_grant: str = ""
     binding: str = ""
     epoch: int = 0
     goal_version: str = ""
@@ -334,6 +335,16 @@ class AdaptiveProgress:
         for path in affected:
             self.versions.pop(path, None)
         self.renewal_credit = False
+
+    def apply_budget_grant(self, decision_id: str) -> None:
+        self.last_budget_grant = decision_id
+        self.renewal_credit = self.renewal_waiting = self.renewal_disabled = False
+        if self.exhausted:
+            self._clear_stall()
+
+    def _clear_stall(self) -> None:
+        self.cycles = self.recovery_cycles = 0
+        self.recovering = self.exhausted = False
 
     def correction_key(self, code: str, selections: list[tuple[str, dict]]) -> str:
         paths = {path for name, args in selections for path in extract_target_paths(name, args)}
@@ -737,8 +748,7 @@ class AdaptiveProgress:
             meaningful = any(item.classification in _PROGRESS_KINDS and item.score >= threshold for item in completed)
             ineffective = bool(completed) and all(item.ineffective for item in completed)
         if meaningful:
-            self.cycles = self.recovery_cycles = 0
-            self.recovering = self.exhausted = False
+            self._clear_stall()
             return None
         if not ineffective:
             self.cycles = self.recovery_cycles = 0
