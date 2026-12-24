@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator
 from typing import Any
+from mana_agent.config.model_catalog import is_qwen_token_plan
 from mana_agent.llm.errors import InvalidResponseError, StructuredOutputError
 from mana_agent.llm.messages import ToolCall
 from mana_agent.llm.types import ContinuationState, InferenceRequest, ModelResponse, StreamEvent, Usage
@@ -215,7 +216,7 @@ class OpenAIProvider:
                         request.response_schema,
                         claude_compatible=self.provider == "openrouter" and request.model.startswith("anthropic/"),
                     )}}
-                if self.provider == "openrouter":
+                if self.provider == "openrouter" and not is_qwen_token_plan(self.provider, self.options["base_url"]):
                     # OpenRouter can otherwise drop parameters unsupported by the served endpoint.
                     extra = dict(body.get("extra_body") or {})
                     provider = body.pop("provider", {})

@@ -1,9 +1,12 @@
 """Controlled transports only. Running this suite never contacts a paid endpoint."""
 from __future__ import annotations
 import asyncio
+import json
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 import httpx
 import pytest
+from mana_agent.config.model_catalog import ModelCapability, QWEN_TOKEN_PLAN_BASE_URL, descriptors_from_catalog
 from mana_agent.llm.discovery import ModelDiscoveryService
 from mana_agent.llm.registry import ModelCapabilityRegistry
 from mana_agent.llm.capabilities import CapabilityState
@@ -46,6 +49,89 @@ def test_catalog_exact_provider_and_model_identity(tmp_path, monkeypatch):
     assert profiles[0].supports("tool_calling")
     assert not profiles[1].supports("tool_calling")
     assert not profiles[1].supports("reasoning")
+
+
+@pytest.mark.parametrize("provider", ["custom", "openai", "openrouter"])
+def test_qwen_token_plan_capability_metadata(tmp_path, monkeypatch, provider):
+    monkeypatch.setenv("MANA_HOME", str(tmp_path))
+    service = ModelDiscoveryService(registry=ModelCapabilityRegistry(tmp_path / "profiles.json"))
+    records = [{"id": "deepseek-v4.1-flash"}, {"id": "auto"}, {"id": "glm-5.4", "tool_calling": False}]
+    metadata = {
+        "tool_call": True, "reasoning": True, "structured_output": True,
+        "modalities": {"input": ["text", "image"], "output": ["text"]},
+        "limit": {"context": 1_000_000, "output": 262_144},
+    }
+    catalog = {
+        "alibaba-token-plan": {
+            "api": QWEN_TOKEN_PLAN_BASE_URL,
+            "models": {
+                "deepseek-v4.1-flash": {
+                    **metadata, "structured_output": False, "limit": {"context": 1_000_000, "output": 384_000},
+                },
+                "glm-5.4": metadata,
+                "auto": {"id": "different-id", "tool_call": True},
+                "unlisted": metadata,
+            },
+        },
+    }
+    cache = tmp_path / "cache" / "models-dev.json"
+    cache.parent.mkdir(exist_ok=True)
+    saved = {"catalog": catalog, "fetched_at": datetime.now(timezone.utc).isoformat()}
+    cache.write_text(json.dumps(saved))
+
+    async def fetch_records(**kwargs):
+        return records
+
+    monkeypatch.setattr(service, "fetch_records", fetch_records)
+    profiles = asyncio.run(service.discover(
+        provider=provider, base_url=QWEN_TOKEN_PLAN_BASE_URL + "/", api_key="fixture-key",
+        default_headers={}, query_params={},
+    ))
+    deepseek, auto, glm = profiles
+    assert deepseek.fact("tool_calling").source == "models.dev"
+    assert deepseek.is_unsupported("native_structured_output")
+    assert deepseek.supports("input_image")
+    assert deepseek.is_unknown("tool_choice")
+    assert auto.is_unknown("tool_calling")
+    assert glm.is_unsupported("tool_calling")
+
+    descriptors = descriptors_from_catalog(provider, records, base_url=QWEN_TOKEN_PLAN_BASE_URL)
+    assert [model.id for model in descriptors] == ["auto", "deepseek-v4.1-flash", "glm-5.4"]
+    assert descriptors[1].capabilities == {
+        ModelCapability.TEXT_GENERATION, ModelCapability.TOOL_CALLING, ModelCapability.REASONING,
+        ModelCapability.IMAGE_INPUT,
+    }
+    assert descriptors[1].context_window == deepseek.context_window == 1_000_000
+    assert descriptors[1].max_output_tokens == deepseek.max_output_tokens == 384_000
+    assert ModelCapability.TOOL_CALLING not in descriptors[0].capabilities
+    assert ModelCapability.TOOL_CALLING not in descriptors[2].capabilities
+    assert ModelCapability.STRUCTURED_OUTPUT in descriptors[2].capabilities
+
+    saved["fetched_at"] = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+    cache.write_text(json.dumps(saved))
+    stale, = descriptors_from_catalog(provider, records[:1], base_url=QWEN_TOKEN_PLAN_BASE_URL)
+    assert stale.capabilities == {ModelCapability.TEXT_GENERATION}
+
+
+def test_qwen_token_plan_rejects_mismatched_catalog_endpoint(tmp_path, monkeypatch):
+    monkeypatch.setenv("MANA_HOME", str(tmp_path))
+    service = ModelDiscoveryService(registry=ModelCapabilityRegistry(tmp_path / "profiles.json"))
+
+    async def fetch_records(**kwargs):
+        return [{"id": "qwen4-max"}]
+
+    async def catalog():
+        return {"alibaba-token-plan": {
+            "api": "https://other.example/v1", "models": {"qwen4-max": {"tool_call": True}},
+        }}
+
+    monkeypatch.setattr(service, "fetch_records", fetch_records)
+    monkeypatch.setattr(service, "catalog", catalog)
+    profile, = asyncio.run(service.discover(
+        provider="custom", base_url=QWEN_TOKEN_PLAN_BASE_URL, api_key="fixture-key",
+        default_headers={}, query_params={},
+    ))
+    assert profile.is_unknown("tool_calling")
 
 
 def test_repeated_discovery_keeps_endpoint_evidence_separate(tmp_path, monkeypatch):

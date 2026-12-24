@@ -21,6 +21,7 @@ from mana_agent.config.model_catalog import (
     descriptors_from_catalog,
     extract_capabilities_from_record,
     filter_models,
+    is_qwen_token_plan,
 )
 from mana_agent.config.provider_registry import PROVIDERS
 from mana_agent.tui.forms import text_input
@@ -326,7 +327,7 @@ def fetch_provider_models(*, provider: str, base_url: str, api_key: str, timeout
                 f"{definition.display_name} model-list fetch failed: Model fetch failed: {exc}."
             ) from exc
 
-    if provider == "openrouter":
+    if provider == "openrouter" and not is_qwen_token_plan(provider, base):
         all_data: list[Any] = []
         seen: set[str] = set()
         for endpoint in ("/models", "/embeddings/models", "/images/models", "/videos/models"):
@@ -476,7 +477,7 @@ def choose_models(
         info(f"Loaded {len(models)} model(s) from {base_url}.")
     except ModelFetchError as exc:
         error(f"{exc}\nManual model entry is available.")
-    descriptors = descriptors_from_catalog(provider, models)
+    descriptors = descriptors_from_catalog(provider, models, base_url=base_url)
     text_models = [item.id for item in filter_models(descriptors, ModelPurpose.AGENT)]
     embedding_models = [item.id for item in filter_models(descriptors, ModelPurpose.EMBEDDING)]
     main = select_model(

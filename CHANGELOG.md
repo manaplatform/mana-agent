@@ -4,6 +4,18 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
+### Model discovery
+
+- 2026-12-24 — Show documented QwenCloud Token Plan text models in Configure
+  and Desktop when the provider returns bare IDs. Apply the same classification
+  to cached catalogs. Match models.dev's `alibaba-token-plan` entry by API URL
+  and model ID for picker labels and runtime capability evidence. Require
+  separate evidence for tool-choice modes. Use the Token Plan catalog and
+  Chat Completions fields when OpenRouter points at the exact QwenCloud URL.
+  Verify with
+  `venv/bin/python -m pytest -q tests/test_single_provider_model_catalog.py tests/llm/test_discovery_and_probes.py tests/llm/test_registry.py tests/llm/test_providers.py -k qwen_token_plan`.
+  See [QwenCloud Token Plan models](docs/electron-desktop.md#qwencloud-token-plan-models).
+
 ### Verification intelligence
 
 - 2026-12-21 — Keep Python test package initializers and `conftest.py` in

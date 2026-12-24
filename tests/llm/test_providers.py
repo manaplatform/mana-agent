@@ -86,6 +86,33 @@ def test_openrouter_structured_output_requires_parameters_and_preserves_endpoint
     assert "extra_body" not in adapter.encode(request())
 
 
+def test_qwen_token_plan_chat_function_round_trip():
+    from mana_agent.config.model_catalog import QWEN_TOKEN_PLAN_BASE_URL
+
+    adapter = OpenAIProvider(
+        provider="openrouter", api_key="fixture", base_url=QWEN_TOKEN_PLAN_BASE_URL,
+        endpoint="chat_completions",
+    )
+    selected = InferenceRequest(
+        provider="openrouter", model="deepseek-v4.1-flash", messages=[UserMessage("Call echo")],
+        tools=[{"name": "echo", "parameters": {"type": "object"}}],
+    )
+    body = adapter.encode(selected)
+    assert body["tools"][0]["function"]["name"] == "echo"
+    assert "tool_choice" not in body
+    response = adapter.normalize({"choices": [{
+        "finish_reason": "tool_calls",
+        "message": {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "call-1", "type": "function", "function": {"name": "echo", "arguments": "{}"},
+        }]},
+    }]}, selected)
+    assert response.tool_calls == [ToolCall(id="call-1", name="echo", args={})]
+    selected.messages.extend([response.message, ToolResultMessage(content="ok", tool_call_id="call-1")])
+    assert adapter.encode(selected)["messages"][-1]["tool_call_id"] == "call-1"
+    schema_request = selected.model_copy(update={"tools": [], "response_schema": {"type": "object"}})
+    assert "extra_body" not in adapter.encode(schema_request)
+
+
 def test_openrouter_claude_mode_schema_preserves_local_constraints():
     from mana_agent.agent.plan_service import ModeDecision
     from mana_agent.llm.providers.openai import strict_schema

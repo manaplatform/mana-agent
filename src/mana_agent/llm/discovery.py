@@ -28,6 +28,39 @@ _public_warmups: dict[Path, Future[tuple[dict[str, Any], datetime]]] = {}
 _public_warmups_lock = Lock()
 
 
+def _public_models(catalog: dict[str, Any], provider: str, base_url: str) -> dict[str, Any]:
+    from mana_agent.config.model_catalog import QWEN_TOKEN_PLAN_BASE_URL, is_qwen_token_plan
+
+    entry = catalog.get(provider)
+    if is_qwen_token_plan(provider, base_url):
+        entry = catalog.get("alibaba-token-plan")
+        if not isinstance(entry, dict) or entry.get("api") != QWEN_TOKEN_PLAN_BASE_URL:
+            return {}
+    models = entry.get("models") if isinstance(entry, dict) else None
+    return models if isinstance(models, dict) else {}
+
+
+def _read_cached_catalog(path: Path) -> tuple[dict[str, Any] | None, datetime | None]:
+    saved = json.loads(path.read_text()) if path.exists() else None
+    if not saved:
+        return None, None
+    observed = datetime.fromisoformat(saved["fetched_at"])
+    if observed + timedelta(days=1) <= datetime.now(timezone.utc):
+        return saved, None
+    return saved, observed
+
+
+def cached_token_plan_models(provider: str, base_url: str) -> dict[str, Any]:
+    """Read current public metadata for picker labels without initiating a request."""
+    try:
+        saved, observed = _read_cached_catalog(mana_home() / "cache" / "models-dev.json")
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    if observed is None or not saved or not isinstance(saved.get("catalog"), dict):
+        return {}
+    return _public_models(saved["catalog"], provider, base_url)
+
+
 def _refresh_timeout_error(exc: BaseException) -> BaseException:
     detail = str(exc).strip() or (
         f"Model metadata refresh timed out after {_REFRESH_DEADLINE_SECONDS:g} seconds"
@@ -177,6 +210,7 @@ class ModelDiscoveryService:
             headers["Authorization"] = f"Bearer {api_key}"
         base = base_url.rstrip("/")
         from urllib.parse import urlsplit
+        from mana_agent.config.model_catalog import is_qwen_token_plan
         parsed = urlsplit(base)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
             raise ValueError("Configure an HTTP(S) provider base URL without credentials, query fields, or a fragment")
@@ -185,7 +219,8 @@ class ModelDiscoveryService:
         client = self.client or httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False)
         records: dict[str, dict[str, Any]] = {}
         try:
-            for path_index, path in enumerate(definition.model_catalog_paths):
+            paths = ("/models",) if is_qwen_token_plan(provider, base) else definition.model_catalog_paths
+            for path_index, path in enumerate(paths):
                 params = dict(query)
                 cursors = set()
                 for _ in range(100):
@@ -281,11 +316,9 @@ class ModelDiscoveryService:
     async def _read_public_catalog(self, path: Path) -> tuple[dict[str, Any], datetime]:
         from mana_agent.workspaces.store import atomic_write_json
 
-        saved = json.loads(path.read_text()) if path.exists() else None
-        if saved:
-            observed_at = datetime.fromisoformat(saved["fetched_at"])
-            if observed_at + timedelta(days=1) > datetime.now(timezone.utc):
-                return saved["catalog"], observed_at
+        saved, observed_at = _read_cached_catalog(path)
+        if saved and observed_at is not None:
+            return saved["catalog"], observed_at
         # Reuse an injected transport for tests, but construct the public request
         # independently of its defaults, including auth, cookies and headers.
         client = self.client or httpx.AsyncClient(timeout=_CATALOG_HTTP_TIMEOUT_SECONDS, follow_redirects=False)
@@ -377,7 +410,7 @@ class ModelDiscoveryService:
         for record in selected:
             record["_mana_catalog_binding"] = binding
         save_model_cache(provider, base_url, records)
-        provider_models = ((catalog or {}).get(provider) or {}).get("models") or {}
+        provider_models = _public_models(catalog or {}, provider, base_url)
         profiles = []
         for record in selected:
             profile = self.resolver.resolve(record["id"], provider, record, binding=binding, endpoint=base_url)

@@ -71,7 +71,7 @@ class ModelCatalogService:
             raise
         except Exception as exc:
             raise ProviderValidationError(str(exc)) from exc
-        return descriptors_from_catalog(prov_norm, model_ids, source="discovered")
+        return descriptors_from_catalog(prov_norm, model_ids, source="discovered", base_url=base_url)
 
     def cached(self, *, provider: str, base_url: str) -> list[ModelDescriptor]:
         prov_norm = str(provider or "").strip().lower()
@@ -90,7 +90,7 @@ class ModelCatalogService:
             cached = load_model_cache(prov_norm, base_url)
         if cached is None:
             return []
-        return descriptors_from_catalog(prov_norm, cached.models, source="cached")
+        return descriptors_from_catalog(prov_norm, cached.models, source="cached", base_url=eff_base_url)
 
     def cached_or_maintained(self, *, provider: str, base_url: str = "") -> list[ModelDescriptor]:
         cached = self.cached(provider=provider, base_url=base_url)

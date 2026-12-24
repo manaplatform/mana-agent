@@ -485,6 +485,62 @@ or replace a key in the system credential store. A Python-only installation can
 install `mana-agent[secure-storage]` to resolve keys from that store. Desktop
 reports when a secure system backend is unavailable.
 
+### QwenCloud Token Plan models
+
+In `mana-agent configure`, select **OpenAI-compatible provider** and enter
+`https://token-plan.maas.qwencloudapi.com/compatible-mode/v1` with the dedicated
+Token Plan key. Select **Test**, choose a Main model and save. In Desktop,
+select the same provider and use **Refresh models**. The custom and OpenAI
+entries share the `OPENAI_BASE_URL` and `OPENAI_API_KEY` settings.
+[QwenCloud setup](https://docs.qwencloud.com/developer-guides/clients-and-developer-tools/other-tools)
+
+Existing OpenRouter configurations with the exact Token Plan base URL also
+use the Token Plan catalog. The OpenRouter parser previously labeled bare
+records as text and queried extra media endpoints. Configure and runtime
+discovery now request the plan's `/models` list. The picker reclassifies
+previously cached OpenRouter records, and the Chat Completions adapter
+omits OpenRouter's routing parameters for this URL.
+
+The December 24, 2026 catalog contained 25 records with only `id`, `object`,
+`created` and `owned_by`. The fetch succeeded, but the agent picker required
+`text_generation` and the generic classifier could not identify these text
+models. Earlier picker tests used records with explicit output modalities.
+
+The shared catalog and Configure wizard now pass the base URL to descriptor
+construction. For this endpoint, the picker recognizes exact documented text
+IDs in fresh and cached records that lack a classification. It respects
+explicit media capabilities and availability. A new ID needs capability
+metadata or a documented classification before it appears. Keep the raw
+catalog intact and use only returned IDs. No cache migration is required.
+[QwenCloud model capabilities](https://docs.qwencloud.com/token-plan/personal/token-plan-personal-overview)
+
+Runtime discovery previously looked for `custom` or `openai` in models.dev.
+The public catalog uses `alibaba-token-plan` for this endpoint. Discovery now
+checks the catalog's API URL and exact model ID before importing capability
+facts under the selected connection. Picker labels use the same public metadata
+when the local copy is less than 24 hours old. Provider facts take precedence.
+The picker can show text generation from documented IDs while runtime checks
+still require current evidence for the requested operation.
+
+The observed public catalog reported tool calling for 15 of the 17 text IDs.
+It lacked entries for `auto` and `decision-model`. Tool calling alone grants
+no tool-choice modes. Use **Model capabilities → Refresh metadata** to update
+the evidence for a model. **Test selected capability** requires consent and
+uses a paid request. [Qwen4-Max specifications](https://docs.qwencloud.com/developer-guides/getting-started/latest-model)
+
+For `deepseek-v4.1-flash`, the cached Token Plan entry reports function
+calling, reasoning, image input, a 1M-token context and a 384K-token output
+limit. It reports structured output as false, while QwenCloud documents JSON
+Schema support. Check `native_structured_output` separately for the configured
+connection. Client function calls use Chat Completions. The marketplace's
+hosted tools use their listed protocols.
+[QwenCloud structured output](https://docs.qwencloud.com/developer-guides/text-generation/structured-output)
+
+Verify with
+`venv/bin/python -m pytest -q tests/test_single_provider_model_catalog.py tests/llm/test_discovery_and_probes.py tests/llm/test_registry.py tests/llm/test_providers.py -k qwen_token_plan`.
+For the observed catalog, check that the picker offers 17 text models including
+`qwen4-max` and excludes `happywan` and `qwen-image-3.0-pro`.
+
 ### Incomplete provider and model selection
 
 Selecting a provider in chat and sending with an empty model used to clear the
