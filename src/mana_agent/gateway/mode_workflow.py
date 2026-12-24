@@ -243,13 +243,17 @@ class ModeWorkflow:
         stage = target.value.replace("_", " ").capitalize()
         description = summary or stage
         task = self.board.get_task(task_id)
+        tool_operations = state.get("tool_operations", len(state["evidence"]))
+        usage = {"tool_budget_used": tool_operations}
+        if state.get("adaptive_coding"):
+            usage["model_turns_used"] = state.get("decision_count", 0)
+        else:
+            usage["tool_budget_remaining"] = max(0, self._remaining_tools(state))
         emit_activity(event_type, title=f"{state['mode'].upper()} · {stage}", summary=description, task_id=task_id,
                       conversation_id=task.session_id,
                       status="failed" if target == Phase.BLOCKED else "success",
                       operation_id=f"{task_id}:{target.value}",
-                      metadata={"task_status": task.status.value, "mode": state["mode"],
-                                "tool_budget_used": state.get("tool_operations", len(state["evidence"])),
-                                "tool_budget_remaining": max(0, self._remaining_tools(state)),
+                      metadata={"task_status": task.status.value, "mode": state["mode"], **usage,
                                 "mode_reason": state.get("mode_reason", ""),
                                 "revision": state["revision"], "step_id": state.get("step_id", "")})
 
@@ -487,7 +491,7 @@ class ModeWorkflow:
         return self._advance_decision(task_id, state, service)
 
     def _execute_adaptive(self, task_id, state, *, action_response=None):
-        from mana_agent.coding.adaptive import AdaptiveCodingResult
+        from mana_agent.coding.adaptive import RealtimeCodingResult
 
         configured = self.gateway._coding_agent
         if (getattr(configured, "active_engine_mode", "") != "internal"
@@ -512,7 +516,7 @@ class ModeWorkflow:
             receipt = supervisor.get_verified_execution_result(child.task_id)
             if not receipt.is_verified:
                 raise PermissionError("The saved coding result has no verified supervisor receipt.")
-            outcome = AdaptiveCodingResult.model_validate(state["adaptive_outcome"])
+            outcome = RealtimeCodingResult.model_validate(state["adaptive_outcome"])
         else:
             waiting_for_action = None
             with self.lane.workflow_step_capacity(task_id, child.task_id):
@@ -555,9 +559,9 @@ class ModeWorkflow:
         return self._complete(task_id, state, outcome.summary)
 
     def _finish_adaptive_child(self, task_id, child_id, state, root, write, result):
-        from mana_agent.coding.adaptive import AdaptiveCodingResult
+        from mana_agent.coding.adaptive import RealtimeCodingResult
 
-        outcome = AdaptiveCodingResult.model_validate(result["adaptive_result"])
+        outcome = RealtimeCodingResult.model_validate(result["adaptive_result"])
         if outcome.disposition == "blocked":
             self._adaptive_checks(state, root, write=write, enforce=False)
             raise RuntimeError(outcome.summary)
@@ -669,11 +673,19 @@ class ModeWorkflow:
                 self.lane.authorize_tool(child_id, "run_command")
             return self.lane.authorize_tool(child_id, name)
 
-        def charge(operation):
+        def record_usage(counter, estimate, unit):
             with current_activity_context().publication():
                 self._check_live(task_id)
                 self._check_live(child_id)
-                operation(task_id, state)
+                used = state.get(counter, 0) + 1
+                state[counter] = used
+                self._persist(task_id, state)
+                if used == estimate:
+                    emit_activity("coding.progress", title="Coding usage estimate reached",
+                        summary=f"Recorded {used} {unit}. Authorized work can continue.", status="running",
+                        operation_id=f"{child_id}:{counter}:{estimate}",
+                        metadata={"reason_code": "CODING_USAGE_ESTIMATE_REACHED", "unit": unit,
+                                  "actual": used, "estimate": estimate})
 
         receipt_versions = self._adaptive_mutations(child_id, root=root)
         source_stamps = lru_cache(maxsize=128)(self._adaptive_source_stamps)
@@ -752,23 +764,11 @@ class ModeWorkflow:
         verify.tool_registration = verification_registration(read_only=not write)
         verifier = verify.input_model = verify.tool_registration.schema
         verify.tool_contract = verify.tool_registration.contract()
-        controller = self.gateway._autonomous_controller
-        renewal = controller.config.auto_renew
-        grants = state.get("adaptive_budget_renewals", [])
-        accounting_runtime = {}
-        if write:
-            if grants:
-                resume = {**resume, "adaptive_latest_budget_grant": grants[-1]["decision_id"]}
-            accounting_runtime = {"adaptive_tool_calls_used": state.get("tool_operations", len(state["evidence"])),
-                                  "adaptive_tool_calls_added": self._renewed_budget(state, "tool_calls")}
-        if (write and renewal.enabled and renewal.strategy == "accounting_based" and controller.accounting_service is not None
-                and renewal.adaptive_renewals_remaining(len(grants)) != 0):
-            accounting_runtime.update(
-                renew_coding_budget=lambda decision_id, reason, observed: self._renew_adaptive_budget(
-                    task_id, child_id, state, decision_id, reason, observed=observed),
-                renewal_tool_headroom=controller.config.soft_limit_tools_headroom,
-                renewal_turn_headroom=controller.config.soft_limit_turns_headroom,
-            )
+        config = self.gateway._autonomous_controller.config
+        # Older continuations may be stalled on the former local or workflow allowance.
+        if resume and not resume.get("adaptive_usage_estimates_only"):
+            resume = {**resume, "legacy_model_allowance_reached": self._remaining_decisions(state) <= 1,
+                      "legacy_tool_allowance_reached": self._remaining_tools(state) <= 2}
         caps = set(self.lane.inspect_task(child_id).capabilities)
         allowed = frozenset(name for name, required in registered_lane_capabilities().items()
                             if (required <= caps and name != "verify_project") or name == "context_read_artifact")
@@ -786,12 +786,12 @@ class ModeWorkflow:
                 execution_runtime={"taskboard": self.board, "execution_supervisor": self.lane.execution_supervisor,
                     "execution_registry": current_activity_context().execution_registry, "tool_authorize": authorize,
                     "allowed_tools": allowed, "registered_tools": {ISOLATED_CHECK_TOOL: verify},
-                    "charge_model": lambda: charge(self._charge_model), "charge_tool": lambda: charge(self._charge_tool),
-                    "save_native_continuation": synchronize, "remaining_model_turns": self._remaining_decisions(state),
+                    "charge_model": lambda: record_usage("decision_count", config.max_model_turns, "model turns"),
+                    "charge_tool": lambda: record_usage("tool_operations", config.max_tool_calls, "tool calls"),
+                    "save_native_continuation": synchronize, "adaptive_usage_estimates_only": True,
                     "validate_adaptive_completion": lambda: self._adaptive_checks(state, root, write=write),
-                    "remaining_tool_calls": self._remaining_tools(state),
-                    "max_no_progress_cycles": controller.config.max_no_progress_cycles,
-                    "resume_coding_action": action_response, **accounting_runtime})
+                    "max_no_progress_cycles": config.max_no_progress_cycles,
+                    "resume_coding_action": action_response})
         finally:
             worker.close()
 
@@ -851,59 +851,6 @@ class ModeWorkflow:
             except Exception as exc:
                 result = self._block(task_id, state, str(redact_secrets(str(exc))))
         self._publish_result(task_id, result)
-
-    def _renew_adaptive_budget(self, task_id, child_id, state, decision_id, reason, *, observed):
-        controller = self.gateway._autonomous_controller
-        renewal = controller.config.auto_renew
-        activity = current_activity_context()
-        with activity.publication():
-            parent = self._check_live(task_id)
-            child = self._check_live(child_id)
-            grants = state.get("adaptive_budget_renewals", [])
-            if any(row["decision_id"] == decision_id for row in grants):
-                return {"ok": False, "error": "This budget decision was already applied."}
-            if not renewal.enabled or renewal.strategy != "accounting_based" or controller.accounting_service is None:
-                return {"ok": False, "error": "Accounting-backed renewal is unavailable."}
-            if renewal.adaptive_renewals_remaining(len(grants)) == 0:
-                return {"ok": False, "error": "The assignment reached its accounting renewal limit."}
-
-            versions = self._adaptive_mutations(child_id, root=self._workspace_root(state).resolve())
-            checks = {canonical_digest([row["argv"], row["cwd"], row["image"], row["source_versions"], row["exit_code"]])
-                      for row in state.get("verification", [])}
-            progress = canonical_digest([versions, sorted(checks)])
-            verification_progress = canonical_digest(sorted({
-                row["verification_progress_digest"] for row in state.get("verification", [])
-                if row.get("verification_progress_digest")
-            }))
-            repeated = any(row["progress"] == progress
-                           and row.get("verification_progress", verification_progress) == verification_progress
-                           for row in grants)
-            if (renewal.require_progress or grants) and (not observed or not (versions or checks) or repeated):
-                return {"ok": False, "error": "Renewal needs a new observed change or check.", "retry_after_progress": True}
-
-            capacity = [task.token_budget - task.token_usage for task in (parent, child) if task.token_budget is not None]
-            budget = self.lane.inspect_task(child_id).budget
-            capacity.append(budget.reserved_tokens - budget.consumed_tokens)
-            cost_exhausted = any(task.monetary_budget is not None and task.actual_cost >= task.monetary_budget
-                                 for task in (parent, child))
-            if min(capacity) <= 0 or cost_exhausted or not self.lane.can_continue_turn(child_id, required_reserve=1):
-                return {"ok": False, "error": "The active accounting reservation has no remaining capacity."}
-
-            valid, detail = controller.accounting_service.validate_autonomous_renewal(
-                task_id=task_id, session_id=parent.session_id, renew_turns=renewal.renew_model_turns,
-                renew_tool_calls=renewal.renew_tool_calls, token_estimate=max(parent.token_usage, budget.consumed_tokens),
-                task_budget_remaining=min(capacity), respect_budget=True,
-            )
-            if not valid:
-                return {"ok": False, "error": safe_text(str(redact_secrets(str(detail))), limit=240, protected=activity.protected_text)}
-
-            grant = {"decision_id": decision_id, "progress": progress, "verification_progress": verification_progress,
-                     "reason": safe_text(str(redact_secrets(reason)), limit=500, protected=activity.protected_text),
-                     "model_turns": renewal.renew_model_turns, "tool_calls": renewal.renew_tool_calls}
-            state["adaptive_budget_renewals"] = [*grants, grant]
-            self._persist(task_id, state)
-            return {"ok": True, "model_turns": grant["model_turns"], "tool_calls": grant["tool_calls"],
-                    "renewals_remaining": renewal.adaptive_renewals_remaining(len(grants) + 1)}
 
     def _reconcile_adaptive_context(self, root: Path, state: dict, resume: dict,
                                     receipts: dict[str, str], *, poll: bool, source_stamps=None) -> dict:
@@ -3278,7 +3225,8 @@ class ModeWorkflow:
         if not current:
             inspection = {}
         stop = inspection.get("stop", "")
-        if not stop and inspection and (self._remaining_tools(state) <= 0 or self._remaining_decisions(state) <= 0):
+        if (not stop and inspection and not state.get("adaptive_coding")
+                and (self._remaining_tools(state) <= 0 or self._remaining_decisions(state) <= 0)):
             stop = "The shared workflow budget was exhausted."
         native_report = state.get("investigation", {}).get("report", {})
         plan_findings = (state.get("plan") or {}).get("draft", {}).get("findings")

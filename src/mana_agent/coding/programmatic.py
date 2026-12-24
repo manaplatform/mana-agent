@@ -359,6 +359,9 @@ class ToolExecutionDispatcher:
             return {"ok": False, "error_code": "RECOVERY_RECONCILIATION_REQUIRED",
                     "error": "Reconcile the completed operation instead of replaying its side effect."}
         cid = call_id or uuid.uuid4().hex
+        charge = getattr(self, "charge_tool", None) if not approval_id and name != INVESTIGATE else None
+        count_admitted = getattr(self, "count_admitted_tools", False)
+
         def execute_once(selected_arguments):
             if approval_id:
                 selected_arguments["action_approval_id"] = approval_id
@@ -385,6 +388,8 @@ class ToolExecutionDispatcher:
                 return {"ok": False, "error": str(exc), "error_code": "TOOL_EXECUTION_ERROR"}
 
         def execute(selected_arguments):
+            if count_admitted and callable(charge):
+                charge()
             if policy.effect != "read_only":
                 return execute_once(selected_arguments)
             if name in self.extra_tools or tool_name in self.extra_tools:
@@ -446,8 +451,8 @@ class ToolExecutionDispatcher:
         try:
             from mana_agent.multi_agent.agents.tool_runner_agent import model_result
             from mana_agent.tool_runtime.gateway import invoke_admitted
-            if not approval_id and name != INVESTIGATE and callable(getattr(self, "charge_tool", None)):
-                self.charge_tool()
+            if not count_admitted and callable(charge):
+                charge()
             result = invoke_admitted(self.runner, name, arguments, execute, call_id=cid, decision_id=cid,
                 timeout_seconds=float(arguments.get("timeout") or 120), invocation_mode=_invocation_mode.get())
             if policy.effect == "mutation" or result.mutations:
@@ -1075,10 +1080,12 @@ class ProgrammaticExecutionSession:
         dispatcher: ToolExecutionDispatcher,
         max_tool_calls: int = 50,
         backend_name: str = "internal",
+        enforce_tool_limit: bool = True,
     ) -> None:
         self.task_id = task_id
         self.dispatcher = dispatcher
         self.backend_name = backend_name
+        self.enforce_tool_limit = enforce_tool_limit
         self.state = ProgrammaticExecutionState(
             task_id=task_id,
             max_tool_calls=max_tool_calls,
@@ -1121,7 +1128,8 @@ class ProgrammaticExecutionSession:
         caller_prog_id = str(caller.get("caller_id") or caller.get("call_id") or "") if isinstance(caller, dict) else None
 
         compound = tool_name == INVESTIGATE and getattr(self.dispatcher, "evidence_tools", None) is not None
-        if not approval_id and not compound and self.state.tool_calls_executed >= self.state.max_tool_calls:
+        if (self.enforce_tool_limit and not approval_id and not compound
+                and self.state.tool_calls_executed >= self.state.max_tool_calls):
             err_msg = f"Maximum tool calls budget ({self.state.max_tool_calls}) exceeded for program"
             self.state.errors.append(err_msg)
             return {

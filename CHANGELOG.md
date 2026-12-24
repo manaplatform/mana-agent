@@ -6,6 +6,14 @@ All notable repository changes should be recorded here.
 
 ### Adaptive coding
 
+- 2026-12-24 — Use model-turn and tool-call estimates for accounting in
+  supervised realtime Internal AUTO and DEBUG. Continue the same assignment
+  across usage milestones, keep provider admission and verification in force,
+  and recover old allowance stalls with their existing receipts. Verify with
+  `venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'realtime_coding or adaptive_checkout_build_continues or deadline_stops_checkpointing or p1_e0_host_completion'`
+  and `venv/bin/python -m pytest -q tests/coding/test_adaptive_progress.py tests/coding/test_repository_intelligence.py tests/test_internal_coding_engine_workflow.py`.
+  See [usage estimates and the NetPeek incident](docs/regressions/unified-adaptive-coding.md#usage-estimates-stopped-investigation-before-the-first-edit).
+
 - 2026-12-24 — Reject malformed Chat Completions tool arguments as a typed
   validation error, allowing adaptive Coding to request a corrected reply
   within its existing allowance. Retain provider usage and reject the whole
@@ -25,8 +33,8 @@ All notable repository changes should be recorded here.
 - 2026-12-24 — Keep accounting renewal available after allowance-related
   recovery stalls with unused progress credit. Guide the model to request
   renewal when it needs capacity, and resume work after an interrupted grant
-  without applying it twice. Verify with
-  `venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'renews_after_allowance_stall or renews_through_accounting or renews_or_alarms_on_repeat'`.
+  without applying it twice. Superseded for realtime Internal AUTO and DEBUG
+  by the usage accounting change above.
   See [allowance recovery](docs/regressions/unified-adaptive-coding.md#allowance-corrections-hid-an-available-renewal).
 
 ### Entry routing
@@ -146,7 +154,7 @@ All notable repository changes should be recorded here.
   accounting renewal on the same assignment in
   `test_adaptive_coding_renews_through_accounting_on_the_same_assignment`.
   Verify with
-  `venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py::test_adaptive_coding_renews_through_accounting_on_the_same_assignment tests/test_internal_coding_engine_workflow.py::test_adaptive_coding_protects_model_turns_for_edit_check_and_result`.
+  `venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'realtime_coding_continues_past_usage_estimates or p1_e0_host_completion'`.
   See [P1-E0 verification intelligence](docs/evals/p1-e0.md) and the
   [adaptive coding regression](docs/regressions/unified-adaptive-coding.md#retained-receipts-after-a-later-write).
 

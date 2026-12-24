@@ -102,10 +102,10 @@ After meaningful work, request and validate a continuation decision such as `CON
 Do not finish a task simply because one tool returned, one sub-agent completed, or a response sounds final. `FINALIZE` requires the goal-satisfied contract and its required evidence. Use `WAIT_FOR_USER` for genuine missing permission/input and `BLOCKED` for conditions that prohibit progress.
 
 ### Rule 26 — Enforce bounded budgets
-Use the configured turn, tool-call, token, cost, and elapsed-time limits as actual enforcement boundaries. The current autonomous configuration's baseline is `max_model_turns=120`, `max_tool_calls=200`, `require_verification=true`; never interpret those numbers as a guarantee of completion or permission to spend without limit.
+Supervised realtime Internal AUTO and DEBUG use turn and tool-call counts as usage estimates. Record the counts without restricting tool selection, dispatch, or verification when an estimate is reached. Apply the existing configured limits in staged, Batch, and general autonomous workflows. Enforce authorized token and spending limits, provider capacity, execution deadlines, approvals, and required verification in every workflow.
 
 ### Rule 27 — Account for budget renewals
-Budget renewal must use the existing accounting-backed authorization and renewal policy, including real remaining entitlement, progress, per-renewal increments, renewal count, and any necessary approval. A renewal is not a new task or a license to exceed the account budget; log its reason and resulting allocation.
+Where a workflow enforces an allowance, use its existing accounting-backed renewal policy, including remaining entitlement, progress, per-renewal increments, renewal count, and any necessary approval. Log the reason and resulting allocation on the same task. Realtime Internal AUTO and DEBUG reconcile provider-call forecasts through the existing accounting reservation path and require no renewal for a turn or tool-call estimate.
 
 ### Rule 28 — Detect no-progress loops
 Measure meaningful changes in evidence, completed subtasks, and external state. Repeatedly calling the same tools or restating the same plan does not count as progress. At the configured no-progress threshold, ask the model to replan, wait, or stop; never recurse indefinitely to consume a budget.

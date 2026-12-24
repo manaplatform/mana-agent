@@ -185,15 +185,15 @@ def test_progress_window_holds_external_wait_and_tracks_state_aware_cycle():
     assert progress.advance([fresh], 1) is None
 
 
-def test_v1_migration_recovers_receipt_credit_without_reusing_an_unqualified_stop():
+def test_v1_migration_keeps_source_versions_without_reusing_an_unqualified_stop():
     old = {"version": 1, "cycles": 20, "recovering": True, "recovery_cycles": 20,
            "versions": {"app.py": ["a"]}, "renewal_credit": True, "diagnostic_topics": ["private text"]}
     progress = AdaptiveProgress.restore(old, binding="active")
-    assert progress.renewal_credit
     assert progress.versions == {"app.py": ["a"]}
     assert not progress.exhausted
     assert not progress.recovering
     assert "private text" not in str(progress.checkpoint())
+    assert "renewal_credit" not in progress.checkpoint()
 
 
 def test_range_and_diagnostic_history_remain_bounded():

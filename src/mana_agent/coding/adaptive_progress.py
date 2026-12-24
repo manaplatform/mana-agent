@@ -257,10 +257,6 @@ class AdaptiveProgress:
     diagnostic_paths: list[str] = field(default_factory=list)
     relevant_paths: list[str] = field(default_factory=list)
     last_action: str = ""
-    renewal_waiting: bool = False
-    renewal_credit: bool = False
-    renewal_disabled: bool = False
-    last_budget_grant: str = ""
     binding: str = ""
     epoch: int = 0
     goal_version: str = ""
@@ -282,8 +278,7 @@ class AdaptiveProgress:
         if data["version"] == 1:
             # The enclosing continuation already binds v1 to its task. Old
             # counters and path anchors lack evidence to force a v2 stop.
-            names = ("corrections", "witnesses", "versions", "renewal_credit",
-                     "renewal_waiting", "renewal_disabled")
+            names = ("corrections", "witnesses", "versions")
         else:
             names = tuple(cls.__dataclass_fields__.keys() - {"binding"})
         defaults = cls(binding=binding)
@@ -334,13 +329,6 @@ class AdaptiveProgress:
         self.displayed_evidence.clear()
         for path in affected:
             self.versions.pop(path, None)
-        self.renewal_credit = False
-
-    def apply_budget_grant(self, decision_id: str) -> None:
-        self.last_budget_grant = decision_id
-        self.renewal_credit = self.renewal_waiting = self.renewal_disabled = False
-        if self.exhausted:
-            self._clear_stall()
 
     def _clear_stall(self) -> None:
         self.cycles = self.recovery_cycles = 0

@@ -87,9 +87,9 @@ window with the retained observations and guidance. Useful new evidence
 clears that window. Pending approvals, timeouts, mismatched environments, and
 inconclusive results leave the execution and budget authorities in charge.
 Exhausting recovery leaves the typed result available for a verified outcome
-or a concrete blocker. At an allowance boundary, retained receipt-backed
-progress can also support an accounting renewal. A grant reopens action
-selection on the same assignment. [Scoring, regression fixtures, and rollout evidence](evals/p0-e1.md)
+or a concrete blocker. A blocked result in supervised realtime Coding names
+the kind of work obstacle. Accounting and provider admission report their own
+failures. [Scoring, regression fixtures, and rollout evidence](evals/p0-e1.md)
 
 Failures include stable tool error codes and recovery guidance. A correction
 is keyed to the normalized operation and relevant observed source version.
@@ -100,26 +100,22 @@ supervisor continues to own reconciliation of uncertain side effects.
 Structured inspection tools remain available after a shell selection fails.
 For advanced `rg` or `grep` use direct `argv` with `-e` and name the source
 files after `--`. The command policy and exact approval flow still apply.
-Invalid tool groups dispatch nothing. A
-connection failure before provider acceptance can retry once within the
-remaining model budget. When the native context governor rejects the request
+Invalid tool groups dispatch nothing. A connection failure before provider
+acceptance can retry once. When the native context governor rejects the request
 for window capacity, the loop can compact large, unaccepted source results
 with their evidence references and retry once. The provider-accepted prefix
 and tool-call correlation stay intact.
 
-The offered result tool describes the remaining allowance. When renewal is
-available and the optional allowance runs out, the model also receives a
-direct instruction to request renewal if it needs capacity to proceed. A
-rejected selection names that option while it is offered. The loop reserves
-a final result turn and enough capacity for required
-verification. After a later write, that reserve still covers a focused check
-even when an earlier receipt was retained. It can spend remaining capacity
-on a focused diagnostic and group the repair with its check. Accounting-backed
-renewal is offered at configured headroom. Authorized grants and consumed
-calls survive resume, including an interruption after grant persistence and
-before the tool result is checkpointed.
-When policy requires progress, eligibility needs a new observed mutation or
-verification outcome. Further grants also require new receipt-backed progress.
+In supervised realtime Internal AUTO and DEBUG, the configured model-turn and
+tool-call estimates are usage milestones. Coding Activity reports when an
+estimate is reached, and the model can continue selecting useful authorized
+reads, edits, and checks on the same assignment. TaskBoard retains model request
+and admitted tool counts across retries. A resumed approval uses the original
+call's count, and reused receipts add no new operation. The context governor and
+execution lane still reconcile provider calls against current capacity and
+authorized token and spending limits. Required verification remains part of
+completion. Staged, Batch, and general autonomous workflows retain their own
+budget policies.
 
 A transactional approval suspends the exact child branch after the pending
 result has been saved. The approved response can resume that call under the
@@ -148,16 +144,16 @@ deadline and cancellation checks.
 
 Each model turn must select an offered coding tool or submit a terminal result
 with one direct `submit_coding_result` call. If the model replies with prose
-alone, Coding requests one correction from the same model within the remaining
-turn budget. The model retains completed operations and their tool results.
+alone, Coding requests one correction from the same model. The model retains
+completed operations and their tool results.
 A second reply without a tool call stops the attempt. See the
 [missing tool call regression](regressions/unified-adaptive-coding.md#missing-tool-call-in-a-native-coding-response).
 
 When an assignment changes production runtime behavior, completion requires a
 passing check and one source-backed wiring chain in execution order. Every edge
 target must match the next edge's source. If a report breaks the chain, Coding
-returns the disconnected edge pairs to the model for one correction when a turn
-remains. The correction uses the existing edit and check receipts.
+returns the disconnected edge pairs to the model for one correction. The
+correction uses the existing edit and check receipts.
 
 Native file reads default to the whole source within the smaller of the
 remaining model context allowance and the 48,000-byte tool-content ceiling.

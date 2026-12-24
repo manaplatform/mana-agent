@@ -197,6 +197,7 @@ class InternalCodingEngine(CodingEngine):
         self.supports_responses_api = supports_responses_api
         self.programmatic_tool_calling_enabled = programmatic_tool_calling_enabled
         self.max_tool_calls = max_tool_calls
+        self.adaptive_usage_estimates_only = False
         self.extra_tools = extra_tools or {}
         self.execution_supervisor = execution_supervisor
         self.taskboard = taskboard
@@ -356,10 +357,14 @@ class InternalCodingEngine(CodingEngine):
             cache_enabled=self.cache_enabled,
             cache_ttl_seconds=self.cache_ttl_seconds,
         )
+        usage_estimates_only = (self.adaptive_usage_estimates_only and task.context.get("adaptive_mode") in {"auto", "debug"}
+                                and not task.execution_policy.required and not task.context.get("mode_patch_proposal"))
         dispatcher.charge_tool = getattr(self, "charge_tool", None)
+        dispatcher.count_admitted_tools = usage_estimates_only
         dispatcher.allowed_tools = getattr(self, "allowed_tools", None)
         session = ProgrammaticExecutionSession(
             task_id=task_id, dispatcher=dispatcher, max_tool_calls=self.max_tool_calls, backend_name=self.name,
+            enforce_tool_limit=not usage_estimates_only,
         )
         if self.taskboard is not None and not task.context.get("repository_investigation") and not task.execution_policy.required:
             from mana_agent.coding.evidence_tools import CodingEvidenceTools
@@ -367,8 +372,11 @@ class InternalCodingEngine(CodingEngine):
             def charge_read():
                 session.state.tool_calls_executed += 1
 
+            def remaining_reads():
+                return session.state.max_tool_calls - session.state.tool_calls_executed
+
             dispatcher.evidence_tools = CodingEvidenceTools(self.taskboard, task_id, workspace.worktree_path,
-                dispatch=dispatcher.dispatch, remaining=lambda: session.state.max_tool_calls - session.state.tool_calls_executed,
+                dispatch=dispatcher.dispatch, remaining=None if usage_estimates_only else remaining_reads,
                 charge=charge_read, authorize=getattr(self, "tool_authorize", None))
         from mana_agent.multi_agent.registry.agent_registry import AgentRegistry
         from mana_agent.multi_agent.core.types import AgentRole
@@ -448,8 +456,9 @@ class InternalCodingEngine(CodingEngine):
                     final_summary = await self._run_direct_tool_workflow(task, workspace, session, cancel_ev)
 
                 if task.context.get("adaptive_mode"):
-                    from mana_agent.coding.adaptive import AdaptiveCodingResult
-                    outcome = AdaptiveCodingResult.model_validate_json(final_summary)
+                    from mana_agent.coding.adaptive import AdaptiveCodingResult, RealtimeCodingResult
+                    result_model = RealtimeCodingResult if not session.enforce_tool_limit else AdaptiveCodingResult
+                    outcome = result_model.model_validate_json(final_summary)
                     adaptive_result = outcome.model_dump(mode="json")
                     final_summary = outcome.summary
                     if outcome.disposition != "complete":
@@ -719,10 +728,10 @@ class InternalCodingEngine(CodingEngine):
         from mana_agent.repository_evidence.models import CodingAssignment
         from mana_agent.coding.evidence_tools import INVESTIGATE
         from mana_agent.coding.adaptive import (
-            BUDGET_RENEWAL_TOOL, EVIDENCE_NEED, EVIDENCE_NEED_DESCRIPTION, EVIDENCE_NEED_MAX_LENGTH,
+            EVIDENCE_NEED, EVIDENCE_NEED_DESCRIPTION, EVIDENCE_NEED_MAX_LENGTH,
             REPOSITORY_EVIDENCE_TOOLS, REPOSITORY_INSPECTION_DESCRIPTION, SCOPED_SOURCE_TOOLS,
-            AdaptiveBudgetRenewal, AdaptiveCodingResult, AdaptiveWriteBudget, compact_adaptive_history,
-            compact_tool_schema, isolated_check_follows_latest_write, renewal_tool, result_tool,
+            AdaptiveCodingResult, AdaptiveWriteBudget, RealtimeCodingResult, compact_adaptive_history,
+            compact_tool_schema, isolated_check_follows_latest_write, result_tool,
             validate_adaptive_group,
         )
         from mana_agent.observability.events import emit as emit_telemetry
@@ -744,11 +753,11 @@ class InternalCodingEngine(CodingEngine):
         investigation = task.context.get("repository_investigation")
         adaptive_mode = task.context.get("adaptive_mode")
         adaptive_write = bool(adaptive_mode and task.requires_repository_write)
+        usage_estimates_only = bool(adaptive_mode) and not session.enforce_tool_limit
         session.dispatcher.require_exact_patch = adaptive_write
         session.dispatcher.compact_results = bool(adaptive_mode)
         activity = current_activity_context()
         durable_approvals = bool(adaptive_write and activity and activity.defer_action_approval)
-        renew_budget = getattr(self, "renew_coding_budget", None) if adaptive_write else None
         patch_proposal = bool(task.context.get("mode_patch_proposal"))
         tool_defs = self._build_tool_definitions(session.dispatcher)
         if investigation:
@@ -758,8 +767,9 @@ class InternalCodingEngine(CodingEngine):
                 "description": INVESTIGATION_REPORT_INSTRUCTION,
                 "parameters": investigation_result_schema(assignment),
             }})
+        result_model = RealtimeCodingResult if usage_estimates_only else AdaptiveCodingResult
         if adaptive_mode:
-            tool_defs.append(result_tool())
+            tool_defs.append(result_tool(result_model))
         if adaptive_write:
             for entry in tool_defs:
                 function = entry["function"]
@@ -785,7 +795,7 @@ class InternalCodingEngine(CodingEngine):
 
         def bind_tools(definitions):
             if use_programmatic:
-                direct_tools = {INVESTIGATION_REPORT_TOOL, INVESTIGATE, CODING_RESULT_TOOL, BUDGET_RENEWAL_TOOL}
+                direct_tools = {INVESTIGATION_REPORT_TOOL, INVESTIGATE, CODING_RESULT_TOOL}
                 if any(entry["function"]["name"] == "navigate_symbol" and "lsp" in
                        entry["function"]["parameters"].get("properties", {}).get("backend", {}).get("enum", ())
                        for entry in definitions):
@@ -860,6 +870,9 @@ class InternalCodingEngine(CodingEngine):
                     "Use the final revision for acceptance checks."
                 )
                 context_parts.append(REPOSITORY_INSPECTION_DESCRIPTION)
+            if usage_estimates_only:
+                context_parts.append("Usage estimates are informational. Continue selecting useful authorized actions. "
+                                     "The host reports actual accounting and provider restrictions.")
             if task.context.get("runtime_capability_change"):
                 context_parts.append(
                     "Completion requires a passing check that exercises the changed runtime path. In wiring.edges, "
@@ -925,11 +938,15 @@ class InternalCodingEngine(CodingEngine):
         progress_binding = canonical_digest([task.task_id, str(workspace.repository_path), str(workspace.worktree_path)])
         saved_progress = saved_native.get("native_adaptive_progress") or {}
         progress = AdaptiveProgress.restore(saved_progress, binding=progress_binding)
-        if latest_grant := saved_native.get("adaptive_latest_budget_grant"):
-            # Accounting can persist the grant before the model result is checkpointed.
-            if "last_budget_grant" in saved_progress and latest_grant != progress.last_budget_grant:
-                progress.apply_budget_grant(latest_grant)
-            progress.last_budget_grant = latest_grant
+        if usage_estimates_only and saved_native and not saved_native.get("adaptive_usage_estimates_only"):
+            if progress.recovering and (saved_progress.get("renewal_waiting")
+                    or saved_native.get("legacy_model_allowance_reached") or saved_native.get("legacy_tool_allowance_reached")
+                    or len(saved_native.get("executed_operations", [])) >= session.state.max_tool_calls - 2):
+                # Reassess once under the new policy without reopening settled actions.
+                progress.invalidate()
+                progress.recovering = False
+            messages.append(UserMessage("Continue the same assignment with the currently offered tools. "
+                                        "The former tool and model turn allowances now serve as usage estimates."))
         utility_mode = resolve_utility_mode(getattr(self, "tool_utility_mode", None))
         session.dispatcher.utility_mode = utility_mode
         utility_store = ObservationStore.restore(saved_native.get("native_tool_utility") or {}, binding=progress_binding)
@@ -944,7 +961,6 @@ class InternalCodingEngine(CodingEngine):
         evidence_misses = 0
         max_evidence_misses = getattr(self, "max_no_progress_cycles", 3)
         no_progress_result_required = progress.exhausted
-        last_budget_notice = ""
         goal_context = "\n".join((task.goal, *task.requirements, *task.acceptance_criteria))
         steering_prefix = "Live guidance for this coding assignment:\n"
 
@@ -978,6 +994,7 @@ class InternalCodingEngine(CodingEngine):
                     "native_scheduling_ledger": scheduling_ledger.checkpoint(),
                     "native_action_wait": action_wait,
                     "adaptive_source_changes": source_changes,
+                    "adaptive_usage_estimates_only": usage_estimates_only,
                 }
             if not callable(save):
                 return False
@@ -1095,13 +1112,6 @@ class InternalCodingEngine(CodingEngine):
                                                        "Inspect the failures before claiming verified progress."}
             return observation, result
 
-        def apply_assessments(observations):
-            receipt_progress = any(item.receipt_credit and item.meaningful for item in observations)
-            progress.renewal_credit |= receipt_progress
-            if receipt_progress:
-                progress.renewal_waiting = False
-            return record_progress(observations)
-
         def observe_results(indexed_calls):
             observations = []
             for index, call in indexed_calls:
@@ -1135,7 +1145,7 @@ class InternalCodingEngine(CodingEngine):
                                                 "omitted_ranges": projected.get("omitted_ranges", [])})
                         serialized = candidate
                 messages[index] = message.model_copy(update={"content": serialized})
-            if notice := apply_assessments(observations):
+            if notice := record_progress(observations):
                 last = messages[-1]
                 if isinstance(last, ToolResultMessage) and isinstance(result := json.loads(last.content), dict):
                     messages[-1] = last.model_copy(update={
@@ -1144,15 +1154,14 @@ class InternalCodingEngine(CodingEngine):
                 else:
                     messages.append(UserMessage(notice))
 
-        def request_selection_correction(code: str, detail: str, budget: AdaptiveWriteBudget, selections):
+        def request_selection_correction(code: str, detail: str, selections):
             session.state.native_pending_calls = []
             emit_activity("coding.progress", title="Coding tool selection rejected", summary=detail,
                           status="rejected", task_id=task.task_id, backend=self.name,
                           operation_id=f"coding-selection-{task.task_id}-{turn}", metadata={
-                              "reason_code": code, "remaining_tool_calls": budget.remaining_tools,
-                              "optional_tool_calls": budget.optional_calls, "remaining_model_turns": budget.remaining_turns - 1,
-                              "budget_renewal_offered": BUDGET_RENEWAL_TOOL in offered_names,
-                              "budget_renewal_credit": progress.renewal_credit,
+                              "reason_code": code,
+                              **({"remaining_tool_calls": remaining, "remaining_model_turns": max_turns - turn - 1}
+                                 if not usage_estimates_only else {}),
                           })
             identity = progress.correction_key(code, selections)
             repeated = identity in progress.corrections
@@ -1160,14 +1169,15 @@ class InternalCodingEngine(CodingEngine):
                 messages.append(UserMessage("The same selection was rejected after correction. Choose a different authorized action."))
             else:
                 progress.corrections[:] = [*progress.corrections[-255:], identity]
-            if budget.remaining_turns == 1:
+            if not usage_estimates_only and max_turns - turn == 1:
                 raise StructuredOutputError(f"The model turn budget cannot cover a tool selection correction. {detail}")
             if no_progress_result_required:
                 raise StructuredOutputError(f"Coding recovery exhausted its selection corrections. {detail}")
             progress.last_action = selections[0][0] if selections else "the last selection"
             if notice := record_progress([ProgressAssessment(
                 ProgressKind.REPETITIVE_ACTION if repeated else ProgressKind.INSUFFICIENT_EVIDENCE,
-                "repeated_selection_rejection" if repeated else "selection_rejected", ineffective=repeated,
+                "repeated_selection_rejection" if repeated else "selection_rejected",
+                ineffective=usage_estimates_only or repeated,
             )]):
                 messages.append(UserMessage(notice))
             checkpoint()
@@ -1203,7 +1213,7 @@ class InternalCodingEngine(CodingEngine):
                     raise
                 resumed_result = json.loads(output)
                 observation, resumed_result = assess_result(original.name, original.args, resumed_result, call_id)
-                if notice := apply_assessments([observation]):
+                if notice := record_progress([observation]):
                     resumed_result["progress_notice"] = notice
                 output = json.dumps(resumed_result, ensure_ascii=False)
             else:
@@ -1212,63 +1222,46 @@ class InternalCodingEngine(CodingEngine):
                     "ok": False, "error_code": f"approval_{status}",
                     "error": f"The exact action approval {status}. Choose an authorized alternative.",
                 }, call_id)
-                apply_assessments([observation])
+                record_progress([observation])
                 output = json.dumps(denial)
             messages[result_index] = messages[result_index].model_copy(update={"content": output})
             action_wait = None
             checkpoint()
 
-        while turn < max_turns:
+        while usage_estimates_only or turn < max_turns:
             if cancel_ev.is_set():
                 raise asyncio.CancelledError()
 
             remaining = max(0, session.state.max_tool_calls - session.state.tool_calls_executed)
             write_budget = None
             offered_names: set[str] = set()
-            budget_notice = ""
             if adaptive_mode:
                 definitions = tool_defs
-                if not adaptive_write and (no_progress_result_required or remaining == 0 or max_turns - turn == 1):
+                if no_progress_result_required or (not adaptive_write and not usage_estimates_only
+                        and (remaining == 0 or max_turns - turn == 1)):
                     definitions = [entry for entry in definitions if entry["function"]["name"] == CODING_RESULT_TOOL]
                 if not adaptive_write:
+                    offered_names = {entry["function"]["name"] for entry in definitions}
                     model_with_tools = bind_tools(definitions)
             if adaptive_write:
-                tool_reserve = 2
-                if session.state.changed_files or source_changes:
-                    isolated_checks = [receipt for receipt in session.state.verification_results
-                                       if receipt.get("tool") == ISOLATED_CHECK_TOOL]
-                    # Retained receipts from an earlier check must not hide a later write
-                    # that still needs its reserved focused verification call.
-                    if (not isolated_checks
-                            or not isolated_check_follows_latest_write(session.state.executed_operations)):
-                        tool_reserve = 1
-                    elif verification_evidence(isolated_checks, [])[1]:
-                        tool_reserve = 0
-                write_budget = AdaptiveWriteBudget(remaining, max_turns - turn, tool_reserve)
-                definitions = [entry for entry in tool_defs if write_budget.allows(entry["function"]["name"])]
-                if no_progress_result_required:
-                    definitions = [entry for entry in definitions if entry["function"]["name"] == CODING_RESULT_TOOL]
+                if not usage_estimates_only:
+                    tool_reserve = 2
+                    if session.state.changed_files or source_changes:
+                        isolated_checks = [receipt for receipt in session.state.verification_results
+                                           if receipt.get("tool") == ISOLATED_CHECK_TOOL]
+                        # Retain a focused check after the latest write for bounded assignments.
+                        if (not isolated_checks
+                                or not isolated_check_follows_latest_write(session.state.executed_operations)):
+                            tool_reserve = 1
+                        elif verification_evidence(isolated_checks, [])[1]:
+                            tool_reserve = 0
+                    write_budget = AdaptiveWriteBudget(remaining, max_turns - turn, tool_reserve)
+                    definitions = [entry for entry in definitions if write_budget.allows(entry["function"]["name"])]
                 from mana_agent.coding.working_context import working_context_summary
 
                 instruction = " ".join(part for part in
-                                       (write_budget.instruction(), working_context_summary(progress, session.state)) if part)
-                near_limit = (remaining <= max(tool_reserve, getattr(self, "renewal_tool_headroom", 0))
-                              or write_budget.remaining_turns <= max(2, getattr(self, "renewal_turn_headroom", 0)))
-                if (callable(renew_budget) and not (progress.renewal_waiting or progress.renewal_disabled)
-                        and near_limit and (not no_progress_result_required or progress.renewal_credit)):
-                    definitions.append(renewal_tool())
-                    if write_budget.result_only or no_progress_result_required:
-                        instruction = (f"{remaining} tool calls remain. Call {BUDGET_RENEWAL_TOOL} alone if an edit or check "
-                                       f"still needs capacity, or call {CODING_RESULT_TOOL} alone with the current outcome.")
-                    else:
-                        instruction += f" If the remaining edits and checks need more capacity, call {BUDGET_RENEWAL_TOOL} alone."
-                    if no_progress_result_required or not write_budget.optional_calls:
-                        budget_notice = (f"If the coding allowance prevents the next required edit or check, call "
-                                         f"{BUDGET_RENEWAL_TOOL} alone before reporting a blocker. "
-                                         f"Use {CODING_RESULT_TOOL} for a verified outcome, clarification, or concrete blocker.")
-                if budget_notice and budget_notice != last_budget_notice:
-                    messages.append(UserMessage(budget_notice))
-                last_budget_notice = budget_notice
+                                       ((write_budget.instruction() if write_budget else ""),
+                                        working_context_summary(progress, session.state)) if part)
                 definitions = [
                     {**entry, "function": {**entry["function"],
                      "description": f"{entry['function']['description']} {instruction}"}}
@@ -1334,7 +1327,8 @@ class InternalCodingEngine(CodingEngine):
                             task.task_id, turn, model_with_tools, messages, continuation, cancel_ev,
                         )
                     except Exception as exc:
-                        if not adaptive_mode or max_turns - turn < 3 or cancel_ev.is_set():
+                        if (not adaptive_mode or (not usage_estimates_only and max_turns - turn < 3)
+                                or cancel_ev.is_set()):
                             raise
                         if isinstance(exc, ContextBudgetExceeded):
                             snapshot = exc.decision.snapshot
@@ -1348,7 +1342,7 @@ class InternalCodingEngine(CodingEngine):
                         elif isinstance(exc.__cause__ or exc, (ConnectError, ConnectTimeout)):
                             observation, _ = assess_result("coding_model", {}, {"provider_unavailable": True},
                                                            f"model-{task.task_id}-{turn}")
-                            apply_assessments([observation])
+                            record_progress([observation])
                         else:
                             # An interrupted accepted request requires provider and receipt reconciliation.
                             raise
@@ -1372,18 +1366,13 @@ class InternalCodingEngine(CodingEngine):
                               "Resubmit needed calls using only the arguments declared in each offered tool schema.")
                 elif exc.reason_code == "tool_not_offered":
                     code = "TOOL_NOT_OFFERED"
-                    detail = "The previous reply selected a tool outside this turn's allowance. Choose from the tools offered now."
-                    if BUDGET_RENEWAL_TOOL in offered_names:
-                        detail += (f" No tool ran. If more capacity is needed, call {BUDGET_RENEWAL_TOOL} alone "
-                                   f"before reporting a blocker via {CODING_RESULT_TOOL}.")
+                    detail = "The previous reply selected a tool outside the offered set. Choose from the tools offered now."
                 else:
                     code = exc.reason_code.upper()
                     detail = f"{exc.public_detail or 'The provider returned an invalid tool response.'} {action_instruction}"
                 messages.append(UserMessage(detail))
                 select = getattr(exc, "selection_identity", "")
-                correction_budget = AdaptiveWriteBudget(remaining, max_turns - turn,
-                                                       write_budget.tool_reserve if write_budget else 0)
-                request_selection_correction(code, detail, correction_budget,
+                request_selection_correction(code, detail,
                     [(getattr(exc, "tool_name", "") or "provider", {"identity": select or detail})])
                 turn += 1
                 continue
@@ -1445,12 +1434,20 @@ class InternalCodingEngine(CodingEngine):
                     session.handle_program_item(item)
                 elif item.get("type") == "program_output":
                     session.handle_program_output(item)
-            if protocol_pending and not raw_tool_calls and not (write_budget and write_budget.result_only):
+            if (protocol_pending and not raw_tool_calls and not no_progress_result_required
+                    and not (write_budget and write_budget.result_only)):
                 response_msg = getattr(response, "message", None)
                 if response_msg is None:
                     response_msg = AssistantMessage(content=str(getattr(response, "content", "") or ""))
                 messages.append(response_msg)
-                session.state.native_messages = [message.model_dump(mode="json") if hasattr(message, "model_dump") else message for message in messages]
+                if usage_estimates_only:
+                    observation = ProgressAssessment(ProgressKind.INSUFFICIENT_EVIDENCE,
+                                                     "no_settled_program_operations", ineffective=True)
+                    if notice := record_progress([observation]):
+                        messages.append(UserMessage(notice))
+                    checkpoint()
+                else:
+                    session.state.native_messages = [message.model_dump(mode="json") if hasattr(message, "model_dump") else message for message in messages]
                 turn += 1
                 continue
 
@@ -1464,8 +1461,7 @@ class InternalCodingEngine(CodingEngine):
                 )
                 session.state.native_messages = [message.model_dump(mode="json") for message in messages]
             if adaptive_mode:
-                recovery_tools = {CODING_RESULT_TOOL} | (offered_names & {BUDGET_RENEWAL_TOOL})
-                if no_progress_result_required and any(call.get("name") not in recovery_tools for call in tool_calls):
+                if no_progress_result_required and any(call.get("name") != CODING_RESULT_TOOL for call in tool_calls):
                     raise RuntimeError("Coding recovery received a tool selection outside the offered recovery actions.")
                 terminal_calls = [call for call in tool_calls if call.get("name") == CODING_RESULT_TOOL]
                 if terminal_calls:
@@ -1473,7 +1469,7 @@ class InternalCodingEngine(CodingEngine):
                     try:
                         if len(tool_calls) != 1 or protocol_pending or (call.get("caller") or {}).get("type") not in {None, "direct"}:
                             raise ValueError("Submit one direct terminal result by itself.")
-                        outcome = AdaptiveCodingResult.model_validate(call.get("args"))
+                        outcome = result_model.model_validate(call.get("args"))
                         if outcome.disposition == "complete" and task.requires_repository_write:
                             if task.context.get("runtime_capability_change") and outcome.wiring is None:
                                 raise ValueError("Completion requires source-backed runtime wiring.")
@@ -1494,7 +1490,7 @@ class InternalCodingEngine(CodingEngine):
                         return outcome.model_dump_json()
                     except ValueError as exc:
                         terminal_rejections += 1
-                        detail = (describe_decision_validation(exc, AdaptiveCodingResult.model_json_schema())
+                        detail = (describe_decision_validation(exc, result_model.model_json_schema())
                                   if isinstance(exc, ValidationError) else str(exc))
                         emit_activity("coding.progress", title="Coding result rejected", summary=detail,
                                       status="rejected", task_id=task.task_id, backend=self.name,
@@ -1502,7 +1498,7 @@ class InternalCodingEngine(CodingEngine):
                                       metadata={"reason_code": "CODING_RESULT_REJECTED"})
                         if terminal_rejections > 1:
                             raise StructuredOutputError(f"Coding result was rejected after correction. {detail}") from None
-                        if turn + 1 >= max_turns:
+                        if not usage_estimates_only and turn + 1 >= max_turns:
                             raise StructuredOutputError(f"No model turn remains to correct the coding result. {detail}") from None
                         messages.append(getattr(response, "message", None) or AssistantMessage(content="", tool_calls=tool_calls))
                         for requested in tool_calls:
@@ -1516,7 +1512,7 @@ class InternalCodingEngine(CodingEngine):
                     detail = f"The coding model must select an action or call {CODING_RESULT_TOOL}."
                     if missing_action_corrected:
                         raise StructuredOutputError(f"{detail} The model still returned no tool call after one correction.")
-                    if turn + 1 >= max_turns:
+                    if not usage_estimates_only and turn + 1 >= max_turns:
                         raise StructuredOutputError(f"{detail} The model turn budget cannot cover a correction.")
                     missing_action_corrected = True
                     messages.append(UserMessage("The previous reply contained no coding tool call. " + action_instruction))
@@ -1553,48 +1549,8 @@ class InternalCodingEngine(CodingEngine):
             session.state.native_messages = [message.model_dump(mode="json") if hasattr(message, "model_dump") else message for message in messages]
 
             compound = any(call.get("name") == INVESTIGATE for call in tool_calls)
-            if write_budget:
-                names = [call.get("name", "") for call in tool_calls]
-                rejection = None
-                rejected_call_id = None
-                if BUDGET_RENEWAL_TOOL in names:
-                    call = tool_calls[0]
-                    if (names != [BUDGET_RENEWAL_TOOL] or BUDGET_RENEWAL_TOOL not in offered_names or protocol_pending or protocol_events
-                            or (call.get("caller") or {}).get("type") not in {None, "direct"}):
-                        rejection = "INVALID_BUDGET_RENEWAL", "Select an offered budget renewal as a standalone direct call."
-                    else:
-                        try:
-                            request = AdaptiveBudgetRenewal.model_validate(call.get("args"))
-                        except ValueError:
-                            rejection = "INVALID_BUDGET_RENEWAL", "Explain the progress made and the edit or check that needs budget."
-                        else:
-                            grant = renew_budget(call["id"], request.reason, progress.renewal_credit)
-                            if grant["ok"]:
-                                progress.apply_budget_grant(call["id"])
-                                progress.renewal_disabled = grant["renewals_remaining"] == 0
-                                no_progress_result_required = False
-                                session.state.max_tool_calls += grant["tool_calls"]
-                                max_turns += grant["model_turns"]
-                                emit_activity("coding.progress", title="Accounting renewed coding budget", status="success",
-                                              task_id=task.task_id, backend=self.name, operation_id=f"renewal-{task.task_id}-{turn}",
-                                              metadata={"decision_id": call["id"], "tool_calls_added": grant["tool_calls"],
-                                                        "model_turns_added": grant["model_turns"]})
-                            else:
-                                progress.renewal_waiting = bool(grant.get("retry_after_progress"))
-                                progress.renewal_disabled = not progress.renewal_waiting
-                                grant["error_code"] = "BUDGET_RENEWAL_DENIED"
-                                emit_activity("coding.progress", title="Coding budget renewal denied", summary=grant["error"],
-                                              status="rejected", task_id=task.task_id, backend=self.name,
-                                              operation_id=f"renewal-{task.task_id}-{turn}", metadata={"decision_id": call["id"]})
-                            messages.append(ToolResultMessage(content=json.dumps(grant), tool_call_id=call["id"], caller=call.get("caller")))
-                            session.state.native_pending_calls = []
-                            checkpoint()
-                            if not grant["ok"] and write_budget.remaining_turns == 1:
-                                raise RuntimeError(grant["error"])
-                            turn += 1
-                            continue
-                else:
-                    scoped_calls, rejection, rejected_call_id = validate_adaptive_group(tool_calls, write_budget, offered_names)
+            if adaptive_write or usage_estimates_only:
+                scoped_calls, rejection, rejected_call_id = validate_adaptive_group(tool_calls, write_budget, offered_names)
                 if rejection:
                     code, detail = rejection
                     for call in tool_calls:
@@ -1604,11 +1560,12 @@ class InternalCodingEngine(CodingEngine):
                         messages.append(ToolResultMessage(content=json.dumps({
                             "ok": False, "executed": 0, "error_code": code, "error": message,
                             **({"rejected_call_id": rejected_call_id} if rejected_call_id else {}),
-                            "remaining": remaining, "optional_remaining": write_budget.optional_calls,
+                            **({"remaining": remaining, "optional_remaining": write_budget.optional_calls}
+                               if write_budget else {}),
                         }), tool_call_id=call["id"], caller=call.get("caller")))
                     selections = [(call["name"], call.get("args") or {}) for call in tool_calls
                                   if rejected_call_id is None or call["id"] == rejected_call_id]
-                    request_selection_correction(code, detail, write_budget, selections)
+                    request_selection_correction(code, detail, selections)
                     turn += 1
                     continue
                 tool_calls = scoped_calls
@@ -1637,8 +1594,8 @@ class InternalCodingEngine(CodingEngine):
                     session.dispatcher.source_output_bytes = max(0, min(SOURCE_OUTPUT_BYTES, room // count // 2 - 512))
             elif adaptive_mode and compound:
                 session.dispatcher.source_output_bytes = SOURCE_OUTPUT_BYTES // 4
-            over_budget = len(tool_calls) > remaining and (adaptive_mode or evidence_only)
-            if not write_budget and ((len(tool_calls) > 1 and compound) or (over_budget and not compound)):
+            over_budget = not usage_estimates_only and len(tool_calls) > remaining and (adaptive_mode or evidence_only)
+            if not (adaptive_write or usage_estimates_only) and ((len(tool_calls) > 1 and compound) or (over_budget and not compound)):
                 for call in tool_calls:
                     detail = {"ok": False, "remaining": remaining, "executed": 0,
                               "error_code": "SELECT_INVESTIGATION_ALONE" if compound else "BUDGET_EXCEEDED",
@@ -1686,7 +1643,8 @@ class InternalCodingEngine(CodingEngine):
                     turn += 1
                     continue
             if parallel:
-                if len(tool_calls) > session.state.max_tool_calls - session.state.tool_calls_executed:
+                if (not usage_estimates_only
+                        and len(tool_calls) > session.state.max_tool_calls - session.state.tool_calls_executed):
                     raise RuntimeError("The requested tool group exceeds the remaining coding tool budget")
 
                 publish_coding_event(AgentEvent(
@@ -1931,7 +1889,8 @@ class InternalCodingEngine(CodingEngine):
                             identity for identity in session.state.native_pending_calls if identity != call_id]
                         continue
 
-                    if session.state.tool_calls_executed >= session.state.max_tool_calls and fn_name != INVESTIGATE:
+                    if (not usage_estimates_only and session.state.tool_calls_executed >= session.state.max_tool_calls
+                            and fn_name != INVESTIGATE):
                         renewed, renewal_reason = await self._evaluate_progress_and_renew_budget(
                             task=task,
                             session=session,

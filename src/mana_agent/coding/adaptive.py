@@ -33,7 +33,6 @@ SCOPED_DISCOVERY_TOOLS = frozenset({
 EVIDENCE_NEED = "evidence_need"
 EVIDENCE_NEED_MAX_LENGTH = 500
 EVIDENCE_NEED_DESCRIPTION = "Name the missing fact and the specific edit or check the answer could change."
-BUDGET_RENEWAL_TOOL = "renew_coding_budget"
 SHELL_TOOL_NAMES = frozenset({"run_command", "run_script_once", "shell"})
 USE_REPOSITORY_TOOL = "USE_REPOSITORY_TOOL"
 REPOSITORY_INSPECTION_DESCRIPTION = (
@@ -165,16 +164,16 @@ def isolated_check_follows_latest_write(operations: list[dict[str, Any]]) -> boo
 
 
 def validate_adaptive_group(
-    calls: list[dict[str, Any]], budget: AdaptiveWriteBudget, offered_names: set[str],
+    calls: list[dict[str, Any]], budget: AdaptiveWriteBudget | None, offered_names: set[str],
 ) -> tuple[list[dict[str, Any]], tuple[str, str] | None, str | None]:
     from mana_agent.tools.repository import DiscoveryScopeRequired, validate_delegated_discovery
     from mana_agent.tools.repository_search import InvalidSearchPattern
 
     names = [call["name"] for call in calls]
-    if rejection := budget.reject_group(names):
+    if budget is not None and (rejection := budget.reject_group(names)):
         return [], rejection, None
     if not offered_names.issuperset(names):
-        return [], ("TOOL_NOT_OFFERED", "Select an offered tool within the assignment and remaining budget."), None
+        return [], ("TOOL_NOT_OFFERED", "Select an offered tool within the assignment."), None
     if len(names) > 1 and INVESTIGATE in names:
         return [], ("SELECT_INVESTIGATION_ALONE", "Select investigate_repository on its own."), None
     if len(names) > 1 and any(call["name"] == "navigate_symbol" and (call.get("args") or {}).get("backend") == "lsp"
@@ -285,10 +284,19 @@ class AdaptiveCodingResult(BaseModel):
         return self
 
 
-class AdaptiveBudgetRenewal(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class RealtimeCodingResult(AdaptiveCodingResult):
+    blocker_kind: Literal["repository", "tool_failure", "authorization", "no_progress"] | None = Field(
+        default=None, description="Required for a blocked result. The host reports accounting and provider limits directly.",
+    )
 
-    reason: str = Field(pattern=r"\S", max_length=500, description="What advanced and which edit or check still needs budget.")
+    @model_validator(mode="after")
+    def validate_blocker(self):
+        if (self.blocker_kind is not None) != (self.disposition == "blocked"):
+            raise PydanticCustomError(
+                "coding_result_blocker_kind",
+                "A blocked result requires a concrete blocker kind. Report usage estimates through accounting.",
+            )
+        return self
 
 
 class AdaptiveVerificationCommand(VerificationCommand):
@@ -369,17 +377,9 @@ def validate_adaptive_tool(name: str, arguments: dict[str, Any]) -> tuple[str, s
     return None
 
 
-def renewal_tool():
-    return {"type": "function", "function": {
-        "name": BUDGET_RENEWAL_TOOL,
-        "description": "Request an accounting-backed extension to finish this assignment. Call this tool alone.",
-        "parameters": AdaptiveBudgetRenewal.model_json_schema(),
-    }}
-
-
-def result_tool():
+def result_tool(result_model: type[AdaptiveCodingResult] = AdaptiveCodingResult):
     return {"type": "function", "function": {
         "name": CODING_RESULT_TOOL,
         "description": "Return a completed coding result, material clarification questions, or a concrete blocker.",
-        "parameters": AdaptiveCodingResult.model_json_schema(),
+        "parameters": result_model.model_json_schema(),
     }}

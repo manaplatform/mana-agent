@@ -164,9 +164,9 @@ class CodingEvidenceTools:
                         continue
                 pending.append((index, key, tool, args))
 
-            available = max(0, self.remaining())
+            available = max(0, self.remaining()) if self.remaining is not None else None
             reused = len(rows)
-            if len(pending) > available:
+            if available is not None and len(pending) > available:
                 return {"ok": False, "error_code": "BUDGET_EXCEEDED", "remaining": available,
                         "required": len(pending), "observations": rows, "gap": question["objective"]}
             for index, key, tool, args in pending:
@@ -188,7 +188,7 @@ class CodingEvidenceTools:
                         self.taskboard.update_task(self.task_id, mode_workflow={**state, "coding_investigation": {
                             **question, "receipts": dict(list(receipts.items())[-100:]),
                         }})
-            remaining = max(0, self.remaining())
+            remaining = max(0, self.remaining()) if self.remaining is not None else None
             emit_activity("coding.progress", title="Repository investigation returned", status="success",
                 operation_id=f"{call_id}:evidence", metadata={"reused_evidence": reused, "tool_budget_remaining": remaining})
             return {"ok": True, "remaining": remaining,

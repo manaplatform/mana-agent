@@ -138,7 +138,6 @@ def test_structural_progress_requires_task_backed_novelty(tmp_path):
     backend_variant = {**actual, "symbols": [{**actual["symbols"][0], "backend": "lsp"}]}
     assert not progress.observe("find_symbols", {}, backend_variant, goal=goal, targets=set())
     assert not progress.observe("repository_map", {}, actual, goal=goal, targets=set())
-    assert not progress.renewal_credit
 
 
 def test_artifact_reuse_validates_workspace_revision_and_coverage(tmp_path, monkeypatch):
