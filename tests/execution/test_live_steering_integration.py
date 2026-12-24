@@ -622,26 +622,27 @@ def test_resume_from_waiting_rebinds_lease_without_stale_token_error(
         structured_response={"action": "approve"},
     )
 
-    # 3. resume_running safely re-binds lease without StaleLeaseError
-    resumed = supervisor.resume_running(
-        task.task_id,
-        attempt_id=leased.attempt_id,
-        lease_token=token,
-    )
+    # A durable human wait retires the old lease. Only a fresh claimant may run.
+    for retired_token in (token, "unissued-token"):
+        with pytest.raises(StaleLeaseError):
+            supervisor.resume_running(task.task_id, attempt_id=leased.attempt_id, lease_token=retired_token)
+    resumed_lease, token = supervisor.acquire_lease(task.task_id, owner="test_worker")
+    resumed = supervisor.start(task.task_id, attempt_id=resumed_lease.attempt_id, lease_token=token)
+    assert resumed.attempt_id != leased.attempt_id
     assert resumed.state == ExecutionState.RUNNING
     assert resumed.lease_token != ""
 
     # 4. Subsequent heartbeat and checkpoint succeed
     renewed = supervisor.heartbeat(
         task.task_id,
-        attempt_id=leased.attempt_id,
+        attempt_id=resumed.attempt_id,
         lease_token=token,
     )
     assert renewed.heartbeat_at is not None
 
     post_resume_cp = supervisor.checkpoint(
         task.task_id,
-        attempt_id=leased.attempt_id,
+        attempt_id=resumed.attempt_id,
         lease_token=token,
         resume_payload={"step": 2},
     )

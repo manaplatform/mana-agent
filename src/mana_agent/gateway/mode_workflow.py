@@ -550,7 +550,7 @@ class ModeWorkflow:
             if waiting_for_action:
                 self.inbox._resume_terminal_if_needed(self.inbox.repository.get(waiting_for_action.inbox_item_id))
                 return self._describe_adaptive_action_wait(task_id, state)
-        self._adaptive_checks(state, root, write=write)
+        self._adaptive_checks(state, root, write=write, child_id=child.task_id)
         if write and state.get("runtime_capability_change"):
             if outcome.wiring is None:
                 raise RuntimeError("The coding result did not identify runtime reachability evidence.")
@@ -563,7 +563,7 @@ class ModeWorkflow:
 
         outcome = RealtimeCodingResult.model_validate(result["adaptive_result"])
         if outcome.disposition == "blocked":
-            self._adaptive_checks(state, root, write=write, enforce=False)
+            self._adaptive_checks(state, root, write=write, enforce=False, child_id=child_id)
             raise RuntimeError(outcome.summary)
         if outcome.disposition == "clarify":
             self.lane.mark_blocked(child_id, reason=outcome.summary)
@@ -576,7 +576,7 @@ class ModeWorkflow:
                 redact_secrets(question.model_dump(mode="json")) for question in outcome.questions
             ])
             return self._describe_item(task_id, state, item)
-        self._adaptive_checks(state, root, write=write)
+        self._adaptive_checks(state, root, write=write, child_id=child_id)
         state["adaptive_outcome"] = redact_secrets(outcome.model_dump(mode="json"))
         self._persist(task_id, state)
         finished = self.lane.finish(child_id,
@@ -789,7 +789,8 @@ class ModeWorkflow:
                     "charge_model": lambda: record_usage("decision_count", config.max_model_turns, "model turns"),
                     "charge_tool": lambda: record_usage("tool_operations", config.max_tool_calls, "tool calls"),
                     "save_native_continuation": synchronize, "adaptive_usage_estimates_only": True,
-                    "validate_adaptive_completion": lambda: self._adaptive_checks(state, root, write=write),
+                    "validate_adaptive_completion": lambda: self._adaptive_checks(
+                        state, root, write=write, child_id=child_id),
                     "max_no_progress_cycles": config.max_no_progress_cycles,
                     "resume_coding_action": action_response})
         finally:
@@ -1134,7 +1135,7 @@ class ModeWorkflow:
             bool(source_versions) and all(versions.get(path) == digest for path, digest in source_versions.items())
         )
 
-    def _adaptive_checks(self, state, root, *, write, enforce=True):
+    def _adaptive_checks(self, state, root, *, write, enforce=True, child_id=None):
         if not write:
             return
         from mana_agent.coding.verification_evidence import qualifies_for_completion
@@ -1153,6 +1154,19 @@ class ModeWorkflow:
             recommendation = {**recommendation, "requires_runtime": True}
         state["verification_recommendation"] = recommendation
         receipts = [row for row in state.get("verification", ()) if row.get("workspace", str(root)) == str(root)]
+        if child_id is not None:
+            from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+            settled = {
+                (row["operation_id"], row["attempt_id"]): row
+                for row in ToolQueueStore(self.board.store.db).operation_receipts(child_id)
+                if row["tool_name"] == ISOLATED_CHECK_TOOL and row["status"] in {"success", "failed"}
+            }
+            receipts = [row for row in receipts if (
+                (operation := settled.get((row.get("operation_id"), row.get("attempt_id")))) is not None
+                and operation["exit_code"] == row.get("exit_code")
+                and (not row.get("passed") or operation["status"] == "success")
+            )]
         inputs = set().union(*(set(row.get("input_versions") or ()) | set(row.get("source_versions") or ())
                                for row in receipts))
         current = observed_sources | {path: self._file_digest(root, path) for path in inputs - versions.keys()}

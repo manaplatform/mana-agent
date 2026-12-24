@@ -37,3 +37,29 @@ venv/bin/python -m pytest -q tests/test_parallel_tool_scheduler.py
 venv/bin/python scripts/benchmark_adaptive_scheduling.py --split calibration --output /tmp/p1-e1-calibration
 venv/bin/python scripts/benchmark_adaptive_scheduling.py --split held-out --output /tmp/p1-e1-held-out
 ```
+
+## Stabilization after CI run 51649362936
+
+The Core matrix failed the same 12 test cases on all eight jobs. The approval
+fixture attempted to reuse a lease cleared by durable human suspension. The
+supervisor's generic resume method also allowed a queued worker to replace a
+cleared lease using an arbitrary token. The method now verifies an existing
+live lease. A durable inbox response queues the branch for a new lease.
+ToolRunner validates the lease on duplicate results as well as new calls.
+
+The usage-estimate fixture declared a pytest project and returned a passing
+script result with no test coverage. P1-E0 correctly rejected that result.
+The fixture now supplies the required test file and a verbose receipt. The
+gateway checks that verification receipts identify settled operations for the
+same child assignment and applies current input fingerprints and required scope.
+The recovery fixture now expects opportunistic investigation to remain available,
+the discovery spy accepts and checks the deadline, and the read-only workflow
+reports a configured-but-forbidden tool as an authorization error.
+
+Earlier scheduling reuse treated absent bindings as wildcards and marked a node
+complete before prerequisites were settled. Reuse now requires exact scoped
+operation and source identities and the current workspace and ToolRunner grant.
+Local repair follows failed success edges at runtime. The retry regression
+exercises the real gateway, TaskBoard and supervisor, including a failed read,
+an unexecuted success-dependent read, a completed ordering-only successor, and
+a resumed verification check under a different attempt.

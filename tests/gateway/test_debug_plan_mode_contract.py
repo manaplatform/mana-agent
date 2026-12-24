@@ -858,12 +858,16 @@ def test_realtime_coding_continues_past_usage_estimates(mode_gateway, monkeypatc
     from mana_agent.coding.facade import UnifiedCodingAgentFacade
     from mana_agent.coding.internal_engine import InternalCodingEngine
     from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+    from mana_agent.coding.verification_evidence import pytest_observation
 
     gateway, workflow = mode_gateway
     gateway._entry_router.llm = Decisions()
     gateway._autonomous_controller.config = AutonomousExecutionConfig(max_tool_calls=2, max_model_turns=2)
     (gateway.root / "caller.py").write_text("from app import handler\n")
-    (gateway.root / "check.py").write_text("assert True\n")
+    test_path = "test_app.py"
+    (gateway.root / test_path).write_text(
+        "from pathlib import Path\n\ndef test_result():\n"
+        "    assert Path('app.py').read_text() == 'fixed\\n'\n")
     (gateway.root / "pyproject.toml").write_text('[tool.pytest.ini_options]\naddopts = "-q"\n')
     checks, milestones = [], []
 
@@ -875,7 +879,9 @@ def test_realtime_coding_continues_past_usage_estimates(mode_gateway, monkeypatc
     async def check(root, command, *, task_id):
         assert (root / "app.py").read_text() == "fixed\n"
         checks.append(task_id)
-        return {"passed": True, "exit_code": 0, "output": "pass"}
+        output = f"{test_path}::test_result PASSED [100%]\n================ 1 passed in 0.01s ================\n"
+        return {"passed": True, "exit_code": 0, "output": output,
+                "test_execution": pytest_observation(command.argv, command.cwd, output, truncated=False)}
 
     monkeypatch.setattr("mana_agent.gateway.mode_workflow.emit_activity", activity)
     monkeypatch.setattr("mana_agent.gateway.mode_workflow.run_checkout_verification", check)
@@ -884,7 +890,7 @@ def test_realtime_coding_continues_past_usage_estimates(mode_gateway, monkeypatc
     if interruption == "legacy_allowance":
         selections.append(None)
     selections.extend([
-        ("read-check", "read_file", {"path": "check.py"}),
+        ("read-check", "read_file", {"path": test_path}),
         ("false-blocker", CODING_RESULT_TOOL, {"disposition": "blocked", "blocker_kind": "accounting",
                                              "summary": "The local allowance was exhausted."}),
         ("edit", "write_file", {"path": "app.py", "content": "fixed\n"}),
@@ -892,7 +898,7 @@ def test_realtime_coding_continues_past_usage_estimates(mode_gateway, monkeypatc
     if interruption == "after_edit":
         selections.append(None)
     selections.extend([
-        ("check", ISOLATED_CHECK_TOOL, {"argv": ["python", "check.py"]}),
+        ("check", ISOLATED_CHECK_TOOL, {"argv": [sys.executable, "-m", "pytest", "-v", test_path]}),
         ("done", CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Applied and verified the repair."}),
     ])
 
@@ -1102,6 +1108,9 @@ def test_adaptive_coding_resumes_after_a_model_wait_failure(mode_gateway, monkey
 
     gateway, workflow = mode_gateway
     gateway._entry_router.llm = Decisions()
+    from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+    (gateway.root / "caller.py").write_text("from app import handler\n")
     actions = iter([
         ("read_file", {"path": "app.py", "evidence_need": "Confirm the body before editing."}),
         ("write_file", {"path": "app.py", "content": "fixed\n"}),
@@ -1122,11 +1131,25 @@ def test_adaptive_coding_resumes_after_a_model_wait_failure(mode_gateway, monkey
             if selection is None:
                 raise TimeoutError("Provider attempt interrupted")
             tool, args = selection
+            if len(calls) == 1:
+                return SimpleNamespace(tool_calls=[
+                    {"id": "resume-1", "name": tool, "args": args},
+                    {"id": "missing", "name": "read_file", "args": {"path": "missing.py"}},
+                    {"id": "dependent", "name": "read_file", "args": {"path": "caller.py"},
+                     "caller": {"type": "direct", "depends_on": ["missing"]}},
+                    {"id": "ordering-only", "name": "read_file", "args": {"path": "caller.py"},
+                     "caller": {"type": "direct", "after": ["missing"]}},
+                ])
             if tool == ISOLATED_CHECK_TOOL:
                 assert any("same assignment" in message.content for message in messages)
                 assert any('"stale": true' in message.content for message in messages)
                 assert "read_file" in self.offered
-                assert "investigate_repository" not in self.offered
+                assert "investigate_repository" in self.offered
+                results = {message.tool_call_id: json.loads(message.content) for message in messages
+                           if message.role == "tool"}
+                assert results["missing"]["error_code"] == "file_not_found"
+                assert results["dependent"]["error_code"] == "DEPENDENCY_FAILED"
+                assert results["ordering-only"]["content"] == "from app import handler\n"
             return SimpleNamespace(tool_calls=[{"id": f"resume-{len(calls)}", "name": tool, "args": args}])
 
     async def check(root, command, *, task_id):
@@ -1151,6 +1174,11 @@ def test_adaptive_coding_resumes_after_a_model_wait_failure(mode_gateway, monkey
     assert resumed.data["changed_files"] == ([] if external_edit else ["app.py"])
     assert len(workflow.board.list_tasks(parent_task_id=task_id)) == 1
     assert resumed.data["verification"][0]["attempt_id"] != initial_attempt
+    receipts = ToolQueueStore(workflow.board.store.db).operation_receipts(child.task_id)
+    assert {row["tool_call_id"] for row in receipts if row["tool_name"] == "read_file"} == {
+        "resume-1", "missing", "ordering-only",
+    }
+    assert [row["attempt_id"] for row in receipts if row["tool_name"] == "read_file"] == [initial_attempt] * 3
 
 
 def test_adaptive_coding_continues_after_baseline_timeout(mode_gateway, monkeypatch):

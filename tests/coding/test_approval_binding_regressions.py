@@ -680,9 +680,11 @@ def test_git_commit_fenced_index_isolates_concurrent_git_add(tmp_path, monkeypat
 
 
 def test_active_turn_resumes_cleanly_after_human_approval_without_stale_lease(tmp_path, monkeypatch):
+    from dataclasses import replace
     from datetime import datetime, timezone, timedelta
     from mana_agent.execution_supervisor.config import ExecutionSupervisorConfig
-    from mana_agent.execution_supervisor.models import CheckpointRecord, ExecutionState, TaskRecord, AttemptRecord
+    from mana_agent.execution_supervisor.errors import StaleLeaseError
+    from mana_agent.execution_supervisor.models import ActionRequestState, CheckpointRecord, ExecutionState, TaskRecord, AttemptRecord
     from mana_agent.execution_supervisor.supervisor import ExecutionSupervisor, _token_hash
     from mana_agent.human_inbox import default_human_inbox_service
     from mana_agent.human_inbox.models import ResponseOperation, ResponseSubmission
@@ -727,55 +729,63 @@ def test_active_turn_resumes_cleanly_after_human_approval_without_stale_lease(tm
     )
 
     inbox = default_human_inbox_service(branch_controller=supervisor)
-    gateway = default_action_gateway(tmp_path)
+    root = tmp_path / "checkout"
+    root.mkdir()
+    gateway = default_action_gateway(root)
     gateway.inbox_service = inbox
     monkeypatch.setattr("mana_agent.transactional_actions.runtime.default_action_gateway", lambda root: gateway)
 
-    script = tmp_path / "print_999.py"
+    script = root / "print_999.py"
     script.write_text("print(999)\n", encoding="utf-8")
     command = f"python {script.name}"
 
-    def execute_in_turn():
-        agent = dispatcher(tmp_path, task=task_id)
+    def dispatch(arguments):
+        agent = dispatcher(root, task=task_id)
         registry = AgentRegistry()
         coding_owner = registry.find_by_role(AgentRole.CODING)
-        runner = agent.bind_runtime(registry=registry, actor_id=coding_owner.agent_id, task_id=task_id)
+        agent.bind_runtime(registry=registry, actor_id=coding_owner.agent_id, task_id=task_id)
+        return agent.dispatch("run_command", arguments)
 
-        # 1. Dispatch command requiring approval
-        pending = agent.dispatch("run_command", {"command": command})
-        assert pending["permission_required"]
-        assert pending["inbox_item_id"]
-
-        # 2. Human approves via inbox
-        item = inbox.repository.get(pending["inbox_item_id"])
-        inbox.respond(
-            ResponseSubmission(
-                inbox_item_id=pending["inbox_item_id"],
-                operation=ResponseOperation.APPROVE,
-                actor_id=getpass.getuser(),
-                channel="test",
-                idempotency_key=f"app_{pending['inbox_item_id']}",
-                expected_version=item.version,
-                current_action_digest=gateway.store.get_action(pending["action_id"]).approval_digest(),
+    def execute(context, attempt, token, **arguments):
+        with activity_scope(context):
+            return run_with_activity_attempt(
+                dispatch,
+                _activity_supervisor=supervisor,
+                _activity_task_id=task_id,
+                _activity_attempt_id=attempt,
+                _activity_lease_token=token,
+                arguments=arguments,
             )
-        )
-        grant = gateway.approve(pending["action_id"], approved_by=getpass.getuser())
 
-        # 3. Dispatch the approved command in the active turn
-        result = agent.dispatch("run_command", {"command": command, "action_approval_id": grant})
-        assert result["ok"], f"Command execution failed: {result}"
-        assert "999" in result["stdout"]
-        assert result["action_id"] == pending["action_id"]
+    root_ctx = ActivityContext(conversation_id="conv-1", execution_id="exec-1", defer_action_approval=True)
+    pending = execute(root_ctx, attempt_id, lease_token, command=command)
+    assert pending["permission_required"]
+    item = inbox.repository.get(pending["inbox_item_id"])
+    action, = supervisor.store.actions_for_task(task_id)
+    assert action.request_state is ActionRequestState.RECONCILED
+    supervisor.suspend_for_human_input(task_id, inbox_item_id=item.inbox_item_id,
+                                       checkpoint_id=checkpoint_id, request_type="approval")
+    inbox.respond(ResponseSubmission(
+        inbox_item_id=item.inbox_item_id,
+        operation=ResponseOperation.APPROVE,
+        actor_id=getpass.getuser(),
+        channel="test",
+        idempotency_key=f"app_{item.inbox_item_id}",
+        expected_version=item.version,
+        current_action_digest=item.action_digest,
+    ))
+    item = inbox.repository.get(item.inbox_item_id)
+    grant = gateway.grant_for_approved_inbox(gateway.store.get_action(pending["action_id"]), item)
+    with pytest.raises(StaleLeaseError):
+        execute(root_ctx, attempt_id, lease_token, command=command, action_approval_id=grant.approval_id)
 
-    root_ctx = ActivityContext(conversation_id="conv-1", execution_id="exec-1")
-    with activity_scope(root_ctx):
-        run_with_activity_attempt(
-            execute_in_turn,
-            _activity_supervisor=supervisor,
-            _activity_task_id=task_id,
-            _activity_attempt_id=attempt_id,
-            _activity_lease_token=lease_token,
-        )
+    leased, new_token = supervisor.acquire_lease(task_id, owner="worker:resume")
+    supervisor.start(task_id, attempt_id=leased.attempt_id, lease_token=new_token)
+    result = execute(replace(root_ctx, action_approval_resume_claim=item.resume_claim_id),
+                     leased.attempt_id, new_token, command=command, action_approval_id=grant.approval_id)
+    assert result["ok"], result
+    assert "999" in result["stdout"]
+    assert result["action_id"] == pending["action_id"]
 
 
 def test_internal_engine_suspends_cleanly_when_waiting_for_approval_without_internal_error(tmp_path, monkeypatch):

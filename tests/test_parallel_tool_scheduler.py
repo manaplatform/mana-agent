@@ -24,7 +24,8 @@ class MockDispatcher:
         self.invocations: list[tuple[str, dict[str, Any]]] = []
         self.fail_tools: set[str] = set()
 
-    def dispatch(self, tool_name: str, arguments: dict[str, Any], *, call_id="", _cached_result=None) -> dict[str, Any]:
+    def dispatch(self, tool_name: str, arguments: dict[str, Any], *, call_id="", _cached_result=None,
+                 _cached_source_revision="") -> dict[str, Any]:
         if _cached_result is not None:
             return {**_cached_result, "cache_hit": True}
         self.invocations.append((tool_name, arguments))
@@ -384,20 +385,37 @@ def test_local_repair_preserves_unaffected_completed_work() -> None:
     assert graph.nodes["a"].status == "completed"
 
 
-def test_ledger_reuses_current_completed_receipt() -> None:
+@pytest.mark.parametrize("changed", [None, "operation", "revision", "workspace", "authority", "dependency"])
+def test_ledger_reuses_current_completed_receipt(changed) -> None:
+    from mana_agent.coding.programmatic import operation_fingerprint
     from mana_agent.coding.scheduler import SchedulingLedger
 
-    ledger = SchedulingLedger(source_revision="rev1")
-    graph = DependencyGraph.build([{"id": "r1", "name": "read_file", "args": {"path": "a.py"}}])
-    graph.nodes["r1"].status = "completed"
-    graph.nodes["r1"].result = {"ok": True, "content": "cached"}
-    ledger.record(graph.nodes["r1"], fingerprint="fp1")
-    resumed = DependencyGraph.build([{"id": "r1", "name": "read_file", "args": {"path": "a.py"}}])
-    reused = resumed.apply_ledger(ledger, {"r1": "fp1"})
-    assert reused == ["r1"]
-    results = asyncio.run(ParallelToolExecutor().execute_turn(resumed, MockDispatcher(), ledger=ledger,
-                                                             fingerprints={"r1": "fp1"}))
+    ledger = SchedulingLedger()
+    ledger.bind(workspace_id="workspace", authority_id="owner")
+    args = {"path": "a.py"}
+    original = DependencyGraph.build([{"id": "original", "name": "read_file", "args": args}])
+    original.nodes["original"].status = "completed"
+    original.nodes["original"].result = {"ok": True, "content": "cached"}
+    ledger.record(original.nodes["original"], fingerprint=operation_fingerprint("read_file", args),
+                  source_revision="rev1")
+    ledger = SchedulingLedger.restore(ledger.checkpoint())
+    ledger.bind(workspace_id="other" if changed == "workspace" else "workspace",
+                authority_id="other" if changed == "authority" else "owner")
+    if changed == "operation":
+        args = {**args, "start_line": 2}
+    operations = [{"id": "r1", "name": "read_file", "args": args}]
+    if changed == "dependency":
+        operations[0]["depends_on"] = ["r2"]
+        operations.append({"id": "r2", "name": "read_file", "args": {"path": "b.py"}})
+    resumed = DependencyGraph.build(operations)
+    dispatcher = MockDispatcher()
+    results = asyncio.run(ParallelToolExecutor().execute_turn(
+        resumed, dispatcher, ledger=ledger, fingerprints={"r1": operation_fingerprint("read_file", args)},
+        source_revision=lambda node: "rev2" if changed == "revision" else "rev1",
+    ))
     assert results["r1"]["status"] == "completed"
+    assert resumed.nodes["r1"].reused == (changed is None)
+    assert ("read_file", args) in dispatcher.invocations if changed else not dispatcher.invocations
 
 
 def test_cache_identity_and_capacity_bounds() -> None:

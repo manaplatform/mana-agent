@@ -66,7 +66,7 @@ def validate_selected_source(runner, source: InvestigationCitation, *, decision_
     return runner.execute(invocation, implementation).result
 
 
-def read_source(root: Path, path: str, *, start_line=None, end_line=None, max_chars=None) -> dict:
+def _source_bytes(root: Path, path: str) -> bytes:
     relative_source(path)
     root = Path(root).resolve()
     target = (root / path).resolve()
@@ -81,6 +81,15 @@ def read_source(root: Path, path: str, *, start_line=None, end_line=None, max_ch
         raise ValueError("Source exceeds the bounded evidence read; select a smaller source artifact")
     if b"\0" in data:
         raise ValueError("Source is a binary file")
+    return data
+
+
+def source_digest(root: Path, path: str) -> str:
+    return sha256(_source_bytes(root, path)).hexdigest()
+
+
+def read_source(root: Path, path: str, *, start_line=None, end_line=None, max_chars=None) -> dict:
+    data = _source_bytes(root, path)
     text = data.decode("utf-8", errors="replace")
     lines = text.splitlines(keepends=True)
     start = max(1, int(start_line or 1))

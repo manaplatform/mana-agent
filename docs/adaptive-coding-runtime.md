@@ -353,12 +353,15 @@ When a model response returns multiple tool calls within a single turn, the engi
    tie-break after P1-E1 calibration.
 2. The scheduler uses registered operation effects and canonical file and directory scopes. Host-proven read-only commands may be scheduled as reads. Unknown commands, Git changes, verification, and incomplete scopes conservatively claim the checkout. Parent and child paths, patch targets, case aliases, and both sides of a move conflict.
 3. Ordering edges allow diagnostics after a failed command. Success edges prevent an acceptance check after a failed prerequisite and preserve independent siblings. Explicit dependencies are validated before dispatch. The same prerequisites apply to approval-capable groups, which keep serial dispatch and the existing inbox suspension.
-4. Disjoint writes can be scheduled independently where the host permits it. ToolRunner retains the workspace mutation lock, so dispatch independence can still result in serialized filesystem writes. Local graph repair preserves completed receipts whose source scope is still current and never invents replacement operations.
+4. Disjoint writes can be scheduled independently where the host permits it. ToolRunner retains the workspace mutation lock. Local graph repair marks the pending success-dependent branch after failure. Ordering-only successors and independent calls can continue as their prerequisites settle.
 5. Cancellation and the group deadline stop new dispatch, signal compatible workers and subprocesses, and wait for running threads to settle. A timed-out or cancelled wait does not prove the operation stopped without side effects. Uncertain receipts still require reconciliation.
-6. Read reuse stays versioned by the native dispatcher. Mutations invalidate
-   earlier equivalent searches. The gateway rechecks source bytes at each
-   reconciliation boundary and reuses the parsed stamps from unchanged
-   observations within the current assignment.
+6. Scheduling reuse applies to independent exact file reads. It requires the
+   same normalized tool and arguments, source revision, workspace and current
+   ToolRunner authority. ToolRunner admits the call again and checks the file
+   digest before returning cached data. A recovered attempt receives its own
+   authority and can consult freshly reconciled prior observations. The gateway
+   checks durable verification operation receipts against the current required
+   scope and checkout inputs.
 
 ### Batch Filesystem Layer
 

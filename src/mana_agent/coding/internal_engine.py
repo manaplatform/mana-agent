@@ -952,6 +952,10 @@ class InternalCodingEngine(CodingEngine):
         utility_store = ObservationStore.restore(saved_native.get("native_tool_utility") or {}, binding=progress_binding)
         session.dispatcher.utility_observations = utility_store
         scheduling_ledger = SchedulingLedger.restore(saved_native.get("native_scheduling_ledger") or {})
+        scheduling_ledger.bind(
+            workspace_id=progress_binding,
+            authority_id=session.dispatcher.runner.authority.scope_id if activity and activity.attempt_id else "",
+        )
         last_utility = None
         if drift := saved_native.get("native_progress_drift"):
             progress.invalidate(drift)
@@ -1050,7 +1054,7 @@ class InternalCodingEngine(CodingEngine):
                             "with current evidence and the unresolved blocker.")
                 return (
                     "Recovery did not advance the assignment. Use the offered recovery actions. "
-                    f"If reporting via {CODING_RESULT_TOOL}, describe the concrete blocker or submit a verified outcome."
+                    f"If reporting via {CODING_RESULT_TOOL}, describe the actual blocker or submit a verified outcome."
                 )
             elif decision == "replan":
                 progress.recovery_episode = "coding-recovery-" + uuid.uuid4().hex
@@ -1365,8 +1369,13 @@ class InternalCodingEngine(CodingEngine):
                     detail = (f"{exc.public_detail or 'The previous tool arguments failed validation.'} "
                               "Resubmit needed calls using only the arguments declared in each offered tool schema.")
                 elif exc.reason_code == "tool_not_offered":
-                    code = "TOOL_NOT_OFFERED"
-                    detail = "The previous reply selected a tool outside the offered set. Choose from the tools offered now."
+                    name = getattr(exc, "tool_name", "")
+                    unauthorized = (name in session.dispatcher.tool_contracts
+                                    and not session.dispatcher.is_tool_allowed(name))
+                    code = "TOOL_NOT_AUTHORIZED" if unauthorized else "TOOL_NOT_OFFERED"
+                    detail = ("The previous reply selected a tool outside the assignment's authorization."
+                              if unauthorized else "The previous reply selected a tool outside the offered set. "
+                              "Choose from the tools offered now.")
                 else:
                     code = exc.reason_code.upper()
                     detail = f"{exc.public_detail or 'The provider returned an invalid tool response.'} {action_instruction}"
@@ -1550,7 +1559,13 @@ class InternalCodingEngine(CodingEngine):
 
             compound = any(call.get("name") == INVESTIGATE for call in tool_calls)
             if adaptive_write or usage_estimates_only:
-                scoped_calls, rejection, rejected_call_id = validate_adaptive_group(tool_calls, write_budget, offered_names)
+                unauthorized = frozenset(
+                    call["name"] for call in tool_calls
+                    if call["name"] in session.dispatcher.tool_contracts
+                    and not session.dispatcher.is_tool_allowed(call["name"])
+                )
+                scoped_calls, rejection, rejected_call_id = validate_adaptive_group(
+                    tool_calls, write_budget, offered_names, unauthorized_names=unauthorized)
                 if rejection:
                     code, detail = rejection
                     for call in tool_calls:
@@ -1616,7 +1631,12 @@ class InternalCodingEngine(CodingEngine):
             )
             parallel = self.parallel_scheduling_enabled and len(tool_calls) > 1 and not may_request_approval
             graph = None
-            if len(tool_calls) > 1 and (adaptive_mode or parallel):
+            has_dependencies = any(
+                key in source for call in tool_calls
+                for source in (call.get("args") or {}, call.get("caller") or {})
+                for key in ("after", "depends_on")
+            )
+            if parallel or adaptive_mode and (len(tool_calls) > 1 or has_dependencies):
                 try:
                     graph = DependencyGraph.build(
                         tool_calls,
@@ -1750,9 +1770,6 @@ class InternalCodingEngine(CodingEngine):
                             }
                     except Exception:
                         utility_scores = {}
-                self.executor.cache.bind(
-                    workspace_id=str(workspace.worktree_path), task_id=task.task_id,
-                )
                 turn_results = await self.executor.execute_turn(
                     graph,
                     session.dispatcher,
@@ -1760,6 +1777,7 @@ class InternalCodingEngine(CodingEngine):
                     cancel_ev=cancel_ev,
                     ledger=scheduling_ledger,
                     fingerprints=fingerprints,
+                    source_revision=lambda node: session.dispatcher.scheduling_revision(node.tool_name, node.arguments),
                     utility=utility_scores or None,
                     ready_policy=DEFAULT_READY_POLICY,
                 )
@@ -1796,18 +1814,6 @@ class InternalCodingEngine(CodingEngine):
                     call_id = tc.get("id") or str(tc.get("call_id") or "")
                     res_entry = turn_results.get(call_id)
                     node = graph.nodes[call_id]
-                    if node.reused and node.status == "completed":
-                        session.state.executed_operations.append({
-                            "tool": node.tool_name,
-                            "fingerprint": fingerprints.get(call_id, ""),
-                            "call_id": call_id,
-                            "arguments": node.arguments,
-                            "ok": True,
-                            "status": "success",
-                            "reused": True,
-                            "output_preview": "reused current receipt",
-                            "duration_ms": node.duration_ms,
-                        })
                     if node.kind == OperationKind.WRITE and node.status == "completed":
                         from mana_agent.coding.verification_intelligence import retain_unaffected_receipts
 
@@ -1816,7 +1822,6 @@ class InternalCodingEngine(CodingEngine):
                         session.state.verification_results = retain_unaffected_receipts(
                             session.state.verification_results, changed)
                         scheduling_ledger.invalidate_paths(changed)
-                        scheduling_ledger.source_revision = ""
                     if node.tool_name in {"verify_project", ISOLATED_CHECK_TOOL, "run_command", "run_script_once", "shell"} and node.result:
                         session.state.verification_results.append({
                             "tool": node.tool_name, "arguments": node.arguments, "result": node.result,
@@ -1879,7 +1884,8 @@ class InternalCodingEngine(CodingEngine):
                     call_id = tc["id"]
                     node = graph.nodes[call_id] if graph else None
                     args = node.arguments if node else tc.get("args") or {}
-                    if node and (failed := node.success_dependencies - successful):
+                    if node and (failed := node.failed_prerequisites | (node.success_dependencies - successful)):
+                        node.status = "skipped"
                         messages.append(ToolResultMessage(content=json.dumps({
                             "ok": False, "executed": 0, "error_code": "DEPENDENCY_FAILED",
                             "error": "A required operation did not succeed.",
@@ -1919,6 +1925,10 @@ class InternalCodingEngine(CodingEngine):
                         observed = json.loads(output_str)
                         if isinstance(observed, dict) and observed.get("ok") is True and observed.get("approved", True):
                             successful.add(call_id)
+                            node.status = "completed"
+                        elif node.dependents:
+                            node.status = "failed"
+                            graph.repair(failed=call_id, success_only=True)
 
                     messages.append(ToolResultMessage(content=output_str, tool_call_id=call_id, caller=tc.get("caller")))
                     if not adaptive_mode:

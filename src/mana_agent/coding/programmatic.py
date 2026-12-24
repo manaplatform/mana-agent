@@ -339,8 +339,20 @@ class ToolExecutionDispatcher:
         if self._structural_cache is not None:
             self._structural_cache.clear()
 
+    def scheduling_revision(self, tool_name: str, arguments: dict[str, Any]) -> str:
+        if (tool_name != "read_file" or tool_name in self.extra_tools
+                or not self.runner or not self.runner.authority.activity):
+            return ""
+        from mana_agent.tools.repository import selected_file_versions
+
+        versions = selected_file_versions(self.repo_root, [arguments.get("path")])
+        return operation_fingerprint(tool_name, {
+            "versions": versions, "source_output_bytes": self.source_output_bytes,
+        }) if versions else ""
+
     def dispatch(self, tool_name: str, arguments: dict[str, Any], *, call_id: str = "",
-                 _cached_result: dict[str, Any] | None = None, approval_id: str = "") -> dict[str, Any]:
+                 _cached_result: dict[str, Any] | None = None, _cached_source_revision: str = "",
+                 approval_id: str = "") -> dict[str, Any]:
         """Submit exactly one selected operation to the deterministic worker."""
         from mana_agent.multi_agent.agents.tool_runner_agent import ExecutionAuthorityError
         name = str(tool_name or "").replace(".", "_")
@@ -365,8 +377,24 @@ class ToolExecutionDispatcher:
         def execute_once(selected_arguments):
             if approval_id:
                 selected_arguments["action_approval_id"] = approval_id
-            if _cached_result is not None and policy.effect == "read_only":
-                return {**_cached_result, "cache_hit": True}
+            if (_cached_result is not None and policy.effect == "read_only"
+                    and (not _cached_source_revision
+                         or _cached_source_revision == self.scheduling_revision(name, selected_arguments))):
+                from mana_agent.repository_evidence.observations import source_digest
+
+                try:
+                    current = (not _cached_source_revision
+                               or _cached_result.get("sha256") == source_digest(self.repo_root, selected_arguments["path"]))
+                except (OSError, ValueError):
+                    current = False
+                if current:
+                    # ToolRunner admits this selection and issues its own receipt.
+                    cached = {key: value for key, value in _cached_result.items() if key not in {
+                        "execution", "mutations", "artifact_ref", "repository_evidence_refs", "retained_detail_identity",
+                    }} | {"cache_hit": True}
+                    if isinstance(cached.get("source_evidence"), dict) and isinstance(cached.get("content"), str):
+                        cached["source_evidence"] = {**cached["source_evidence"], "excerpt": cached["content"][:12000]}
+                    return cached
             if self.evidence_tools is not None and name in self.evidence_tools.definitions:
                 try:
                     return self.evidence_tools.invoke(name, selected_arguments, call_id=cid)
@@ -390,7 +418,7 @@ class ToolExecutionDispatcher:
         def execute(selected_arguments):
             if count_admitted and callable(charge):
                 charge()
-            if policy.effect != "read_only":
+            if policy.effect != "read_only" or _cached_source_revision:
                 return execute_once(selected_arguments)
             if name in self.extra_tools or tool_name in self.extra_tools:
                 return execute_once(selected_arguments)

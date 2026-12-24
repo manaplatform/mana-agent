@@ -1348,18 +1348,9 @@ class ExecutionSupervisor:
         """Resume an existing, still-valid leased attempt without creating a rival attempt."""
 
         def resume(task: TaskRecord) -> None:
-            if task.attempt_id != attempt_id:
-                raise StaleLeaseError("attempt no longer owns the task")
             if task.waiting_inbox_item_id:
                 raise LeaseConflictError("task is waiting for human inbox response")
-            if task.state in {ExecutionState.WAITING, ExecutionState.QUEUED}:
-                self._check_child_capacity(task, ExecutionState.RUNNING)
-                # Re-acquire lease for the resuming attempt since it was released while waiting
-                task.lease_owner = task.lease_owner or f"resumed:{attempt_id}"
-                task.lease_token = _token_hash(lease_token)
-                task.lease_expires_at = self.clock() + timedelta(seconds=self.config.lease_seconds)
-            else:
-                self._validate_lease(task, attempt_id=attempt_id, lease_token=lease_token)
+            self._validate_lease(task, attempt_id=attempt_id, lease_token=lease_token)
             if task.state == ExecutionState.RUNNING:
                 task.heartbeat_at = task.updated_at = self.clock()
                 return
@@ -1367,6 +1358,7 @@ class ExecutionSupervisor:
                 raise LeaseConflictError(
                     f"task cannot resume its active attempt from state {task.state.value}"
                 )
+            self._check_child_capacity(task, ExecutionState.RUNNING)
             if task.state == ExecutionState.QUEUED:
                 validate_transition(task.state, ExecutionState.LEASED)
                 task.state = ExecutionState.LEASED

@@ -70,11 +70,6 @@ class ActivityContext:
                         lease_token = lane_exec.supervisor_lease_token
                 except Exception:
                     pass
-            if task.state == ExecutionState.QUEUED and not task.cancellation_status and not task.waiting_inbox_item_id:
-                try:
-                    task = self.supervisor.resume_running(self.task_id, attempt_id=attempt_id, lease_token=lease_token)
-                except Exception:
-                    pass
             self.supervisor._validate_lease(task, attempt_id=attempt_id, lease_token=lease_token)
             if task.state != ExecutionState.RUNNING or task.cancellation_status is not None:
                 raise StaleLeaseError("activity belongs to a retired or cancelled execution attempt")

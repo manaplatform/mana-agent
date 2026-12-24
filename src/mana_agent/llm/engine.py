@@ -305,6 +305,7 @@ class NativeLLMEngine:
                 if call.name not in offered:
                     detail = "The provider called a tool outside the offered set."
                     error = InvalidResponseError(detail, public_detail=detail, reason_code="tool_not_offered")
+                    error.tool_name = call.name
                     error.selection_identity = hashlib.sha256(call.name.encode()).hexdigest()
                     raise error
                 validator = self._tool_argument_validators.get(call.name)

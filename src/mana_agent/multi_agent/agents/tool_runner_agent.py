@@ -596,11 +596,21 @@ class ToolRunnerAgent:
                 old_fingerprint, result = self.results[request.tool_call_id]
                 if old_fingerprint != fingerprint:
                     raise ExecutionAuthorityError("A tool-call identity cannot be reused with different arguments")
+                replay = RunningOperation(request, a, self)
+                replay.validate_live()
+                if request.tool_name == "read_file" and result.result.get("source_evidence"):
+                    from mana_agent.repository_evidence.observations import source_digest
+
+                    source = result.result["source_evidence"]
+                    try:
+                        current = source_digest(Path(request.workspace_root), source["path"]) == source["sha256"]
+                    except (OSError, ValueError, KeyError):
+                        current = False
+                    if not current:
+                        raise ExecutionAuthorityError("The prior read is stale. Select a new call for current source.")
                 if request.tool_name == "retrieve_repository_evidence":
                     from mana_agent.tools.hybrid_retrieval import revalidate_replay
 
-                    replay = RunningOperation(request, a, self)
-                    replay.validate_live()
                     result = result.model_copy(deep=True)
                     revalidate_replay(Path(request.workspace_root), a.workspace.repository_path,
                                       result.result, request.arguments, replay.check_active)

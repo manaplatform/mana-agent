@@ -6,6 +6,14 @@ All notable repository changes should be recorded here.
 
 ### Adaptive coding
 
+- 2026-12-25 — Stabilize P1-E1 approval recovery, verification, and local
+  scheduling. Require a fresh claim after durable human waits and current
+  ToolRunner receipts for required verification. Repair failed dependency
+  branches while retaining independent observations. Compare the scheduler with
+  the pinned P1-E0 implementation. Verify with
+  `venv/bin/python -m pytest -q tests/test_parallel_tool_scheduler.py tests/coding/test_approval_binding_regressions.py tests/gateway/test_debug_plan_mode_contract.py tests/test_intent_driven_discovery.py`.
+  See the [cumulative evaluation procedure](docs/evals/p1-e1.md).
+
 - 2026-12-24 — Use model-turn and tool-call estimates for accounting in
   supervised realtime Internal AUTO and DEBUG. Continue the same assignment
   across usage milestones, keep provider admission and verification in force,

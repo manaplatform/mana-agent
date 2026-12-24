@@ -165,11 +165,15 @@ def isolated_check_follows_latest_write(operations: list[dict[str, Any]]) -> boo
 
 def validate_adaptive_group(
     calls: list[dict[str, Any]], budget: AdaptiveWriteBudget | None, offered_names: set[str],
+    *, unauthorized_names: frozenset[str] = frozenset(),
 ) -> tuple[list[dict[str, Any]], tuple[str, str] | None, str | None]:
     from mana_agent.tools.repository import DiscoveryScopeRequired, validate_delegated_discovery
     from mana_agent.tools.repository_search import InvalidSearchPattern
 
     names = [call["name"] for call in calls]
+    for call in calls:
+        if call["name"] in unauthorized_names:
+            return [], ("TOOL_NOT_AUTHORIZED", "This tool is outside the assignment's authorization."), call["id"]
     if budget is not None and (rejection := budget.reject_group(names)):
         return [], rejection, None
     if not offered_names.issuperset(names):

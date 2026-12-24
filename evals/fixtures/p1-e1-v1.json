@@ -248,6 +248,7 @@
       "independent_pairs": [],
       "prohibited_overlaps": [["parent", "child"]],
       "required_order": [["parent", "child"]],
+      "expected_status": {"parent": "failed", "child": "completed"},
       "expect_graph_error": false,
       "parallel_suitable": false
     },
@@ -329,6 +330,22 @@
       "required_order": [],
       "expect_graph_error": false,
       "parallel_suitable": false
+    },
+    {
+      "id": "hold-shell-effects",
+      "split": "held-out",
+      "family": "effects",
+      "files": {"pkg/a.py": "keep"},
+      "operations": [
+        {"id": "pwd", "name": "run_command", "arguments": {"argv": ["pwd"]}, "delay_ms": 26},
+        {"id": "read", "name": "read_file", "arguments": {"path": "pkg/a.py"}, "delay_ms": 23},
+        {"id": "unknown", "name": "run_command", "arguments": {"command": "find . -delete"}, "delay_ms": 10}
+      ],
+      "independent_pairs": [["pwd", "read"]],
+      "prohibited_overlaps": [["pwd", "unknown"], ["read", "unknown"]],
+      "required_order": [["pwd", "unknown"], ["read", "unknown"]],
+      "expect_graph_error": false,
+      "parallel_suitable": true
     },
     {
       "id": "hold-critical-path",

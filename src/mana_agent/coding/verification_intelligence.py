@@ -1044,8 +1044,10 @@ def verification_assessment(
         # Recognized pytest runs with missing per-test outcomes have unknown coverage.
         # Preserve project-specific acceptance commands for tasks without named tests.
         reported = pytest_arguments(receipt["argv"]) is None or bool(execution["verified_scope"])
-        passing_checks[check_identity(receipt)] = reported and qualifies_for_completion(
-            receipt, require_runtime=bool(scope.get("requires_runtime")))
+        passing_checks[check_identity(receipt)] = (
+            reported and changed_sources <= bound_sources
+            and qualifies_for_completion(receipt, require_runtime=bool(scope.get("requires_runtime")))
+        )
         unavailable |= receipt.get("verification_available") is False or receipt.get("exit_code") in {None, 126, 127}
         failed |= receipt.get("passed") is False
     any_pass = any(passing_checks.values())
