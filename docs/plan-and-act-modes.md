@@ -18,6 +18,8 @@ PLAN and staged workflows execute `inspect` batches through the current task's r
 
 With the realtime Internal backend, AUTO can start with an edit, read, search, or diagnostic. It can maintain a working breakdown during a large change and verify incrementally. Production capability changes require connected source references and passing isolated verification. Tool and action approvals still apply. The existing staged workflow handles external Codex, explicit Batch, and saved plan revisions.
 
+For supervised realtime Internal AUTO and DEBUG, model-turn and tool-call estimates provide usage milestones. Coding keeps authorized actions available when it reaches an estimate. The existing accounting reservation, provider limits, execution deadline, and required verification still apply.
+
 When Codex worktree isolation is enabled, AUTO and DEBUG repairs inspect, patch, and verify in the task's assigned worktree. The result reports the verified worktree path for review. The primary checkout retains the user's changes.
 
 When a verification command fails, native Coding receives the exit code and output in the same loop. It may inspect the cause, edit, and rerun the required checks. Verification is tied to the versions of the changed files, so later changes require a fresh check. Unavailable verification environments produce a blocked result with the task's evidence preserved.
@@ -60,6 +62,6 @@ Patch proposals and application use the assigned checkout. In the staged workflo
 
 ## Debug a failure
 
-Describe the failure in ordinary chat. A stack trace, failing command, or affected file and line helps Mana select the first action. Ask it to diagnose the problem or to diagnose and fix it. Realtime Internal DEBUG can read the identified code, apply the smallest supported repair, and iterate on a focused build or check in the assigned checkout. The Textual execution stream shows failed builds, budget renewals, and repeated actions without progress. [Adaptive coding runtime](adaptive-coding-runtime.md)
+Describe the failure in ordinary chat. A stack trace, failing command, or affected file and line helps Mana select the first action. Ask it to diagnose the problem or to diagnose and fix it. Realtime Internal DEBUG can read the identified code, apply the smallest supported repair, and iterate on a focused build or check in the assigned checkout. The Textual execution stream shows failed builds, usage milestones, and repeated actions without progress. [Adaptive coding runtime](adaptive-coding-runtime.md)
 
 A reproduction command that expects failure requires a literal output marker that identifies the intended failure. If the evidence cannot establish that diagnostic, the repair plan can record the uncertainty and use a regression check that expects to pass. The same decision rules apply when repository inspection reaches its no-progress limit and the workflow must use saved observations.

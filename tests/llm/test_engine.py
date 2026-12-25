@@ -469,6 +469,7 @@ def test_luna_entry_route_refreshes_despite_recent_model_list(native_profile, tm
     catalog_started = asyncio.Event()
     provider_requests = []
     inference_requests = []
+    activity = []
 
     async def fetch_records(**connection):
         provider_requests.append(connection)
@@ -497,6 +498,8 @@ def test_luna_entry_route_refreshes_despite_recent_model_list(native_profile, tm
     monkeypatch.setattr(discovery, "fetch_records", fetch_records)
     monkeypatch.setattr(discovery, "catalog", public_catalog)
     monkeypatch.setattr(model, "_adapter", Adapter)
+    monkeypatch.setattr("mana_agent.llm.engine._emit_inference_activity",
+                        lambda event, **fields: activity.append((event, fields)))
     if case == "renewed":
         _, decision = _invoke_routing_model(model, [UserMessage("ping")])
         assert decision["route"] == "conversation"
@@ -509,6 +512,61 @@ def test_luna_entry_route_refreshes_despite_recent_model_list(native_profile, tm
         assert not inference_requests
     connection, = provider_requests
     assert connection["detail_models"] == {model.model}
+    initial, settled = [fields for event, fields in activity if event == "model.metadata"]
+    assert initial["status"] == "running"
+    assert settled["status"] == ("success" if case == "renewed" else "failed")
+    assert initial["operation_id"] == settled["operation_id"]
+    assert settled["metadata"]["model"] == model.model
+
+
+def test_entry_route_refresh_timeout_keeps_a_reason(native_profile, tmp_path, monkeypatch):
+    from mana_agent.gateway.entry_routing import (
+        EntryRouteContext, EntryRouteRegistry, EntryRouter, EntryRoutingError, RouteAvailability, RouteRegistration,
+    )
+    from mana_agent.llm.discovery import ModelDiscoveryService
+
+    monkeypatch.setenv("MANA_HOME", str(tmp_path))
+    model = NativeLLMEngine(provider="openai", model="gpt-6-luna", api_key="fixture-key",
+                            base_url="https://provider.example/v1", endpoint="responses")
+    model.metadata_discovery = ModelDiscoveryService()
+
+    async def timed_out(**_kwargs):
+        raise asyncio.TimeoutError()
+
+    monkeypatch.setattr(model.metadata_discovery, "refresh_metadata", timed_out)
+    monkeypatch.setattr(model, "profile", lambda *args, **kwargs: native_profile)
+    native_profile.facts["output_text"] = native_profile.facts["output_text"].model_copy(
+        update={"state": "STALE", "method": "expired"},
+    )
+
+    with pytest.raises(CapabilityError, match="metadata refresh timed out"):
+        model.decide_sync([UserMessage("ping")], {"type": "object"})
+
+    registry = EntryRouteRegistry()
+    registry.register(RouteRegistration(
+        "conversation", "Direct reply", lambda: RouteAvailability(available=True),
+    ))
+    router = EntryRouter(llm=model, registry=registry)
+    with pytest.raises(EntryRoutingError, match="Reason: openai/gpt-6-luna: Model metadata refresh timed out"):
+        router.route(user_prompt="ping", context=EntryRouteContext(session_id="s", conversation_id="s", turn_id="t"))
+
+
+def test_blank_routing_exception_keeps_the_exception_type():
+    from mana_agent.gateway.entry_routing import (
+        EntryRouteContext, EntryRouteRegistry, EntryRouter, EntryRoutingError, RouteAvailability, RouteRegistration,
+    )
+
+    class BlankTimeoutMock:
+        def decide_sync(self, messages, schema):
+            raise TimeoutError()
+
+    registry = EntryRouteRegistry()
+    registry.register(RouteRegistration(
+        "conversation", "Direct reply", lambda: RouteAvailability(available=True),
+    ))
+    router = EntryRouter(llm=BlankTimeoutMock(), registry=registry)
+    with pytest.raises(EntryRoutingError, match="Reason: TimeoutError"):
+        router.route(user_prompt="ping", context=EntryRouteContext(session_id="s", conversation_id="s", turn_id="t"))
 
 
 @pytest.mark.parametrize("case", ["newer_bound_cache", "expired_tools", "tools_missing_after_refresh"])
@@ -1214,6 +1272,84 @@ def test_anthropic_mode_decision_uses_messages_and_preserves_validation(tmp_path
         assert "maxLength" not in objective
         assert "maxLength: 2000" in objective["description"]
     assert requests[0]["extra_body"] == requests[1]["extra_body"]
+
+
+@pytest.mark.parametrize("corrected", [True, False])
+def test_qwen_token_plan_entry_route_uses_one_decision_tool(native_profile, monkeypatch, corrected):
+    import json
+
+    from mana_agent.config.model_catalog import QWEN_TOKEN_PLAN_BASE_URL
+    from mana_agent.gateway.entry_routing import EntryRoutingOutput, _invoke_routing_model
+    from mana_agent.llm.errors import StructuredOutputError
+    from mana_agent.llm.providers.openai import OpenAIProvider
+
+    # Even when native JSON Schema is advertised, use the client tool for routing.
+    native_profile.facts.pop("tool_choice")
+    bodies = []
+
+    class Client:
+        async def create(self, **body):
+            bodies.append(body)
+            args = {"route": "coding", "confidence": 0.9, "reason": "Investigate and fix the failure."}
+            if corrected and len(bodies) == 2:
+                args.update(
+                    required_sources=["repository"], source_message_ids=["user-1"],
+                    runtime_capability_change=False,
+                    coding_workflow={
+                        "mode": "debug", "objective": "Repair missing output",
+                        "reason": "The user reported a failure.", "investigation_scope": "Output handling",
+                        "expected_result": "The command displays the result.",
+                        "risk_and_uncertainty": "The cause is unknown.",
+                        "verification_requirements": ["Reproduce the failure and verify the repair."],
+                        "requested_effect": "write",
+                    },
+                )
+            return {"choices": [{"finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": None,
+                "tool_calls": [{"id": "decision", "type": "function", "function": {
+                    "name": "record_decision", "arguments": json.dumps(args),
+                }}],
+            }}]}
+
+    client = Client()
+    client.chat = client
+    client.completions = client
+    connection = dict(
+        provider="openrouter", base_url=QWEN_TOKEN_PLAN_BASE_URL, api_key="fixture-key",
+        endpoint="chat_completions",
+    )
+    model = NativeLLMEngine(
+        model="deepseek-v4.1-flash", adapter=OpenAIProvider(**connection, client=client), **connection,
+    )
+    monkeypatch.setattr(model, "profile", lambda *args, **kwargs: native_profile)
+    messages = [UserMessage("Investigate missing output and fix it.")]
+    if corrected:
+        decision, _ = _invoke_routing_model(model, messages)
+        assert decision.route == "coding"
+        assert decision.coding_workflow.mode == "debug"
+    else:
+        with pytest.raises(StructuredOutputError, match="still invalid after one correction.*required_sources"):
+            _invoke_routing_model(model, messages)
+    assert len(bodies) == 2
+    for body in bodies:
+        assert "response_format" not in body
+        assert "tool_choice" not in body
+        tool, = body["tools"]
+        assert tool["function"]["name"] == "record_decision"
+        assert tool["function"]["parameters"] == EntryRoutingOutput.model_json_schema()
+    assert "missing required_sources" in bodies[1]["messages"][-1]["content"]
+
+
+def test_qwen_token_plan_entry_route_requires_tool_evidence(native_profile, monkeypatch):
+    from mana_agent.config.model_catalog import QWEN_TOKEN_PLAN_BASE_URL
+    from mana_agent.gateway.entry_routing import _invoke_routing_model
+
+    native_profile.facts.pop("tool_calling")
+    model = engine(native_profile, monkeypatch, object())
+    model.base_url = QWEN_TOKEN_PLAN_BASE_URL
+    model.endpoint = "chat_completions"
+    with pytest.raises(CapabilityError, match="tool_calling"):
+        _invoke_routing_model(model, [UserMessage("Hello")])
 
 
 @pytest.mark.parametrize("status", [200, 400])

@@ -297,9 +297,12 @@ def execute_registered_mutation_command(
     *, repo_root: Path, command: MutationCommand, task_id: str = "",
 ) -> WorkResult:
     from mana_agent.multi_agent.runtime.tool_call_gate import execute_host_operation
+
+    if validate_mutation_command(command):
+        return _execute_registered_mutation_command(repo_root=repo_root, command=command)
     payload = execute_host_operation(root=repo_root, task_id=task_id or command.plan_id,
         tool_name=command.tool_name, arguments=command.tool_args,
-        call_id=f"{command.plan_id}:mutation", effect="mutation",
+        call_id=f"{command.plan_id}:mutation", effect="mutation", surface="work_queue",
         implementation=lambda args: _execute_registered_mutation_command(repo_root=repo_root, command=command).model_dump())
     return WorkResult.model_validate({key: value for key, value in payload.items() if key not in {"execution", "mutations"}})
 
@@ -1277,7 +1280,7 @@ class QueueManager:
         result = execute_host_operation(root=self.repo_root,
             task_id=getattr(self, "_execution_task_id", ""), tool_name="git_generic" if argv[0] == "git" else "verify_selected_commands",
             arguments={"argv": list(argv), "args": list(argv[1:]) if argv[0] == "git" else [], "cwd": str(self.repo_root)},
-            effect="command", implementation=lambda args: _process_result(run_streaming_process(argv, **kwargs)))
+            effect="command", surface="work_queue", implementation=lambda args: _process_result(run_streaming_process(argv, **kwargs)))
         return subprocess.CompletedProcess(argv, result.get("returncode", 1), result.get("stdout", ""), result.get("stderr", result.get("error", "")))
 
     def _git_diff_names(self) -> set[str]:

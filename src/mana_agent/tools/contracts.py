@@ -6,6 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from mana_agent.tool_runtime.registry import ToolRegistration
 from mana_agent.tools.repository import DISCOVERY_DESCRIPTION
 
 
@@ -194,7 +195,7 @@ def _document_create_content_schema() -> dict[str, Any]:
     }
 
 
-def _git_tool_contracts(common_error: dict[str, Any]) -> list[ToolContract]:
+def _git_tool_contracts(common_error: dict[str, Any]) -> list[ToolRegistration]:
     base_output = _schema(
         {
             "ok": {"type": "boolean"},
@@ -261,23 +262,28 @@ def _git_tool_contracts(common_error: dict[str, Any]) -> list[ToolContract]:
         ("git.generic", "Run a dynamically discovered Git command as an argv list.", {"repo_path": {"type": "string"}, "args": {"type": "array"}, "timeout": {"type": "integer"}, "allow_protected": {"type": "boolean"}}, ["args"]),
         ("git.help", "Return common help, command help, or dynamically discovered git help -a commands.", {"repo_path": {"type": "string"}, "command": {"type": "string"}, "all": {"type": "boolean"}, "refresh": {"type": "boolean"}, "timeout": {"type": "integer"}}, None),
     ]
+    reads = {"git.status", "git.diff", "git.log", "git.show", "git.branch", "git.remote", "git.help"}
     return [
-        ToolContract(
-            name=name,
+        ToolRegistration(
+            name=name, provider='git', category='git', repository=True,
             description=description,
-            input_schema=_schema({**properties, "action_approval_id": {"type": "string", "description": "Grant for the exact pending Git action, if approved."}}, required),
-            required_capability="git_execution",
-            effect="read_only" if name in {"git.status", "git.diff", "git.log", "git.show", "git.branch", "git.remote", "git.help"} else "command",
-            output_schema=base_output,
-            error_format=common_error,
-            safety_rules=safety,
+            groups=("edit",) if name == "git.diff" else (),
+            aliases=(name.replace(".", "_"),),
+            surfaces=frozenset(('coding', 'chat_catalog', 'route')),
+            schema=lambda properties=properties, required=required: _schema({**properties, "action_approval_id": {"type": "string", "description": "Grant for the exact pending Git action, if approved."}}, required),
+            capability="git_execution",
+            effect="read_only" if name in reads else "command",
+            lane_capabilities=("git_read",) if name in reads else ("git_write",),
+            output=base_output,
+            error=common_error,
+            safety_rules=tuple(safety),
             examples=[{"input": {key: value for key, value in ({"args": ["status"]} if name == "git.generic" else {}).items()}}],
         )
         for name, description, properties, required in specs
     ]
 
 
-def _document_tool_contracts(common_error: dict[str, Any]) -> list[ToolContract]:
+def _document_tool_contracts(common_error: dict[str, Any]) -> list[ToolRegistration]:
     base_output = _schema(
         {
             "ok": {"type": "boolean"},
@@ -393,33 +399,35 @@ def _document_tool_contracts(common_error: dict[str, Any]) -> list[ToolContract]
             {"path": "docs/generated-report.docx", "explicit": True},
         ),
     ]
+    writes = {"document_create", "document_update", "document_delete"}
     return [
-        ToolContract(
-            name=name,
+        ToolRegistration(
+            name=name, provider='document', category='document', repository=True,
             description=description,
-            input_schema=_schema(properties, required),
-            required_capability="document",
-            effect="read_only" if name in {"document_detect", "document_query", "document_read", "document_search", "document_inspect", "document_extract", "document_analyze", "document_list", "document_metadata"} else "mutation",
-            output_schema=base_output,
-            error_format=common_error,
-            safety_rules=safety,
+            groups=("edit",) if name in writes else (),
+            lane_capabilities=("repository_write",) if name in writes else ("repository_read",),
+            surfaces=frozenset(('coding', 'chat_catalog')),
+            schema=lambda properties=properties, required=required: _schema(properties, required),
+            capability="document",
+            effect="mutation" if name in writes else "read_only",
+            output=base_output,
+            error=common_error,
+            safety_rules=tuple(safety),
             examples=[{"input": example}],
         )
         for name, description, properties, required, example in specs
     ]
 
 
-def coding_tool_contracts() -> list[ToolContract]:
+def coding_tool_registrations() -> list[ToolRegistration]:
     """Return contracts for the built-in coding-agent tool surface."""
-
-    from mana_agent.connectors.email.tools import email_tool_contracts
 
     common_error = {
         "ok": False,
         "error": {"code": "string", "message": "string", "details": "object"},
     }
-    email_contracts = [c.model_copy(update={"required_capability": "email", "effect": "external", "repository_operation": False}) for c in email_tool_contracts()]
     from mana_agent.coding.working_context import CodingContextSelection
+    from mana_agent.tools.hybrid_retrieval import RETRIEVE, RetrievalSelection
 
     structural_location = {
         "path": {"type": "string"}, "symbol": {"type": "string"},
@@ -428,23 +436,47 @@ def coding_tool_contracts() -> list[ToolContract]:
     structural_scope = {**_DISCOVERY_PROPERTIES, "path": structural_location["path"],
                         "limit": {"type": "integer", "minimum": 1, "maximum": 1000}}
     contracts = [
-        *email_contracts,
-        ToolContract(
+        ToolRegistration(
+            name=RETRIEVE, provider="search", category="search", capability="repository_read",
+            lane_capabilities=("repository_read",), effect="read_only", repository=True,
+            surfaces=frozenset(("coding",)),
+            output_kind="candidates",
+            description=("Rank relevant repository ranges and structural candidates in a selected scope. "
+                         "Use exact_path or exact_symbol for known locations, or select graph with a path or symbol seed. "
+                         + DISCOVERY_DESCRIPTION),
+            schema=RetrievalSelection,
+            output=lambda: _schema({"candidates": {"type": "array"}, "coverage": {"type": "object"}}),
+            error=common_error,
+            safety_rules=["Read only within the assigned worktree and selected scope.",
+                          "Ranked candidates require independent evidence validation."],
+            examples=[{"input": {"query": "SubscriptionProvisioningService", "paths": ["src"], "mode": "exact_symbol"}}],
+        ),
+        ToolRegistration(
             name="repo_search",
+            lane_capabilities=('repository_read',),
+            provider='search', category='search', capability='repository_read',
+            effect='read_only', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
+            groups=('file_system', 'inspect', 'search'),
+            output_kind="matches",
             description="Search repository text with regex or literal matching. " + DISCOVERY_DESCRIPTION,
-            input_schema=_schema(
+            schema=lambda: _schema(
                 _TEXT_SEARCH_PROPERTIES,
                 ["query"],
             ),
-            output_schema=_schema({"matches": {"type": "array"}, "truncated": {"type": "boolean"}}),
-            error_format=common_error,
+            output=lambda: _schema({"matches": {"type": "array"}, "truncated": {"type": "boolean"}}),
+            error=common_error,
             safety_rules=["Search is read-only.", "Binary files and ignored metadata directories are skipped."],
             examples=[{"input": {"query": "class CodingAgent", "glob": "*coding_agent.py", "regex": False}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="read_file",
+            lane_capabilities=('repository_read',),
+            provider='repository', category='repository', capability='repository_read',
+            effect='read_only', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
+            groups=('file_system', 'inspect'),
+            output_kind="source",
             description="Read a known repository file. Omit the range to read the whole file if it fits the output budget; use line bounds for focused or oversized files.",
-            input_schema=_schema(
+            schema=lambda: _schema(
                 {
                     "path": {"type": "string"},
                     "mode": {"enum": ["line", "full"]},
@@ -453,7 +485,7 @@ def coding_tool_contracts() -> list[ToolContract]:
                 },
                 ["path"],
             ),
-            output_schema=_schema(
+            output=lambda: _schema(
                 {
                     "file_path": {"type": "string"},
                     "normalized_path": {"type": "string"},
@@ -471,7 +503,7 @@ def coding_tool_contracts() -> list[ToolContract]:
                     "covered_range": {"type": "array"},
                 }
             ),
-            error_format=common_error,
+            error=common_error,
             safety_rules=[
                 "Reject paths outside the project root.",
                 "Reject binary files.",
@@ -480,12 +512,15 @@ def coding_tool_contracts() -> list[ToolContract]:
             ],
             examples=[{"input": {"path": "src/mana_agent/multi_agent/runtime/ask_agent.py", "mode": "full"}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="read_skill",
+            lane_capabilities=('repository_read',),
+            provider='repository', category='repository', capability='repository_read',
+            effect='read_only', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
             description="Load one full skills/<skill_name>/SKILL.md body on demand after matching the compact skill index.",
-            input_schema=_schema({"skill_name": {"type": "string"}}, ["skill_name"]),
-            output_schema=_schema({"content": {"type": "string"}}),
-            error_format=common_error,
+            schema=lambda: _schema({"skill_name": {"type": "string"}}, ["skill_name"]),
+            output=lambda: _schema({"content": {"type": "string"}}),
+            error=common_error,
             safety_rules=[
                 "Validate skill_name.",
                 "Never load all skills eagerly.",
@@ -495,12 +530,16 @@ def coding_tool_contracts() -> list[ToolContract]:
         ),
         *_document_tool_contracts(common_error),
         *_git_tool_contracts(common_error),
-        ToolContract(
+        ToolRegistration(
             name="repo_batch_read",
+            lane_capabilities=('repository_read',),
+            provider='repository', category='repository', capability='repository_read',
+            effect='read_only', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
+            groups=('file_system', 'inspect'),
             description="Read multiple repository text files in one call with per-file errors and truncation metadata.",
-            input_schema=_schema({"files": {"type": "array"}}, ["files"]),
-            output_schema=_schema({"files": {"type": "array"}, "errors": {"type": "array"}, "truncated": {"type": "boolean"}}),
-            error_format=common_error,
+            schema=lambda: _schema({"files": {"type": "array"}}, ["files"]),
+            output=lambda: _schema({"files": {"type": "array"}, "errors": {"type": "array"}, "truncated": {"type": "boolean"}}),
+            error=common_error,
             safety_rules=[
                 "Validate every path is inside the repository.",
                 "Return per-file errors instead of failing the whole batch.",
@@ -508,12 +547,16 @@ def coding_tool_contracts() -> list[ToolContract]:
             ],
             examples=[{"input": {"files": ["src/a.py", "src/b.py"]}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="repo_batch_search",
+            lane_capabilities=('repository_read',),
+            provider='search', category='search', capability='repository_read',
+            effect='read_only', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
+            groups=('file_system', 'inspect', 'search'),
             description="Run independent scoped repository queries in one tool call. " + DISCOVERY_DESCRIPTION,
-            input_schema=_schema({"patterns": {"type": "array", "items": _schema(_TEXT_SEARCH_PROPERTIES, ["query"])}}, ["patterns"]),
-            output_schema=_schema({"results": {"type": "array"}, "errors": {"type": "array"}}),
-            error_format=common_error,
+            schema=lambda: _schema({"patterns": {"type": "array", "items": _schema(_TEXT_SEARCH_PROPERTIES, ["query"])}}, ["patterns"]),
+            output=lambda: _schema({"results": {"type": "array"}, "errors": {"type": "array"}}),
+            error=common_error,
             safety_rules=[
                 "Prefer ripgrep-like exact search semantics through repository-local text search.",
                 "Use this instead of multiple repo_search calls for independent queries.",
@@ -521,10 +564,13 @@ def coding_tool_contracts() -> list[ToolContract]:
             ],
             examples=[{"input": {"patterns": [{"query": "Skill", "glob": "*skill*.py", "regex": False, "limit": 20}]}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="batch_read_files",
+            lane_capabilities=('repository_read',),
+            provider='repository', category='repository', capability='repository_read',
+            effect='read_only', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
             description="Read multiple repository files with per-file SHA-256 hashes and line ranges within a shared output budget.",
-            input_schema=_schema(
+            schema=lambda: _schema(
                 {
                     "files": {"type": "array", "description": "Array of file paths or spec objects with optional start_line/end_line"},
                     "max_bytes": {"type": "integer", "description": "Maximum total bytes across all files"},
@@ -533,8 +579,8 @@ def coding_tool_contracts() -> list[ToolContract]:
                 },
                 ["files"],
             ),
-            output_schema=_schema({"ok": {"type": "boolean"}, "files": {"type": "array"}, "errors": {"type": "array"}, "total_files": {"type": "integer"}}),
-            error_format=common_error,
+            output=lambda: _schema({"ok": {"type": "boolean"}, "files": {"type": "array"}, "errors": {"type": "array"}, "total_files": {"type": "integer"}}),
+            error=common_error,
             safety_rules=[
                 "Reject paths outside project root, symlink escapes, and directory traversal.",
                 "Skip binary files safely.",
@@ -542,10 +588,13 @@ def coding_tool_contracts() -> list[ToolContract]:
             ],
             examples=[{"input": {"files": ["src/agent.py", "src/loop.py", {"path": "src/tools.py", "start_line": 1, "end_line": 50}]}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="batch_write_files",
+            lane_capabilities=('repository_write',),
+            provider='repository', category='repository', capability='repository_write',
+            effect='mutation', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
             description="Write multiple repository files atomically with optimistic concurrency verification, conflict detection, and transactional rollback.",
-            input_schema=_schema(
+            schema=lambda: _schema(
                 {
                     "writes": {
                         "type": "array",
@@ -556,7 +605,7 @@ def coding_tool_contracts() -> list[ToolContract]:
                 },
                 ["writes"],
             ),
-            output_schema=_schema(
+            output=lambda: _schema(
                 {
                     "ok": {"type": "boolean"},
                     "results": {"type": "array"},
@@ -565,7 +614,7 @@ def coding_tool_contracts() -> list[ToolContract]:
                     "error": {"type": "string"},
                 }
             ),
-            error_format=common_error,
+            error=common_error,
             safety_rules=[
                 "Verify expected_sha256 against existing content to prevent silent overwrites.",
                 "Stage writes into temporary files and replace atomically.",
@@ -573,10 +622,13 @@ def coding_tool_contracts() -> list[ToolContract]:
             ],
             examples=[{"input": {"writes": [{"path": "a.py", "content": "x = 1\n", "expected_sha256": "abc..."}, {"path": "b.py", "content": "y = 2\n"}]}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="batch_apply_patches",
+            lane_capabilities=('repository_write',),
+            provider='repository', category='repository', capability='repository_write',
+            effect='mutation', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
             description="Validate and apply multiple Codex patches in one batch with dry-run verification and transactional rollback.",
-            input_schema=_schema(
+            schema=lambda: _schema(
                 {
                     "patches": {"type": "array", "description": "List of patch items with patch text and optional approval ID"},
                     "action_approval_id": {"type": "string"},
@@ -585,7 +637,7 @@ def coding_tool_contracts() -> list[ToolContract]:
                 },
                 ["patches"],
             ),
-            output_schema=_schema(
+            output=lambda: _schema(
                 {
                     "ok": {"type": "boolean"},
                     "results": {"type": "array"},
@@ -593,54 +645,63 @@ def coding_tool_contracts() -> list[ToolContract]:
                     "rollback_performed": {"type": "boolean"},
                 }
             ),
-            error_format=common_error,
+            error=common_error,
             safety_rules=[
                 "Dry run validate all patches prior to application.",
                 "Capture snapshots and restore on partial failure when rollback_on_failure=True.",
             ],
             examples=[{"input": {"patches": [{"patch": "*** Begin Patch\n..."}, {"patch": "*** Begin Patch\n..."}]}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="batch_search_files",
+            lane_capabilities=('repository_read',),
+            provider='search', category='search', capability='repository_read',
+            effect='read_only', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
             description="Run multiple scoped regex or literal searches. " + DISCOVERY_DESCRIPTION,
-            input_schema=_schema(
+            schema=lambda: _schema(
                 {
                     "patterns": {"type": "array", "items": _schema(_TEXT_SEARCH_PROPERTIES, ["query"])},
                     "concurrency": {"type": "integer", "description": "Search worker concurrency limit"},
                 },
                 ["patterns"],
             ),
-            output_schema=_schema({"ok": {"type": "boolean"}, "results": {"type": "array"}, "errors": {"type": "array"}}),
-            error_format=common_error,
+            output=lambda: _schema({"ok": {"type": "boolean"}, "results": {"type": "array"}, "errors": {"type": "array"}}),
+            error=common_error,
             safety_rules=["Read-only.", "Respect per-pattern search limits.", "Skip ignored directories and binary files."],
             examples=[{"input": {"patterns": [{"query": "class InternalCodingEngine", "glob": "*.py"}, {"query": "batch_read_files"}]}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="batch_list_files",
+            lane_capabilities=('repository_read',),
+            provider='repository', category='repository', capability='repository_read',
+            effect='read_only', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
             description="List files matching multiple scoped patterns. " + DISCOVERY_DESCRIPTION,
-            input_schema=_schema(
+            schema=lambda: _schema(
                 {
                     "queries": {"type": "array", "description": "Scoped glob strings or objects with glob, paths, and repository_reason for unrestricted scope"},
                     "limit": {"type": "integer", "description": "Maximum files returned per pattern"},
                 },
                 ["queries"],
             ),
-            output_schema=_schema({"ok": {"type": "boolean"}, "results": {"type": "array"}, "total_patterns": {"type": "integer"}}),
-            error_format=common_error,
+            output=lambda: _schema({"ok": {"type": "boolean"}, "results": {"type": "array"}, "total_patterns": {"type": "integer"}}),
+            error=common_error,
             safety_rules=["Read-only.", "Traverses repository files once to avoid redundant filesystem scans."],
             examples=[{"input": {"queries": ["src/**/*.py", "tests/**/test_*.py"]}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="batch_move_files",
+            lane_capabilities=('repository_write',),
+            provider='repository', category='repository', capability='repository_write',
+            effect='mutation', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
             description="Move or rename multiple repository files safely with boundary checks and transactional recovery.",
-            input_schema=_schema(
+            schema=lambda: _schema(
                 {
                     "moves": {"type": "array", "description": "List of move objects with source, destination, and overwrite flag"},
                     "rollback_on_failure": {"type": "boolean", "description": "Restore moved files if an operation fails"},
                 },
                 ["moves"],
             ),
-            output_schema=_schema(
+            output=lambda: _schema(
                 {
                     "ok": {"type": "boolean"},
                     "results": {"type": "array"},
@@ -648,24 +709,27 @@ def coding_tool_contracts() -> list[ToolContract]:
                     "rollback_performed": {"type": "boolean"},
                 }
             ),
-            error_format=common_error,
+            error=common_error,
             safety_rules=[
                 "Reject source and destination outside the repository.",
                 "Prevent accidental destination overwrites unless overwrite=True.",
             ],
             examples=[{"input": {"moves": [{"source": "old_dir/a.py", "destination": "new_dir/a.py"}]}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="batch_delete_files",
+            lane_capabilities=('repository_write',),
+            provider='repository', category='repository', capability='repository_write',
+            effect='mutation', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
             description="Delete multiple existing repository files safely with rollback support and directory traversal protection.",
-            input_schema=_schema(
+            schema=lambda: _schema(
                 {
                     "paths": {"type": "array", "description": "List of file paths to delete"},
                     "rollback_on_failure": {"type": "boolean", "description": "Restore deleted files if an error occurs"},
                 },
                 ["paths"],
             ),
-            output_schema=_schema(
+            output=lambda: _schema(
                 {
                     "ok": {"type": "boolean"},
                     "results": {"type": "array"},
@@ -673,20 +737,24 @@ def coding_tool_contracts() -> list[ToolContract]:
                     "rollback_performed": {"type": "boolean"},
                 }
             ),
-            error_format=common_error,
+            error=common_error,
             safety_rules=[
                 "Reject paths outside root.",
                 "Only delete regular files; refuse directory deletion.",
             ],
             examples=[{"input": {"paths": ["temp_1.txt", "temp_2.txt"]}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="apply_patch",
+            lane_capabilities=('repository_write',),
+            provider='edit', category='edit', capability='repository_write',
+            effect='mutation', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
+            groups=('edit',),
             description=(
                 "Apply a Codex-style patch. Use current file or symbol context and optional source hashes. "
                 "Refresh the affected range if the source or hunk is stale."
             ),
-            input_schema=_schema(
+            schema=lambda: _schema(
                 {
                     "patch": {"type": "string"},
                     "expected_sha256": {"type": "object", "additionalProperties": {"type": "string",
@@ -696,7 +764,7 @@ def coding_tool_contracts() -> list[ToolContract]:
                 },
                 ["patch"],
             ),
-            output_schema=_schema(
+            output=lambda: _schema(
                 {
                     "ok": {"type": "boolean"},
                     "touched_files": {"type": "array"},
@@ -709,7 +777,7 @@ def coding_tool_contracts() -> list[ToolContract]:
                     "recovery_error": {"type": "string"},
                 }
             ),
-            error_format=common_error,
+            error=common_error,
             safety_rules=[
                 "Reject unread existing target files when read tracking is supplied.",
                 "Reject traversal, absolute paths, paths outside root, and stale contexts.",
@@ -722,14 +790,18 @@ def coding_tool_contracts() -> list[ToolContract]:
             ],
             examples=[{"input": {"patch": "*** Begin Patch\n*** Update File: a.py\n@@\n-old\n+new\n*** End Patch"}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="apply_patch_batch",
+            lane_capabilities=('repository_write',),
+            provider='edit', category='edit', capability='repository_write',
+            effect='mutation', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
+            groups=('edit',),
             description=("Apply related Codex patches. Each patches entry contains a patch string beginning with "
                          "*** Begin Patch and ending with *** End Patch. Use *** Update File, *** Add File, or *** Delete File headers."),
-            input_schema=_schema({"patches": {"type": "array"}, "action_approval_id": {"type": "string"},
+            schema=lambda: _schema({"patches": {"type": "array"}, "action_approval_id": {"type": "string"},
                                   "check_only": {"type": "boolean"}}, ["patches"]),
-            output_schema=_schema({"ok": {"type": "boolean"}, "results": {"type": "array"}, "changed_files": {"type": "array"}}),
-            error_format=common_error,
+            output=lambda: _schema({"ok": {"type": "boolean"}, "results": {"type": "array"}, "changed_files": {"type": "array"}}),
+            error=common_error,
             safety_rules=[
                 "Each patch must be Codex patch text.",
                 "Dry-run validate all patches before applying.",
@@ -737,10 +809,14 @@ def coding_tool_contracts() -> list[ToolContract]:
             ],
             examples=[{"input": {"patches": [{"path": "a.py", "patch": "*** Begin Patch\n*** Update File: a.py\n@@\n-old\n+new\n*** End Patch"}]}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="edit_file",
+            lane_capabilities=('repository_write',),
+            provider='edit', category='edit', capability='repository_write',
+            effect='mutation', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
+            groups=('edit',),
             description="Replace one exact old_string in a repository file.",
-            input_schema=_schema(
+            schema=lambda: _schema(
                 {
                     "path": {"type": "string"},
                     "old_string": {"type": "string"},
@@ -749,7 +825,7 @@ def coding_tool_contracts() -> list[ToolContract]:
                 },
                 ["path", "old_string", "new_string"],
             ),
-            output_schema=_schema(
+            output=lambda: _schema(
                 {
                     "ok": {"type": "boolean"},
                     "path": {"type": "string"},
@@ -759,7 +835,7 @@ def coding_tool_contracts() -> list[ToolContract]:
                     "changed_ranges": {"type": "array"},
                 }
             ),
-            error_format=common_error,
+            error=common_error,
             safety_rules=[
                 "Re-read the file immediately before editing.",
                 "Search old_string exactly; fail on missing or ambiguous matches.",
@@ -767,17 +843,21 @@ def coding_tool_contracts() -> list[ToolContract]:
             ],
             examples=[{"input": {"path": "a.py", "old_string": "old", "new_string": "new", "replace_all": False}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="multi_edit_file",
+            lane_capabilities=('repository_write',),
+            provider='edit', category='edit', capability='repository_write',
+            effect='mutation', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
+            groups=('edit',),
             description="Apply several exact-string replacements to one file atomically.",
-            input_schema=_schema(
+            schema=lambda: _schema(
                 {
                     "path": {"type": "string"},
                     "edits": {"type": "array"},
                 },
                 ["path", "edits"],
             ),
-            output_schema=_schema(
+            output=lambda: _schema(
                 {
                     "ok": {"type": "boolean"},
                     "path": {"type": "string"},
@@ -787,7 +867,7 @@ def coding_tool_contracts() -> list[ToolContract]:
                     "changed_ranges": {"type": "array"},
                 }
             ),
-            error_format=common_error,
+            error=common_error,
             safety_rules=[
                 "Re-read the file once before editing.",
                 "Apply edits sequentially in memory and abort without writing on the first failed edit.",
@@ -795,10 +875,14 @@ def coding_tool_contracts() -> list[ToolContract]:
             ],
             examples=[{"input": {"path": "a.py", "edits": [{"old_string": "old", "new_string": "new"}]}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="create_file",
+            lane_capabilities=('repository_write',),
+            provider='edit', category='edit', capability='repository_write',
+            effect='mutation', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
+            groups=('edit',),
             description="Create a new repository text file without overwriting an existing target.",
-            input_schema=_schema(
+            schema=lambda: _schema(
                 {
                     "path": {"type": "string"},
                     "content": {"type": "string"},
@@ -807,7 +891,7 @@ def coding_tool_contracts() -> list[ToolContract]:
                 },
                 ["path"],
             ),
-            output_schema=_schema(
+            output=lambda: _schema(
                 {
                     "ok": {"type": "boolean"},
                     "path": {"type": "string"},
@@ -816,7 +900,7 @@ def coding_tool_contracts() -> list[ToolContract]:
                     "error": {"type": "string"},
                 }
             ),
-            error_format=common_error,
+            error=common_error,
             safety_rules=[
                 "Reject traversal, absolute paths, paths outside root, and disallowed prefixes.",
                 "Refuse to overwrite an existing target file.",
@@ -824,10 +908,14 @@ def coding_tool_contracts() -> list[ToolContract]:
             ],
             examples=[{"input": {"path": "docs/new-note.md", "content": "# New note\n"}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="write_file",
+            lane_capabilities=('repository_write',),
+            provider='edit', category='edit', capability='repository_write',
+            effect='mutation', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
+            groups=('edit',),
             description="Write full file content, guarded against accidental overwrites of existing files.",
-            input_schema=_schema(
+            schema=lambda: _schema(
                 {
                     "path": {"type": "string"},
                     "content": {"type": "string"},
@@ -838,7 +926,7 @@ def coding_tool_contracts() -> list[ToolContract]:
                 },
                 ["path", "content"],
             ),
-            output_schema=_schema(
+            output=lambda: _schema(
                 {
                     "ok": {"type": "boolean"},
                     "path": {"type": "string"},
@@ -848,7 +936,7 @@ def coding_tool_contracts() -> list[ToolContract]:
                     "error": {"type": "string"},
                 }
             ),
-            error_format=common_error,
+            error=common_error,
             safety_rules=[
                 "Reject traversal, absolute paths, paths outside root, and disallowed prefixes.",
                 "Reject overwriting existing files unless expected_sha256 matches the current content or force=true is supplied.",
@@ -857,11 +945,15 @@ def coding_tool_contracts() -> list[ToolContract]:
             ],
             examples=[{"input": {"path": "docs/note.md", "content": "# Note\n", "expected_sha256": "<sha256-from-read>"}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="delete_file",
+            lane_capabilities=('repository_write',),
+            provider='edit', category='edit', capability='repository_write',
+            effect='mutation', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
+            groups=('edit',),
             description="Delete one existing repository file without touching directories or paths outside the repository.",
-            input_schema=_schema({"path": {"type": "string"}, "action_approval_id": {"type": "string"}}, ["path"]),
-            output_schema=_schema(
+            schema=lambda: _schema({"path": {"type": "string"}, "action_approval_id": {"type": "string"}}, ["path"]),
+            output=lambda: _schema(
                 {
                     "ok": {"type": "boolean"},
                     "path": {"type": "string"},
@@ -870,7 +962,7 @@ def coding_tool_contracts() -> list[ToolContract]:
                     "error": {"type": "string"},
                 }
             ),
-            error_format=common_error,
+            error=common_error,
             safety_rules=[
                 "Reject traversal, absolute paths, paths outside root, and disallowed prefixes.",
                 "Refuse to delete directories.",
@@ -879,110 +971,146 @@ def coding_tool_contracts() -> list[ToolContract]:
             ],
             examples=[{"input": {"path": "docs/obsolete-note.md"}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="ls",
+            lane_capabilities=('repository_read',),
+            provider='repository', category='repository', capability='repository_read',
+            effect='read_only', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
+            groups=('file_system', 'inspect'),
             description="List immediate directories in the assigned repository without descending.",
-            input_schema=_schema({}),
-            output_schema=_schema({"directories": {"type": "array"}}),
-            error_format=common_error,
+            schema=lambda: _schema({}),
+            output=lambda: _schema({"directories": {"type": "array"}}),
+            error=common_error,
             safety_rules=["Read-only. Lists only immediate top-level directories."],
             examples=[{"input": {}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="list_files",
+            lane_capabilities=('repository_read',),
+            provider='repository', category='repository', capability='repository_read',
+            effect='read_only', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
+            groups=('file_system', 'inspect', 'search'),
             description=(
                 "List repository files with optional glob filtering. The default scope is top-level files. "
                 + DISCOVERY_DESCRIPTION
             ),
-            input_schema=_schema({**_DISCOVERY_PROPERTIES, **_SEARCH_FILTER_PROPERTIES, "limit": {"type": "integer"}}),
-            output_schema=_schema({"files": {"type": "array"}, "truncated": {"type": "boolean"}}),
-            error_format=common_error,
+            schema=lambda: _schema({**_DISCOVERY_PROPERTIES, **_SEARCH_FILTER_PROPERTIES, "limit": {"type": "integer"}}),
+            output=lambda: _schema({"files": {"type": "array"}, "truncated": {"type": "boolean"}}),
+            error=common_error,
             safety_rules=["Read-only.", "Skip VCS, cache, virtualenv, and binary-like metadata directories."],
             examples=[{"input": {"glob": "src/**/*.py", "limit": 100}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="find_symbols",
+            lane_capabilities=('repository_read',),
+            provider='repository', category='repository', capability='repository_read',
+            effect='read_only', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
+            groups=('inspect', 'search'),
             description="Locate declarations by name and kind. Returns qualified names and ranges for read_symbol. " + DISCOVERY_DESCRIPTION,
-            input_schema=_schema({**structural_scope, "query": {"type": "string"}, "kind": {"type": "string"}}),
-            output_schema=_schema({"symbols": {"type": "array"}, "truncated": {"type": "boolean"}}),
-            error_format=common_error,
+            schema=lambda: _schema({**structural_scope, "query": {"type": "string"}, "kind": {"type": "string"}}),
+            output=lambda: _schema({"symbols": {"type": "array"}, "truncated": {"type": "boolean"}}),
+            error=common_error,
             safety_rules=["Read-only.", "Parse Python with ast instead of regular expressions where possible."],
             examples=[{"input": {"query": "CodingAgent", "glob": "*coding_agent.py", "limit": 20}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="call_graph",
+            lane_capabilities=('repository_read',),
+            provider='repository', category='repository', capability='repository_read',
+            effect='read_only', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
+            groups=('inspect', 'search'),
             description="Inspect syntactic calls by caller, callee, or file. " + DISCOVERY_DESCRIPTION,
-            input_schema=_schema({**structural_scope, "query": {"type": "string"}}),
-            output_schema=_schema({"edges": {"type": "array"}, "truncated": {"type": "boolean"}}),
-            error_format=common_error,
+            schema=lambda: _schema({**structural_scope, "query": {"type": "string"}}),
+            output=lambda: _schema({"edges": {"type": "array"}, "truncated": {"type": "boolean"}}),
+            error=common_error,
             safety_rules=[
                 "Read-only.",
                 "Use for control-flow/call-site questions; it reports syntactic calls, not runtime dispatch.",
             ],
             examples=[{"input": {"query": "run_tools", "limit": 50}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="read_symbol",
+            lane_capabilities=('repository_read',),
+            provider='repository', category='repository', capability='repository_read',
+            effect='read_only', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
             description="Read one symbol by qualified name and file, or by an observed path, range, and source hash.",
-            input_schema=_schema({**structural_location, "start_line": {"type": "integer", "minimum": 1},
+            schema=lambda: _schema({**structural_location, "start_line": {"type": "integer", "minimum": 1},
                                   "end_line": {"type": "integer", "minimum": 1}}, ["path"]),
-            output_schema=_schema({"content": {"type": "string"}, "coverage": {"type": "string"}}),
-            error_format=common_error,
+            output=lambda: _schema({"content": {"type": "string"}, "coverage": {"type": "string"}}),
+            error=common_error,
             safety_rules=["Read-only within the assigned checkout and selected paths."],
             examples=[{"input": {"path": "src/main.py", "symbol": "Application.start"}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="navigate_symbol",
+            lane_capabilities=('repository_read',),
+            provider='repository', category='repository', capability='repository_read',
+            effect='read_only', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
             description=("Follow a symbol to definitions, references or callers within selected files or packages. "
                          "Use structure for syntax candidates and text for literal matches."),
-            input_schema=_schema({**structural_scope, **structural_location, "query": {"type": "string"},
+            schema=lambda: _schema({**structural_scope, **structural_location, "query": {"type": "string"},
                 "operation": {"type": "string", "enum": ["definition", "references", "implementations", "imports",
                                                           "related_types", "callers", "callees", "hover", "document_symbols",
                                                           "workspace_symbols", "diagnostics"]},
                 "column": {"type": "integer", "minimum": 1},
                 "backend": {"type": "string", "enum": ["structure", "text", "lsp"]}}, ["operation"]),
-            output_schema=_schema({}), error_format=common_error,
+            output=lambda: _schema({}), error=common_error,
             safety_rules=["Read-only within the assigned checkout and selected paths."],
             examples=[{"input": {"path": "src/main.py", "symbol": "start", "operation": "references"}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="repository_map",
+            lane_capabilities=('repository_read',),
+            provider='repository', category='repository', capability='repository_read',
+            effect='read_only', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
             description="Find package manifests, entry points and candidate tests in one directory. Use test_symbol to locate test imports or calls.",
-            input_schema=_schema({"paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 1},
+            schema=lambda: _schema({"paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 1},
                                   "limit": structural_scope["limit"], "include_relationships": {"type": "boolean"},
                                   "test_symbol": {"type": "string", "minLength": 1, "maxLength": 250}}, ["paths"]),
-            output_schema=_schema({}), error_format=common_error,
+            output=lambda: _schema({}), error=common_error,
             safety_rules=["Read-only within the assigned checkout and selected paths."],
             examples=[{"input": {"paths": ["src"]}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="context_read_artifact",
+            lane_capabilities=('context',),
+            provider='repository', category='repository', capability='repository_read',
+            effect='read_only', repository=False, surfaces=frozenset(('coding',)),
             description=("Recover retained coding observations by artifact or evidence ID, scoped source path and range, "
                          "symbol, previous task, operation, or diagnostic text. Current source is checked before reuse."),
-            input_schema=CodingContextSelection.model_json_schema(),
-            output_schema=_schema({}), error_format=common_error,
+            schema=lambda: CodingContextSelection.model_json_schema(),
+            output=lambda: _schema({}), error=common_error,
             safety_rules=["Read-only and scoped to the active coding conversation and workspace."],
             examples=[{"input": {"path": "src/main.py", "line_start": 10, "line_end": 18}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="run_command",
+            lane_capabilities=('shell_write',),
+            provider='verify', category='verify', capability='shell_execution',
+            effect='command', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
+            groups=('verify',),
             description="Run a command through the command approval policy. Supply argv for direct execution, including advanced searches, or cmd for shell syntax. Supply only one.",
-            input_schema=_schema({
+            schema=lambda: _schema({
                 "cmd": {"type": "string"},
                 "argv": {"type": "array", "items": {"type": "string"}, "minItems": 1},
                 "cwd": {"type": "string", "description": "Repository-relative working directory."},
                 "action_approval_id": {"type": "string", "description": "Grant for this exact pending command action."},
             }),
-            output_schema=_schema(_command_action_output()),
-            error_format=common_error,
+            output=lambda: _schema(_command_action_output()),
+            error=common_error,
             safety_rules=["Block destructive shell patterns.", "Use project root as cwd.", "Return stdout/stderr and exit code."],
             examples=[{"input": {"cmd": "pytest -q"}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="run_script_once",
+            lane_capabilities=('shell_write',),
+            provider='verify', category='verify', capability='shell_execution',
+            effect='command', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
+            groups=('verify',),
             description="Run one grouped, non-destructive shell script in the repository and return exit code/output/duration.",
-            input_schema=_schema({"script": {"type": "string"}, "cwd": {"type": "string"}, "action_approval_id": {"type": "string", "description": "Grant for this exact pending script action."}}, ["script"]),
-            output_schema=_schema(
+            schema=lambda: _schema({"script": {"type": "string"}, "cwd": {"type": "string"}, "action_approval_id": {"type": "string", "description": "Grant for this exact pending script action."}}, ["script"]),
+            output=lambda: _schema(
                 {
                     **_command_action_output(),
                     "returncode": {"type": "integer"},
@@ -991,7 +1119,7 @@ def coding_tool_contracts() -> list[ToolContract]:
                     "duration_ms": {"type": "number"},
                 }
             ),
-            error_format=common_error,
+            error=common_error,
             safety_rules=[
                 "Prefer one grouped script for multiple safe checks.",
                 "Block destructive command patterns.",
@@ -999,19 +1127,26 @@ def coding_tool_contracts() -> list[ToolContract]:
             ],
             examples=[{"input": {"script": "python -m compileall src\npytest -q"}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="verify_project",
+            lane_capabilities=('test_execution',),
+            provider='verify', category='verify', capability='test_execution',
+            effect='command', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
+            groups=('verify',),
             description="Auto-detect and run pytest, ruff, mypy, import, CLI, and git checks.",
-            input_schema=_schema({"quick": {"type": "boolean"}}),
-            output_schema=_schema({"checks": {"type": "array"}, "ok": {"type": "boolean"}}),
-            error_format=common_error,
+            schema=lambda: _schema({"quick": {"type": "boolean"}}),
+            output=lambda: _schema({"checks": {"type": "array"}, "ok": {"type": "boolean"}}),
+            error=common_error,
             safety_rules=["Verification is read-only except normal test caches.", "Missing commands are reported as skipped."],
             examples=[{"input": {"quick": False}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="conversation_context_read",
+            lane_capabilities=("context",),
+            provider='context', category='context', capability='repository_read',
+            effect='read_only', repository=False, surfaces=frozenset(('coding', 'chat_catalog')),
             description="Read bounded episodic conversation history for this active authorized session.",
-            input_schema=_schema(
+            schema=lambda: _schema(
                 {
                     "query": {"type": ["string", "null"]},
                     "max_turns": {"type": "integer"},
@@ -1019,7 +1154,7 @@ def coding_tool_contracts() -> list[ToolContract]:
                     "before_turn_id": {"type": ["string", "null"]},
                 }
             ),
-            output_schema=_schema(
+            output=lambda: _schema(
                 {
                     "source": {"type": "string"},
                     "session_id": {"type": "string"},
@@ -1031,17 +1166,20 @@ def coding_tool_contracts() -> list[ToolContract]:
                     "turns": {"type": "array"},
                 }
             ),
-            error_format=common_error,
+            error=common_error,
             safety_rules=[
                 "Session and identity bindings are host-managed and cannot be overridden by the model.",
                 "Returned projections are strictly token-bounded and participate in accounting.",
             ],
             examples=[{"input": {"query": "test failures", "max_turns": 3}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="memory_read",
+            lane_capabilities=("context",),
+            provider='context', category='context', capability='repository_read',
+            effect='read_only', repository=False, surfaces=frozenset(('coding', 'chat_catalog')),
             description="Read authorized durable memory capsules for authenticated principal and task context.",
-            input_schema=_schema(
+            schema=lambda: _schema(
                 {
                     "query": {"type": "string"},
                     "max_capsules": {"type": "integer"},
@@ -1050,7 +1188,7 @@ def coding_tool_contracts() -> list[ToolContract]:
                     "tags": {"type": ["array", "null"]},
                 }
             ),
-            output_schema=_schema(
+            output=lambda: _schema(
                 {
                     "source": {"type": "string"},
                     "capsules_returned": {"type": "integer"},
@@ -1060,7 +1198,7 @@ def coding_tool_contracts() -> list[ToolContract]:
                     "capsules": {"type": "array"},
                 }
             ),
-            error_format=common_error,
+            error=common_error,
             safety_rules=[
                 "Deny-by-default: requires authenticated user identity.",
                 "Candidate task ID must be offered to the router.",
@@ -1068,13 +1206,16 @@ def coding_tool_contracts() -> list[ToolContract]:
             ],
             examples=[{"input": {"query": "coding style preferences", "max_capsules": 3}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="shell",
+            lane_capabilities=('shell_read', 'shell_write'),
+            provider='verify', category='verify', capability='shell_execution',
+            effect='command', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
             description=(
                 "Run one non-interactive shell command. Put it in action.commands, or use top-level commands "
                 "as shorthand. Supply timeout_ms once and use top-level cwd for a repository-relative directory."
             ),
-            input_schema=_schema(
+            schema=lambda: _schema(
                 {
                     "action": {
                         "type": "object",
@@ -1119,7 +1260,7 @@ def coding_tool_contracts() -> list[ToolContract]:
                     "action_approval_id": {"type": "string"},
                 },
             ),
-            output_schema=_schema(
+            output=lambda: _schema(
                 {
                     **_command_action_output(),
                     "type": {"type": "string", "enum": ["shell_call_output"]},
@@ -1150,7 +1291,7 @@ def coding_tool_contracts() -> list[ToolContract]:
                 },
                 required=["type", "output"],
             ),
-            error_format=common_error,
+            error=common_error,
             safety_rules=[
                 "Local mode only (environment type 'local'); hosted/container environments are not supported.",
                 "Non-interactive commands only; stdin is disconnected and process is terminated on timeout.",
@@ -1175,13 +1316,16 @@ def coding_tool_contracts() -> list[ToolContract]:
                 }
             ],
         ),
-        ToolContract(
+        ToolRegistration(
             name="approval_request",
+            lane_capabilities=('human_inbox', 'repository_read'),
+            provider='inbox', category='inbox', capability='approval',
+            effect='external', repository=False, surfaces=frozenset(('coding', 'chat_catalog')),
             description=(
                 "Request human approval and wait for user verdict when a command or transactional action requires approval to run. "
                 "Displays the approval prompt in the user's interface in real time and returns the approved approval_id grant."
             ),
-            input_schema=_schema(
+            schema=lambda: _schema(
                 {
                     "command": {"type": "string"},
                     "title": {"type": "string"},
@@ -1193,7 +1337,7 @@ def coding_tool_contracts() -> list[ToolContract]:
                 },
                 [],
             ),
-            output_schema=_schema(
+            output=lambda: _schema(
                 {
                     "ok": {"type": "boolean"},
                     "approved": {"type": "boolean"},
@@ -1206,7 +1350,7 @@ def coding_tool_contracts() -> list[ToolContract]:
                 },
                 ["approved", "status", "message"],
             ),
-            error_format=common_error,
+            error=common_error,
             safety_rules=[
                 "Create or link a durable inbox approval request before consequential execution.",
                 "Wait for human decision without bypass; unapproved requests return approved=False.",
@@ -1221,10 +1365,13 @@ def coding_tool_contracts() -> list[ToolContract]:
                 }
             ],
         ),
-        ToolContract(
+        ToolRegistration(
             name="request_user_approval",
+            lane_capabilities=('human_inbox', 'repository_read'),
+            provider='inbox', category='inbox', capability='approval',
+            effect='external', repository=False, surfaces=frozenset(('coding', 'chat_catalog')),
             description="Create a pending human approval request in the durable inbox and return inbox_item_id.",
-            input_schema=_schema(
+            schema=lambda: _schema(
                 {
                     "source_decision_id": {"type": "string"},
                     "task_id": {"type": "string"},
@@ -1235,15 +1382,18 @@ def coding_tool_contracts() -> list[ToolContract]:
                 },
                 ["source_decision_id", "task_id", "agent_id"],
             ),
-            output_schema=_schema({"inbox_item_id": {"type": "string"}}),
-            error_format=common_error,
+            output=lambda: _schema({"inbox_item_id": {"type": "string"}}),
+            error=common_error,
             safety_rules=["Require explicit source_decision_id, task_id, and agent_id."],
             examples=[{"input": {"source_decision_id": "dec-1", "task_id": "task-1", "agent_id": "agent-1"}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="wait_for_approval",
+            lane_capabilities=('human_inbox', 'repository_read'),
+            provider='inbox', category='inbox', capability='approval',
+            effect='external', repository=False, surfaces=frozenset(('coding', 'chat_catalog')),
             description="Wait for a user or reviewer to resolve a pending inbox approval request.",
-            input_schema=_schema(
+            schema=lambda: _schema(
                 {
                     "inbox_item_id": {"type": "string"},
                     "timeout_seconds": {"type": "number"},
@@ -1251,18 +1401,21 @@ def coding_tool_contracts() -> list[ToolContract]:
                 },
                 ["inbox_item_id"],
             ),
-            output_schema=_schema({"verdict": {"type": "string"}, "may_continue": {"type": "boolean"}}),
-            error_format=common_error,
+            output=lambda: _schema({"verdict": {"type": "string"}, "may_continue": {"type": "boolean"}}),
+            error=common_error,
             safety_rules=["Never poll indefinitely without timeout."],
             examples=[{"input": {"inbox_item_id": "inbox-123", "timeout_seconds": 60}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="batch_create_job",
+            provider='batch', category='batch', capability='batch',
+            effect='external', repository=False, surfaces=frozenset(('coding', 'route')),
+            groups=('batch',),
             description=(
                 "Submit a batch of independent model requests to the OpenAI Batch API for asynchronous execution. "
                 "Provides a 50% cost discount compared to realtime API. Ideal for bulk code review, analysis, and evaluations."
             ),
-            input_schema=_schema(
+            schema=lambda: _schema(
                 {
                     "requests": {
                         "type": "array",
@@ -1287,7 +1440,7 @@ def coding_tool_contracts() -> list[ToolContract]:
                 },
                 ["requests"],
             ),
-            output_schema=_schema(
+            output=lambda: _schema(
                 {
                     "ok": {"type": "boolean"},
                     "batch_id": {"type": "string"},
@@ -1300,7 +1453,7 @@ def coding_tool_contracts() -> list[ToolContract]:
                 },
                 ["ok", "batch_id", "status"],
             ),
-            error_format=common_error,
+            error=common_error,
             safety_rules=[
                 "Every request item must include a unique custom_id.",
                 "Target model must support OpenAI Batch API or fallback to internal batch.",
@@ -1318,14 +1471,17 @@ def coding_tool_contracts() -> list[ToolContract]:
                 }
             ],
         ),
-        ToolContract(
+        ToolRegistration(
             name="batch_get_status",
+            provider='batch', category='batch', capability='batch',
+            effect='read_only', repository=False, surfaces=frozenset(('coding', 'route')),
+            groups=('batch',),
             description="Retrieve execution status, request counters, and output file IDs for a batch job.",
-            input_schema=_schema(
+            schema=lambda: _schema(
                 {"batch_id": {"type": "string"}},
                 ["batch_id"],
             ),
-            output_schema=_schema(
+            output=lambda: _schema(
                 {
                     "ok": {"type": "boolean"},
                     "batch_id": {"type": "string"},
@@ -1338,14 +1494,17 @@ def coding_tool_contracts() -> list[ToolContract]:
                 },
                 ["ok", "batch_id", "status"],
             ),
-            error_format=common_error,
+            error=common_error,
             safety_rules=["Never poll continuously in a tight loop without timeout or backoff."],
             examples=[{"input": {"batch_id": "batch_abc123"}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="batch_list_jobs",
+            provider='batch', category='batch', capability='batch',
+            effect='read_only', repository=False, surfaces=frozenset(('coding', 'route')),
+            groups=('batch',),
             description="List recent OpenAI batch jobs and their current execution statuses.",
-            input_schema=_schema(
+            schema=lambda: _schema(
                 {
                     "limit": {"type": "integer"},
                     "status": {"type": "string"},
@@ -1353,37 +1512,43 @@ def coding_tool_contracts() -> list[ToolContract]:
                 },
                 [],
             ),
-            output_schema=_schema(
+            output=lambda: _schema(
                 {"ok": {"type": "boolean"}, "total": {"type": "integer"}, "jobs": {"type": "array"}},
                 ["ok", "jobs"],
             ),
-            error_format=common_error,
+            error=common_error,
             safety_rules=["Use pagination or bounded limit."],
             examples=[{"input": {"limit": 10}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="batch_cancel_job",
+            provider='batch', category='batch', capability='batch',
+            effect='external', repository=False, surfaces=frozenset(('coding', 'route')),
+            groups=('batch',),
             description="Cancel an active or queued OpenAI batch job.",
-            input_schema=_schema(
+            schema=lambda: _schema(
                 {"batch_id": {"type": "string"}},
                 ["batch_id"],
             ),
-            output_schema=_schema(
+            output=lambda: _schema(
                 {"ok": {"type": "boolean"}, "batch_id": {"type": "string"}, "status": {"type": "string"}},
                 ["ok", "batch_id", "status"],
             ),
-            error_format=common_error,
+            error=common_error,
             safety_rules=["Only cancel batches that belong to the active or authorized task."],
             examples=[{"input": {"batch_id": "batch_abc123"}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="batch_download_results",
+            provider='batch', category='batch', capability='batch',
+            effect='read_only', repository=False, surfaces=frozenset(('coding', 'route')),
+            groups=('batch',),
             description="Download and parse results (outputs and errors) for a completed batch job.",
-            input_schema=_schema(
+            schema=lambda: _schema(
                 {"batch_id": {"type": "string"}},
                 ["batch_id"],
             ),
-            output_schema=_schema(
+            output=lambda: _schema(
                 {
                     "ok": {"type": "boolean"},
                     "batch_id": {"type": "string"},
@@ -1393,14 +1558,17 @@ def coding_tool_contracts() -> list[ToolContract]:
                 },
                 ["ok", "batch_id", "results"],
             ),
-            error_format=common_error,
+            error=common_error,
             safety_rules=["Match results by custom_id, never JSONL line order."],
             examples=[{"input": {"batch_id": "batch_abc123"}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="batch_submit_requests",
+            provider='batch', category='batch', capability='batch',
+            effect='external', repository=False, surfaces=frozenset(('coding', 'route')),
+            groups=('batch',),
             description="Submit a batch of requests for asynchronous execution (alias for batch_create_job).",
-            input_schema=_schema(
+            schema=lambda: _schema(
                 {
                     "requests": {"type": "array"},
                     "endpoint": {"type": "string"},
@@ -1413,7 +1581,7 @@ def coding_tool_contracts() -> list[ToolContract]:
                 },
                 ["requests"],
             ),
-            output_schema=_schema(
+            output=lambda: _schema(
                 {
                     "ok": {"type": "boolean"},
                     "batch_id": {"type": "string"},
@@ -1421,18 +1589,21 @@ def coding_tool_contracts() -> list[ToolContract]:
                 },
                 ["ok", "batch_id", "status"],
             ),
-            error_format=common_error,
+            error=common_error,
             safety_rules=["Every request item must include a unique custom_id."],
             examples=[{"input": {"requests": [{"custom_id": "req-1", "body": {"input": "Analyze"}}]}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="batch_check_status",
+            provider='batch', category='batch', capability='batch',
+            effect='read_only', repository=False, surfaces=frozenset(('coding', 'route')),
+            groups=('batch',),
             description="Retrieve execution status and counters for a batch job (alias for batch_get_status).",
-            input_schema=_schema(
+            schema=lambda: _schema(
                 {"batch_id": {"type": "string"}},
                 ["batch_id"],
             ),
-            output_schema=_schema(
+            output=lambda: _schema(
                 {
                     "ok": {"type": "boolean"},
                     "batch_id": {"type": "string"},
@@ -1440,18 +1611,21 @@ def coding_tool_contracts() -> list[ToolContract]:
                 },
                 ["ok", "batch_id", "status"],
             ),
-            error_format=common_error,
+            error=common_error,
             safety_rules=["Never poll continuously without backoff."],
             examples=[{"input": {"batch_id": "batch_abc123"}}],
         ),
-        ToolContract(
+        ToolRegistration(
             name="batch_retrieve_results",
+            provider='batch', category='batch', capability='batch',
+            effect='read_only', repository=False, surfaces=frozenset(('coding', 'route')),
+            groups=('batch',),
             description="Retrieve and parse results for a completed batch job (alias for batch_download_results).",
-            input_schema=_schema(
+            schema=lambda: _schema(
                 {"batch_id": {"type": "string"}},
                 ["batch_id"],
             ),
-            output_schema=_schema(
+            output=lambda: _schema(
                 {
                     "ok": {"type": "boolean"},
                     "batch_id": {"type": "string"},
@@ -1459,25 +1633,20 @@ def coding_tool_contracts() -> list[ToolContract]:
                 },
                 ["ok", "batch_id", "results"],
             ),
-            error_format=common_error,
+            error=common_error,
             safety_rules=["Match results by custom_id, never JSONL line order."],
             examples=[{"input": {"batch_id": "batch_abc123"}}],
         ),
     ]
 
 
-    from mana_agent.multi_agent.tools.operation_policy import builtin_policy
-    for contract in contracts:
-        policy = builtin_policy(contract.name)
-        if policy is not None and contract.effect == "unknown":
-            contract.required_capability = policy.capability
-            contract.effect = policy.effect
-            contract.repository_operation = policy.repository
-        if contract.name in {"batch_create_job", "batch_submit_requests", "batch_cancel_job", "batch_get_status", "batch_check_status", "batch_list_jobs", "batch_download_results", "batch_retrieve_results"}:
-            contract.required_capability = "batch"
-            contract.effect = "external"
-            contract.repository_operation = False
     return contracts
+
+
+def coding_tool_contracts() -> list[ToolContract]:
+    from mana_agent.tool_runtime.providers import builtin_tools
+
+    return [item.contract() for item in builtin_tools().list(surface="coding")]
 
 
 def coding_tool_contracts_payload() -> dict[str, Any]:
@@ -1495,6 +1664,8 @@ def server_tool_contracts() -> list[ToolContract]:
         result.append(
             ToolContract(
                 name=spec.name,
+                required_capability="server", effect="read_only" if spec.read_only else "external",
+                repository_operation=False,
                 description=("Inspect" if spec.read_only else "Manage") + " an explicitly enrolled Linux server.",
                 input_schema=_schema(
                     {

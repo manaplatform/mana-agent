@@ -5,18 +5,19 @@ import os
 import tempfile
 import time
 import shutil
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, TypeVar
 
 from pydantic import BaseModel
 
 from mana_agent.workspaces.models import RepositoryRecord, SessionRecord, WorkspaceRecord
-from mana_agent.workspaces.paths import ensure_home_layout, repository_dir, session_dir, workspace_dir
+from mana_agent.workspaces.paths import ensure_home_layout, repository_dir, session_dir, session_write_fence, workspace_dir
 
 T = TypeVar("T", bound=BaseModel)
 
 
-def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+def atomic_write_json(path: Path, payload: dict[str, Any], *, indent: int | None = 2) -> None:
     from mana_agent.utils.tool_results import json_safe_tool_payload
 
     safe_payload = json_safe_tool_payload(payload)
@@ -29,7 +30,7 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
             path.parent.mkdir(parents=True, exist_ok=True)
             fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(safe_payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
+                json.dump(safe_payload, handle, ensure_ascii=False, indent=indent, sort_keys=True)
                 handle.write("\n")
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -117,11 +118,27 @@ class WorkspaceStore:
             path.unlink()
 
     def save_session(self, record: SessionRecord) -> SessionRecord:
-        atomic_write_json(session_dir(record.session_id) / "session.json", record.model_dump(mode="json"))
+        with session_write_fence(record.session_id) as tombstone:
+            if tombstone.exists():
+                raise FileNotFoundError("The session has been deleted.")
+            atomic_write_json(session_dir(record.session_id) / "session.json", record.model_dump(mode="json"))
         return record
 
     def get_session(self, session_id: str) -> SessionRecord:
         return _read(session_dir(session_id) / "session.json", SessionRecord)
+
+    @contextmanager
+    def edit_session(self, session_id: str):
+        """Apply a metadata change to the current record under its write fence."""
+        with session_write_fence(session_id) as tombstone:
+            if tombstone.exists():
+                raise FileNotFoundError("The session has been deleted.")
+            record = self.get_session(session_id)
+            before = record.model_dump(mode="json")
+            yield record
+            after = record.model_dump(mode="json")
+            if after != before:
+                atomic_write_json(session_dir(session_id) / "session.json", after)
 
     def list_sessions(self) -> list[SessionRecord]:
         rows: list[SessionRecord] = []

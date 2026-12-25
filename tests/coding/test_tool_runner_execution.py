@@ -291,6 +291,61 @@ def test_timeout_and_cancellation_keep_partial_output(tmp_path):
         invoke(cancelled, {}, lambda args: {"ok": True})
 
 
+@pytest.mark.parametrize("changes_source", [False, True])
+def test_command_deadline_preserves_checkout_observation(tmp_path, changes_source):
+    source = tmp_path / "app.py"
+    source.write_text("original", encoding="utf-8")
+    unchanged = tmp_path / "keep.py"
+    unchanged.write_text("keep", encoding="utf-8")
+    runner = make_runner(tmp_path, effect="command")
+    request = runner.request("selected", {}, call_id="checkout-timeout", decision_id="inspect", timeout_seconds=1)
+
+    def execute(_arguments):
+        # The worker must still observe the checkout after the process closes
+        # its streams and waits past the operation deadline.
+        script = "import os,time\n"
+        if changes_source:
+            script += "from pathlib import Path\nPath('app.py').write_text('changed')\n"
+        script += "print('started', flush=True)\nos.close(1)\nos.close(2)\ntime.sleep(2)\n"
+        return {"ok": True, "stdout": run_streaming_process([sys.executable, "-c", script], cwd=tmp_path).stdout}
+
+    result = runner.execute(request, execute)
+    assert result.status == "timed_out"
+    assert "started" in result.result["stdout"]
+    if changes_source:
+        mutation, = result.mutations
+        assert (mutation.path, mutation.status) == ("app.py", "partial")
+        assert source.read_text() == "changed"
+    else:
+        assert not result.mutations
+        assert source.read_text() == "original"
+
+
+def test_baseline_timeout_does_not_leave_started_action(supervised_tools, monkeypatch):
+    from mana_agent.multi_agent.agents import tool_runner_agent
+
+    root, supervisor, _parent, child = supervised_tools
+    def expired(*_args, **_kwargs):
+        raise TimeoutError("Baseline observation expired")
+
+    with activity_scope(child):
+        dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=root, task_id=child.task_id)
+        arguments = {"path": "app.py", "old_string": "original", "new_string": "updated"}
+        with monkeypatch.context() as patch:
+            patch.setattr(tool_runner_agent, "_snapshot", expired)
+            result = dispatcher.dispatch("edit_file", arguments, call_id="first-edit")
+        assert result["ok"] is False
+        assert "Baseline observation expired" in result["error"]
+        assert not supervisor.store.actions_for_task(child.task_id)
+        assert (root / "app.py").read_text() == "original\n"
+        result = dispatcher.dispatch("edit_file", arguments, call_id="second-edit")
+
+    assert result["ok"] is True
+    action, = supervisor.store.actions_for_task(child.task_id)
+    assert action.request_state is ActionRequestState.SUCCEEDED
+    assert (root / "app.py").read_text() == "updated\n"
+
+
 def test_unknown_custom_tools_have_no_implicit_capability(tmp_path):
     calls = []
     dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=tmp_path, task_id="custom",
@@ -461,25 +516,44 @@ def test_schema_reference_validation_is_not_skipped():
 def test_worker_single_operation_has_no_model_calls_and_deduplicates(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from mana_agent.multi_agent.runtime import tool_worker_process as worker
+    from mana_agent.llm.tools import ToolBinding
+    from mana_agent.tool_runtime.registry import ToolRegistration
+    from mana_agent.tool_runtime.worker import worker_proof
+
     calls = []
-    class RegisteredTool:
-        name = "selected"
-        input_model = None
-        metadata = {"execution_capability": "repository_read", "execution_effect": "read_only", "repository_operation": True}
-        def call(self, arguments, **kwargs):
-            calls.append(arguments)
-            return {"ok": True, "content": "observed"}
+    registration = ToolRegistration(
+        "selected", "Read selected evidence.", "fixture", "repository",
+        "repository_read", "read_only", {"type": "object"}, repository=True,
+    )
+
+    def selected():
+        calls.append({})
+        return {"ok": True, "content": "observed"}
+
+    binding = ToolBinding.registered(definition=registration, name="selected", func=selected)
     server = worker._ToolWorkerServer()
+    server._operation_key = "test-worker-key"
     server._repo_root = str(tmp_path)
-    server._ask_agent = SimpleNamespace(_build_tools=lambda **kwargs: ([RegisteredTool()], [], [], []))
+    server._ask_agent = SimpleNamespace(_build_tools=lambda **kwargs: ([binding], [], [], []))
     replies = []
     monkeypatch.setattr(server, "_emit", replies.append)
-    runner = make_runner(tmp_path)
-    request = runner.request("selected", {}, call_id="one", decision_id="decision")
-    for _ in range(2):
-        server._handle_execute_operation(worker.WorkerEnvelope(type="execute_operation", request_id="ipc", payload=request.model_dump(mode="json")))
+    request = make_runner(tmp_path).request("selected", {}, call_id="one", decision_id="decision")
+    operation = request.model_copy(update={
+        "tool_identity": registration.identity, "registration_revision": registration.revision,
+    }).model_dump(mode="json")
+    proof = worker_proof(server._operation_key, operation)
+
+    def submit(payload):
+        server._handle_execute_operation(worker.WorkerEnvelope(
+            type="execute_operation", request_id="ipc", payload=payload,
+        ))
+
+    submit(operation)
+    submit({"operation": {**operation, "arguments": {"changed": True}}, "proof": proof})
+    submit({"operation": operation, "proof": proof})
+    submit({"operation": operation, "proof": proof})
     assert calls == [{}]
-    assert len(replies) == 2 and all(reply.type == "ok" for reply in replies)
+    assert [reply.type for reply in replies] == ["error", "error", "ok", "ok"]
 
 
 def test_legacy_redis_payload_does_not_recreate_authority(monkeypatch, tmp_path):
@@ -615,3 +689,50 @@ def test_patch_receipt_does_not_attribute_external_drift_to_the_assignment(tmp_p
     assert {mutation.path: mutation.status for mutation in receipt.mutations} == {
         "applied.py": "partial", "external.py": "unknown",
     }
+
+
+def test_completed_search_reuses_presentation_variants_but_allows_changed_sources(tmp_path, monkeypatch):
+    from mana_agent.tools import repository_search
+
+    if not repository_search._executable("rg"):
+        pytest.skip("native ripgrep is unavailable")
+    (tmp_path / "app.py").write_text("example token\n")
+    dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=tmp_path, task_id="semantic-search")
+    commands = []
+    process = repository_search._command
+
+    def run(argv, root, deadline):
+        commands.append(argv)
+        return process(argv, root, deadline)
+
+    monkeypatch.setattr(repository_search, "_command", run)
+    query = {"query": "token", "paths": ["app.py"]}
+    assert dispatcher.dispatch("repo_search", {**query, "limit": 100})["search_status"] == "matches"
+    assert dispatcher.dispatch("repo_search", {**query, "limit": 20})["search_status"] == "repeated_search"
+    assert dispatcher.dispatch("repo_batch_search", {"patterns": [{**query, "limit": 10}]})[
+        "search_status"] == "repeated_search"
+    assert len(commands) == 1
+    (tmp_path / "app.py").write_text("changed\n")
+    dispatcher.invalidate_searches()
+    assert dispatcher.dispatch("repo_search", query)["search_status"] == "no_matches"
+    assert len(commands) == 2
+
+
+def test_admitted_shell_search_and_structured_matches_share_evidence(tmp_path):
+    from mana_agent.coding.adaptive_progress import AdaptiveProgress, ProgressKind
+    from mana_agent.tools.repository_search import admitted_search_matches
+
+    (tmp_path / "app.py").write_text("first\nreturn token\n")
+    args = ["rg", "-n", "-H", "-e", "token", "--", "app.py"]
+    parsed = admitted_search_matches(args, "app.py:2:return token\nother.py:1:return token\n", cwd=tmp_path, root=tmp_path)
+    assert parsed == [{"file": "app.py", "line": 2, "text": "return token"}]
+
+    progress = AdaptiveProgress()
+    goal = "Locate token in app.py"
+    first = progress.assess("repo_search", {"query": "token", "paths": ["app.py"]},
+                            {"ok": True, "matches": parsed}, goal=goal, targets=set())
+    repeat = progress.assess("run_command", {"argv": args}, {"ok": True, "inspection_matches": parsed},
+                             goal=goal, targets=set())
+    assert first.classification == ProgressKind.INVESTIGATION_PROGRESS
+    assert repeat.classification == ProgressKind.REPETITIVE_ACTION
+    assert first.evidence == repeat.evidence

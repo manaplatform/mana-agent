@@ -15,13 +15,16 @@ from .comparison import compare_runs
 from .config import EvalConfigurationError, EvalSuite, GateThresholds, load_suite
 from .ids import execution_id
 from .inspector import inspect_run, inspect_text
+from .kpis import EvaluationTrial, build_report, compare_trials, load_trial, record_stop_assessment, write_kpi_report
+from .manifest import EvaluationManifest, read_manifest, verify_artifacts
+from mana_agent.observability.events import TelemetryEvent
 from .leaderboard import build_leaderboard
 from .matrix import ExperimentRunner
 from .regression import evaluate_gate
 from .redaction import redact, redact_text
 from .replay import task_replay, trajectory_replay
 from .reports import write_leaderboard, write_regression
-from .runner import EvalRunner
+from .runner import EvalExecutionError, EvalRunner
 from .storage import EvalStorage, EvalStorageError
 
 CONFIGURATION_FAILURE = 2
@@ -166,17 +169,43 @@ def replay_command(
 ) -> None:
     try:
         storage = _storage(eval_root)
-        suite = _suite_from_run(storage, run_id)
-        selected = next((item for item in suite.variants if item.variant_id == (variant or storage.load_run(run_id).variant_id)), None)
-        if selected is None:
-            raise EvalConfigurationError(f"variant not found: {variant}")
-        replayed = task_replay(storage=storage, runner=EvalRunner(storage=storage), suite=suite, run_id=run_id, variant=selected, experiment_id=execution_id("replay"))
-        _echo({"run_id": replayed.run_id, "replayed_from_run_id": run_id, "artifact_path": str(storage.run_dir(replayed.run_id)), "status": replayed.status.value}, json_output=json_output)
+        explicit = Path(run_id)
+        manifest_path = explicit if explicit.is_file() else storage.run_dir(run_id) / "manifest.json"
+        manifest = read_manifest(manifest_path) if manifest_path.is_file() else None
+        if manifest is not None:
+            if manifest.kind != "eval-lab":
+                raise EvalConfigurationError("Use the SWE-bench runner to replay a SWE-bench manifest")
+            if manifest.inputs.dataset.name == "p0-e0":
+                raise EvalConfigurationError("Replay representative trials with scripts/benchmark_evaluation_baseline.py --replay-manifest")
+            if variant is not None and variant != manifest.variant_id:
+                raise EvalConfigurationError("Manifest replay uses the pinned variant")
+            verify_artifacts(manifest, manifest_path.parent)
+            import yaml
+            config = yaml.safe_load((manifest_path.parent / "config.yaml").read_text(encoding="utf-8"))
+            suite = EvalSuite.model_validate(config["suite"])
+            selected = next(item for item in suite.variants if item.variant_id == manifest.variant_id)
+            task = next(item for item in suite.tasks if item.task_id == manifest.task_id)
+            # Resolve references against the original commit, never the current moving HEAD.
+            task = task.model_copy(update={"repository_commit": manifest.inputs.runtime.repository_commit})
+            replayed = EvalRunner(storage=storage).run(
+                suite=suite, task=task, variant=selected, trial_number=manifest.trial,
+                experiment_id=execution_id("replay"), replayed_from_run_id=manifest.run_id,
+                force_execute=True, expected_manifest=manifest,
+            )
+        else:
+            suite = _suite_from_run(storage, run_id)
+            selected = next((item for item in suite.variants if item.variant_id == (variant or storage.load_run(run_id).variant_id)), None)
+            if selected is None:
+                raise EvalConfigurationError(f"variant not found: {variant}")
+            replayed = task_replay(storage=storage, runner=EvalRunner(storage=storage), suite=suite,
+                                   run_id=run_id, variant=selected, experiment_id=execution_id("replay"))
+        _echo({"run_id": replayed.run_id, "replayed_from_run_id": replayed.replayed_from_run_id,
+               "artifact_path": str(storage.run_dir(replayed.run_id)), "status": replayed.status.value}, json_output=json_output)
         if not replayed.outcome or not replayed.outcome.task_success:
             raise typer.Exit(EXECUTION_FAILURE)
-    except (EvalConfigurationError, EvalStorageError) as exc:
+    except (EvalConfigurationError, EvalStorageError, EvalExecutionError, ValueError, OSError, StopIteration) as exc:
         typer.echo(redact_text(str(exc)), err=True)
-        raise typer.Exit(CONFIGURATION_FAILURE) from exc
+        raise typer.Exit(EXECUTION_FAILURE) from exc
 
 
 @eval_app.command("replay-trajectory")
@@ -200,7 +229,13 @@ def leaderboard_command(
 ) -> None:
     storage = _storage(eval_root)
     rows = storage.list_runs(suite=suite)
-    runs = [storage.load_run(str(row["run_id"]), allow_incomplete=True) for row in rows]
+    runs = []
+    for row in rows:
+        path = storage.run_dir(str(row["run_id"])) / "manifest.json"
+        if not path.is_file():
+            continue
+        if read_manifest(path).validity == "valid":
+            runs.append(storage.load_run(str(row["run_id"]), allow_incomplete=True))
     leaderboard = build_leaderboard(runs, suite_name=suite, suite_version=suite_version)
     paths = write_leaderboard(storage.reports_dir / suite, leaderboard)
     _echo({"leaderboard": leaderboard, "artifacts": {key: str(value) for key, value in paths.items()}}, json_output=json_output)
@@ -213,14 +248,80 @@ def _baseline_runs(storage: EvalStorage, reference: str):
     return _load_experiment(storage, reference)
 
 
+def _manifest_trials(storage: EvalStorage, reference: str) -> list[EvaluationTrial]:
+    path = Path(reference).expanduser()
+    if path.is_dir():
+        graded = set(path.rglob("graded-manifest.json"))
+        paths = graded | {item for item in path.rglob("manifest.json")
+                          if item.with_name("graded-manifest.json") not in graded}
+    elif path.is_file():
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data.get("kind") == "manifest-baseline" and data.get("schema_version") == 1:
+            return [EvaluationTrial(
+                EvaluationManifest.model_validate(item["manifest"]),
+                tuple(TelemetryEvent.model_validate(event) for event in item["events"]),
+                item["telemetry_complete"], item["false_stop"], tuple(item["policy_violations"]),
+            ) for item in data["trials"]]
+        paths = {path}
+    else:
+        rows = storage.list_runs(experiment_id=reference)
+        paths = {storage.run_dir(str(row["run_id"])) / "manifest.json" for row in rows}
+    if not paths:
+        raise EvalStorageError("No evaluation manifests found")
+    return [load_trial(item) for item in sorted(paths)]
+
+
+@eval_app.command("review-stop")
+def review_stop_command(
+    manifest: Path,
+    status: str = typer.Option(..., help="confirmed, suspected, or ruled_out"),
+    evidence: list[str] = typer.Option(..., "--evidence", help="Repeatable artifact name from the manifest"),
+) -> None:
+    try:
+        _echo(str(record_stop_assessment(manifest, status=status, evidence_refs=evidence)), json_output=False)
+    except (OSError, ValueError) as exc:
+        typer.echo(redact_text(str(exc)), err=True)
+        raise typer.Exit(CONFIGURATION_FAILURE) from exc
+
+
+@eval_app.command("report")
+def report_command(
+    reference: str,
+    eval_root: Path = typer.Option(Path(".mana/evals"), "--eval-root"),
+    output: Path = typer.Option(Path(".mana/evals/reports"), "--output"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    try:
+        report = build_report(_manifest_trials(_storage(eval_root), reference))
+        paths = write_kpi_report(output, "evaluation-report", report)
+        _echo({**report, "artifacts": paths}, json_output=json_output)
+    except (OSError, ValueError, EvalStorageError) as exc:
+        typer.echo(redact_text(str(exc)), err=True)
+        raise typer.Exit(CONFIGURATION_FAILURE) from exc
+
+
 @eval_app.command("compare")
 def compare_command(
     baseline: str = typer.Option(..., "--baseline"),
     candidate: str = typer.Option(..., "--candidate"),
     eval_root: Path = typer.Option(Path(".mana/evals"), "--eval-root"),
+    manifests: bool = typer.Option(False, "--manifests", help="Compare pinned manifests and every independent trial."),
     json_output: bool = typer.Option(False, "--json"),
 ) -> None:
     storage = _storage(eval_root)
+    if manifests:
+        try:
+            report = compare_trials(_manifest_trials(storage, baseline), _manifest_trials(storage, candidate))
+            paths = write_kpi_report(storage.reports_dir, "manifest-comparison", report)
+            _echo({**report, "artifacts": paths}, json_output=json_output)
+            if not report["compatible"]:
+                raise typer.Exit(INCOMPLETE_COMPARISON)
+            if report["regression"]:
+                raise typer.Exit(REGRESSION_FAILURE)
+            return
+        except (OSError, ValueError, EvalStorageError) as exc:
+            typer.echo(redact_text(str(exc)), err=True)
+            raise typer.Exit(INCOMPLETE_COMPARISON) from exc
     comparison = compare_runs(_baseline_runs(storage, baseline), _load_experiment(storage, candidate))
     gate = evaluate_gate(
         comparison,
@@ -267,14 +368,46 @@ def gate_command(
 def baseline_create_command(
     experiment_id: str,
     name: str = typer.Option(..., "--name"),
-    suite: str = typer.Option(..., "--suite"),
+    suite: str | None = typer.Option(None, "--suite"),
     suite_version: str = typer.Option("1", "--suite-version"),
     output_dir: Path = typer.Option(Path("evals/baselines"), "--output-dir"),
     eval_root: Path = typer.Option(Path(".mana/evals"), "--eval-root"),
+    manifests: bool = typer.Option(False, "--manifests", help="Freeze a qualified, independently graded baseline."),
+    fixture_reference: bool = typer.Option(False, "--fixture-reference", help="Freeze a deterministic fixture reference."),
     yes: bool = typer.Option(False, "--yes"),
     allow_non_reproducible: bool = typer.Option(False, "--allow-non-reproducible", hidden=True),
 ) -> None:
     storage = _storage(eval_root)
+    if manifests or fixture_reference:
+        try:
+            trials = _manifest_trials(storage, experiment_id)
+            report = build_report(trials)
+            eligibility = "eligible_for_fixture_reference" if fixture_reference else "eligible_for_official_baseline"
+            if not report[eligibility]:
+                raise EvalStorageError("Incomplete or unverified trials cannot qualify for the requested baseline profile")
+            if not name or Path(name).name != name or name in {".", ".."}:
+                raise EvalStorageError("Invalid baseline name")
+            path = output_dir / f"{name}.json"
+            output_dir.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "kind": "manifest-baseline", "schema_version": 1, "report": report,
+                "trials": [{
+                    "manifest": trial.manifest.model_dump(mode="json"),
+                    "events": [event.model_dump(mode="json") for event in trial.events],
+                    "telemetry_complete": trial.telemetry_complete, "false_stop": trial.false_stop,
+                    "policy_violations": trial.policy_violations,
+                } for trial in trials],
+            }
+            with path.open("x", encoding="utf-8") as stream:
+                json.dump(payload, stream, sort_keys=True, indent=2)
+            _echo(str(path.resolve()), json_output=False)
+            return
+        except (OSError, ValueError, EvalStorageError) as exc:
+            typer.echo(redact_text(str(exc)), err=True)
+            raise typer.Exit(CONFIGURATION_FAILURE) from exc
+    if suite is None:
+        typer.echo("--suite is required for a legacy baseline", err=True)
+        raise typer.Exit(CONFIGURATION_FAILURE)
     runs = _load_experiment(storage, experiment_id)
     if not runs:
         typer.echo(f"experiment not found: {experiment_id}", err=True)

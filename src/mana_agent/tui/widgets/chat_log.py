@@ -132,6 +132,7 @@ class ChatLog(VerticalScroll):
         self.live = Static("", id="live-status", markup=False)
         self.live.display = False
         self._active_turn = ""
+        self._startup_progress = ""
         self._live_started: float | None = None
         self._status_timer = None
 
@@ -233,7 +234,36 @@ class ChatLog(VerticalScroll):
         if turn != self._active_turn:
             self._active_turn = turn
             self._live_started = time.monotonic() if turn else None
+        if turn:
+            self._startup_progress = ""
         self.refresh_activity_status()
+
+    def set_startup_progress(self, value: str) -> None:
+        """Show chat-service startup under the message that requested it."""
+        progress = str(value or "")
+        if progress != self._startup_progress:
+            self._startup_progress = progress
+            if progress and self._live_started is None:
+                self._live_started = time.monotonic()
+            if not progress and not self._active_turn:
+                self._live_started = None
+        self.refresh_activity_status()
+
+    def discard_user_message(self, event: UserMessageEvent) -> None:
+        with self._pending_lock:
+            self._pending_events = [
+                row for row in self._pending_events
+                if getattr(row, "event_id", None) != event.event_id
+            ]
+        widget = self._user_widgets_by_turn.pop(event.turn_id, None)
+        if widget is not None:
+            widget.remove()
+        self._rendered_ids.discard(event.event_id)
+        if self._current_turn_id == event.turn_id:
+            self._current_turn_id = None
+        self.message_count = max(0, self.message_count - 1)
+        if not self._active_turn:
+            self.set_startup_progress("")
 
     def refresh_activity_status(self) -> None:
         if not self.is_mounted:
@@ -244,7 +274,10 @@ class ChatLog(VerticalScroll):
             if panel is not None and not panel._waiting:
                 panel = None
         label = panel.live_label() if panel else ""
-        if (self._active_turn or getattr(self.app, "has_pending_execution_approval", False)) and getattr(self.app, "interrupt_requested", False) and not (panel and panel._terminal):
+        startup_pending = bool(self._startup_progress) and not self._active_turn
+        if startup_pending:
+            label = self._startup_progress
+        elif (self._active_turn or getattr(self.app, "has_pending_execution_approval", False)) and getattr(self.app, "interrupt_requested", False) and not (panel and panel._terminal):
             label = "Interrupt requested"
         elif getattr(self.app, "has_pending_execution_approval", False):
             label = "Waiting for approval"
@@ -255,7 +288,9 @@ class ChatLog(VerticalScroll):
             suffix = []
             if elapsed is not None:
                 suffix.append(f"{elapsed}s")
-            if self._active_turn and getattr(self.app, "can_interrupt", False) and not getattr(self.app, "interrupt_requested", False):
+            if startup_pending:
+                suffix.append("Esc to cancel")
+            elif self._active_turn and getattr(self.app, "can_interrupt", False) and not getattr(self.app, "interrupt_requested", False):
                 suffix.append("Esc to interrupt")
             separator = glyph(" · ", " | ")
             if suffix:
@@ -368,6 +403,11 @@ class ChatLog(VerticalScroll):
             return
         self._rendered_ids.add(event.event_id)
         if isinstance(event, UserMessageEvent):
+            if self._history is not None and not any(
+                getattr(row, "event_id", None) == event.event_id for row in self._history.get_events()
+            ):
+                self._rendered_ids.discard(event.event_id)
+                return
             self._add_user_message(event)
             self.message_count += 1
         elif isinstance(event, AssistantMessageEvent):
@@ -389,6 +429,7 @@ class ChatLog(VerticalScroll):
         self._current_turn_id = None
         self._rendered_ids.clear()
         self.message_count = 0
+        self._startup_progress = ""
         self.set_active_turn(None)
         with self._pending_lock:
             self._pending_events.clear()

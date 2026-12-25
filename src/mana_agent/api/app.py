@@ -166,8 +166,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         if execution_supervisor.config.startup_recovery:
-            execution_supervisor.reconnect_tree()
-            execution_supervisor.recover()
+            execution_supervisor.ensure_startup_recovery()
         human_inbox.expire_due()
         application.state.human_inbox_reconciliation = human_inbox.reconcile()
         application.state.execution_supervisor = execution_supervisor

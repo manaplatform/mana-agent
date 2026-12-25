@@ -13,7 +13,10 @@ import json
 from pathlib import Path
 import threading
 import uuid
-from typing import Any, Callable, Iterable
+from typing import TYPE_CHECKING, Any, Callable, Iterable
+
+if TYPE_CHECKING:
+    from mana_agent.gateway.entry_routing import EntryRoutingControl
 
 from mana_agent.config.model_capabilities import resolve_model_capability
 from mana_agent.config.settings import Settings, mana_home
@@ -115,6 +118,7 @@ class GatewayRoutingAuthority:
         *,
         fallback_of_decision_id: str = "",
         fallback_reason: str = "",
+        control: EntryRoutingControl | None = None,
     ) -> RoutingDecision:
         """Route and persist one model-backed invocation with explicit retry lineage."""
 
@@ -162,10 +166,12 @@ class GatewayRoutingAuthority:
             **spirit_diag,
         )
         try:
+            timing = {"control": control} if control is not None else {}
             decision = router.route(
                 enriched,
                 fallback_of_decision_id=fallback_of_decision_id,
                 fallback_reason=fallback_reason,
+                **timing,
             )
             if not decision.decision_id or decision.request_id != invocation_id:
                 raise GatewayRoutingError("Router returned an invalid decision identity. No model action was executed.")

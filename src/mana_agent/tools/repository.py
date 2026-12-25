@@ -34,11 +34,11 @@ _SKIP_DIRS = {
 }
 
 
-def checkout_file_candidates(repo_root: Path) -> list[str]:
+def checkout_file_candidates(repo_root: Path, *, timeout: float = 15) -> list[str]:
     """List tracked and non-ignored candidate files in the checkout."""
     result = subprocess.run(
         ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
-        cwd=repo_root, check=True, stdout=subprocess.PIPE, timeout=15,
+        cwd=repo_root, check=True, stdout=subprocess.PIPE, timeout=timeout,
     )
     return list(dict.fromkeys(os.fsdecode(name) for name in result.stdout.split(b"\0") if name))
 
@@ -254,11 +254,16 @@ def _selected_discovery_scope(
 
 def validate_repository_discovery(args: dict[str, Any], *, tool: str = "") -> tuple[str, ...] | None:
     """Validate discovery arguments and return the resolved literal scope, if any."""
+    if tool == "retrieve_repository_evidence" and args.get("mode") == "exact_path" and not args.get("paths"):
+        args = {**args, "paths": [args.get("query")]}
     return _selected_discovery_scope(args, allow_root_listing=tool == "list_files")
 
 
 def validate_delegated_discovery(tool: str, args: dict[str, Any]) -> None:
     """Fence scoped parent jobs before handing their arguments to a tool worker."""
+    if tool == "retrieve_repository_evidence":
+        selection = {**args, "paths": [args.get("query")]} if args.get("mode") == "exact_path" else args
+        _selected_discovery_scope(selection, repository_search_allowed=False)
     if tool in {"repo_search", "list_files", "find_symbols", "call_graph", "read_symbol", "navigate_symbol", "repository_map"}:
         selection = {**args, "paths": [args["path"]]} if args.get("path") and not args.get("paths") else args
         _selected_discovery_scope(selection, repository_search_allowed=False, allow_root_listing=tool == "list_files")

@@ -2,11 +2,117 @@
 
 from __future__ import annotations
 
+import posixpath
+import re
 import shlex
-from pathlib import PurePosixPath
-from typing import Any
+from pathlib import Path, PurePosixPath
+from typing import Any, Mapping, Sequence
 
 from mana_agent.coding.models import ISOLATED_CHECK_TOOL
+
+_PYTEST_ITEM = re.compile(r"^(.+?\.py)::.+?\s+(PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)(?:\s|$)")
+_PYTEST_TOTAL = re.compile(r"^=+\s+(.+?)\s+in\s+\d+(?:\.\d+)?s\s+=+$")
+_PYTEST_COUNTS = re.compile(r"(\d+)\s+(passed|failed|errors?|skipped|xfailed|xpassed|deselected)\b")
+_PYTEST_STATUS = {"PASSED": "passed", "FAILED": "failed", "ERROR": "error", "SKIPPED": "skipped",
+                  "XFAIL": "xfailed", "XPASS": "xpassed"}
+_PYTEST_FORMAT_FLAGS = {"-v", "-vv", "--verbose", "-q", "--quiet", "--tb=no", "--tb=short", "--color=no"}
+_PYTEST_CONFIG = ("pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "pyproject.toml",
+                  "tox.ini", "setup.cfg")
+
+
+def pytest_arguments(argv: Sequence[str]) -> tuple[str, ...] | None:
+    if not argv:
+        return None
+    executable = PurePosixPath(argv[0].replace("\\", "/")).name.lower().removesuffix(".exe")
+    if executable in {"pytest", "py.test"}:
+        return tuple(argv[1:])
+    if re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", executable) and tuple(argv[1:3]) == ("-m", "pytest"):
+        return tuple(argv[3:])
+    return None
+
+
+def _checkout_path(cwd: str, path: str) -> str | None:
+    path = path.replace("\\", "/")
+    relative = posixpath.normpath(posixpath.join(cwd, path))
+    if path.startswith("/") or ":" in path or relative == ".." or relative.startswith(("../", "/")):
+        return None
+    return relative
+
+
+def _pytest_selectors(args: Sequence[str], cwd: str) -> tuple[str, ...] | None:
+    """Recognize file and directory invocations with reporting-only options."""
+    selectors = []
+    for arg in args:
+        if arg in _PYTEST_FORMAT_FLAGS or arg == "--" or re.fullmatch(r"-r[AaEfFpsxXw]+", arg):
+            continue
+        if arg.startswith("-") or any(char in arg for char in "*?[]") or (path := _checkout_path(cwd, arg)) is None:
+            return None
+        selectors.append(path)
+    return tuple(selectors)
+
+
+def _within_selectors(path: str, selectors: Sequence[str]) -> bool:
+    return any(selector == "." or path == selector or path.startswith(selector + "/") for selector in selectors)
+
+
+def pytest_selects_files(argv: Sequence[str], cwd: str, tests: Sequence[str]) -> bool:
+    args = pytest_arguments(argv)
+    selectors = _pytest_selectors(args, cwd) if args is not None else None
+    return selectors is not None and all(_within_selectors(path, selectors or (cwd,)) for path in tests)
+
+
+def pytest_input_paths(root: Path, argv: Sequence[str], cwd: str, tests: Sequence[str]) -> set[str]:
+    args = pytest_arguments(argv)
+    if args is None:
+        return set()
+    selectors = _pytest_selectors(args, cwd)
+    inputs = {path for path in tests if selectors is None or _within_selectors(path, selectors or (cwd,))}
+    directories = {PurePosixPath(cwd)}
+    for path in inputs:
+        directories.add(PurePosixPath(path).parent)
+    # A new package initializer, fixture configuration or pytest config can change collection.
+    ancestors = {parent for path in directories for parent in (path, *path.parents)}
+    inputs.update((path / name).as_posix() for path in ancestors for name in (*_PYTEST_CONFIG, "conftest.py", "__init__.py")
+                  if (root / path).is_dir())
+    return inputs
+
+
+def pytest_observation(argv: Sequence[str], cwd: str, output: str, *, truncated: bool) -> dict[str, Any]:
+    """Read per-file runtime outcomes from pytest's verbose terminal report."""
+    args = pytest_arguments(argv)
+    if args is None:
+        return {}
+    selectors = _pytest_selectors(args, cwd)
+    # When options make the requested scope ambiguous, retain observed item
+    # identities and the exact argv without inferring the selected files.
+    files: dict[str, dict[str, int]] = {}
+    totals = {}
+    observed: dict[str, int] = {}
+    collection_errors = set()
+    for line in output.splitlines():
+        if item := _PYTEST_ITEM.match(line):
+            path = _checkout_path(cwd, item[1])
+            if path is None or (path not in files and len(files) >= 512):
+                truncated = True
+                continue
+            status = _PYTEST_STATUS[item[2]]
+            counts = files.setdefault(path, {})
+            counts[status] = counts.get(status, 0) + 1
+            observed[status] = observed.get(status, 0) + 1
+        elif summary := _PYTEST_TOTAL.match(line):
+            totals = {kind.removesuffix("s") if kind == "errors" else kind: int(count)
+                      for count, kind in _PYTEST_COUNTS.findall(summary[1])}
+        elif match := re.match(r"^ERROR (.+?\.py)(?:\s*$|\s+-\s+)", line):
+            if (path := _checkout_path(cwd, match[1])) is not None:
+                collection_errors.add(path)
+    complete = (not truncated and bool(observed) and totals == observed and not collection_errors)
+    complete_files = sorted(path for path in files if complete and selectors is not None
+                            and _within_selectors(path, selectors or (cwd,)))
+    return {"framework": "pytest", "files": files, "collection_errors": sorted(collection_errors),
+            "selected_tests": [path for path in selectors or () if path.endswith(".py")],
+            "selection_known": selectors is not None,
+            "coverage_status": "established" if complete_files else "incomplete" if files else "unknown",
+            "complete_files": complete_files}
 
 
 def check_identity(receipt: dict) -> tuple:
@@ -17,6 +123,8 @@ def check_identity(receipt: dict) -> tuple:
 
 def verification_kind(argv: list[str] | tuple[str, ...]) -> str:
     """Recognize commands that check syntax or types without exercising behavior."""
+    if not argv:
+        return "unknown"
     executable, *arguments = argv
     name = PurePosixPath(executable.replace("\\", "/")).name.lower().removesuffix(".exe")
     if (name in {"tsc", "mypy", "pyright", "ruff", "eslint", "compileall", "py_compile"}
@@ -28,14 +136,15 @@ def verification_kind(argv: list[str] | tuple[str, ...]) -> str:
 
 
 def qualifies_for_completion(receipt: dict, *, require_runtime: bool = False) -> bool:
-    if (receipt.get("purpose", "acceptance") != "acceptance" or receipt.get("passed") is not True
+    if (not receipt.get("argv") or receipt.get("expected", "pass") != "pass"
+            or receipt.get("purpose", "acceptance") != "acceptance" or receipt.get("passed") is not True
             or receipt.get("exit_code") != 0 or receipt.get("verification_available") is False):
         return False
     if require_runtime and verification_kind(receipt["argv"]) == "static":
         return False
     executable, *arguments = receipt["argv"]
     name = PurePosixPath(executable.replace("\\", "/")).name.lower().removesuffix(".exe")
-    return (name not in {"echo", "true", "pwd", "printf"}
+    return (name not in {"echo", "true", "pwd", "printf", "ls", "cat", "rg", "grep", "git"}
             and arguments not in (["--help"], ["--version"], ["version"])
             and not {"--collect-only", "--co", "--listTests", "--passWithNoTests", "--pass-with-no-tests"}.intersection(arguments))
 
@@ -113,3 +222,20 @@ def verification_evidence(receipts: list[dict[str, Any]], selected_commands: lis
             if command in selected and isinstance(result.get("returncode"), int):
                 observed[command] = result.get("ok") is True and result["returncode"] == 0
     return list(observed), bool(observed) and all(observed.values()) and selected.issubset(observed)
+
+
+def completion_evidence(
+    receipts: list[dict[str, Any]],
+    selected_commands: list[str],
+    *,
+    recommendation: dict[str, Any] | None = None,
+    source_versions: dict[str, str] | None = None,
+) -> tuple[list[str], bool, str]:
+    """Require current qualifying receipts and, when assessed, sufficient scope."""
+    observed, passing = verification_evidence(receipts, selected_commands)
+    if recommendation is None and source_versions is None:
+        return observed, passing, "verified" if passing else "not_executed"
+    from mana_agent.coding.verification_intelligence import assess_sufficiency
+
+    sufficient, outcome, _reason = assess_sufficiency(receipts, recommendation, source_versions=source_versions)
+    return observed, sufficient, outcome

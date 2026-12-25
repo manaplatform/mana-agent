@@ -56,10 +56,16 @@ svg { flex-shrink: 0; vertical-align: middle; }
   background-color: color-mix(in srgb, var(--accent-text) 22%, transparent);
 }
 .project-crumb { color: var(--muted); padding-left: 10px; border-left: 1px solid var(--border); }
+.top-left { min-width: 0; }
+.chat-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-left: 10px;
+  border-left: 1px solid var(--border); }
 .notice { min-height: 34px; background: var(--surface); border-bottom: 1px solid var(--border);
   padding: 4px 14px; display: flex; justify-content: space-between; align-items: center; }
 .run-banner { gap: 12px; flex-wrap: wrap; }
 .run-banner > span, .run-banner > div { display: flex; align-items: center; gap: 8px; }
+.run-banner > span { flex-wrap: wrap; }
+.run-banner time { color: var(--muted); font-variant-numeric: tabular-nums; }
+.run-list { max-height: 30vh; overflow: auto; flex-shrink: 0; }
 .welcome { flex: 1; display: grid; place-items: center; overflow: auto; }
 .welcome-inner { width: min(630px, 90%); padding: 45px 0; }
 .welcome-logo { display: block; width: 174px; height: auto; }
@@ -85,6 +91,14 @@ svg { flex-shrink: 0; vertical-align: middle; }
   background: var(--brand); color: var(--on-brand); border-inline-start: 3px solid var(--brand-edge);
 }
 .sidebar nav button.selected:hover, .session-list button.selected:hover { background: var(--brand-hover); }
+.session-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; min-width: 0; align-items: start; }
+.session-link span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-menu { position: relative; }
+.session-menu summary { display: grid; place-items: center; cursor: pointer; width: 30px; height: 34px; }
+.session-menu summary::-webkit-details-marker { display: none; }
+.session-menu summary:hover { background: var(--hover); border-radius: 6px; }
+.session-menu button { position: absolute; z-index: 2; right: 0; top: 100%; white-space: nowrap; color: var(--error); }
+.session-list .session-menu button { background: var(--panel); border: 1px solid var(--border); }
 .sidebar-section { display: flex; align-items: center; justify-content: space-between; margin: 18px 4px 6px; }
 .inspector .sidebar-section { margin-top: 0; }
 .resize-grip { cursor: col-resize; position: absolute; width: 7px; height: 100%; top: 0; touch-action: none; }

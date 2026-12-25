@@ -289,16 +289,20 @@ class ReferenceAwareGC:
                             metrics.repository_records_compacted += 1
                             metrics.stale_records_pruned += 1
 
-        # Clean stale analysis/index caches for deleted repositories
+        # Clean stale analysis/index caches for deleted repositories.
+        # Refresh the live record set after listing directories so a repository
+        # registered during this pass is not treated as an orphan.
         repo_dirs = list((self.home / "repositories").glob("*"))
-        known_repo_ids = {r.repository_id for r in repos}
+        known_repo_ids = {r.repository_id for r in self.workspace_store.list_repositories()}
+        known_repo_ids.update(active_refs["repositories"])
         for path in repo_dirs:
             if not path.is_dir():
                 continue
             repo_id = path.name
-            if repo_id not in known_repo_ids and repo_id not in active_refs["repositories"]:
-                shutil.rmtree(path, ignore_errors=True)
-                metrics.stale_records_pruned += 1
+            if (path / "repository.json").is_file() or repo_id in known_repo_ids:
+                continue
+            shutil.rmtree(path, ignore_errors=True)
+            metrics.stale_records_pruned += 1
 
         return compacted
 

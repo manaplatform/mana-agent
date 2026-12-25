@@ -52,11 +52,15 @@ def test_desktop_catalog_reuses_the_selected_providers_configure_credentials(tmp
         ]
 
     monkeypatch.setattr("mana_agent.tui.model_picker.fetch_provider_models", fetch)
+    warmups = []
+    monkeypatch.setattr(desktop.ModelDiscoveryService, "warm_public_catalog", lambda _service: warmups.append(True))
     runtime = desktop.DesktopRuntime()
     settings = runtime.settings_read(p.Parameters())
     assert settings["provider"] == "nvidia"
     assert next(item for item in settings["providers"] if item["id"] == "nvidia")["configured"]
     assert key not in repr(settings)
+    assert runtime.settings_read(p.Parameters()) == settings
+    assert warmups == [True]
     catalog = runtime.settings_models(p.ModelCatalogRequest(provider="nvidia"))
     assert catalog["provider"] == "nvidia"
     assert [item["id"] for item in catalog["models"]] == ["nvidia/main"]
@@ -102,6 +106,8 @@ def test_chat_model_override_uses_explicit_provider_and_reloads_shared_settings(
                                    warnings=[], execution_id=None, checkpoint_available=False, payload={})
 
     monkeypatch.setattr(desktop, "AgentChatGateway", Gateway)
+    warmups = []
+    monkeypatch.setattr(desktop.ModelDiscoveryService, "warm_public_catalog", lambda _service: warmups.append(True))
     runtime = desktop.DesktopRuntime()
     monkeypatch.setattr(runtime, "_root", lambda _project: tmp_path)
     monkeypatch.setattr(runtime, "_session", lambda _params: None)
@@ -109,8 +115,10 @@ def test_chat_model_override_uses_explicit_provider_and_reloads_shared_settings(
     with pytest.raises(ValueError, match="Choose a model"):
         runtime.execution_start(p.Start(**turn, provider="openai"))
     assert not gateways
+    assert warmups == []
 
     runtime.execution_start(p.Start(**turn))
+    assert warmups == [True]
     assert gateways[-1].config.model is None
     assert not gateways[-1].config.pin_models
     assert gateways[-1].settings.mana_ai_provider == "openrouter"
@@ -182,6 +190,42 @@ def test_cancel_scopes_to_the_active_desktop_entry_decision(tmp_path, monkeypatc
         runtime.execution_cancel(p.Execution(**target))
 
 
+def test_desktop_titles_use_redacted_text_and_preserve_manual_names(tmp_path, monkeypatch):
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "home"))
+    root = tmp_path / "project"
+    root.mkdir()
+    runtime = desktop.DesktopRuntime()
+    project = runtime.project_open(p.OpenProject(directory=str(root)))["id"]
+    settings = desktop.Settings(OPENAI_API_KEY="fixture-title-provider")
+    messages = []
+    renamed = None
+
+    class Model:
+        def decide_sync(self, prompt, schema, **kwargs):
+            messages.append(prompt[-1].content)
+            assert kwargs["decision_timeout"] == 10
+            if renamed:
+                runtime.sessions.rename(renamed, "My manual title")
+            return schema(title="Project release notes")
+
+    monkeypatch.setattr("mana_agent.llm.engine.create_model", lambda **kwargs: Model())
+    try:
+        session = runtime.session_create(p.Workspace(project=project))["session_id"]
+        runtime._generate_title(p.Session(project=project, session=session),
+                                "Summarize the release. api_key=fixture-title-provider", settings, "fixture")
+        assert runtime.projects.get_session(session).title == "Project release notes"
+        assert "fixture-title-provider" not in messages[-1]
+        assert "[REDACTED]" in messages[-1]
+
+        renamed = runtime.session_create(p.Workspace(project=project))["session_id"]
+        runtime._generate_title(p.Session(project=project, session=renamed), "Explain the build", settings, "fixture")
+        assert runtime.projects.get_session(renamed).title == "My manual title"
+        runtime._generate_title(p.Session(project=project, session=renamed), "Leave this alone", settings, "fixture")
+        assert len(messages) == 2
+    finally:
+        runtime.close()
+
+
 def test_conversation_publishes_provider_assistant_deltas_and_keeps_final_response(monkeypatch):
     chain = QnAChain(api_key="fixture", model="fixture", provider="openai")
 
@@ -189,7 +233,7 @@ def test_conversation_publishes_provider_assistant_deltas_and_keeps_final_respon
         def supports(self, name):
             return name == "streaming"
 
-    async def stream(_messages):
+    async def stream(_messages, **_kwargs):
         yield StreamEvent(type="summary", request_id="x", sequence=1, delta="private")
         yield StreamEvent(type="text.delta", request_id="x", sequence=2, delta="Visible")
         yield StreamEvent(type="completed", request_id="x", sequence=3, response=ModelResponse(content="Visible answer"))
@@ -199,3 +243,55 @@ def test_conversation_publishes_provider_assistant_deltas_and_keeps_final_respon
     captured = []
     assert chain.chat("Question", on_answer_delta=captured.append) == "Visible answer"
     assert captured == ["Visible"]
+
+
+def test_conversation_streams_when_context_tools_are_bound(monkeypatch):
+    from mana_agent.llm.tools import ToolBinding
+
+    chain = QnAChain(api_key="fixture", model="fixture", provider="openai")
+
+    class Profile:
+        def supports(self, name):
+            return name in {"streaming", "tool_call_streaming"}
+
+    async def stream(_messages, **_kwargs):
+        yield StreamEvent(type="text.delta", request_id="x", sequence=1, delta="Pong")
+        yield StreamEvent(type="completed", request_id="x", sequence=2, response=ModelResponse(content="Pong"))
+
+    def retrieve(query: str = "", max_turns: int = 1, **_extra):
+        return {"turns": []}
+
+    tool = ToolBinding.from_callable(
+        func=retrieve,
+        name="conversation_context_read",
+        description="Read history",
+        input_model={"type": "object", "properties": {"query": {"type": "string"}, "max_turns": {"type": "integer"}}},
+    )
+    monkeypatch.setattr(chain.llm, "profile", Profile)
+    monkeypatch.setattr(chain.llm, "stream", stream)
+    monkeypatch.setattr(chain.llm, "with_tools", lambda tools, **_kwargs: chain.llm)
+    captured = []
+    assert chain.chat("ping", context_tools=[tool], on_answer_delta=captured.append) == "Pong"
+    assert captured == ["Pong"]
+
+
+def test_conversation_does_not_stream_without_verified_support(monkeypatch):
+    chain = QnAChain(api_key="fixture", model="fixture", provider="openai")
+
+    class Profile:
+        def supports(self, name):
+            return False
+
+    def generate_sync(_messages, **_kwargs):
+        return ModelResponse(content="Pong")
+
+    async def stream(_messages, **_kwargs):
+        raise AssertionError("unknown streaming evidence must not start a stream")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(chain.llm, "profile", Profile)
+    monkeypatch.setattr(chain.llm, "generate_sync", generate_sync)
+    monkeypatch.setattr(chain.llm, "stream", stream)
+    captured = []
+    assert chain.chat("ping", on_answer_delta=captured.append) == "Pong"
+    assert captured == []

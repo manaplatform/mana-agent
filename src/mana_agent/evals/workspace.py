@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import subprocess
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -60,6 +61,28 @@ class LocalWorktreeBackend:
             raise EvalWorkspaceError(result.stderr.strip() or "git worktree cleanup failed")
 
 
+class SnapshotWorkspaceBackend:
+    def __init__(self, root: Path, *, retain: bool):
+        self.root, self.retain = root, retain
+
+    def create(self, repository: str | Path, commit: str, *, run_id: str) -> EvalWorkspace:
+        from .snapshot import create_snapshot, isolated_git
+        repository = Path(repository).resolve()
+        target = self.root / f"{run_id}-{execution_id('ws')[-12:]}"
+        self.root.mkdir(parents=True, exist_ok=True)
+        resolved = isolated_git(repository, "rev-parse", "--verify", f"{commit}^{{commit}}")
+        try:
+            create_snapshot(repository, target, resolved)
+        except Exception:
+            shutil.rmtree(target, ignore_errors=True)
+            raise
+        return EvalWorkspace(repository, target, resolved, self.retain)
+
+    def cleanup(self, workspace: EvalWorkspace) -> None:
+        if not workspace.retained and workspace.path.exists():
+            shutil.rmtree(workspace.path)
+
+
 class UnsupportedWorkspaceBackend:
     def __init__(self, name: str) -> None:
         self.name = name
@@ -74,6 +97,8 @@ class UnsupportedWorkspaceBackend:
 def workspace_backend(name: str, root: str | Path, *, retain: bool = False) -> WorkspaceBackend:
     if name == "local-worktree":
         return LocalWorktreeBackend(root, retain=retain)
+    if name == "standalone-snapshot":
+        return SnapshotWorkspaceBackend(Path(root), retain=retain)
     if name in {"execution-fabric", "fleet"}:
         return UnsupportedWorkspaceBackend(
             f"{name} (a validated ExecutionManager/FleetService decision is required)"

@@ -37,6 +37,7 @@ def test_terminal_entry_opens_tui_without_constructing_runtime(monkeypatch, argu
 
     launched = []
     checks = []
+    warmups = []
     monkeypatch.setattr(main_cli, "_is_interactive_terminal", lambda: True)
     monkeypatch.setattr(chat_cli, "_is_interactive_terminal", lambda: True)
     monkeypatch.setattr(chat_cli, "ensure_setup", lambda **kwargs: checks.append(kwargs))
@@ -44,12 +45,14 @@ def test_terminal_entry_opens_tui_without_constructing_runtime(monkeypatch, argu
     monkeypatch.setattr(WorkspaceService, "open_chat_session", unexpected)
     monkeypatch.setattr("mana_agent.memory.service.create_memory_backend", unexpected)
     monkeypatch.setattr("mana_agent.model_routing.repository.RepositoryMetadataInspector.inspect", unexpected)
+    monkeypatch.setattr(chat_cli, "_warm_public_model_catalog", lambda: warmups.append(True))
     monkeypatch.setattr("mana_agent.tui.app.run_chat_tui", lambda **kwargs: launched.append(kwargs))
     result = CliRunner().invoke(cli, arguments)
     assert result.exit_code == 0, result.exception
     assert len(checks) == 1
     assert len(launched) == 1
     assert callable(launched[0]["runtime_factory"])
+    assert warmups == [True]
 
 
 def fake_runtime(app, closed):
@@ -87,16 +90,22 @@ def test_tui_keeps_early_message_and_attachments_through_retry(tmp_path, monkeyp
             app.attachment_bar.add_attachment(attachment)
             await pilot.press("enter")
             assert await asyncio.to_thread(started.wait, 2)
-            assert app.input.value == "hi"
+            assert app.input.value == ""
             assert "Preparing" in app._startup_text
+            assert [event.content for event in app.history.get_events() if event.__class__.__name__ == "UserMessageEvent"] == ["hi"]
+            await pilot.pause()
+            assert "Preparing" in str(app.chat_log.live.renderable)
             assert turns.empty()
             release.set()
             await asyncio.wait_for(app.workers.wait_for_complete(), timeout=3)
             assert "setup failed" in app._startup_text
-            assert app.input.value == "hi"
-            assert app.attachment_bar.attachments == [attachment]
+            assert app.input.value == ""
+            assert [event.content for event in app.history.get_events() if event.__class__.__name__ == "UserMessageEvent"] == ["hi"]
+            assert not app.attachment_bar.attachments
+            assert app._startup_input is not None
+            assert app._startup_input.attachments == (attachment,)
 
-            await pilot.press("enter")
+            await pilot.press("/", "r", "e", "t", "r", "y", "enter")
             turn = await asyncio.wait_for(turns.get(), timeout=3)
             assert turn.content == "hi"
             assert [row["attachment_id"] for row in turn.attachments] == ["first"]
@@ -104,6 +113,7 @@ def test_tui_keeps_early_message_and_attachments_through_retry(tmp_path, monkeyp
             assert app.input.value == ""
             assert len(calls) == 2
             assert turns.empty()
+            assert [event.content for event in app.history.get_events() if event.__class__.__name__ == "UserMessageEvent"] == ["hi"]
         assert len(closed) == 1
 
     asyncio.run(run())
@@ -133,12 +143,15 @@ def test_cancel_prevents_late_dispatch_and_releases_runtime(tmp_path, monkeypatc
         async with app.run_test() as pilot:
             await pilot.press("x", "enter")
             assert await asyncio.to_thread(started.wait, 2)
+            assert app.input.value == ""
+            assert [event.content for event in app.history.get_events() if event.__class__.__name__ == "UserMessageEvent"] == ["x"]
             if quit_during_startup:
                 app.action_quit()
             else:
                 await pilot.press("escape")
                 await asyncio.wait_for(app.workers.wait_for_complete(), timeout=3)
                 assert app.input.value == "x"
+                assert not [event for event in app.history.get_events() if event.__class__.__name__ == "UserMessageEvent"]
         assert app.gateway is None
         assert turns.empty()
         assert await asyncio.to_thread(close_finished.wait, 2)
@@ -299,7 +312,7 @@ def test_metadata_refresh_has_a_total_deadline(tmp_path, monkeypatch):
                 cancelled.set()
 
         monkeypatch.setattr(service, "discover", slow_discovery)
-        with pytest.raises(asyncio.TimeoutError):
+        with pytest.raises((TimeoutError, asyncio.TimeoutError), match="timed out after"):
             await service.refresh_metadata(
                 provider="openai", base_url="https://provider.example/v1", api_key="fixture", model_id="a",
             )

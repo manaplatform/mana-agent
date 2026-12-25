@@ -4,6 +4,306 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
+### Adaptive coding
+
+- 2026-12-25 — Stabilize P1-E1 approval recovery, verification, and local
+  scheduling. Require a fresh claim after durable human waits and current
+  ToolRunner receipts for required verification. Repair failed dependency
+  branches while retaining independent observations. Compare the scheduler with
+  the pinned P1-E0 implementation. Verify with
+  `venv/bin/python -m pytest -q tests/test_parallel_tool_scheduler.py tests/coding/test_approval_binding_regressions.py tests/gateway/test_debug_plan_mode_contract.py tests/test_intent_driven_discovery.py`.
+  See the [cumulative evaluation procedure](docs/evals/p1-e1.md).
+
+- 2026-12-24 — Use model-turn and tool-call estimates for accounting in
+  supervised realtime Internal AUTO and DEBUG. Continue the same assignment
+  across usage milestones, keep provider admission and verification in force,
+  and recover old allowance stalls with their existing receipts. Verify with
+  `venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'realtime_coding or adaptive_checkout_build_continues or deadline_stops_checkpointing or p1_e0_host_completion'`
+  and `venv/bin/python -m pytest -q tests/coding/test_adaptive_progress.py tests/coding/test_repository_intelligence.py tests/test_internal_coding_engine_workflow.py`.
+  See [usage estimates and the NetPeek incident](docs/regressions/unified-adaptive-coding.md#usage-estimates-stopped-investigation-before-the-first-edit).
+
+- 2026-12-24 — Reject malformed Chat Completions tool arguments as a typed
+  validation error, allowing adaptive Coding to request a corrected reply
+  within its existing allowance. Retain provider usage and reject the whole
+  batch before dispatch. Verify with
+  `venv/bin/python -m pytest -q tests/llm/test_providers.py -k 'chat_rejects_invalid_tool_argument_json or chat_stream_reassembles_arguments'`
+  and `venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k malformed_chat_json`.
+  See [malformed Chat Completions tool arguments](docs/regressions/unified-adaptive-coding.md#malformed-chat-completions-tool-arguments).
+
+- 2026-12-24 — Preserve checkout observations after a command timeout, record
+  baseline timeouts before any action starts, and identify the blocking action
+  when a checkpoint cannot resume. Enforce the process deadline even when the
+  subprocess closes both output streams. Verify with
+  `venv/bin/python -m pytest -q tests/coding/test_tool_runner_execution.py`
+  and `venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'baseline_timeout or timed_out_receipt or deadline_stops_checkpointing_without_retry'`.
+  See [checkout receipts after a command timeout](docs/regressions/hierarchical-tool-execution.md#checkout-receipts-after-a-command-timeout).
+
+- 2026-12-24 — Keep accounting renewal available after allowance-related
+  recovery stalls with unused progress credit. Guide the model to request
+  renewal when it needs capacity, and resume work after an interrupted grant
+  without applying it twice. Superseded for realtime Internal AUTO and DEBUG
+  by the usage accounting change above.
+  See [allowance recovery](docs/regressions/unified-adaptive-coding.md#allowance-corrections-hid-an-available-renewal).
+
+### Entry routing
+
+- 2026-12-24 — Use the validated `record_decision` function for complex
+  QwenCloud Token Plan Chat Completions decisions. Report the rejected schema
+  path and constraint for native JSON responses without exposing model data.
+  Verify with
+  `venv/bin/python -m pytest -q tests/llm/test_engine.py tests/llm/test_providers.py -k 'qwen_token_plan_entry_route or structured_output_error_reports_schema_path'`.
+  See [QwenCloud Token Plan entry routing](docs/regressions/debug-plan-execution-contract.md#qwencloud-token-plan-entry-routing).
+
+### Model discovery
+
+- 2026-12-24 — Show documented QwenCloud Token Plan text models in Configure
+  and Desktop when the provider returns bare IDs. Apply the same classification
+  to cached catalogs. Match models.dev's `alibaba-token-plan` entry by API URL
+  and model ID for picker labels and runtime capability evidence. Require
+  separate evidence for tool-choice modes. Use the Token Plan catalog and
+  Chat Completions fields when OpenRouter points at the exact QwenCloud URL.
+  Verify with
+  `venv/bin/python -m pytest -q tests/test_single_provider_model_catalog.py tests/llm/test_discovery_and_probes.py tests/llm/test_registry.py tests/llm/test_providers.py -k qwen_token_plan`.
+  See [QwenCloud Token Plan models](docs/electron-desktop.md#qwencloud-token-plan-models).
+
+### Verification intelligence
+
+- 2026-12-21 — Keep Python test package initializers and `conftest.py` in
+  verification input fingerprints while requiring outcomes from runnable test
+  modules. This resolves the order demo completion block after all 15 cases
+  passed. Verify with
+  `venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k p1_e0_host_completion`.
+  See [P1-E0 verification intelligence](docs/evals/p1-e0.md#correctness-stabilization).
+
+### Execution recovery
+
+- 2026-12-21 — Return from idle scheduler polls before opening the execution
+  supervisor. An older scheduler snapshot was still applying stale receipts
+  to live Desktop attempts after Desktop had been updated. Verify with
+  `venv/bin/python -m pytest -q tests/test_automation_service.py -k not_due_scheduler_poll`.
+  See the [scheduler runtime regression](docs/regressions/chat-startup-recovery.md#a-stale-scheduler-runtime-could-still-retire-a-desktop-lease).
+
+- 2026-12-21 — Fence escrow recovery and publication by attempt. A prior
+  failure can no longer clear an active retry's lease. Retain results for each
+  attempt and reuse the newer delivered debugging checkpoint when recovering a
+  task affected by the old behavior. Verify with
+  `venv/bin/python -m pytest -q tests/execution_supervisor/test_result_escrow_recovery.py tests/execution/test_coding_research_recovery.py -k 'retry_escrow_is_fenced or newer_debugging_checkpoint'`.
+  See the [lease recovery regression](docs/regressions/chat-startup-recovery.md#historical-escrow-retired-an-active-retry).
+
+### Coding research
+
+- 2026-12-21 — Recover an already-failed native debugging handoff on an
+  authorized same-task retry when its stateless provider receipt proves the
+  missing assistant reply. Bind the repaired delivery to the retry attempt
+  before dispatch. Verify with
+  `venv/bin/python -m pytest -q tests/gateway/test_coding_bug_research.py -k retry_of_failed_native_handoff`
+  and see the [native resume regression](docs/regressions/coding-bug-research.md#native-resume-after-a-text-only-report).
+
+- 2026-12-21 — Save the final native assistant reply with its provider
+  continuation so a text-only debugging report can resume after the Main
+  Model chooses `CONTINUE`. Keep sanitized backend errors in the delivery
+  receipt. Verify with
+  `venv/bin/python -m pytest -q tests/coding/test_bug_research.py::test_native_research_handoff_resumes_provider_accepted_history tests/execution/test_coding_research_recovery.py::test_failed_coding_delivery_retains_redacted_errors`.
+  See the [native resume regression](docs/regressions/coding-bug-research.md#native-resume-after-a-text-only-report).
+
+- 2026-12-21 — Limit the Main Model's available decisions while a debugging
+  report is unresolved so the coding workflow can continue or report what it
+  needs. Apply the existing completion checks when coding returns a result
+  without a debugging report. Preserve the request identity for pending Batch
+  decisions. Verify with
+  `venv/bin/python -m pytest -q tests/coding/test_bug_research.py tests/gateway/test_coding_bug_research.py tests/execution/test_coding_research_recovery.py`.
+  See the [debugging handoff regression](docs/regressions/coding-bug-research.md#premature-finalization-of-a-debugging-handoff).
+
+### Adaptive Planning & Scheduling — P1-E1
+
+- 2026-12-19 — Extend the existing turn-local coding DAG with typed
+  dependency provenance, host-derived effect scopes, bounded local repair,
+  and assignment-scoped receipt reuse. Host-proven read-only commands can
+  overlap independent reads. Unknown shell, Git, verification, and incomplete
+  scopes remain serialized. ToolRunner keeps the exclusive workspace lock for
+  non-read-only repository work. Calibration compared FIFO, dependency-aware,
+  critical-path, and adaptive ready queues; FIFO remained the frozen default
+  because the extra signals did not improve the independent fixture set.
+  Local calibration accepted 12/12 cases and held-out accepted 10/10 with zero
+  missed conflicts or ordering violations. Verify with
+  `venv/bin/python -m pytest -q tests/test_parallel_tool_scheduler.py` and the
+  [P1-E1 evaluation commands](docs/evals/p1-e1.md#reproduce).
+
+### Workspace retention
+
+- 2026-12-19 — Background repository cleanup no longer deletes a checkout
+  record that was registered after the retention pass first listed
+  repositories. Ubuntu Python 3.10 CI failed
+  `test_browser_capability_manifest_uses_live_runtime_status` because
+  `repository.json` disappeared during gateway startup. Orphan cleanup now
+  refreshes live records and keeps any directory that still has
+  `repository.json`. Verify with
+  `venv/bin/python -m pytest -q tests/test_workspace_retention.py tests/gateway/test_entry_routing.py::test_browser_capability_manifest_uses_live_runtime_status tests/gateway/test_entry_routing.py::test_direct_url_is_a_browser_signal_and_executes_only_browser`.
+  See the [chat message-send latency regression](docs/regressions/chat-message-send-latency.md#background-retention-deleted-a-newly-registered-repository).
+
+### Verification Intelligence — P1-E0
+
+- 2026-12-19 — Derive required verification coverage from current ToolRunner
+  receipts and observed pytest file outcomes, including checks in nested
+  snapshot directories. Filtered, skipped, stale, or
+  unrelated checks leave the corresponding required scope open. Authorized
+  full-file checks can satisfy the same requirements in different groupings.
+  Finalize benchmark selection and disposition before running the independent
+  reference. Clean local runs accepted 11/11 calibration and 13/13 held-out
+  cases with zero missed regressions or false verification. Verify with
+  `venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k p1_e0_host`
+  and the [P1-E0 evaluation commands](docs/evals/p1-e0.md#reproduce).
+
+- 2026-12-18 — After a later write, native coding again reserves the remaining
+  tool call for a focused check even when an earlier receipt was retained.
+  P1-E0 keeps receipts whose bound scope misses the new path, which previously
+  left a failed check looking current, raised the reserve to two calls, and
+  offered only `submit_coding_result` with one call left. That broke
+  accounting renewal on the same assignment in
+  `test_adaptive_coding_renews_through_accounting_on_the_same_assignment`.
+  Verify with
+  `venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'realtime_coding_continues_past_usage_estimates or p1_e0_host_completion'`.
+  See [P1-E0 verification intelligence](docs/evals/p1-e0.md) and the
+  [adaptive coding regression](docs/regressions/unified-adaptive-coding.md#retained-receipts-after-a-later-write).
+
+- 2026-12-18 — Add impact-aware verification recommendations on the existing
+  native coding path. Mutation receipts, bounded dependency traversal, and
+  repository framework evidence select a compact relevant test set, classify
+  risk, and escalate when coverage is incomplete. Completion no longer treats
+  one unrelated passing check as full verification. Stale receipts cannot
+  establish current correctness. Verify with
+  `venv/bin/python scripts/benchmark_verification_intelligence.py --split calibration --output /tmp/p1-e0-cal`
+  and
+  `venv/bin/python -m pytest -q tests/coding/test_verification_intelligence.py tests/coding/test_verification_diagnostics.py`.
+  See [P1-E0 verification intelligence](docs/evals/p1-e0.md).
+
+### Chat Service Startup & Recovery Optimization
+
+- 2026-12-18 — Chat startup now looks up escrow results through durable
+  identity indexes, shares one supervisor across Fleet and the lane
+  coordinator, and runs initialization recovery once per process and store.
+  On a copy of the live 941-result / 301.72 MB store, ten historical misses
+  previously took 28.568 seconds and one recover pass took 33.893 seconds.
+  After the one-time 7.726 second live-store index migration, routine store
+  open took 0.010 seconds, indexed lookup P95 was 11.455 ms with zero payload
+  inspections, live recover took 0.958 seconds, and isolated gateway
+  construction recovered once in 2.843 seconds. The ten leftover December 5
+  tasks remained waiting or retry-scheduled from inbox and ancestor evidence.
+  Verify with
+  `venv/bin/python -m pytest -q tests/execution_supervisor/test_escrow_index.py tests/execution_supervisor/test_startup_recovery_runtime.py tests/execution_supervisor/test_stale_task_reconciliation.py tests/execution_supervisor/test_result_escrow_recovery.py tests/gateway/test_chat_startup_recovery.py tests/gateway/test_lane_coordinator.py`.
+  See the [chat startup recovery regression](docs/regressions/chat-startup-recovery.md).
+
+- 2026-12-18 — Metadata refresh timeouts on Python 3.10 now keep a non-empty
+  `timed out after` reason. Python 3.10 treats `asyncio.TimeoutError` as a
+  separate class from builtin `TimeoutError`, so Ubuntu 3.10 CI missed the
+  deadline rewrite and failed
+  `tests/test_tui_startup.py::test_metadata_refresh_has_a_total_deadline`.
+  Verify with
+  `python -m pytest -q tests/test_tui_startup.py tests/llm/test_engine.py -k 'metadata_refresh_has_a_total_deadline or refresh_timeout_keeps_a_reason'`.
+  See the [expired Luna routing refresh](docs/regressions/dynamic-capability-discovery-and-autorouter-startup.md#expired-luna-refresh-timeout-during-entry-routing).
+- 2026-12-18 — Sending the first TUI message now clears the composer, shows
+  the sent message immediately, and paints chat-service startup under that
+  message. Cancel still restores the draft. Verify with
+  `venv/bin/python -m pytest -q tests/test_tui_startup.py -k 'early_message or cancel_prevents_late_dispatch'`.
+  See the [TUI startup regression](docs/regressions/tui-startup-latency.md).
+- 2026-12-18 — Sending a chat message no longer waits for a full workspace
+  retention pass, first-turn conversation skips an empty history lookup, and
+  the TUI shows conversation tokens as they arrive when streaming is verified.
+  Verify with
+  `venv/bin/python -m pytest -q tests/gateway/test_chat_gateway.py tests/runtime/test_desktop_settings_and_stream.py -k 'first_conversation_turn_omits_empty_history_lookup or followup_conversation_keeps_history_lookup or gateway_retention_does_not_block_the_turn or conversation_publishes_provider_assistant_deltas or conversation_streams_when_context_tools or conversation_does_not_stream_without_verified_support'`.
+  See the [message-send latency regression](docs/regressions/chat-message-send-latency.md).
+- 2026-12-18 — Chat startup warms the public models.dev catalog in the
+  background so the first turn can join that read instead of waiting on a
+  cold download after expired `gpt-6-luna` evidence. Desktop starts the same
+  warmup when it creates the first chat gateway. Capability and catalog
+  caches are stored without pretty-print indentation. Expired evidence stays
+  stale until refresh succeeds. Verify with
+  `venv/bin/python -m pytest -q tests/test_tui_startup.py tests/llm/test_discovery_and_probes.py tests/llm/test_engine.py tests/llm/test_registry.py tests/runtime/test_desktop_settings_and_stream.py -k 'terminal_entry_opens_tui or warm_public_catalog or expired_public_catalog or luna_entry_route_refreshes or metadata_refresh_has_a_total_deadline or capability_cache_is_written or chat_model_override'`.
+  See the [TUI startup regression](docs/regressions/tui-startup-latency.md)
+  and [expired Luna routing refresh](docs/regressions/dynamic-capability-discovery-and-autorouter-startup.md#expired-luna-refresh-timeout-during-entry-routing).
+- 2026-12-18 — Entry routing renews expired model capability evidence within a
+  deadline that covers the public catalog read, and a metadata timeout now
+  reports a concrete reason instead of a blank `Reason:` line. See the
+  [expired Luna routing refresh](docs/regressions/dynamic-capability-discovery-and-autorouter-startup.md#expired-luna-refresh-timeout-during-entry-routing).
+- 2026-12-16 — Windows Core CI. Isolate the approval-binding fixture's tool
+  calls and runtime state, and verify the evaluation snapshot after moving
+  its source checkout. See the focused pytest commands for
+  [approval binding](docs/approval-action-binding-incident.md#windows-ci-approval-binding-fixture)
+  and [snapshot independence](docs/evals/p0-e0.md#regression-guards).
+
+### Evaluation & Observability Foundation — P0-E0
+
+- 2026-12-15 — Add versioned evaluation manifests, digest-checked artifacts,
+  pinned replay, and trial-level comparison with independent acceptance.
+- Isolate SWE-bench inputs and Git objects. Keep grading data and provider
+  credentials on the trusted side. Preserve historical results with explicit
+  validity. Score clean predictions with the pinned official harness.
+- Add a shared metadata-only event contract for the native and Codex
+  boundaries, tool execution, verification, adaptive progress, and recovery.
+  Report incomplete telemetry and unsupported usage or billing explicitly.
+- 2026-12-16 — Make the representative Mana-Agent suite the primary P0-E0
+  reference. Verify seeded task operations independently, replay sealed trials,
+  enforce matching schedules, and emit paired timing, CPU, memory, storage,
+  and queue measurements. SWE-bench stays optional. Paid inference remains
+  deferred pending explicit authorization.
+- 2026-12-16 — Correlate tool spans by task and attempt, retain structured admission
+  and execution failures, and expose supervised delegation, verification and
+  checkpoint queueing. Exercise deterministic comparisons and the reviewed Docker
+  guest in evaluation CI. Pin hosted Python 3.15 CI to the supported 3.15.2 patch.
+  [Verification commands](docs/evals/p0-e0.md#verification-and-acceptance)
+- 2026-12-16 — Qualify the clean v2 representative reference at `25636b22`.
+  The independent reference and candidate each verified 36 trials. Manifest
+  replay passed and strict comparison found zero lost passes. The hosted Linux
+  evaluation run built the complete image and passed all 94 contracts, including
+  Docker isolation and guest startup. Close P0-E0 after all 11 required Core
+  and Desktop jobs passed, including the macOS Desktop retry.
+  [Validation evidence](docs/evals/p0-e0.md#december-16-validation-evidence)
+
+### Semantic Progress & Recovery — P0-E1
+
+- 2026-12-16 — Assess native progress from task-relevant source ranges, structural
+  findings, and comparable verification receipts. Detect equivalent observations
+  and action cycles, preserve model-selected recovery, and carry bounded recovery
+  context across supervised resume. The held-out receipt replay accepted all 14
+  traces and retained both genuine stalls.
+  [Verification commands and results](docs/evals/p0-e1.md)
+
+### Tool Decision Intelligence — P0-E3
+
+- 2026-12-18 — Add advisory contextual tool utility scoring on the existing
+  registry and admission path. Shadow mode records recommendations without
+  changing model-facing context. Unknown cost and capability stay explicit.
+  Equivalent cross-tool search observations reduce utility, while a later
+  source read remains available. Scoring never grants execution.
+  [Verification commands](docs/evals/p0-e3.md#evaluation)
+
+### Hybrid Evidence Retrieval — P0-E2
+
+- 2026-12-17 — Add model-selected scoped retrieval with code-aware BM25,
+  syntax and dependency candidates, and reciprocal rank fusion. Reuse the
+  structural cache and Evidence Board to recheck source revisions and unify
+  repeated occurrences across search channels. Extend credential-free regression
+  evaluation with a pinned lexical reference, calibration, and held-out cases.
+  [Verification commands](docs/evals/p0-e2.md#verification)
+
+### Unified Tool Runtime
+
+- 2026-12-15 — Core and TUI 0.19.0, Desktop 0.5.0. Derive model
+  specifications, catalogs, and policy metadata from scoped registrations.
+  Use shared ToolRunner admission for direct, programmatic, worker, queue, and
+  protocol calls. Bind MCP approvals to the advertised tool revision. Expose
+  the catalog to CLI, TUI, Desktop, and API consumers. See the
+  [architecture and verification commands](docs/regressions/unified-tool-runtime.md).
+
+- 2026-12-15 — Desktop 0.4.0 and Core/TUI 0.18.3. Route multiple Desktop
+  chats concurrently and queue work for a busy checkout. Stream scoped run
+  activity into chat, generate titles for untitled chats, and add confirmed
+  session deletion. See the [verification commands](docs/electron-desktop.md#working-while-a-run-is-active)
+  and [writer and deletion regressions](docs/regressions/desktop-writer-and-legacy-import.md).
+- 2026-12-15 — Desktop. Warm the public model catalog before the first prompt
+  and show active capability refreshes in the run banner. Foreground discovery
+  shares the public read and still requires current evidence for the selected
+  model. See the [incident and user verification commands](docs/electron-desktop.md#cold-model-catalog-refresh-during-a-run).
 - Desktop 0.3.0 adds MCP Servers, API Tokens, and GitHub to Settings. Manage
   MCP transports and import disabled servers, store integration credentials in
   the OS credential store, and verify GitHub accounts and API token changes.

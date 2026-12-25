@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator
 from typing import Any
+from mana_agent.config.model_catalog import is_qwen_token_plan
 from mana_agent.llm.errors import InvalidResponseError, StructuredOutputError
 from mana_agent.llm.messages import ToolCall
 from mana_agent.llm.types import ContinuationState, InferenceRequest, ModelResponse, StreamEvent, Usage
@@ -29,11 +30,42 @@ def plain(value: Any) -> Any:
 
 def usage(value: Any) -> Usage:
     raw = plain(value) or {}
-    prompt = raw.get("input_tokens", raw.get("prompt_tokens", 0)) or 0
-    output = raw.get("output_tokens", raw.get("completion_tokens", 0)) or 0
-    return Usage(input_tokens=prompt, output_tokens=output, total_tokens=raw.get("total_tokens") or prompt + output,
+    if not raw:
+        return Usage()
+    cost = raw.get("cost")
+    if not isinstance(cost, (int, float)) or isinstance(cost, bool) or not 0 <= cost < float("inf"):
+        cost = None
+    prompt = raw.get("input_tokens", raw.get("prompt_tokens"))
+    output = raw.get("output_tokens", raw.get("completion_tokens"))
+    total = raw.get("total_tokens")
+    counts = {
+        "input_tokens": prompt, "output_tokens": output,
+        "total_tokens": total if total is not None else prompt + output if prompt is not None and output is not None else None,
+    }
+    return Usage(
+        **{key: count for key, count in counts.items() if count is not None},
+        billed_cost_usd=cost,
         cached_input_tokens=(raw.get("input_tokens_details") or raw.get("prompt_tokens_details") or {}).get("cached_tokens", 0) or 0,
-        reasoning_tokens=(raw.get("output_tokens_details") or raw.get("completion_tokens_details") or {}).get("reasoning_tokens", 0) or 0)
+        reasoning_tokens=(raw.get("output_tokens_details") or raw.get("completion_tokens_details") or {}).get("reasoning_tokens", 0) or 0,
+    )
+
+
+def _chat_tool_call(call_id: str, function: dict[str, Any], request: InferenceRequest) -> ToolCall:
+    name = function["name"]
+    arguments = function.get("arguments")
+    try:
+        args = json.loads(arguments) if isinstance(arguments, str) else None
+    except (ValueError, RecursionError):
+        args = None
+    if not isinstance(args, dict):
+        # Only name a tool supplied by the host. Keep rejected input out of diagnostics.
+        offered_name = next((tool["name"] for tool in request.tools if tool.get("name") == name), "")
+        subject = f"Tool arguments for {offered_name}" if offered_name else "Tool arguments"
+        detail = f"{subject} must be a valid JSON object. No tool in that reply ran."
+        error = StructuredOutputError(detail, public_detail=detail, reason_code="tool_arguments_invalid")
+        error.tool_name = offered_name
+        raise error
+    return ToolCall(id=call_id, name=name, args=args)
 
 
 def strict_schema(schema: dict[str, Any], *, claude_compatible: bool = False) -> dict[str, Any]:
@@ -82,8 +114,12 @@ def decode_structured(content: str, schema: dict[str, Any] | None) -> str:
         raise StructuredOutputError("The provider response was not valid JSON for the requested schema.") from exc
     wire_schema = strict_schema(schema)
     try:
-        validate_arguments(value, wire_schema)
-    except (ValueError, TypeError) as exc:
+        validate_arguments(value, wire_schema, redact_keys=True)
+    except ValueError as exc:
+        # The validator reports schema paths and constraints, never response values.
+        detail = f"The provider returned JSON that did not match the requested structured-output schema. {str(exc)[:300]}"
+        raise StructuredOutputError(detail, public_detail=detail) from exc
+    except TypeError as exc:
         raise StructuredOutputError("The provider returned JSON that did not match the requested structured-output schema.") from exc
     def restore(item, shape):
         if "$ref" in shape:
@@ -202,7 +238,7 @@ class OpenAIProvider:
                         request.response_schema,
                         claude_compatible=self.provider == "openrouter" and request.model.startswith("anthropic/"),
                     )}}
-                if self.provider == "openrouter":
+                if self.provider == "openrouter" and not is_qwen_token_plan(self.provider, self.options["base_url"]):
                     # OpenRouter can otherwise drop parameters unsupported by the served endpoint.
                     extra = dict(body.get("extra_body") or {})
                     provider = body.pop("provider", {})
@@ -294,7 +330,7 @@ class OpenAIProvider:
         if finish_reason in _CHAT_STOP_DETAILS:
             raise InvalidResponseError(f"Incomplete provider response: {finish_reason}",
                                        public_detail=_CHAT_STOP_DETAILS[finish_reason])
-        calls = [ToolCall(id=call["id"], name=call["function"]["name"], args=json.loads(call["function"]["arguments"])) for call in message.get("tool_calls") or []]
+        calls = [_chat_tool_call(call["id"], call["function"], request) for call in message.get("tool_calls") or []]
         content = message.get("content") or ""
         if isinstance(content, str) and not request.response_schema:
             content = _strip_thinking_tags(content)
@@ -414,9 +450,15 @@ class OpenAIProvider:
                         f"Incomplete Chat Completions stream: {final_reason}",
                         public_detail=_CHAT_STOP_DETAILS.get(final_reason, ""),
                     )
+                response_usage = usage(final_usage)
+                try:
+                    tool_calls = [_chat_tool_call(item["id"], item, request) for _, item in sorted(calls.items())]
+                except StructuredOutputError as exc:
+                    exc.provider_usage = response_usage.model_dump()
+                    exc.response_accepted = True
+                    raise
                 response = ModelResponse(provider=request.provider, model=request.model, content="".join(texts),
-                    tool_calls=[ToolCall(id=item["id"], name=item["name"], args=json.loads(item["arguments"])) for _, item in sorted(calls.items())],
-                    usage=usage(final_usage), finish_reason=final_reason)
+                    tool_calls=tool_calls, usage=response_usage, finish_reason=final_reason)
                 if request.response_schema:
                     response.content = decode_structured(response.content, request.response_schema)
                 else:

@@ -79,6 +79,82 @@ def test_delivered_coding_result_reuses_receipt_without_reexecuting(coding_resea
     assert c.supervisor.get_task(c.item.task_id).state.value == "running"
 
 
+def test_failed_coding_delivery_retains_redacted_errors(coding_research_case):
+    c = coding_research_case
+    runtime = c.runtime()
+    decision = ContinuationDecision.model_validate(c.decision())
+    ticket = runtime.prepare_delivery(decision, c.result)["continuation_id"]
+    runtime.begin_delivery(ticket)
+    runtime.acknowledge_delivery(ticket, {
+        "status": "failed",
+        "error_code": "INTERNAL_EXECUTION_FAILED",
+        "errors": ["Continuation history changed", "authorization=mock-credential"],
+    })
+    result = c.runtime().begin_delivery(ticket)
+    assert result["error_code"] == "INTERNAL_EXECUTION_FAILED"
+    assert result["errors"] == ["Continuation history changed", "authorization=[REDACTED]"]
+
+
+def test_retry_preserves_newer_debugging_checkpoint_after_stale_escrow(coding_research_case, tmp_path, monkeypatch):
+    from mana_agent.batch.policy import BatchPending, PendingBatchOperation
+    from mana_agent.coding.research import CodingResearchRuntime
+    from mana_agent.execution.continuation_evaluator import ContinuationEvaluator
+    from mana_agent.execution_supervisor.models import (
+        ExecutionState, RecoveryAction, RecoveryDecision, RetryCategory, SideEffectClassification,
+    )
+
+    c = coding_research_case
+    supervisor = c.supervisor
+    task_id = c.item.task_id
+    supervisor.store.update_task(task_id, lambda task: setattr(task, "side_effect_classification", SideEffectClassification.READ_ONLY))
+    monkeypatch.setattr(supervisor.retry_policy, "backoff_seconds", lambda *_: 0)
+
+    def retry():
+        supervisor.transition(task_id, ExecutionState.FAILED, reason="Internal execution failed")
+        supervisor.retry(task_id, RecoveryDecision(
+            decision_id=f"retry-{supervisor.get_task(task_id).attempt_generation}", task_id=task_id,
+            action=RecoveryAction.RETRY, retry_category=RetryCategory.MODEL,
+            reason="Authorized retry", same_task_retry_authorized=True, safe_to_continue=True,
+        ))
+        supervisor.release_retry(task_id)
+        attempt, lease = supervisor.acquire_lease(task_id, owner="retry-worker")
+        supervisor.start(task_id, attempt_id=attempt.attempt_id, lease_token=lease)
+        return CodingResearchRuntime(
+            task_id=task_id, root=tmp_path, supervisor=supervisor, taskboard=c.board,
+            attempt_id=attempt.attempt_id, lease_token=lease, evaluator=ContinuationEvaluator(c.model),
+            authorize=lambda _: None, settings=c.settings, router=c.router, backend="internal",
+        )
+
+    first = c.runtime(backend="internal")
+    first.state["workspace_path"] = str(tmp_path.resolve())
+    decision = ContinuationDecision.model_validate(c.decision())
+    first_ticket = first.prepare_delivery(decision, c.result)["continuation_id"]
+    first.begin_delivery(first_ticket)
+    first.acknowledge_delivery(first_ticket, {"status": "failed", "backend": "internal"})
+    old_metadata = deepcopy(first.state)
+
+    second = retry()
+    next_decision = ContinuationDecision.model_validate(c.decision(decision_id="second-delivery"))
+    second_ticket = second.prepare_delivery(next_decision, c.result)["continuation_id"]
+    second.begin_delivery(second_ticket)
+    second.acknowledge_delivery(second_ticket, c.result)
+    c.model.responses = [BatchPending(PendingBatchOperation(
+        operation_id="pending-research", batch_id="batch", task_id=task_id, phase="research",
+    ))]
+    with pytest.raises(BatchPending):
+        second.decide(goal=c.goal, result=c.result)
+    supervisor.store.update_task(task_id, lambda task: task.provider_metadata.update(coding_research=old_metadata))
+
+    third = retry()
+    delivery = third.restore_delivery()
+    assert delivery["continuation_id"] == second_ticket
+    settled = third.begin_delivery(second_ticket)
+    assert settled["debugging_report"] == c.report
+    c.model.responses = [c.decision(remaining_work="Continue the newer investigation")]
+    assert third.decide(goal=c.goal, result=settled).remaining_work == "Continue the newer investigation"
+    assert [message.content for message in c.model.calls[0]] == [message.content for message in c.model.calls[1]]
+
+
 def test_batch_suspension_reuses_same_continuation_ticket(coding_research_case):
     c = coding_research_case
     runtime = c.runtime()
@@ -98,11 +174,32 @@ def test_pending_model_request_is_exactly_restored(coding_research_case):
     runtime = c.runtime()
     with pytest.raises(BatchPending):
         runtime.decide(goal=c.goal, result=c.result)
-    first_request = c.model.calls[0][-1].content
     c.model.responses = [c.decision()]
     c.runtime().decide(goal=c.goal, result=c.result)
-    assert c.model.calls[1][-1].content == first_request
+    assert [message.content for message in c.model.calls[1]] == [message.content for message in c.model.calls[0]]
     assert c.supervisor.get_task(c.item.task_id).provider_metadata["coding_research"]["decisions_used"] == 1
+
+
+def test_legacy_pending_model_request_still_cannot_finalize_unresolved_report(coding_research_case):
+    c = coding_research_case
+    runtime = c.runtime()
+    runtime.state["pending_evaluation"] = {
+        "task_id": c.item.task_id,
+        "user_goal": c.goal,
+        "step_output": c.result,
+        "completed_steps": [],
+        "metrics": {"coding_research": 1},
+        "coding_context": runtime.context(c.result),
+    }
+    runtime.state["decisions_used"] = 1
+    runtime._save("coding_research_before_decision", model_call=True)
+
+    c.model.responses = [c.decision("FINALIZE")]
+    resumed = c.runtime()
+    with pytest.raises(CodingResearchError, match="cannot FINALIZE"):
+        resumed.decide(goal=c.goal, result=c.result)
+    assert c.supervisor.get_task(c.item.task_id).autonomous_model_turns == 1
+    assert not resumed.state["delivery"]
 
 
 def test_cancel_during_search_discards_late_evidence(coding_research_case):

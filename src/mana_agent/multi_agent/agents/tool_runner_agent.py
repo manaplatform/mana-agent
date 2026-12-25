@@ -12,13 +12,16 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 import difflib
 import copy
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
+import subprocess
 import threading
 import time
 from typing import Any
@@ -45,6 +48,7 @@ _LOCKS = LockTable()
 _ACTIVE: ContextVar["RunningOperation | None"] = ContextVar("mana_running_operation", default=None)
 _SEAL = object()
 _MAX_MUTATION_HASH_BYTES = 100 * 1024 * 1024
+_POST_COMMAND_OBSERVATION_SECONDS = 5.0
 
 
 class ExecutionAuthorityError(PermissionError):
@@ -67,7 +71,9 @@ class ToolExecutionAuthority:
     worker_id: str
     workspace: WorkspaceContext
     policies: Mapping[str, OperationPolicy]
-    schemas: Mapping[str, dict[str, Any]]
+    schemas: Mapping[str, dict[str, Any] | Callable[[], dict[str, Any]]]
+    registrations: Mapping[str, Any] = field(default_factory=dict, repr=False)
+    invocation_mode: str = "direct"
     activity: Any = field(default=None, repr=False)
     cancel: Callable[[], bool] = field(default=lambda: False, repr=False)
     authorize: Callable[[str], Any] | None = field(default=None, repr=False)
@@ -81,7 +87,9 @@ class ToolExecutionAuthority:
 
 
 def bind_tool_authority(*, registry, actor_id: str, task_id: str, workspace: WorkspaceContext,
-                        policies: Mapping[str, OperationPolicy], schemas: Mapping[str, dict[str, Any]],
+                        policies: Mapping[str, OperationPolicy],
+                        schemas: Mapping[str, dict[str, Any] | Callable[[], dict[str, Any]]],
+                        registrations: Mapping[str, Any] | None = None, invocation_mode: str = "direct",
                         cancel: Callable[[], bool] = lambda: False,
                         authorize: Callable[[str], Any] | None = None, taskboard=None,
                         worker_id: str = "", externally_locked: bool = False,
@@ -132,6 +140,7 @@ def bind_tool_authority(*, registry, actor_id: str, task_id: str, workspace: Wor
         raise ExecutionAuthorityError("Tool task does not match the admitted execution")
     return ToolExecutionAuthority(task_id=task_id, actor_id=actor_id, actor_role=node.role, worker_id=worker.agent_id,
         workspace=workspace, policies=MappingProxyType(dict(policies)), schemas=MappingProxyType(dict(schemas)),
+        registrations=MappingProxyType(dict(registrations or {})), invocation_mode=invocation_mode,
         activity=context, cancel=cancel, authorize=authorize, taskboard=taskboard, registry=registry,
         coding_assignment=dict(getattr(assigned, "coding_assignment", None) or {}) if taskboard is not None else {},
         externally_locked=externally_locked, record_taskboard_evidence=record_taskboard_evidence, seal=_SEAL)
@@ -293,20 +302,21 @@ class RunningOperation:
             "provenance": "native_tool_runner", "streaming": True,
             "delegation_path": [self.request.requested_by_agent_id, self.request.agent_id]}, self.protected)
 
-    def check_active(self) -> None:
+    def check_active(self, *, observation_deadline: datetime | None = None) -> None:
         from mana_agent.coding.scheduler import dispatch_stopping
 
         if self.authority.cancel() or dispatch_stopping():
             raise InterruptedError("Execution cancelled by its owner")
-        if self.request.deadline and datetime.now(timezone.utc) >= self.request.deadline:
+        deadline = observation_deadline or self.request.deadline
+        if deadline and datetime.now(timezone.utc) >= deadline:
             raise TimeoutError("Execution deadline expired")
 
-    def validate_live(self) -> None:
+    def validate_live(self, *, observation_deadline: datetime | None = None) -> None:
         registry = self.authority.registry
         owner, worker = registry.agents.get(self.authority.actor_id), registry.agents.get(self.authority.worker_id)
         if owner is None or worker is None or owner.role != self.authority.actor_role or worker.role != AgentRole.TOOL_WORKER or owner.state == AgentState.DONE or worker.state == AgentState.DONE or worker.parent_agent_id != owner.agent_id:
             raise ExecutionAuthorityError("Execution owner or ToolRunner registration was revoked")
-        self.check_active()
+        self.check_active(observation_deadline=observation_deadline)
         if self.authority.taskboard is not None and hasattr(self.authority.taskboard, "store"):
             from mana_agent.repository_evidence.tasks import validate_assignment
             validate_assignment(self.authority.taskboard, self.request.task_id,
@@ -352,11 +362,26 @@ class RunningOperation:
         with self.lock:
             self.sequence += 1
             metadata = {**self.public, **details, "parent_execution_id": self.request.parent_execution_id,
+                "tool_identity": self.request.tool_identity, "registration_revision": self.request.registration_revision,
+                "decision_id": self.request.decision_id, "invocation_mode": self.request.invocation_mode,
                 "workspace_id": self.runner.workspace_id,
                 "execution_level": 3, "agent_role": "tool_worker", "operation_attempt_id": self.request.operation_attempt_id,
                 "operation_sequence": self.sequence, "tool_call_id": self.request.tool_call_id,
                 "trace_complete": self.trace_complete, "retained_bytes": self.retained_bytes,
                 "omitted_bytes": self.omitted_bytes}
+            if evidence_result is not None and event_type in {"tool.completed", "tool.failed"}:
+                try:
+                    from mana_agent.coding.adaptive_progress import action_identity
+                    from mana_agent.human_inbox.models import canonical_digest
+                    witnesses = {key: evidence_result[key] for key in (
+                        "source_versions", "source_stamps", "observations", "matches", "search_status",
+                        "content", "output", "exit_code", "mutations", "verification_progress_digest",
+                    ) if key in evidence_result}
+                    if witnesses:
+                        metadata.update(action_fingerprint=action_identity(self.request.tool_name, self.request.arguments),
+                                        evidence_fingerprint=canonical_digest(witnesses))
+                except (ValueError, TypeError):
+                    pass
             event = AgentEvent(event_type=event_type, task_id=self.request.task_id,
                 backend=backend if self.authority.actor_role == AgentRole.CODING else "tools",
                 operation_id=self.request.operation_id, operation_attempt_id=self.request.operation_attempt_id,
@@ -438,10 +463,11 @@ class ToolRunnerAgent:
         self.results: OrderedDict[str, tuple[str, ToolOperationResult]] = OrderedDict()
 
     def request(self, name: str, arguments: dict[str, Any], *, call_id: str, decision_id: str,
-                timeout_seconds: float = 120) -> ToolOperationRequest:
+                timeout_seconds: float = 120, invocation_mode: str | None = None) -> ToolOperationRequest:
         policy = self.authority.policies.get(name)
         if policy is None:
             raise ExecutionAuthorityError(f"Unregistered execution capability: {name}")
+        registration = self.authority.registrations.get(name)
         context = self.authority.activity
         execution_id = str(getattr(context, "execution_id", "") or self.authority.task_id)
         return ToolOperationRequest(task_id=self.authority.task_id,
@@ -452,6 +478,9 @@ class ToolRunnerAgent:
             operation_id=call_id, operation_attempt_id=call_id,
             attempt_id=str(getattr(context, "attempt_id", "") or ""),
             attempt_generation=int(getattr(context, "attempt_generation", 0)), tool_name=name, arguments=copy.deepcopy(arguments),
+            tool_identity=registration.identity if registration else "",
+            registration_revision=registration.revision if registration else "",
+            invocation_mode=invocation_mode or self.authority.invocation_mode,
             required_capability=policy.capability, authorization_scope=self.authority.scope_id,
             workspace_root=str(self.authority.workspace.worktree_path.resolve()), timeout_seconds=timeout_seconds,
             deadline=datetime.now(timezone.utc) + timedelta(seconds=timeout_seconds), cancellation_id=execution_id)
@@ -459,11 +488,20 @@ class ToolRunnerAgent:
     def execute(self, request: ToolOperationRequest, implementation: Callable[[dict[str, Any]], dict[str, Any]]) -> ToolOperationResult:
         a = self.authority
         policy = a.policies.get(request.tool_name)
+        registration = a.registrations.get(request.tool_name)
+        if os.environ.get("MANA_BENCH_RESTRICT_TOOLS") == "1":
+            from mana_agent.tool_runtime.registry import benchmark_tool_available
+            if registration is None or not benchmark_tool_available(registration):
+                raise ExecutionAuthorityError("Tool is outside the offline benchmark scope")
         if (request.authorization_scope != a.scope_id or request.task_id != a.task_id
                 or request.requested_by_agent_id != a.actor_id or request.agent_id != a.worker_id
                 or request.workspace_root != str(a.workspace.worktree_path.resolve())
                 or policy is None or request.required_capability != policy.capability):
             raise ExecutionAuthorityError("Tool request differs from its bound execution authority")
+        if registration is not None and (request.tool_identity != registration.identity
+                or request.registration_revision != registration.revision
+                or request.invocation_mode not in registration.modes):
+            raise ExecutionAuthorityError("Tool request differs from the admitted registration")
         context = a.activity
         execution_id = str(getattr(context, "execution_id", "") or a.task_id)
         if (request.execution_id != execution_id or request.parent_execution_id != execution_id
@@ -482,7 +520,8 @@ class ToolRunnerAgent:
             raise ExecutionAuthorityError("Tool is outside the registered actor capability scope")
         if request.attempt_id != str(getattr(context, "attempt_id", "") or "") or request.attempt_generation != int(getattr(context, "attempt_generation", 0)):
             raise ExecutionAuthorityError("Tool request belongs to another execution attempt")
-        validate_arguments(request.arguments, a.schemas.get(request.tool_name, {"type": "object"}))
+        schema = a.schemas[request.tool_name]
+        validate_arguments(request.arguments, schema() if callable(schema) else schema, redact_keys=True)
         if a.authorize is not None:
             try:
                 a.authorize(request.tool_name)
@@ -548,13 +587,33 @@ class ToolRunnerAgent:
                     for item in value:
                         validate_paths(item)
             validate_paths(request.arguments)
-        fingerprint = hashlib.sha256(json.dumps({"tool": request.tool_name, "arguments": request.arguments}, sort_keys=True, default=str).encode()).hexdigest()
+        fingerprint = hashlib.sha256(json.dumps(
+            {"tool": request.tool_name, "arguments": request.arguments}, sort_keys=True, default=str,
+        ).encode()).hexdigest()
         # Duplicate delivery is serialized with execution, including read calls.
         with _LOCKS.lock_for(f"request:{a.scope_id}:{request.tool_call_id}"):
             if request.tool_call_id in self.results:
                 old_fingerprint, result = self.results[request.tool_call_id]
                 if old_fingerprint != fingerprint:
                     raise ExecutionAuthorityError("A tool-call identity cannot be reused with different arguments")
+                replay = RunningOperation(request, a, self)
+                replay.validate_live()
+                if request.tool_name == "read_file" and result.result.get("source_evidence"):
+                    from mana_agent.repository_evidence.observations import source_digest
+
+                    source = result.result["source_evidence"]
+                    try:
+                        current = source_digest(Path(request.workspace_root), source["path"]) == source["sha256"]
+                    except (OSError, ValueError, KeyError):
+                        current = False
+                    if not current:
+                        raise ExecutionAuthorityError("The prior read is stale. Select a new call for current source.")
+                if request.tool_name == "retrieve_repository_evidence":
+                    from mana_agent.tools.hybrid_retrieval import revalidate_replay
+
+                    result = result.model_copy(deep=True)
+                    revalidate_replay(Path(request.workspace_root), a.workspace.repository_path,
+                                      result.result, request.arguments, replay.check_active)
                 return result
             running = RunningOperation(request, a, self)
             with running.scope():
@@ -569,16 +628,33 @@ class ToolRunnerAgent:
                         running.emit("tool.interrupted", status="interrupted", error=safe_text(str(exc), protected=running.protected),
                             termination_reason="Execution stopped; reconcile any durable action receipt before retry")
                         raise
-            if result.status == "success":
+            if (result.status == "success" or policy.effect != "read_only"
+                    and (result.status in {"interrupted", "timed_out", "cancelled"}
+                         or result.status == "failed" and result.mutations)):
                 self.results[request.tool_call_id] = (fingerprint, result)
             return result
 
     def _execute(self, operation: RunningOperation, implementation, policy, fingerprint: str) -> ToolOperationResult:
         from mana_agent.execution_supervisor.models import ActionRequestState, SideEffectClassification
         request, context = operation.request, self.authority.activity
+        observe_mutations = policy.effect == "mutation" or (
+            policy.effect == "command" and not _is_read_only_observation(request.tool_name, request.arguments)
+        )
+        root = Path(request.workspace_root)
+        source_candidates = policy.repository and policy.effect == "command" and (root / ".git").exists()
+        before = FileSnapshot()
+        baseline_error = None
+        try:
+            if observe_mutations:
+                before = _snapshot(root, request.arguments, self.capture_limit,
+                                   source_candidates=source_candidates,
+                                   check_active=operation.check_active, discovery_deadline=request.deadline)
+            operation.validate_live()
+        except (TimeoutError, subprocess.TimeoutExpired) as exc:
+            baseline_error = TimeoutError(f"Tool did not execute: {exc}")
         supervisor = getattr(context, "supervisor", None)
         action = None
-        if supervisor is not None and policy.effect != "read_only":
+        if supervisor is not None and policy.effect != "read_only" and baseline_error is None:
             attempt_id = request.attempt_id
             lease_token = context.lease_token
             coordinator = getattr(context, "coordinator", None)
@@ -611,16 +687,6 @@ class ToolRunnerAgent:
                 lease_token=lease_token, tool_name=request.tool_name,
                 action_fingerprint=fingerprint, classification=classification,
                 idempotency_key=request.tool_call_id)
-            supervisor.update_action(action.action_id, request_state=ActionRequestState.STARTED,
-                attempt_id=attempt_id, lease_token=lease_token)
-        observe_mutations = policy.effect == "mutation" or (
-            policy.effect == "command" and not _is_read_only_observation(request.tool_name, request.arguments)
-        )
-        root = Path(request.workspace_root)
-        source_candidates = policy.repository and policy.effect == "command" and (root / ".git").exists()
-        before = _snapshot(root, request.arguments, self.capture_limit,
-                           source_candidates=source_candidates,
-                           check_active=operation.check_active) if observe_mutations else FileSnapshot()
         queue_store = None
         operation_key = ""
         if self.authority.taskboard is not None and hasattr(self.authority.taskboard, "store"):
@@ -628,15 +694,28 @@ class ToolRunnerAgent:
             queue_store = ToolQueueStore(self.authority.taskboard.store.db)
             with context.publication() if context else nullcontext():
                 operation_key = queue_store.begin_operation(request)
-        operation.emit("tool.started")
         raw: dict[str, Any]
+        execution_started = False
         try:
+            if baseline_error is not None:
+                raise baseline_error
             operation.validate_live()
+            if action is not None:
+                supervisor.update_action(action.action_id, request_state=ActionRequestState.STARTED,
+                    attempt_id=attempt_id, lease_token=lease_token)
+            operation.emit("tool.started")
+            operation.check_active()
+            execution_started = True
             raw = implementation(copy.deepcopy(request.arguments))
             if not observe_mutations:
                 operation.check_active()
             if not isinstance(raw, dict):
                 raw = {"ok": True, "result": raw}
+            if request.tool_name == "retrieve_repository_evidence":
+                from mana_agent.tools.hybrid_retrieval import validate_retrieval
+
+                validate_retrieval(root, raw, operation.check_active)
+                operation.validate_live()
             if raw.get("permission_required") or raw.get("status") in {"awaiting_approval", "waiting_approval"}:
                 status = "waiting_approval"
             elif raw.get("cancelled") or raw.get("error_code") == "CANCELLED":
@@ -652,24 +731,37 @@ class ToolRunnerAgent:
             raw = {"ok": False, "error": str(exc), status: True,
                    "stdout": getattr(exc, "stdout", ""), "stderr": getattr(exc, "stderr", "")}
         except Exception as exc:
-            import subprocess
             status = "interrupted" if getattr(exc, "outcome_unknown", False) else "timed_out" if isinstance(exc, subprocess.TimeoutExpired) else "failed"
             raw = {"ok": False, "error": safe_text(str(exc), protected=operation.protected), "error_code": type(exc).__name__,
                    "stdout": str(getattr(exc, "stdout", "") or ""), "stderr": str(getattr(exc, "stderr", "") or "")}
         after = FileSnapshot()
-        if observe_mutations:
+        if observe_mutations and execution_started:
+            observation_deadline = request.deadline
+            if policy.effect == "command":
+                # A returned command cannot consume the time needed to observe its effects.
+                # Keep the same workspace lock, task deadline, lease and cancellation checks.
+                recovery_deadline = datetime.now(timezone.utc) + timedelta(seconds=_POST_COMMAND_OBSERVATION_SECONDS)
+                observation_deadline = max(observation_deadline, recovery_deadline) if observation_deadline else recovery_deadline
+            check_observation = partial(operation.check_active, observation_deadline=observation_deadline)
             try:
+                operation.validate_live(observation_deadline=observation_deadline)
                 after = _snapshot(root, request.arguments, self.capture_limit,
                                   source_candidates=source_candidates, previous_paths=before,
-                                  check_active=operation.check_active)
-            except (InterruptedError, TimeoutError) as exc:
+                                  check_active=check_observation, discovery_deadline=observation_deadline)
+                operation.validate_live(observation_deadline=observation_deadline)
+            except (InterruptedError, TimeoutError, subprocess.TimeoutExpired) as exc:
                 # Preserve the command result without claiming its writes were observed.
                 after.complete = False
                 status = "cancelled" if isinstance(exc, InterruptedError) else "timed_out"
                 raw["ok"] = False
                 raw[status] = True
                 raw.setdefault("error", str(exc))
-        mutations = _mutations(before, after, partial=status != "success")
+            except (OSError, subprocess.CalledProcessError) as exc:
+                after.complete = False
+                status = "interrupted"
+                raw.update(ok=False, error_code="RECOVERY_RECONCILIATION_REQUIRED")
+                raw.setdefault("error", f"Checkout observation failed: {exc}")
+        mutations = _mutations(before, after, partial=status != "success") if execution_started else []
         if (request.tool_name in {"apply_patch", "apply_patch_batch", "batch_apply_patches"}
                 and isinstance(raw.get("files_changed"), list) and isinstance(raw.get("verification"), dict)):
             applied = set(raw["files_changed"])
@@ -722,10 +814,17 @@ class ToolRunnerAgent:
         if action is not None and (status != "waiting_approval" or deferred_approval):
             action_state = ActionRequestState.FAILED
             verification_state: dict[str, Any] = {"operation_attempt_id": request.operation_attempt_id, "status": status}
-            if status == "success":
+            if not execution_started:
+                action_state = ActionRequestState.RECONCILED
+                verification_state["execution_started"] = False
+            elif status == "success":
                 action_state = ActionRequestState.SUCCEEDED
             elif status in {"cancelled", "timed_out", "interrupted"} or mutations:
                 action_state = ActionRequestState.OUTCOME_UNKNOWN
+                if policy.effect == "command" and observe_mutations:
+                    verification_state["checkout_observation_complete"] = (
+                        before.complete and after.complete and not any(item.status == "unknown" for item in mutations)
+                    )
             elif deferred_approval:
                 action_state = ActionRequestState.RECONCILED
                 verification_state.update(execution_started=False, approval_inbox_id=raw["inbox_item_id"])
@@ -759,13 +858,14 @@ class ToolRunnerAgent:
             ) if rows else "\n".join(public_result.get("files", [])[:4])
         operation.emit("tool.completed" if status == "success" else "tool.waiting" if status == "waiting_approval" else "tool.cancelled" if status == "cancelled" else "tool.failed",
             status=status, exit_code=result.exit_code, termination_reason=result.termination_reason,
+            reason_code=public_result.get("error_code") or ("no_matches" if public_result.get("search_status") == "no_matches" else None),
             result_summary=str(public_result.get("summary") or public_result.get("error") or status),
             output_preview=output_preview, evidence_result=public_result,
             changed_files=[m.path for m in mutations if m.status != "unknown"], output_references=operation.references, **activity_update)
         result.trace_complete = operation.trace_complete
         result.result["execution"] = result.model_dump(mode="json", exclude={"result", "mutations"})
         result.result["mutations"] = _public_value([m.model_dump() for m in mutations], operation.protected)
-        if queue_store is not None:
+        if queue_store is not None and request.tool_name != "retrieve_repository_evidence":
             with context.publication() if context else nullcontext():
                 queue_store.finish_operation(operation_key, result)
         if (self.authority.taskboard is not None and self.authority.record_taskboard_evidence
@@ -777,11 +877,31 @@ class ToolRunnerAgent:
             with context.publication():
                 try:
                     ingest_operation(self.authority, result)
-                except (EvidenceConflict, StaleEvidenceSource, ValueError, sqlite3.Error):
+                except (EvidenceConflict, StaleEvidenceSource, ValueError, sqlite3.Error) as exc:
+                    if isinstance(exc, StaleEvidenceSource) and request.tool_name == "retrieve_repository_evidence":
+                        from mana_agent.tools.hybrid_retrieval import mark_stale
+
+                        mark_stale(result.result, [], len(result.result.get("candidates", ())))
                     result.result["repository_evidence_warning"] = (
                         "Evidence could not be saved. The executed tool result is available on this turn."
                     )
                     logger.warning("Could not record repository evidence for %s", request.operation_id)
+        if request.tool_name == "retrieve_repository_evidence":
+            if queue_store is not None:
+                with context.publication() if context else nullcontext():
+                    queue_store.finish_operation(operation_key, result)
+            coverage = result.result.get("coverage", {})
+            operation.emit("repository.retrieval", status=status,
+                retrieval={**result.result.get("retrieval_metrics", {}),
+                           "outcome": result.result.get("retrieval_status"),
+                           "scope_kind": "literal" if result.result.get("scope") else
+                           "repository" if request.arguments.get("repository_reason") else "filtered",
+                           "candidates": len(result.result.get("candidates", [])),
+                           "coverage_complete": coverage.get("complete"),
+                           "files_examined": coverage.get("files_examined"), "indexed_files": coverage.get("indexed_files"),
+                           **{f"{channel}_{suffix}": values.get(key)
+                              for channel, values in result.result.get("channels", {}).items()
+                              for suffix, key in (("ms", "duration_ms"), ("status", "status"))}})
         return result
 
 
@@ -843,7 +963,8 @@ def _file_version(path: Path, size: int, *, capture_content: bool,
 
 
 def _snapshot(root: Path, arguments: dict[str, Any], limit: int, *, source_candidates: bool = False,
-              previous_paths: Collection[str] = (), check_active: Callable[[], None] | None = None) -> FileSnapshot:
+              previous_paths: Collection[str] = (), check_active: Callable[[], None] | None = None,
+              discovery_deadline: datetime | None = None) -> FileSnapshot:
     """Bounded observation within the worker lock; never execute another tool."""
     import os
     if check_active is not None:
@@ -874,7 +995,12 @@ def _snapshot(root: Path, arguments: dict[str, Any], limit: int, *, source_candi
     if source_listing:
         from mana_agent.tools.repository import checkout_file_candidates
 
-        paths.update(checkout_file_candidates(root))
+        listing_timeout = 15.0
+        if discovery_deadline is not None:
+            listing_timeout = min(listing_timeout, (discovery_deadline - datetime.now(timezone.utc)).total_seconds())
+            if listing_timeout <= 0:
+                raise TimeoutError("Checkout observation deadline expired")
+        paths.update(checkout_file_candidates(root, timeout=listing_timeout))
         # The command can change Git's index or ignore rules without deleting a file.
         paths.update(previous_paths)
     if not paths and not source_candidates:

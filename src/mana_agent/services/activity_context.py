@@ -70,11 +70,6 @@ class ActivityContext:
                         lease_token = lane_exec.supervisor_lease_token
                 except Exception:
                     pass
-            if task.state == ExecutionState.QUEUED and not task.cancellation_status and not task.waiting_inbox_item_id:
-                try:
-                    task = self.supervisor.resume_running(self.task_id, attempt_id=attempt_id, lease_token=lease_token)
-                except Exception:
-                    pass
             self.supervisor._validate_lease(task, attempt_id=attempt_id, lease_token=lease_token)
             if task.state != ExecutionState.RUNNING or task.cancellation_status is not None:
                 raise StaleLeaseError("activity belongs to a retired or cancelled execution attempt")
@@ -99,6 +94,9 @@ def activity_scope(context: ActivityContext) -> Iterator[ActivityContext]:
 
 def emit_activity(event_type: str, *, title: str, summary: str = "", **fields: Any) -> dict[str, Any]:
     from mana_agent.services.execution_event_hub import get_execution_event_hub
+    if event_type in {"context.compacted", "context.updated", "plan.revised"}:
+        from mana_agent.observability.events import emit
+        emit(event_type, **fields)
     try:
         return get_execution_event_hub().publish({"type": event_type, "title": title, "summary": summary, **fields})
     except Exception:

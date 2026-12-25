@@ -12,6 +12,7 @@ class Usage(BaseModel):
     total_tokens: int = Field(default=0, ge=0)
     cached_input_tokens: int = Field(default=0, ge=0)
     reasoning_tokens: int = Field(default=0, ge=0)
+    billed_cost_usd: float | None = Field(default=None, ge=0)
 
 
 class ContinuationState(BaseModel):

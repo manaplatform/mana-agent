@@ -34,6 +34,8 @@ def estimate_tool_schema_tokens(tool: Any) -> int:
 def _schema(value: Any) -> Any:
     if value is None:
         return {}
+    if isinstance(value, dict):
+        return value
     for method in ("model_json_schema", "schema"):
         candidate = getattr(value, method, None)
         if callable(candidate):

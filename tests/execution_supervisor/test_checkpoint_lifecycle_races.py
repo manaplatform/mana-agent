@@ -329,6 +329,8 @@ def test_7_durable_state_reconciliation_after_restart(tmp_path: Path) -> None:
     supervisor1.transition(task.task_id, ExecutionState.FAILED, reason="fatal_crash")
 
     # Restart supervisor with same durable store
+    from mana_agent.execution_supervisor.recovery_runtime import invalidate_initialization_recovery
+    invalidate_initialization_recovery(supervisor1.config.root)
     supervisor2 = ExecutionSupervisor(config=supervisor1.config, clock=clock)
     reloaded_task = supervisor2.store.get_task(task.task_id)
     assert reloaded_task.state == ExecutionState.FAILED

@@ -24,7 +24,14 @@ _SKIP_ONLY = re.compile(r"^\s*(?:=+\s*)?(?:(?:0 passed,?\s*)?\d+\s+(?:skipped|de
 _PASSED = re.compile(r"\b[1-9]\d*\s+passed\b|^\s*(?:PASS\b|ok\s+\S+)", re.M)
 _RUST_LOCATION = re.compile(r"^\s*-->\s+(.+):(\d+):(\d+)\s*$")
 _PY_LOCATION = re.compile(r'^\s*File "([^"]+)", line (\d+)')
-_VOLATILE = re.compile(r"\b0x[\da-fA-F]+\b|\b\d+(?:\.\d+)?(?:ms|s)\b")
+_VOLATILE = re.compile(
+    r"\b0x[\da-fA-F]+\b|\b\d+(?:\.\d+)?\s*(?:ms|seconds?|s)\b"
+    r"|\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"
+)
+_VERIFY_MOUNT = re.compile(r"^.*?/(?:mana-mode-verify-[^/]+|verification-tmp)/")
+_PYTEST_ITEM = re.compile(r"^(\S+::.+?)\s+(PASSED|FAILED)(?:\s|$)")
+_PYTEST_TOTAL = re.compile(r"^=+\s+(.+?)\s+in\s+\d+(?:\.\d+)?s\s+=+$")
+_DIAGNOSTIC_SET_LIMIT = 96  # Fits the ToolRunner projection without clipping.
 _ASSERTION = re.compile(r"^E\s+(?:assert\b|[-+])")
 _PHP_LOCATION = re.compile(r"(?: in | at )(.+?\.php)(?: on line |:)(\d+)\b")
 
@@ -43,11 +50,17 @@ class VerificationDiagnostic:
     notes: str = ""
 
     def observation(self) -> dict:
+        path = _VERIFY_MOUNT.sub("", self.path.replace("\\", "/"))
         identity = canonical_digest([
-            self.category, self.code, self.path, self.test, _VOLATILE.sub("#", self.message),
+            self.category, self.code, path, self.test,
+            " ".join(_VOLATILE.sub("#", self.message).split()),
         ])
-        return {**{key: value for key, value in asdict(self).items() if value not in (None, "")},
-                "id": identity, "cause": "unconfirmed"}
+        payload = {**{key: value for key, value in asdict(self).items() if value not in (None, "")},
+                   "id": identity, "cause": "unresolved"}
+        from mana_agent.coding.verification_intelligence import classify_diagnostic_cause
+
+        payload["cause"] = classify_diagnostic_cause(payload)
+        return payload
 
 
 def _backend(argv: tuple[str, ...]) -> str:
@@ -202,11 +215,68 @@ def describe_output(argv, output: str, *, passed: bool, exit_code: int | None, s
             "verification_available": not (unavailable or passed and saw_skip and not _PASSED.search(output))}
 
 
+def failure_coverage(argv, output: str, *, capture_truncated: bool) -> dict | None:
+    """Prove a complete comparable set only from individually reported test outcomes."""
+    if capture_truncated:
+        return None
+    backend = _backend(tuple(argv))
+    items = {}
+    total = None
+    if backend == "pytest":
+        for line in _ANSI.sub("", output).splitlines():
+            if "stopping after" in line.lower() or "interrupted:" in line.lower():
+                return None
+            if item := _PYTEST_ITEM.match(line):
+                if not item[1].startswith("/") and item[1] not in items:
+                    items[item[1]] = item[2] == "FAILED"
+                else:
+                    return None
+            elif summary := _PYTEST_TOTAL.match(line):
+                counts = re.findall(r"(\d+)\s+(failed|passed|errors?|skipped|xfailed|xpassed)", summary[1])
+                if any(status not in {"passed", "failed"} for _, status in counts):
+                    return None
+                total = sum(int(count) for count, _ in counts)
+            if len(items) > _DIAGNOSTIC_SET_LIMIT:
+                return None
+    elif backend in {"jest", "vitest"}:
+        try:
+            value = json.loads(output)
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(value, dict) or not isinstance(value.get("testResults"), list):
+            return None
+        total = value.get("numTotalTests")
+        for suite in value["testResults"]:
+            if not isinstance(suite, dict) or not isinstance(suite.get("assertionResults"), list):
+                return None
+            path = _VERIFY_MOUNT.sub("", str(suite.get("name", "")).replace("\\", "/"))
+            for test in suite["assertionResults"]:
+                if not isinstance(test, dict) or test.get("status") not in {"passed", "failed"} or not test.get("fullName"):
+                    return None
+                identity = f"{path}::{test['fullName']}"
+                if identity in items or len(items) >= _DIAGNOSTIC_SET_LIMIT:
+                    return None
+                items[identity] = test["status"] == "failed"
+    if type(total) is not int or total != len(items) or not items:
+        return None
+    identities = {canonical_digest(name): failed for name, failed in items.items()}
+    return {"inventory": canonical_digest(sorted(identities)), "count": total,
+            "failed": sorted(identity for identity, failed in identities.items() if failed)}
+
+
 def command_observation(argv, output: str, *, passed: bool, exit_code: int | None,
-                        operation=None, capture_truncated: bool = False, setup: bool = False) -> dict:
+                        operation=None, capture_truncated: bool = False, setup: bool = False, cwd: str = ".") -> dict:
     protected = getattr(operation, "protected", ())
     output = safe_text(redact_json_line(output), limit=None, protected=protected)
     observation = describe_output(argv, output, passed=passed, exit_code=exit_code, setup=setup)
+    if not setup and exit_code in {0, 1, 2}:
+        from mana_agent.coding.verification_evidence import pytest_observation
+
+        execution = pytest_observation(argv, cwd, _ANSI.sub("", output), truncated=capture_truncated)
+        if execution:
+            observation["test_execution"] = execution
+            if execution["collection_errors"]:
+                observation["verification_available"] = False
     if operation is not None and output:
         before = len(operation.references.get("verification", ()))
         operation.retain("verification", output)
@@ -216,5 +286,10 @@ def command_observation(argv, output: str, *, passed: bool, exit_code: int | Non
             observation["output_artifact_ref"] = entry["reference"]
         capture_truncated |= entry.get("length", 0) < len(output) or not entry.get("reference")
     # Preserve the compatibility preview. Structured groups carry earlier diagnostics.
-    return {**observation, "output": output[-2000:], "capture_truncated": capture_truncated,
+    coverage = None if setup or exit_code not in {0, 1} else failure_coverage(argv, output, capture_truncated=capture_truncated)
+    from mana_agent.coding.verification_intelligence import group_diagnostics
+
+    diagnostics = group_diagnostics(observation.get("diagnostics") or ())
+    return {**observation, "diagnostics": diagnostics, **({"failure_coverage": coverage} if coverage else {}),
+            "output": output[-2000:], "capture_truncated": capture_truncated,
             "preview_truncated": len(output) > 2000}

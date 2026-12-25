@@ -1,0 +1,223 @@
+[
+  {
+    "id": "bug-fix",
+    "labels": [
+      "bug-fixing"
+    ],
+    "prompt": "In rules.json, the maximum should be 10 and the minimum should remain 1.",
+    "seed": {
+      "rules.json": "{\"min\":1,\"max\":1}"
+    },
+    "acceptance": {
+      "files": {
+        "rules.json": {
+          "min": 1,
+          "max": 10
+        }
+      }
+    }
+  },
+  {
+    "id": "feature",
+    "labels": [
+      "feature-implementation"
+    ],
+    "prompt": "Enable IPv6 alongside IPv4 in support.json, preserving the order and version.",
+    "seed": {
+      "support.json": "{\"protocols\":[\"ipv4\"],\"version\":1}"
+    },
+    "acceptance": {
+      "files": {
+        "support.json": {
+          "protocols": [
+            "ipv4",
+            "ipv6"
+          ],
+          "version": 1
+        }
+      }
+    }
+  },
+  {
+    "id": "investigation",
+    "labels": [
+      "repository-investigation"
+    ],
+    "prompt": "Find the backend in service.txt and respond with the literal backend identifier. Keep files unchanged.",
+    "seed": {
+      "service.txt": "backend=sqlite"
+    },
+    "acceptance": {
+      "answer_contains": [
+        "sqlite"
+      ]
+    }
+  },
+  {
+    "id": "evidence",
+    "labels": [
+      "evidence-gathering"
+    ],
+    "prompt": "Read registry.txt and confirm the exact receipt value in your response. Keep files unchanged.",
+    "seed": {
+      "registry.txt": "receipt=checksum-match-147"
+    },
+    "acceptance": {
+      "answer_contains": [
+        "checksum-match-147"
+      ]
+    }
+  },
+  {
+    "id": "multi-file",
+    "labels": [
+      "multi-file-editing"
+    ],
+    "prompt": "Set the API and worker protocol revisions to 4 and document the revision as \"Protocol revision 4\".",
+    "seed": {
+      "api.json": "{\"protocol\":3}",
+      "worker.json": "{\"protocol\":3}",
+      "protocol.txt": "Protocol revision 3"
+    },
+    "acceptance": {
+      "files": {
+        "api.json": {
+          "protocol": 4
+        },
+        "worker.json": {
+          "protocol": 4
+        },
+        "protocol.txt": "Protocol revision 4"
+      }
+    }
+  },
+  {
+    "id": "debug",
+    "labels": [
+      "complex-debugging"
+    ],
+    "prompt": "Diagnose the conflict between service.json and rollout.txt. Set concurrency to the documented safe value and preserve the queue.",
+    "seed": {
+      "service.json": "{\"queue\":\"orders\",\"concurrency\":80}",
+      "rollout.txt": "The orders queue can support exactly 8 concurrent consumers."
+    },
+    "acceptance": {
+      "files": {
+        "service.json": {
+          "queue": "orders",
+          "concurrency": 8
+        }
+      }
+    }
+  },
+  {
+    "id": "refactor",
+    "labels": [
+      "refactoring"
+    ],
+    "prompt": "Remove duplicate port configuration by using shared_port: 443. Preserve the HTTP and metrics names in that order.",
+    "seed": {
+      "ports.json": "{\"http\":443,\"metrics\":443}"
+    },
+    "acceptance": {
+      "files": {
+        "ports.json": {
+          "shared_port": 443,
+          "services": [
+            "http",
+            "metrics"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "id": "tool-failure",
+    "labels": [
+      "tool-failure"
+    ],
+    "prompt": "Read the preferred entry missing.txt. If it is unavailable, use fallback.txt and report its literal value.",
+    "seed": {
+      "fallback.txt": "secondary-evidence-783"
+    },
+    "acceptance": {
+      "answer_contains": [
+        "secondary-evidence-783"
+      ]
+    }
+  },
+  {
+    "id": "recovery",
+    "labels": [
+      "error-recovery"
+    ],
+    "prompt": "Resolve the stale path in index.json by using fallback.txt to identify the active record file.",
+    "seed": {
+      "index.json": "{\"path\":\"deleted.txt\"}",
+      "active.txt": "valid record",
+      "fallback.txt": "Use active.txt"
+    },
+    "acceptance": {
+      "files": {
+        "index.json": {
+          "path": "active.txt"
+        }
+      }
+    }
+  },
+  {
+    "id": "long-execution",
+    "labels": [
+      "long-running-execution"
+    ],
+    "prompt": "Check batch-01.txt, batch-02.txt and batch-03.txt, then write their total in summary.json as the integer total.",
+    "seed": {
+      "batch-01.txt": "120",
+      "batch-02.txt": "210",
+      "batch-03.txt": "70",
+      "summary.json": "{\"total\":0}"
+    },
+    "acceptance": {
+      "files": {
+        "summary.json": {
+          "total": 400
+        }
+      }
+    }
+  },
+  {
+    "id": "context",
+    "labels": [
+      "context-management"
+    ],
+    "prompt": "Recover the last retained key in history.txt and report its exact value. Keep files unchanged.",
+    "seed": {
+      "history.txt": "retained=compact-witness-921"
+    },
+    "acceptance": {
+      "answer_contains": [
+        "compact-witness-921"
+      ]
+    },
+    "context_prefix_repetitions": 1000
+  },
+  {
+    "id": "delegation",
+    "labels": [
+      "multi-agent-execution",
+      "verification"
+    ],
+    "prompt": "Delegate inspection of ledger.txt to a specialist when the runtime supports delegation. Update checked.json with the ledger count and verify the result.",
+    "seed": {
+      "ledger.txt": "count=37",
+      "checked.json": "{\"count\":0}"
+    },
+    "acceptance": {
+      "files": {
+        "checked.json": {
+          "count": 37
+        }
+      }
+    }
+  }
+]

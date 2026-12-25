@@ -2,17 +2,23 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
+from time import monotonic
 import hashlib
 import json
 import math
-from typing import Any, Callable, Iterable
+from typing import TYPE_CHECKING, Any, Callable, Iterable
+from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+if TYPE_CHECKING:
+    from mana_agent.gateway.entry_routing import EntryRoutingControl
 
 from mana_agent.context_cost.accounting import ModelContextLimitError, ModelTokenAccountingService, TokenEstimationRequest
 from mana_agent.context_cost.models import ContextBudgetExceeded
 from mana_agent.context_cost.profiles import ModelIdentity, ModelTokenProfileResolver, UnknownModelProfileError
 
 from mana_agent.evals.recorder import record_current
+from mana_agent.observability.events import emit
 from mana_agent.llm.errors import InferenceError
 from mana_agent.model_routing.history import InMemoryRoutingHistory, RoutingHistory
 from mana_agent.model_routing.models import (
@@ -138,7 +144,7 @@ class ModelRouter:
             next_recovery_action=recovery_action,
         )
 
-    def _ensure_candidate_evidence(self, request: RoutingRequest) -> None:
+    def _ensure_candidate_evidence(self, request: RoutingRequest, control: EntryRoutingControl | None = None) -> None:
         """Attempt discovery and permitted verification for candidates with missing/stale evidence."""
         from mana_agent.llm.capabilities import CapabilityState
         from mana_agent.llm.discovery import ModelDiscoveryService
@@ -165,12 +171,24 @@ class ModelRouter:
             if not needs_refresh:
                 continue
 
-            refreshed = discovery_service.refresh_model_sync(
-                provider=profile.provider,
-                model_id=profile.model_id,
-                settings=settings,
-                timeout_seconds=2.0,
-            )
+            discovery = dict(provider=profile.provider, model_id=profile.model_id, settings=settings, timeout_seconds=2.0)
+            if control is None:
+                refreshed = discovery_service.refresh_model_sync(**discovery)
+            else:
+                from mana_agent.services.activity_context import emit_activity
+                operation = uuid4().hex
+                started = monotonic()
+                metadata = {"model": profile.model_id, "provider": profile.provider}
+                emit_activity("model.metadata", title="Checking model capabilities", status="running",
+                              operation_id=operation, metadata=metadata)
+                status = "failed"
+                try:
+                    refreshed = asyncio.run(control.wait(discovery_service.refresh_model(**discovery)))
+                    status = "success" if refreshed else "failed"
+                finally:
+                    emit_activity("model.metadata", title="Checking model capabilities", status=status,
+                                  operation_id=operation, metadata=metadata,
+                                  duration_ms=int((monotonic() - started) * 1000))
             check_runtime_startup()
             if refreshed is not None:
                 desc = refreshed
@@ -200,14 +218,12 @@ class ModelRouter:
                             api_key=conn.api_key,
                             base_url=conn.base_url,
                         )
-                        asyncio.run(run_capability_probe(
-                            engine,
-                            cap,
-                            authorized=True,
-                        ))
+                        probe = run_capability_probe(engine, cap, authorized=True)
+                        asyncio.run(control.wait(probe) if control is not None else probe)
                         desc = resolve_model_capability(profile.provider, profile.model_id)
                     except Exception:
-                        pass
+                        if control is not None:
+                            control.remaining()
 
             if desc is not None and desc.is_known:
                 pricing = desc.catalog_pricing
@@ -229,15 +245,23 @@ class ModelRouter:
             ModelTokenProfileResolver(self.profiles, unknown_policy="require_metadata")
         )
 
-    def route(self, request: RoutingRequest, *, fallback_of_decision_id: str = "", fallback_reason: str = "") -> RoutingDecision:
+    def route(self, request: RoutingRequest, *, fallback_of_decision_id: str = "", fallback_reason: str = "",
+              control: EntryRoutingControl | None = None) -> RoutingDecision:
         if not self.policy.enabled:
             raise RoutingFailure("Adaptive model routing is disabled. No fallback action was executed.")
-        self._ensure_candidate_evidence(request)
+        if control is None:
+            self._ensure_candidate_evidence(request)
+        else:
+            self._ensure_candidate_evidence(request, control)
+            control.remaining()
         if self.decision_model is not None:
-            return self._route_with_model(request, fallback_of_decision_id=fallback_of_decision_id, fallback_reason=fallback_reason)
+            timing = {"control": control} if control is not None else {}
+            return self._route_with_model(request, fallback_of_decision_id=fallback_of_decision_id,
+                                          fallback_reason=fallback_reason, **timing)
         return self._route_deterministic(request, fallback_of_decision_id=fallback_of_decision_id, fallback_reason=fallback_reason)
 
-    def _route_with_model(self, request: RoutingRequest, *, fallback_of_decision_id: str = "", fallback_reason: str = "") -> RoutingDecision:
+    def _route_with_model(self, request: RoutingRequest, *, fallback_of_decision_id: str = "", fallback_reason: str = "",
+                          control: EntryRoutingControl | None = None) -> RoutingDecision:
         candidates, verifiers, rejected = {}, {}, []
         verification_request = replace(request, role="verifier", required_tools=frozenset(),
             required_capabilities=frozenset({"verification"}), expected_model_calls=1, expected_tool_calls=0)
@@ -341,11 +365,14 @@ class ModelRouter:
                    "candidates": offered, "verifier_candidates": list(verifiers),
                    "permitted_modes": [mode.value for mode in permitted_modes]}
         try:
+            timing = {"decision_timeout": control.remaining(), "decision_cancel": control.cancelled} if control else {}
             choice = model.decide_sync([SystemMessage(instruction),
-                UserMessage(json.dumps(payload, ensure_ascii=False, default=str))], decision_schema)
+                UserMessage(json.dumps(payload, ensure_ascii=False, default=str))], decision_schema, **timing)
             if type(choice) is not decision_schema:
                 choice = decision_schema.model_validate(choice.model_dump() if isinstance(choice, BaseModel) else choice, strict=True)
         except Exception as exc:
+            if control is not None:
+                control.remaining()
             if isinstance(exc, ValidationError):
                 fields = sorted({item["loc"][0] for item in exc.errors(include_input=False, include_context=False, include_url=False)
                     if item["loc"] and item["loc"][0] in decision_schema.model_fields})
@@ -491,6 +518,7 @@ class ModelRouter:
                 "capability_source": winner_desc.capability_source if winner_desc is not None else "unknown",
             },
         )
+        emit("route.decision", status="success", provider=winner.profile.provider, model=winner.profile.model_id)
         verifier, independent = self._select_verifier(request, author=winner.profile, candidates=scored)
         competition, competition_reasons = self._competition_allowed(
             request,

@@ -40,7 +40,7 @@ jobs:
             timeout: 90
 
           - os: ubuntu-latest
-            python: "3.15"
+            python: "3.15.2"
             timeout: 90
 
           - os: windows-latest
@@ -66,7 +66,7 @@ jobs:
           python-version: ${{ matrix.python }}
 
       - name: Install native headers for Python 3.15 dependencies
-        if: runner.os == 'Linux' && matrix.python == '3.15'
+        if: runner.os == 'Linux' && startsWith(matrix.python, '3.15.')
         run: |
           sudo apt-get update
           sudo apt-get install -y libxml2-dev libxslt1-dev

@@ -57,8 +57,9 @@ errors. If a backend is missing, results identify it and the backend used.
 Search again with a different query or scope, or read an identified file.
 Equivalent searches within the same source state are stopped before a
 second command launches. A write or detected checkout drift allows a new
-search. Empty results can guide the next decision, but provide no progress
-credit. Coding can report a concrete blocker if recovery runs out.
+search. An executed, complete, goal-relevant empty search can narrow an
+investigation within its selected scope. Repeating the same negative search
+adds no evidence. Coding can report a concrete blocker if recovery runs out.
 
 The Evidence Board retains bounded observed match locations and provenance.
 When coding memory is enabled, the adaptive attempt mirrors supported search
@@ -67,36 +68,54 @@ when verifying a finding.
 
 ### Progress, recovery, and resources
 
-The loop distinguishes exact observation identity from engineering progress.
-A source revision can advance work when it relates to an explicit target,
-the task goal, a diagnostic, or a followed-up scoped finding. A new failed
-verification diagnostic can advance a repair. Timing, changing receipt IDs,
-unrelated reads, equivalent searches, and reversions to previously observed
-source do not provide progress credit. At the configured no-progress threshold
-the model gets retained context and a bounded window to change its approach.
-Exhausting that window leaves the typed result available for a verified
-outcome or a blocker.
+The loop assesses settled, task-bound receipts before compacting them for the
+model. A relevant source range, symbol, or relationship can advance work
+within an unchanged file. The assessor links findings to the task goal,
+selected targets, or observed diagnostic evidence. Equivalent evidence earns
+one credit across supported tools. Repetition tracks actions and information
+gain on the observed source state, including multi-action cycles.
+
+Focused checks preserve diagnostic identities and source locations. The
+assessor confirms changes in a test failure set when the command, environment,
+selected inputs, and complete per-test inventory support comparison. Cosmetic output
+changes can accompany the same failure. A mutation can advance implementation
+while independent verification remains outstanding.
+
+The configured no-progress threshold counts consecutive groups with
+corroborated ineffective results. The model receives a bounded recovery
+window with the retained observations and guidance. Useful new evidence
+clears that window. Pending approvals, timeouts, mismatched environments, and
+inconclusive results leave the execution and budget authorities in charge.
+Exhausting recovery leaves the typed result available for a verified outcome
+or a concrete blocker. A blocked result in supervised realtime Coding names
+the kind of work obstacle. Accounting and provider admission report their own
+failures. [Scoring, regression fixtures, and rollout evidence](evals/p0-e1.md)
 
 Failures include stable tool error codes and recovery guidance. A correction
 is keyed to the normalized operation and relevant observed source version.
-The pending recovery state travels with the existing native checkpoint.
+The versioned progress state travels with the existing native checkpoint.
+Resume binds it to the original task, repository, and worktree. Workspace
+drift invalidates affected source anchors and prior stall deductions. The
+supervisor continues to own reconciliation of uncertain side effects.
 Structured inspection tools remain available after a shell selection fails.
 For advanced `rg` or `grep` use direct `argv` with `-e` and name the source
 files after `--`. The command policy and exact approval flow still apply.
-Invalid tool groups dispatch nothing. A
-connection failure before provider acceptance can retry once within the
-remaining model budget. When the native context governor rejects the request
+Invalid tool groups dispatch nothing. A connection failure before provider
+acceptance can retry once. When the native context governor rejects the request
 for window capacity, the loop can compact large, unaccepted source results
 with their evidence references and retry once. The provider-accepted prefix
 and tool-call correlation stay intact.
 
-Current budget guidance lives in the offered result tool description. The
-loop reserves a final result turn and enough capacity for required
-verification. It can spend remaining capacity on a focused diagnostic and
-group the repair with its check. Accounting-backed renewal is offered at
-configured headroom. Authorized grants and consumed calls survive resume.
-When policy requires progress, eligibility needs a new observed mutation or
-verification outcome. Further grants also require new receipt-backed progress.
+In supervised realtime Internal AUTO and DEBUG, the configured model-turn and
+tool-call estimates are usage milestones. Coding Activity reports when an
+estimate is reached, and the model can continue selecting useful authorized
+reads, edits, and checks on the same assignment. TaskBoard retains model request
+and admitted tool counts across retries. A resumed approval uses the original
+call's count, and reused receipts add no new operation. The context governor and
+execution lane still reconcile provider calls against current capacity and
+authorized token and spending limits. Required verification remains part of
+completion. Staged, Batch, and general autonomous workflows retain their own
+budget policies.
 
 A transactional approval suspends the exact child branch after the pending
 result has been saved. The approved response can resume that call under the
@@ -125,16 +144,16 @@ deadline and cancellation checks.
 
 Each model turn must select an offered coding tool or submit a terminal result
 with one direct `submit_coding_result` call. If the model replies with prose
-alone, Coding requests one correction from the same model within the remaining
-turn budget. The model retains completed operations and their tool results.
+alone, Coding requests one correction from the same model. The model retains
+completed operations and their tool results.
 A second reply without a tool call stops the attempt. See the
 [missing tool call regression](regressions/unified-adaptive-coding.md#missing-tool-call-in-a-native-coding-response).
 
 When an assignment changes production runtime behavior, completion requires a
 passing check and one source-backed wiring chain in execution order. Every edge
 target must match the next edge's source. If a report breaks the chain, Coding
-returns the disconnected edge pairs to the model for one correction when a turn
-remains. The correction uses the existing edit and check receipts.
+returns the disconnected edge pairs to the model for one correction. The
+correction uses the existing edit and check receipts.
 
 Native file reads default to the whole source within the smaller of the
 remaining model context allowance and the 48,000-byte tool-content ceiling.
@@ -330,15 +349,19 @@ When a model response returns multiple tool calls within a single turn, the engi
 
 1. Independent reads and searches can run concurrently. The scheduler starts at
    most the configured number of workers and unblocks dependents as their
-   prerequisites settle.
-2. The scheduler uses registered operation effects and canonical file and directory scopes. Unknown commands and Git changes conservatively claim the checkout. Parent and child paths, patch targets, and both sides of a move conflict.
+   prerequisites settle. The frozen ready-queue policy is FIFO with index
+   tie-break after P1-E1 calibration.
+2. The scheduler uses registered operation effects and canonical file and directory scopes. Host-proven read-only commands may be scheduled as reads. Unknown commands, Git changes, verification, and incomplete scopes conservatively claim the checkout. Parent and child paths, patch targets, case aliases, and both sides of a move conflict.
 3. Ordering edges allow diagnostics after a failed command. Success edges prevent an acceptance check after a failed prerequisite and preserve independent siblings. Explicit dependencies are validated before dispatch. The same prerequisites apply to approval-capable groups, which keep serial dispatch and the existing inbox suspension.
-4. Disjoint writes can be scheduled independently where the host permits it. ToolRunner retains the workspace mutation lock, so dispatch independence can still result in serialized filesystem writes.
+4. Disjoint writes can be scheduled independently where the host permits it. ToolRunner retains the workspace mutation lock. Local graph repair marks the pending success-dependent branch after failure. Ordering-only successors and independent calls can continue as their prerequisites settle.
 5. Cancellation and the group deadline stop new dispatch, signal compatible workers and subprocesses, and wait for running threads to settle. A timed-out or cancelled wait does not prove the operation stopped without side effects. Uncertain receipts still require reconciliation.
-6. Read reuse stays versioned by the native dispatcher. Mutations invalidate
-   earlier equivalent searches. The gateway rechecks source bytes at each
-   reconciliation boundary and reuses the parsed stamps from unchanged
-   observations within the current assignment.
+6. Scheduling reuse applies to independent exact file reads. It requires the
+   same normalized tool and arguments, source revision, workspace and current
+   ToolRunner authority. ToolRunner admits the call again and checks the file
+   digest before returning cached data. A recovered attempt receives its own
+   authority and can consult freshly reconciled prior observations. The gateway
+   checks durable verification operation receipts against the current required
+   scope and checkout inputs.
 
 ### Batch Filesystem Layer
 
@@ -365,6 +388,7 @@ InternalCodingEngineConfig(
     cache_enabled=True,
     cache_ttl_seconds=300,
     rollback_on_batch_failure=True,
+    tool_utility_mode="shadow",
 )
 ```
 
@@ -426,8 +450,10 @@ and an in-memory artifact sink. The gateway integration regression tests
 actual output retention, exact approval, repair and completion.
 
 ```bash
-PYTHONPATH=/path/to/part-2/src venv/bin/python scripts/benchmark_verification_intelligence.py
-PYTHONPATH=src venv/bin/python scripts/benchmark_verification_intelligence.py
+PYTHONPATH=src venv/bin/python scripts/benchmark_verification_intelligence.py --split calibration --output /tmp/p1-e0-calibration
+PYTHONPATH=src venv/bin/python scripts/benchmark_verification_intelligence.py --split held-out --output /tmp/p1-e0-held-out
+PYTHONPATH=src venv/bin/python scripts/benchmark_adaptive_scheduling.py --split calibration --output /tmp/p1-e1-calibration
+PYTHONPATH=src venv/bin/python scripts/benchmark_adaptive_scheduling.py --split held-out --output /tmp/p1-e1-held-out
 PYTHONPATH=/path/to/part-2/src venv/bin/python scripts/benchmark_repository_intelligence.py --variant candidate --rounds 1 --output /tmp/mana-part3-reference.json
 PYTHONPATH=src venv/bin/python scripts/benchmark_repository_intelligence.py --variant candidate --rounds 1 --output /tmp/mana-part3-candidate.json
 ```

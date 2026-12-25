@@ -42,6 +42,10 @@ class LocalDockerProvider(ProviderBase):
 
     def language_server_launch(self, image: str, argv: tuple[str, ...]) -> "DockerLanguageServerLaunch":
         """Resolve an already-installed image against a host-local Docker daemon."""
+        prefix, environment, digest = self._local_image(image)
+        return DockerLanguageServerLaunch(prefix, environment, digest, argv)
+
+    def _local_image(self, image: str) -> tuple[list[str], dict[str, str], str]:
         binary = shutil.which(self.docker_binary)
         if not binary:
             raise FileNotFoundError("Docker CLI is unavailable")
@@ -65,7 +69,12 @@ class LocalDockerProvider(ProviderBase):
         if result.returncode or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
             raise RuntimeError("The configured Docker image is not installed locally")
         environment.pop("DOCKER_CONFIG")
-        return DockerLanguageServerLaunch(prefix, environment, digest, argv)
+        return prefix, environment, digest
+
+    def benchmark_launch(self, image: str) -> "DockerBenchmarkLaunch":
+        """Resolve the image once and run with an offline, disposable runtime."""
+        prefix, environment, digest = self._local_image(image)
+        return DockerBenchmarkLaunch(prefix, environment, digest)
 
     async def _run(self, *args: str, timeout: int = 120, input_data: bytes | None = None,
                    capture_status: list[bool] | None = None, cleanup: bool = False) -> tuple[int, bytes, bytes]:
@@ -342,3 +351,32 @@ class DockerLanguageServerTransport:
             logging.getLogger(__name__).warning("Local Docker did not confirm language-server cleanup")
         finally:
             self.temporary.cleanup()
+
+
+class DockerBenchmarkLaunch:
+    def __init__(self, prefix: list[str], environment: dict[str, str], image_id: str):
+        self.prefix = prefix
+        self.environment = environment
+        self.image_id = image_id
+
+    def argv(self, workspace: Path, name: str, guest_source: str) -> list[str]:
+        uid = os.getuid() if hasattr(os, "getuid") else 1000
+        gid = os.getgid() if hasattr(os, "getgid") else 1000
+        if not uid or not gid:
+            raise ValueError("benchmark snapshots must be owned by a non-root user")
+        workspace = workspace.resolve(strict=True)
+        if "," in str(workspace):
+            raise ValueError("Docker benchmark workspace path cannot contain commas")
+        return [
+            *self.prefix, "run", "--rm", "--interactive", "--pull=never", "--name", name,
+            "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+            "--user", f"{uid}:{gid}", "--init", "--tmpfs", "/tmp:rw,nosuid,nodev,exec,mode=1777",
+            "--mount", f"type=bind,src={workspace},dst=/workspace",
+            "--workdir", "/workspace", "--entrypoint", "python3", self.image_id,
+            "-I", "-u", "-c", guest_source,
+        ]
+
+    def remove(self, name: str, *, cwd: str, env: dict[str, str]) -> None:
+        subprocess.run([*self.prefix, "rm", "--force", name], cwd=cwd, env=env,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       check=False, timeout=20)

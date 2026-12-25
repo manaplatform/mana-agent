@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .models import EvalRun, RunStatus, SCHEMA_VERSION
+from .manifest import EvaluationManifest, artifact_digests
 from .redaction import redact, redact_text
 
 if os.name == "nt":  # pragma: no cover
@@ -146,7 +147,8 @@ class EvalStorage:
         self.index_run(run)
         return run_dir
 
-    def finalize_run(self, run: EvalRun, artifacts: dict[str, Any] | None = None) -> Path:
+    def finalize_run(self, run: EvalRun, artifacts: dict[str, Any] | None = None, *,
+                     manifest: EvaluationManifest | None = None) -> Path:
         run_dir = self.run_dir(run.run_id)
         existing = self.load_run(run.run_id, allow_incomplete=True)
         if existing.status in {RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED}:
@@ -161,6 +163,10 @@ class EvalStorage:
                 content = json.dumps(redact(value), indent=2, sort_keys=True, default=str) + "\n"
             atomic_write(target, content)
         atomic_write(run_dir / "run.json", _run_json(run))
+        if manifest is not None:
+            names = [path.name for path in run_dir.iterdir() if path.is_file() and not path.is_symlink()]
+            manifest = manifest.model_copy(update={"artifacts": artifact_digests(run_dir, names)})
+            atomic_write(run_dir / "manifest.json", manifest.model_dump_json(indent=2) + "\n")
         atomic_write(run_dir / ".complete", f"schema_version={SCHEMA_VERSION}\n")
         self.index_run(run)
         return run_dir

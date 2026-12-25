@@ -553,12 +553,14 @@ class McpActionAdapter(ActionAdapter):
         actor: str,
         originating_agent: str,
         server_revision: str = "",
+        tool_revision: str = "",
     ) -> None:
         self.provider_id = str(provider_id).strip()
         self.tool_name = str(tool_name).strip()
         if not self.provider_id or not self.tool_name:
             raise ValueError("MCP action requires a provider and tool name")
         self.server_revision = server_revision
+        self.tool_revision = tool_revision
         self.arguments = dict(arguments)
         self.invoke = invoke
         self.parent_task_id = str(parent_task_id).strip()
@@ -575,11 +577,15 @@ class McpActionAdapter(ActionAdapter):
         # reuse an earlier external action just because its requested provider
         # call has identical arguments. Within one task, the exact call stays
         # idempotent.
-        self.idempotency_key = (
+        key = (
             f"mcp:{parent_task_sha256}:{self.provider_id}:"
             f"{self.tool_name}:{self.arguments_sha256}"
             + (f":{self.server_revision}" if self.server_revision else "")
         )
+        # The advertised tool revision is bound by the approval digest. Keep
+        # the logical call key stable so a changed schema cannot bypass a prior
+        # pending, committed, or uncertain action for the same call.
+        self.idempotency_key = key if len(key) <= 256 else f"mcp:sha256:{hashlib.sha256(key.encode('utf-8')).hexdigest()}"
 
     def build_intent(self) -> ActionIntent:
         target = f"mcp.{self.provider_id}.{self.tool_name}"
@@ -595,6 +601,7 @@ class McpActionAdapter(ActionAdapter):
                 "tool_name": self.tool_name,
                 "arguments_sha256": self.arguments_sha256,
                 "server_revision": self.server_revision,
+                **({"tool_revision": self.tool_revision} if self.tool_revision else {}),
                 "arguments": redact_secrets(self.arguments),
             },
             requested_capabilities=["mcp.execute", "external.account.mutate"],
@@ -631,6 +638,7 @@ class McpActionAdapter(ActionAdapter):
             "tool_name": self.tool_name,
             "arguments": self.arguments,
             "server_revision": self.server_revision,
+            **({"tool_revision": self.tool_revision} if self.tool_revision else {}),
         }
 
     def execute(self, action: ActionIntent) -> dict[str, Any]:

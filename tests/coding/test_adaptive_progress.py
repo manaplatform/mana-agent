@@ -126,3 +126,88 @@ def test_advanced_shell_search_is_confined_to_explicit_eligible_source(tmp_path)
     ):
         with pytest.raises(ValueError):
             validate_advanced_inspection(invalid, tmp_path.resolve(), tmp_path.resolve())
+
+
+def test_semantic_ranges_recovery_and_workspace_checkpoint():
+    import json
+
+    from mana_agent.coding.adaptive_progress import ProgressKind
+
+    goal = "بررسی احراز در auth.py"
+    progress = AdaptiveProgress(binding="workspace-a")
+
+    def read(first, last, *, stale=False):
+        return progress.assess("read_file", {"path": "auth.py", "start_line": first, "end_line": last}, {
+            "ok": not stale, "stale": stale,
+            "source_evidence": {"path": "auth.py", "sha256": "a" * 64, "start_line": first, "end_line": last},
+        }, goal=goal, targets=set())
+
+    assert read(1, 6).classification == ProgressKind.INVESTIGATION_PROGRESS
+    assert read(2, 6).classification == ProgressKind.REPETITIVE_ACTION
+    assert read(5, 8).classification == ProgressKind.INVESTIGATION_PROGRESS
+    assert read(9, 12, stale=True).classification == ProgressKind.INSUFFICIENT_EVIDENCE
+    assert read(9, 12).classification == ProgressKind.RECOVERY_PROGRESS
+
+    checkpoint = json.loads(json.dumps(progress.checkpoint()))
+    progress = AdaptiveProgress.restore(checkpoint, binding="workspace-a")
+    assert read(1, 12).classification == ProgressKind.REPETITIVE_ACTION
+    progress = AdaptiveProgress.restore(checkpoint, binding="workspace-b")
+    assert read(1, 12).classification == ProgressKind.INVESTIGATION_PROGRESS
+
+
+def test_progress_window_holds_external_wait_and_tracks_state_aware_cycle():
+    from mana_agent.coding.adaptive_progress import ProgressKind
+
+    progress = AdaptiveProgress()
+    args = {"path": "app.py"}
+
+    def observation(path, revision):
+        return progress.assess("read_file", {"path": path}, {
+            "ok": True, "source_evidence": {"path": path, "sha256": revision, "start_line": 1, "end_line": 3},
+        }, goal="Fix app.py and caller.py", targets=set())
+
+    assert observation("app.py", "a").meaningful
+    assert observation("caller.py", "b").meaningful
+    assert progress.advance([observation("app.py", "a")], 1) == "replan"
+    waiting = progress.assess("read_file", args, {"permission_required": True}, goal="Fix app.py and caller.py", targets=set())
+    assert waiting.classification == ProgressKind.EXTERNAL_BLOCKER
+    for _ in range(4):
+        assert progress.advance([waiting], 1) is None
+    for path, revision in [("app.py", "a"), ("caller.py", "b"), ("app.py", "a")]:
+        repeated = observation(path, revision)
+        assert repeated.classification == ProgressKind.REPETITIVE_ACTION
+    cycle = observation("caller.py", "b")
+    assert "multi_action_cycle" in cycle.repetition
+    assert cycle.recovery == "change_investigation_strategy"
+    progress.invalidate(["app.py"])
+    fresh = observation("app.py", "c")
+    assert fresh.meaningful
+    assert progress.advance([fresh], 1) is None
+
+
+def test_v1_migration_keeps_source_versions_without_reusing_an_unqualified_stop():
+    old = {"version": 1, "cycles": 20, "recovering": True, "recovery_cycles": 20,
+           "versions": {"app.py": ["a"]}, "renewal_credit": True, "diagnostic_topics": ["private text"]}
+    progress = AdaptiveProgress.restore(old, binding="active")
+    assert progress.versions == {"app.py": ["a"]}
+    assert not progress.exhausted
+    assert not progress.recovering
+    assert "private text" not in str(progress.checkpoint())
+    assert "renewal_credit" not in progress.checkpoint()
+
+
+def test_range_and_diagnostic_history_remain_bounded():
+    import json
+
+    from mana_agent.coding.adaptive_progress import CHECKPOINT_BYTES
+
+    progress = AdaptiveProgress()
+    paths = {f"src/{index:03d}_{'a' * 180}.py" for index in range(310)}
+    for path in sorted(paths):
+        progress.assess("read_file", {"path": path}, {"ok": True, "source_evidence": {
+            "path": path, "sha256": "1" * 64, "start_line": 1, "end_line": 2,
+        }}, goal="Inspect listed files", targets=paths)
+    checkpoint = progress.checkpoint()
+    assert len(checkpoint["versions"]) <= 256
+    assert len(checkpoint["recent"]) == 32
+    assert len(json.dumps(checkpoint, ensure_ascii=False).encode()) <= CHECKPOINT_BYTES

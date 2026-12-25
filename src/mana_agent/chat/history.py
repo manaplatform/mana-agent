@@ -180,6 +180,14 @@ class ChatHistory:
                 return list(self._events)
             return [e for e in self._events if getattr(e, "turn_id", None) == turn_id]
 
+    def discard(self, event_id: str) -> ChatEvent | None:
+        """Remove one event that never became an accepted turn."""
+        with self._lock:
+            for index, event in enumerate(self._events):
+                if getattr(event, "event_id", None) == event_id:
+                    return self._events.pop(index)
+        return None
+
     def clear(self) -> None:
         """Primarily for tests / fresh sessions. Subscribers stay attached."""
         with self._lock:

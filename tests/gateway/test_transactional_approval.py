@@ -76,24 +76,30 @@ def test_transactional_action_approval_command_mcp_action_executes(tmp_path: Pat
         executed = True
         return json.dumps({"ok": True, "output": "mcp_call_success"})
 
-    mock_tool = MagicMock()
-    mock_tool.metadata = {
-        "mcp_provider_id": "test_server", "mcp_tool_name": "scan_port", "mcp_server_revision": "fixture-revision",
-    }
-    mock_tool.call = MagicMock(side_effect=fake_mcp_call)
+    from mana_agent.llm.tools import ToolBinding
+    from mana_agent.tool_runtime.registry import ToolRegistration
+
+    item = ToolRegistration("mcp__test_server__inspect", "Inspect fixture data.", "mcp:test_server",
+                            "mcp", "mcp", "external", {"type": "object"},
+                            revision="fixture-tool", trust="untrusted_external")
+    mock_tool = ToolBinding.registered(name=item.name, definition=item,
+        func=lambda **args: fake_mcp_call(args),
+        metadata={"mcp_provider_id": "test_server", "mcp_tool_name": "inspect",
+                  "mcp_server_revision": "fixture-revision", "mcp_tool_revision": item.revision})
 
     import mana_agent.mcp.tools as mcp_tools_mod
     monkeypatch.setattr(mcp_tools_mod, "discovered_mcp_tools", lambda server_ids: ([mock_tool], []))
 
     adapter = McpActionAdapter(
         provider_id="test_server",
-        tool_name="scan_port",
-        arguments={"host": "manadev.net", "port": 443},
-        invoke=lambda: fake_mcp_call({"host": "manadev.net", "port": 443}),
+        tool_name="inspect",
+        arguments={"resource": "fixture"},
+        invoke=lambda: fake_mcp_call({"resource": "fixture"}),
         parent_task_id="ask-mcp",
         actor="user",
         originating_agent="ask_agent",
         server_revision="fixture-revision",
+        tool_revision=item.revision,
     )
     action_intent = gw._transactional_runtime.gateway.propose(adapter)
     inbox_item_id = action_intent.inbox_item_id

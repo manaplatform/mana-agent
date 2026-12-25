@@ -135,7 +135,10 @@ def test_plain_shell_operation_does_not_take_repository_snapshots(checkout, monk
     worker = ToolExecutionDispatcher.for_coding_task(repo_root=root, task_id="shell-no-discovery")
     calls = []
 
-    def observe(root, arguments, limit, *, source_candidates=False, previous_paths=(), check_active=None):
+    def observe(root, arguments, limit, *, source_candidates=False, previous_paths=(), check_active=None,
+                discovery_deadline=None):
+        assert discovery_deadline is not None
+        check_active()
         calls.append((arguments["cmd"], source_candidates))
         return tool_runner_agent.FileSnapshot()
 
@@ -172,7 +175,7 @@ def test_bounded_parent_cannot_delegate_repository_wide_search(checkout):
     gate = ToolCallGate(
         root=root, task_id="bounded-parent",
         tools={"repo_search": ToolBinding.from_callable(lambda **kwargs: None, name="repo_search")},
-        transport=send, repository_search_allowed=False,
+        transport=send, repository_search_allowed=False, allow_local=True,
     )
     blocked = json.loads(gate.invoke("repo_search", {
         "query": "authorize", "repository_reason": "Audit all packages",

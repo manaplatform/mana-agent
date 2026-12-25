@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from dataclasses import asdict, dataclass, field
@@ -353,12 +354,15 @@ class EntryRoutingError(RuntimeError):
 class EntryRoutingControl:
     """Bound a foreground turn's entry decision before a supervisor task exists."""
 
-    def __init__(self, timeout: float) -> None:
+    def __init__(self, timeout: float, *, turn_id: str = "", defer_handoff: bool = False) -> None:
         self.timeout = timeout
+        self.turn_id = turn_id
+        self.defer_handoff = defer_handoff
         self.cancelled = Event()
         self._deadline = 0.0
         self._lock = Lock()
         self._closed = False
+        self.dispatched = False
 
     def request_cancel(self) -> bool:
         with self._lock:
@@ -369,7 +373,8 @@ class EntryRoutingControl:
 
     def begin(self) -> None:
         with self._lock:
-            self._deadline = time.monotonic() + self.timeout
+            if not self._deadline:
+                self._deadline = time.monotonic() + self.timeout
 
     def remaining(self) -> float:
         if self.cancelled.is_set():
@@ -379,6 +384,19 @@ class EntryRoutingControl:
             raise self.timeout_error()
         return remaining
 
+    async def wait(self, operation):
+        """Apply the foreground budget to async capability discovery or a probe."""
+        task = asyncio.create_task(operation)
+        try:
+            while True:
+                done, _ = await asyncio.wait((task,), timeout=min(self.remaining(), 0.05))
+                if done:
+                    return task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     def timeout_error(self) -> EntryRoutingError:
         return EntryRoutingError(
             f"Routing did not finish within {self.timeout:g} seconds. Try again or check the selected routing model.",
@@ -387,7 +405,7 @@ class EntryRoutingControl:
 
     @staticmethod
     def cancellation_error() -> EntryRoutingError:
-        return EntryRoutingError("Run cancelled while routing the request.", code="cancelled",
+        return EntryRoutingError("Run cancelled before execution.", code="cancelled",
                                  provider_call_executed=None)
 
     def close(self) -> None:
@@ -396,8 +414,16 @@ class EntryRoutingControl:
 
     def commit_decision(self) -> None:
         with self._lock:
-            self._closed = True
             self.remaining()
+            if not self.defer_handoff:
+                self._closed = True
+
+    def handoff(self) -> None:
+        with self._lock:
+            if self.cancelled.is_set():
+                raise self.cancellation_error()
+            self.dispatched = True
+            self._closed = True
 
 
 class EntryRouteRegistry:
@@ -1112,14 +1138,14 @@ class EntryRouter:
                 {
                     "boundary": "entry_router",
                     "error_type": type(exc).__name__,
-                    "error": str(exc),
+                    "error": _routing_failure_reason(exc),
                     "phase": "entry_route",
                     "provider_call_executed": False,
                 },
             )
             raise EntryRoutingError(
                 "Model decision failed: entry_route. No response was generated. "
-                f"Reason: {exc}",
+                f"Reason: {_routing_failure_reason(exc)}",
                 code="context_budget_blocked",
                 phase="entry_route",
                 provider_call_executed=False,
@@ -1130,10 +1156,10 @@ class EntryRouter:
             ) from exc
 
         except Exception as exc:
-            record_current("model.call.failed", {"boundary": "entry_router", "error_type": type(exc).__name__, "error": str(exc)})
+            record_current("model.call.failed", {"boundary": "entry_router", "error_type": type(exc).__name__, "error": _routing_failure_reason(exc)})
             raise EntryRoutingError(
                 "Model decision failed: entry_route. No response was generated. "
-                f"Reason: {exc}"
+                f"Reason: {_routing_failure_reason(exc)}"
             ) from exc
 
 
@@ -1582,6 +1608,12 @@ def _extract_json(text: str) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("router output must be a JSON object")
     return payload
+
+
+def _routing_failure_reason(exc: BaseException) -> str:
+    """Keep entry-route failures actionable when the underlying exception has no message."""
+    detail = str(exc).strip()
+    return detail or type(exc).__name__
 
 
 def _invoke_routing_model(

@@ -91,6 +91,29 @@ def test_deleted_settings_override_does_not_survive_in_memory(native_profile, mo
     assert resolve().fact("streaming").state is CapabilityState.UNKNOWN
 
 
+def test_qwen_token_plan_tool_calling_does_not_grant_tool_choice(native_profile):
+    from mana_agent.config.model_catalog import QWEN_TOKEN_PLAN_BASE_URL
+    from mana_agent.llm.registry import resolve_profile
+
+    profile = resolve_profile(
+        "openai", "qwen4-max", endpoint=QWEN_TOKEN_PLAN_BASE_URL,
+        catalog_records=[{"id": "qwen4-max", "tool_call": True}],
+    )
+    assert profile.supports("tool_calling")
+    assert profile.is_unknown("tool_choice")
+
+
+def test_qwen_token_plan_openrouter_label_does_not_grant_tools(native_profile):
+    from mana_agent.config.model_catalog import QWEN_TOKEN_PLAN_BASE_URL
+    from mana_agent.llm.registry import resolve_profile
+
+    profile = resolve_profile(
+        "openrouter", "deepseek-v4.1-flash", endpoint=QWEN_TOKEN_PLAN_BASE_URL,
+        catalog_records=[{"id": "deepseek-v4.1-flash"}],
+    )
+    assert profile.is_unknown("tool_calling")
+
+
 def test_tool_choice_evidence_populated_for_tool_calling_models():
     from mana_agent.llm.registry import resolve_profile
 
@@ -129,4 +152,14 @@ def test_tool_choice_supports_value_truthy_and_string_overrides(tmp_path):
     profile2 = registry.merge(profile2, {"tool_choice": observation("required", source="override")})
     assert profile2.supports_value("tool_choice", "required")
     assert not profile2.supports_value("tool_choice", "auto")
+
+
+def test_capability_cache_is_written_without_pretty_print_indent(tmp_path):
+    registry = ModelCapabilityRegistry(tmp_path / "registry.json")
+    profile = ModelProfile(provider="custom", model_id="model")
+    registry.register(profile)
+    registry.save()
+    saved = (tmp_path / "registry.json").read_text()
+    assert "\n  " not in saved
+    assert '"schema_version": 1' in saved
 

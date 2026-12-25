@@ -21,14 +21,31 @@ from mana_agent.execution_supervisor.errors import (
     ConcurrentUpdateError,
     EscrowConflictError,
     EscrowCorruptError,
+    EscrowError,
     EscrowIncompatibleVersionError,
+    EscrowIndexError,
     EscrowNotFoundError,
     TaskNotFoundError,
+)
+from mana_agent.execution_supervisor.escrow_index import (
+    INDEX_DIRECTORIES,
+    MIGRATION_BATCH_SIZE,
+    empty_coverage_meta,
+    identity_record,
+    index_path,
+    load_json,
+    lookup_payload,
+    merge_result_id,
+    result_ids_from_index,
+    safe_identity,
+    utc_now_iso,
 )
 from mana_agent.execution_supervisor.models import (
     AttemptRecord,
     ActionRecord,
     CheckpointRecord,
+    EscrowIndexLookup,
+    EscrowIndexStatus,
     EscrowResult,
     ExecutionEvent,
     RecoveryInterventionRecord,
@@ -189,11 +206,12 @@ class LocalExecutionStore:
         "actions",
         "checkpoints",
         "results",
-        "results_by_execution",
+        *INDEX_DIRECTORIES,
         "acknowledgements",
         "artefacts",
         "events",
         "logs",
+        "recovery_reconciliation",
     )
 
     def __init__(self, root: Path, *, max_log_bytes: int = 10 * 1024 * 1024) -> None:
@@ -212,6 +230,13 @@ class LocalExecutionStore:
         self._lock_handle = None
         self._result_files_lock = threading.Lock()
         self._result_files: dict[str, _ResultFile] = {}
+        self.last_index_lookup: EscrowIndexLookup | None = None
+        self.index_repair_seconds: float = 0.0
+        self.result_records_inspected: int = 0
+        if self._result_file_ids():
+            self.ensure_result_index()
+        elif not self._meta_path().is_file():
+            self._write_index_meta_unlocked(empty_coverage_meta(result_count=0))
 
     @contextmanager
     def locked(self) -> Iterator[None]:
@@ -364,10 +389,20 @@ class LocalExecutionStore:
             result = updater(task)
             task.state_version = version + 1
             # Result escrow is durable before the task advertises result availability.
+            previous = None
+            previous_path = self.root / "results" / f"{result.result_id}.json"
+            if previous_path.is_file():
+                try:
+                    previous = self.get_result(result.result_id)
+                except (EscrowCorruptError, EscrowIncompatibleVersionError):
+                    previous = None
             self._atomic_write(
                 self.root / "results" / f"{result.result_id}.json",
                 result.model_dump(mode="json"),
             )
+            if previous is not None:
+                self._unindex_result_unlocked(previous)
+            self._index_result_unlocked(result)
             self._atomic_write(self._task_path(task_id), task.model_dump(mode="json"))
             return task, result
 
@@ -492,6 +527,7 @@ class LocalExecutionStore:
                             existing.result_id == result.result_id
                             and (existing.execution_id == result.execution_id or existing.task_id == result.task_id)
                             and existing.attempt_id == result.attempt_id
+                            and existing.attempt_generation == result.attempt_generation
                         ):
                             if existing.payload != result.payload and existing.result_kind == result.result_kind:
                                 raise EscrowConflictError(
@@ -506,41 +542,34 @@ class LocalExecutionStore:
 
             if exec_path.is_file() and not result_path.is_file():
                 try:
-                    idx = json.loads(exec_path.read_text(encoding="utf-8"))
-                    existing_result_id = idx.get("result_id")
-                    if existing_result_id and existing_result_id != result.result_id:
-                        try:
-                            existing_res = self.get_result(existing_result_id)
-                        except (EscrowCorruptError, EscrowIncompatibleVersionError):
-                            existing_res = None
-                        if (
-                            existing_res is not None
-                            and existing_res.attempt_id == result.attempt_id
-                            and existing_res.payload == result.payload
-                            and existing_res.result_kind == result.result_kind
-                        ):
-                            # Idempotent reconciliation of identical logical result from concurrent writer race
-                            return
-                        raise EscrowConflictError(
-                            f"Conflicting result write for execution {exec_id} (existing result_id={existing_result_id})"
-                        )
+                    ids = result_ids_from_index(json.loads(exec_path.read_text(encoding="utf-8")))
                 except (json.JSONDecodeError, OSError):
-                    pass
+                    ids = []
+                if ids:
+                    existing, missing, _ = self._load_indexed_results(ids)
+                    same_attempt = next((row for row in existing if row.attempt_id == result.attempt_id
+                                         and row.attempt_generation == result.attempt_generation), None)
+                    if (same_attempt is not None and same_attempt.task_id == result.task_id
+                            and same_attempt.payload == result.payload and same_attempt.result_kind == result.result_kind):
+                        return
+                    task = self.get_task_or_none(result.task_id)
+                    if (missing is not None or not result.attempt_id or task is None
+                            or (task.attempt_id, task.attempt_generation) != (result.attempt_id, result.attempt_generation)
+                            or any(row.task_id != result.task_id or row.attempt_generation >= result.attempt_generation
+                                   for row in existing)):
+                        raise EscrowConflictError(f"Conflicting result write for execution {exec_id}")
 
+            previous = None
+            if result_path.is_file():
+                try:
+                    previous = self.get_result(result.result_id)
+                except (EscrowCorruptError, EscrowIncompatibleVersionError):
+                    previous = None
             payload = _redact_for_persistence(result.model_dump(mode="json"))
             self._atomic_write(result_path, payload)
-            if exec_id:
-                self._atomic_write(
-                    exec_path,
-                    {
-                        "result_id": result.result_id,
-                        "execution_id": exec_id,
-                        "attempt_id": result.attempt_id,
-                        "task_id": result.task_id,
-                        "trigger_turn_id": result.trigger_turn_id,
-                        "session_id": result.session_id,
-                    },
-                )
+            if previous is not None:
+                self._unindex_result_unlocked(previous)
+            self._index_result_unlocked(result)
 
     def get_result(self, result_id: str) -> EscrowResult | None:
         if not result_id:
@@ -604,69 +633,17 @@ class LocalExecutionStore:
             return found
 
     def get_result_by_execution_id(self, execution_id: str) -> EscrowResult | None:
-        if not execution_id:
-            return None
-        exec_path = self.root / "results_by_execution" / f"{execution_id}.json"
-        if exec_path.is_file():
-            try:
-                idx = json.loads(exec_path.read_text(encoding="utf-8"))
-                result_id = idx.get("result_id")
-                if result_id:
-                    res = self.get_result(result_id)
-                    if res is not None:
-                        return res
-            except (EscrowCorruptError, EscrowIncompatibleVersionError):
-                raise
-            except (json.JSONDecodeError, OSError):
-                pass
-        direct = self.get_result(execution_id)
-        if direct is not None and (
-            direct.execution_id == execution_id or direct.task_id == execution_id
-        ):
-            return direct
-        matches = self._find_results(
-            lambda identity: execution_id in (identity.execution_id, identity.task_id), first_only=True
-        )
-        return matches[0] if matches else None
+        lookup = self.lookup_results_for_execution(execution_id)
+        return max(lookup.results, key=lambda item: (item.attempt_generation, item.created_at, item.result_id), default=None)
 
     def results_for_task(self, task_id: str) -> list[EscrowResult]:
-        rows: list[EscrowResult] = []
-        for path in (self.root / "results").glob("*.json"):
-            try:
-                item = self.get_result(path.stem)
-            except (EscrowCorruptError, EscrowIncompatibleVersionError):
-                raise
-            except (ValueError, OSError, EscrowError):
-                continue
-            if item is not None and (item.task_id == task_id or item.execution_id == task_id):
-                rows.append(item)
-        return sorted(rows, key=lambda item: (item.created_at, item.result_id))
+        return self.lookup_results_for_task(task_id).results
 
     def results_for_turn(self, trigger_turn_id: str) -> list[EscrowResult]:
-        rows: list[EscrowResult] = []
-        for path in (self.root / "results").glob("*.json"):
-            try:
-                item = self.get_result(path.stem)
-            except (EscrowCorruptError, EscrowIncompatibleVersionError):
-                raise
-            except (ValueError, OSError, EscrowError):
-                continue
-            if item is not None and item.trigger_turn_id == trigger_turn_id:
-                rows.append(item)
-        return sorted(rows, key=lambda item: (item.created_at, item.result_id))
+        return self._lookup_indexed("results_by_turn", trigger_turn_id, "turn").results
 
     def results_for_session(self, session_id: str) -> list[EscrowResult]:
-        rows: list[EscrowResult] = []
-        for path in (self.root / "results").glob("*.json"):
-            try:
-                item = self.get_result(path.stem)
-            except (EscrowCorruptError, EscrowIncompatibleVersionError):
-                raise
-            except (ValueError, OSError, EscrowError):
-                continue
-            if item is not None and item.session_id == session_id:
-                rows.append(item)
-        return sorted(rows, key=lambda item: (item.created_at, item.result_id))
+        return self._lookup_indexed("results_by_session", session_id, "session").results
 
     def save_acknowledgement(self, acknowledgement: ResultAcknowledgement) -> None:
         with self.locked():
@@ -689,12 +666,440 @@ class LocalExecutionStore:
             return None
 
     def unacknowledged_results(self, parent_task_id: str) -> list[EscrowResult]:
+        lookup = self._lookup_indexed("results_by_parent", parent_task_id, "parent_task")
         rows = [
-            item for item in self._find_results(lambda identity: identity.parent_task_id == parent_task_id)
+            item for item in lookup.results
             if item.acknowledged_at is None and self.get_acknowledgement(item.result_id) is None
         ]
         return sorted(rows, key=lambda item: (item.created_at, item.result_id))
 
+    def lookup_results_for_task(self, task_id: str, *, workspace_id: str = "") -> EscrowIndexLookup:
+        lookup = self._lookup_indexed("results_by_task", task_id, "task")
+        if lookup.status is EscrowIndexStatus.CONFIRMED_ABSENCE:
+            execution_lookup = self._lookup_indexed("results_by_execution", task_id, "execution")
+            if execution_lookup.results:
+                lookup = execution_lookup
+        if workspace_id and lookup.results:
+            filtered = [
+                item for item in lookup.results
+                if self._workspace_for_result(item) in {"", workspace_id}
+            ]
+            if not filtered:
+                lookup = lookup_payload(
+                    status=EscrowIndexStatus.CONFIRMED_ABSENCE,
+                    identity=task_id,
+                    identity_kind="task",
+                    coverage=lookup.coverage,
+                    records_inspected=lookup.records_inspected,
+                )
+            else:
+                lookup = lookup.model_copy(update={"results": filtered})
+        self.last_index_lookup = lookup
+        return lookup
+
+    def lookup_results_for_execution(self, execution_id: str) -> EscrowIndexLookup:
+        if not execution_id:
+            lookup = lookup_payload(
+                status=EscrowIndexStatus.CONFIRMED_ABSENCE,
+                identity="",
+                identity_kind="execution",
+            )
+            self.last_index_lookup = lookup
+            return lookup
+        lookup = self._lookup_indexed("results_by_execution", execution_id, "execution")
+        if lookup.status is EscrowIndexStatus.CONFIRMED_ABSENCE:
+            task_lookup = self._lookup_indexed("results_by_task", execution_id, "task")
+            if task_lookup.results:
+                lookup = task_lookup
+            else:
+                try:
+                    direct = self.get_result(execution_id)
+                except (EscrowCorruptError, EscrowIncompatibleVersionError):
+                    raise
+                if direct is not None and execution_id in {direct.execution_id, direct.task_id, direct.result_id}:
+                    lookup = lookup_payload(
+                        status=EscrowIndexStatus.HIT,
+                        identity=execution_id,
+                        identity_kind="execution",
+                        results=[direct],
+                        records_inspected=1,
+                        coverage=task_lookup.coverage,
+                    )
+        self.last_index_lookup = lookup
+        return lookup
+
+    def lookup_results_for_attempt(self, attempt_id: str) -> EscrowIndexLookup:
+        lookup = self._lookup_indexed("results_by_attempt", attempt_id, "attempt")
+        self.last_index_lookup = lookup
+        return lookup
+
+    def ensure_result_index(self) -> dict:
+        started = time.perf_counter()
+        with self.locked():
+            meta = self._ensure_result_index_unlocked()
+        self.index_repair_seconds = time.perf_counter() - started
+        return meta
+
+    def _meta_path(self) -> Path:
+        return self.root / "results_index_meta.json"
+
+    def _result_file_ids(self) -> list[str]:
+        results_dir = self.root / "results"
+        if not results_dir.is_dir():
+            return []
+        return sorted(path.stem for path in results_dir.glob("*.json"))
+
+    def _read_index_meta_unlocked(self) -> dict:
+        path = self._meta_path()
+        if not path.is_file():
+            return empty_coverage_meta(result_count=len(self._result_file_ids()))
+        try:
+            payload = load_json(path)
+        except EscrowIndexError:
+            meta = empty_coverage_meta(result_count=len(self._result_file_ids()))
+            meta["coverage"] = "corrupt"
+            meta["repair_reason"] = "results_index_meta_corrupt"
+            return meta
+        payload.setdefault("schema_version", 1)
+        payload.setdefault("coverage", "incomplete")
+        payload.setdefault("generation", 1)
+        payload.setdefault("result_count", 0)
+        payload.setdefault("indexed_count", 0)
+        payload.setdefault("migration_cursor", "")
+        payload.setdefault("repair_reason", "")
+        return payload
+
+    def _write_index_meta_unlocked(self, meta: dict) -> None:
+        meta = dict(meta)
+        meta["updated_at"] = utc_now_iso()
+        self._atomic_write(self._meta_path(), meta)
+
+    def _coverage_status_unlocked(self) -> str:
+        meta = self._read_index_meta_unlocked()
+        result_ids = self._result_file_ids()
+        if meta.get("coverage") == "corrupt":
+            return "corrupt"
+        if meta.get("coverage") != "complete":
+            return "incomplete"
+        if int(meta.get("result_count") or 0) != len(result_ids):
+            return "incomplete"
+        if int(meta.get("indexed_count") or 0) != len(result_ids):
+            return "incomplete"
+        expected_counts = meta.get("index_counts") or {}
+        if expected_counts:
+            for directory, expected in expected_counts.items():
+                actual = len(list((self.root / directory).glob("*.json"))) if (self.root / directory).is_dir() else 0
+                if int(expected) != actual:
+                    return "incomplete"
+        return "complete"
+
+    def _ensure_result_index_unlocked(self) -> dict:
+        meta = self._read_index_meta_unlocked()
+        result_ids = self._result_file_ids()
+        coverage = self._coverage_status_unlocked()
+        if coverage == "complete":
+            return meta
+        meta["coverage"] = "migrating" if coverage != "corrupt" else "corrupt"
+        meta["result_count"] = len(result_ids)
+        meta["repair_reason"] = meta.get("repair_reason") or (
+            "corrupt_index" if coverage == "corrupt" else "legacy_or_incomplete_coverage"
+        )
+        self._write_index_meta_unlocked(meta)
+        cursor = str(meta.get("migration_cursor") or "")
+        pending = [result_id for result_id in result_ids if result_id > cursor]
+        indexed = int(meta.get("indexed_count") or 0)
+        processed = 0
+        for result_id in pending:
+            item = self.get_result(result_id)
+            self.result_records_inspected += 1
+            if item is None:
+                raise EscrowIndexError(
+                    f"escrow result disappeared during index migration: {result_id}",
+                    code="RESULT_INDEX_MISSING_RESULT",
+                )
+            self._index_result_unlocked(item, update_meta=False)
+            cursor = result_id
+            indexed += 1
+            processed += 1
+            if processed >= MIGRATION_BATCH_SIZE:
+                meta["migration_cursor"] = cursor
+                meta["indexed_count"] = min(indexed, len(result_ids))
+                meta["coverage"] = "migrating"
+                self._write_index_meta_unlocked(meta)
+                processed = 0
+        # Finish remaining coverage, including a rebuild when counts drifted.
+        if coverage == "corrupt" or int(meta.get("indexed_count") or 0) != len(result_ids) or cursor != (result_ids[-1] if result_ids else ""):
+            indexed = 0
+            for result_id in result_ids:
+                item = self.get_result(result_id)
+                self.result_records_inspected += 1
+                if item is None:
+                    raise EscrowIndexError(
+                        f"escrow result disappeared during index repair: {result_id}",
+                        code="RESULT_INDEX_MISSING_RESULT",
+                    )
+                self._index_result_unlocked(item, update_meta=False)
+                indexed += 1
+        meta.update(
+            {
+                "coverage": "complete",
+                "generation": int(meta.get("generation") or 1) + 1,
+                "result_count": len(result_ids),
+                "indexed_count": len(result_ids),
+                "migration_cursor": result_ids[-1] if result_ids else "",
+                "repair_reason": "",
+                "index_counts": self._index_file_counts_unlocked(),
+            }
+        )
+        self._write_index_meta_unlocked(meta)
+        return meta
+
+    def _index_file_counts_unlocked(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for directory in INDEX_DIRECTORIES:
+            path = self.root / directory
+            counts[directory] = len(list(path.glob("*.json"))) if path.is_dir() else 0
+        return counts
+
+    def _workspace_for_result(self, result: EscrowResult) -> str:
+        task = self.get_task_or_none(result.task_id)
+        if task is not None and task.workspace_id:
+            return task.workspace_id
+        return ""
+
+    def _write_multi_index_unlocked(self, directory: str, identity: str, record: dict) -> None:
+        if not identity:
+            return
+        path = index_path(self.root, directory, identity)
+        existing_ids: list[str] = []
+        if path.is_file():
+            try:
+                existing_ids = result_ids_from_index(load_json(path))
+            except EscrowIndexError:
+                path.unlink(missing_ok=True)
+                existing_ids = []
+        payload = {
+            **record,
+            "result_ids": merge_result_id(existing_ids, record["result_id"]),
+        }
+        self._atomic_write(path, payload)
+
+    def _remove_result_id_from_index_unlocked(self, directory: str, identity: str, result_id: str) -> None:
+        if not identity:
+            return
+        path = index_path(self.root, directory, identity)
+        if not path.is_file():
+            return
+        try:
+            payload = load_json(path)
+            remaining = [item for item in result_ids_from_index(payload) if item != result_id]
+        except EscrowIndexError:
+            path.unlink(missing_ok=True)
+            return
+        if remaining:
+            payload["result_ids"] = remaining
+            if payload.get("result_id") == result_id:
+                payload["result_id"] = remaining[-1]
+            self._atomic_write(path, payload)
+        else:
+            path.unlink(missing_ok=True)
+
+    def _unindex_result_unlocked(self, result: EscrowResult) -> None:
+        record = identity_record(result, workspace_id=self._workspace_for_result(result))
+        execution_id = record["execution_id"]
+        self._remove_result_id_from_index_unlocked("results_by_execution", execution_id, result.result_id)
+        self._remove_result_id_from_index_unlocked("results_by_task", result.task_id, result.result_id)
+        if result.attempt_id:
+            self._remove_result_id_from_index_unlocked("results_by_attempt", result.attempt_id, result.result_id)
+        if result.parent_task_id:
+            self._remove_result_id_from_index_unlocked("results_by_parent", result.parent_task_id, result.result_id)
+        if result.trigger_turn_id:
+            self._remove_result_id_from_index_unlocked("results_by_turn", result.trigger_turn_id, result.result_id)
+        if result.session_id:
+            self._remove_result_id_from_index_unlocked("results_by_session", result.session_id, result.result_id)
+        if record["workspace_id"]:
+            self._remove_result_id_from_index_unlocked("results_by_workspace", record["workspace_id"], result.result_id)
+
+    def _index_result_unlocked(self, result: EscrowResult, *, update_meta: bool = True) -> None:
+        record = identity_record(result, workspace_id=self._workspace_for_result(result))
+        execution_id = record["execution_id"]
+        self._write_multi_index_unlocked("results_by_execution", execution_id, record)
+        self._write_multi_index_unlocked("results_by_task", result.task_id, record)
+        if result.attempt_id:
+            self._write_multi_index_unlocked("results_by_attempt", result.attempt_id, record)
+        if result.parent_task_id:
+            self._write_multi_index_unlocked("results_by_parent", result.parent_task_id, record)
+        if result.trigger_turn_id:
+            self._write_multi_index_unlocked("results_by_turn", result.trigger_turn_id, record)
+        if result.session_id:
+            self._write_multi_index_unlocked("results_by_session", result.session_id, record)
+        if record["workspace_id"]:
+            self._write_multi_index_unlocked("results_by_workspace", record["workspace_id"], record)
+        if update_meta:
+            meta = self._read_index_meta_unlocked()
+            result_ids = self._result_file_ids()
+            meta["result_count"] = len(result_ids)
+            if meta.get("coverage") in {"complete", None, ""} or not self._meta_path().is_file():
+                meta["coverage"] = "complete"
+                meta["indexed_count"] = len(result_ids)
+                meta["index_counts"] = self._index_file_counts_unlocked()
+                meta["repair_reason"] = ""
+            meta["generation"] = int(meta.get("generation") or 1) + 1
+            self._write_index_meta_unlocked(meta)
+
+    def _load_indexed_results(self, result_ids: list[str]) -> tuple[list[EscrowResult], EscrowIndexStatus | None, int]:
+        rows: list[EscrowResult] = []
+        inspected = 0
+        for result_id in result_ids:
+            inspected += 1
+            self.result_records_inspected += 1
+            try:
+                item = self.get_result(result_id)
+            except (EscrowCorruptError, EscrowIncompatibleVersionError):
+                raise
+            if item is None:
+                return rows, EscrowIndexStatus.MISSING_REFERENCED_RESULT, inspected
+            rows.append(item)
+        rows.sort(key=lambda item: (item.created_at, item.result_id))
+        return rows, None, inspected
+
+    def _lookup_indexed(self, directory: str, identity: str, identity_kind: str) -> EscrowIndexLookup:
+        if not identity:
+            return lookup_payload(
+                status=EscrowIndexStatus.CONFIRMED_ABSENCE,
+                identity="",
+                identity_kind=identity_kind,
+            )
+        try:
+            safe_identity(identity)
+        except EscrowIndexError as exc:
+            raise EscrowIndexError(str(exc), code=exc.code) from exc
+
+        def resolve() -> EscrowIndexLookup:
+            coverage = self._coverage_status_unlocked()
+            if coverage != "complete":
+                self._ensure_result_index_unlocked()
+                coverage = self._coverage_status_unlocked()
+            if coverage != "complete":
+                return lookup_payload(
+                    status=EscrowIndexStatus.INCOMPLETE_COVERAGE
+                    if coverage != "corrupt"
+                    else EscrowIndexStatus.CORRUPT_INDEX,
+                    identity=identity,
+                    identity_kind=identity_kind,
+                    coverage=coverage,
+                    error_code="RESULT_INDEX_INCOMPLETE",
+                    error_message="escrow index coverage is incomplete; absence is not confirmed",
+                )
+            path = index_path(self.root, directory, identity)
+            if not path.is_file():
+                return lookup_payload(
+                    status=EscrowIndexStatus.CONFIRMED_ABSENCE,
+                    identity=identity,
+                    identity_kind=identity_kind,
+                    coverage=coverage,
+                )
+            try:
+                payload = load_json(path)
+                result_ids = result_ids_from_index(payload)
+            except EscrowIndexError:
+                meta = self._read_index_meta_unlocked()
+                meta["coverage"] = "corrupt"
+                meta["repair_reason"] = "corrupt_index_entry"
+                self._write_index_meta_unlocked(meta)
+                path.unlink(missing_ok=True)
+                self._ensure_result_index_unlocked()
+                if not path.is_file():
+                    return lookup_payload(
+                        status=EscrowIndexStatus.CONFIRMED_ABSENCE,
+                        identity=identity,
+                        identity_kind=identity_kind,
+                        coverage=self._coverage_status_unlocked(),
+                    )
+                payload = load_json(path)
+                result_ids = result_ids_from_index(payload)
+            rows, missing_status, inspected = self._load_indexed_results(result_ids)
+            if missing_status is not None:
+                self._ensure_result_index_unlocked()
+                if path.is_file():
+                    result_ids = result_ids_from_index(load_json(path))
+                    rows, missing_status, inspected = self._load_indexed_results(result_ids)
+                if missing_status is not None:
+                    return lookup_payload(
+                        status=missing_status,
+                        identity=identity,
+                        identity_kind=identity_kind,
+                        results=rows,
+                        records_inspected=inspected,
+                        coverage=self._coverage_status_unlocked(),
+                        error_code="RESULT_INDEX_MISSING_RESULT",
+                        error_message="indexed escrow result is missing",
+                    )
+            if not rows:
+                return lookup_payload(
+                    status=EscrowIndexStatus.CONFIRMED_ABSENCE,
+                    identity=identity,
+                    identity_kind=identity_kind,
+                    records_inspected=inspected,
+                    coverage=coverage,
+                )
+            stale = [
+                item for item in rows
+                if identity_kind == "task" and identity not in {item.task_id, item.execution_id}
+                or identity_kind == "execution" and identity not in {item.execution_id, item.task_id, item.result_id}
+                or identity_kind == "attempt" and item.attempt_id != identity
+            ]
+            if stale:
+                return lookup_payload(
+                    status=EscrowIndexStatus.STALE_INDEX_ENTRY,
+                    identity=identity,
+                    identity_kind=identity_kind,
+                    results=rows,
+                    records_inspected=inspected,
+                    coverage=coverage,
+                    error_code="RESULT_INDEX_STALE",
+                    error_message="indexed escrow identity does not match the stored result",
+                )
+            return lookup_payload(
+                status=EscrowIndexStatus.HIT,
+                identity=identity,
+                identity_kind=identity_kind,
+                results=rows,
+                records_inspected=inspected,
+                coverage=coverage,
+            )
+
+        with self.locked():
+            lookup = resolve()
+        if lookup.status in {
+            EscrowIndexStatus.INCOMPLETE_COVERAGE,
+            EscrowIndexStatus.CORRUPT_INDEX,
+            EscrowIndexStatus.MISSING_REFERENCED_RESULT,
+            EscrowIndexStatus.STALE_INDEX_ENTRY,
+        }:
+            raise EscrowIndexError(
+                lookup.error_message or f"escrow index lookup failed for {identity_kind} {identity}",
+                code=lookup.error_code or "RESULT_INDEX_ERROR",
+            )
+        self.last_index_lookup = lookup
+        return lookup
+
+    def save_recovery_fingerprint(self, task_id: str, payload: dict) -> None:
+        with self.locked():
+            self._atomic_write(
+                self.root / "recovery_reconciliation" / f"{safe_identity(task_id)}.json",
+                payload,
+            )
+
+    def get_recovery_fingerprint(self, task_id: str) -> dict | None:
+        path = self.root / "recovery_reconciliation" / f"{task_id}.json"
+        if not path.is_file():
+            return None
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            return None
+        return payload if isinstance(payload, dict) else None
 
     def save_artifact_manifest(self, task_id: str, payload: dict) -> None:
         with self.locked():

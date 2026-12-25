@@ -73,8 +73,8 @@ def test_domain_execution_retains_specialist_lane_and_exact_result(tmp_path):
         root_task_id="task", execution_registry=registry, authorize_tool=lambda name: calls.append(name))
     expected = SimpleNamespace(status="submitted")
     with activity_scope(context):
-        result = gateway._execute_domain_operation(tool_name="get_media_generation_status", arguments={},
-            read_only=True, invoke=lambda: expected)
+        result = gateway._execute_domain_operation(tool_name="get_media_generation_status",
+            arguments={"operation": "generation.status", "generation_id": "fixture"}, read_only=True, invoke=lambda: expected)
     assert result is expected
     assert calls == ["get_media_generation_status"]
     worker = next(node for node in registry.agents.values() if node.role == AgentRole.TOOL_WORKER)

@@ -191,6 +191,36 @@ venv/bin/python -m pytest -q tests/llm/test_engine.py tests/test_tui_approval_re
 
 The agent did not run the tests or replay the provider request.
 
+### QwenCloud Token Plan entry routing
+
+On 2026-12-24 at 13:04 UTC, `deepseek-v4.1-flash` on the QwenCloud Token Plan
+Chat Completions endpoint returned two responses during `entry_route`. The
+session recorded `response_schema_invalid` on both the first request and its
+single correction. The coding request stopped before dispatch. The error
+identifies the strict JSON wire-schema check in `decode_structured`. The
+session contains no rejected payload, so the exact field is unknown.
+
+The entry router asks for a complex decision with route-specific fields.
+The native response format makes every property required, including optional
+fields for unrelated routes. A valid sparse routing decision can fail this
+wire check before typed validation. The cached Token Plan metadata reported
+function calling and marked native structured output unsupported. The log
+cannot establish which capability evidence the running process used.
+
+`NativeLLMEngine.decide` now selects the existing `record_decision` client
+function before inference for complex decisions on this exact Chat Completions
+endpoint. It requires tool-calling evidence and honors explicit native format
+requirements. Both attempts use the same function and full application
+schema. The gateway still checks the model's route, sources, and authorization.
+Native JSON wire errors now include a bounded schema path and constraint with
+unknown keys and response values excluded. No cache migration is required.
+
+Keep the one-correction limit. Never fill in missing decisions or switch
+formats after a rejection. Verify with
+`venv/bin/python -m pytest -q tests/llm/test_engine.py tests/llm/test_providers.py -k 'qwen_token_plan_entry_route or structured_output_error_reports_schema_path'`.
+Restart the checkout and confirm a coding request reaches the selected workflow
+after a validated route. A live request is needed to establish provider acceptance.
+
 ### Empty required sources in entry routing
 
 On 2026-11-20, an entry-routing attempt stopped with `required_sources must

@@ -2,7 +2,7 @@
 
 > **Scope:** Entire `manaplatform/mana-agent` repository, including CLI, TUI, Desktop, API, model routing, memory, tools, coding engines, workers, and documentation.
 >
-> **Version:** 2026-10-17 · **Rules:** 73 · **Status:** Proposed replacement, for repository review.
+> **Version:** 2026-12-19 · **Rules:** 131 · **Status:** Proposed replacement, for repository review.
 >
 > **Authority:** This file defines repository-local operating rules for AI agents. It never overrides higher-priority system instructions, explicit access controls, provider contracts, platform policies, or a user's required approval. If requirements conflict, stop the affected action and explain the conflict rather than silently bypassing it.
 
@@ -102,13 +102,25 @@ After meaningful work, request and validate a continuation decision such as `CON
 Do not finish a task simply because one tool returned, one sub-agent completed, or a response sounds final. `FINALIZE` requires the goal-satisfied contract and its required evidence. Use `WAIT_FOR_USER` for genuine missing permission/input and `BLOCKED` for conditions that prohibit progress.
 
 ### Rule 26 — Enforce bounded budgets
-Use the configured turn, tool-call, token, cost, and elapsed-time limits as actual enforcement boundaries. The current autonomous configuration's baseline is `max_model_turns=120`, `max_tool_calls=200`, `require_verification=true`; never interpret those numbers as a guarantee of completion or permission to spend without limit.
+Supervised realtime Internal AUTO and DEBUG use turn and tool-call counts as usage estimates. Record the counts without restricting tool selection, dispatch, or verification when an estimate is reached. Apply the existing configured limits in staged, Batch, and general autonomous workflows. Enforce authorized token and spending limits, provider capacity, execution deadlines, approvals, and required verification in every workflow.
 
 ### Rule 27 — Account for budget renewals
-Budget renewal must use the existing accounting-backed authorization and renewal policy, including real remaining entitlement, progress, per-renewal increments, renewal count, and any necessary approval. A renewal is not a new task or a license to exceed the account budget; log its reason and resulting allocation.
+Where a workflow enforces an allowance, use its existing accounting-backed renewal policy, including remaining entitlement, progress, per-renewal increments, renewal count, and any necessary approval. Log the reason and resulting allocation on the same task. Realtime Internal AUTO and DEBUG reconcile provider-call forecasts through the existing accounting reservation path and require no renewal for a turn or tool-call estimate.
 
 ### Rule 28 — Detect no-progress loops
 Measure meaningful changes in evidence, completed subtasks, and external state. Repeatedly calling the same tools or restating the same plan does not count as progress. At the configured no-progress threshold, ask the model to replan, wait, or stop; never recurse indefinitely to consume a budget.
+
+In native coding, ground progress in settled, goal-relevant observations. A
+different relevant source range or relationship can advance investigation at
+the same file revision. Compare repeated actions by observed state and
+information gain. Treat a mutation receipt as an observed source change.
+Correctness requires current independent verification. Pending approvals,
+transient external failures, and authorized operations still in flight are
+lifecycle observations.
+
+Keep evidence gathering demand-driven within the existing loop. The model
+chooses tools and capabilities during recovery. Preserve validated results,
+current grants, and reconciliation boundaries across replanning and resume.
 
 ### Rule 29 — Verify before declaring completion
 Require evidence specific to the user goal: implemented diff, returned API payload, created document, confirmed external state, or other check appropriate to the task. Preserve distinctions among `attempted`, `executed`, `observed`, `verified`, and `unverified`; never promote one to another through prose alone.
@@ -304,6 +316,229 @@ A finished response must identify **Implemented**, **Files changed**, **Verifica
 **Non-negotiable:** Fix the underlying cause, not only the symptom. Do not delete tests or remove documented safety gates to make a change seem successful. Do not reintroduce a known bug or gap without a documented, explicitly approved architectural reason.
 
 ---
+
+## Unified Tool Runtime
+
+Rules 74–81 are mandatory for the entire repository. They extend the registration and decision checks in Rules 12, 18, and 19, the admission requirements in Rules 20–22 and 33, and the regression requirements in Rules 42 and 73.
+
+### Rule 74 — Register each tool once
+`mana_agent.tool_runtime` owns tool definitions through `ToolRegistration`, `ToolRegistry`, and scoped `ToolSnapshot` views. Register provider-owned definitions through the runtime composition in `tool_runtime.providers`. Derive schemas, effects, aliases, availability, catalog entries, lane metadata, and model projections from registrations.
+
+### Rule 75 — Use the runtime in every interface
+Apply the registry and admission requirements to chat, coding, MCP and external connectors, workers, queues, automation, CLI, TUI, Desktop, API, and new interfaces. A protocol-specific schema must be an explicit compatibility projection of its registration. Keep specialized implementations with their domain adapters.
+
+### Rule 76 — Extend the existing provider path
+Inspect the runtime and look for an existing provider and contract before defining a capability. Implement domain behavior with its provider and register it through the composition point. Bind credentials, handlers, task authority, and mutable state at execution scope. Add focused contract and admission tests for new capabilities.
+
+### Rule 77 — Keep discovery model-directed
+Expose scoped manifests before loading full schemas. A validated model decision selects the next tool. The registry validates that choice and supports changes to the active set within the same task.
+
+### Rule 78 — Require shared execution admission
+Use `tool_runtime.gateway` for Mana-managed invocation. Preserve ToolRunner, role and workspace checks, TaskBoard, Execution Supervisor, and transactional authority. Workers must verify exact parent admission before using a registered implementation.
+
+### Rule 79 — Keep external registration and approval current
+Reject conflicting namespaces, disabled providers, stale schemas, and unknown effects. Revalidate an external tool against the applicable configuration, schema revision, and exact approval before execution.
+
+### Rule 80 — Reject duplicate ownership and unauthorized bypasses
+Compatibility adapters must delegate to the canonical runtime. Preserve explicit policy allowlists and specialized enforcement. Test every new production entry point for rejection of missing or stale execution authority.
+
+### Rule 81 — Govern architecture replacements
+A competing registration or admission system is an architectural regression. Extend the current runtime to meet new requirements. A replacement requires an explicitly authorized decision, a documented migration, and comprehensive verification.
+
+## X. Evaluation and observability
+
+### Rule 82 — Establish measurable acceptance
+Define tasks, independent acceptance checks, metrics, and comparison criteria before changing an algorithm. Pair trials against a qualified baseline and preserve verified correctness when improving efficiency.
+
+Use the representative Mana-Agent suite as the primary P0-E0 reference. Run its
+independent acceptance, manifest replay, and comparison gates without provider
+spend. Paid model measurements require an explicitly authorized provider, model,
+and spending cap. SWE-bench is optional for P0-E0 and for subsequent algorithm
+phases. Preserve its isolation and contamination regressions.
+
+Evaluate progress algorithm changes against frozen calibration and held-out
+trace fixtures. Preserve sealed artifacts, explicit acceptance outcomes,
+baseline parity, and timing and memory measurements. Base activation on
+reproducible evidence from the native path. See [Semantic progress verification](docs/evals/p0-e1.md).
+
+### Rule 83 — Emit shared telemetry
+Use the shared versioned observability contract from existing execution owners. Keep tool measurements at centralized admission and execution boundaries, with adapters for external engines. Preserve correlation and bounded, content-minimizing capture.
+
+### Rule 84 — Isolate benchmark inputs
+Keep reference solutions, hidden graders, solution-bearing hints, future repository objects, and previous attempts out of every agent-visible benchmark environment. Enforce isolation at runtime and retain the evidence that proves it.
+
+### Rule 85 — Preserve evaluation provenance
+Record pinned code, datasets, tasks, runtime, effective configuration, isolation, and grader output in validated manifests. Treat missing provenance as unverified. Retain the original historical artifacts and exclude invalid or unverified results from official baselines.
+
+### Rule 86 — Report observed measurements
+Distinguish provider-reported usage and cost from estimates. Publish denominators and missing-data coverage. Record infrastructure failures and variability. Never fabricate missing measurements or infer a verified success from a tool receipt.
+
+### Rule 87 — Protect correctness during comparison
+Use matched tasks, trials, isolation, and verifier contracts. Report correctness regressions independently of cost, latency, or tool-count reductions. Label the scripted reference as deterministic. Claims about agent quality or provider performance require corresponding live measurements.
+
+### Rule 88 — Extend existing runtime authority
+Use the existing supervisor, TaskBoard, continuation, tool admission, evaluation storage, and observability components. Keep benchmark policies scoped to benchmark execution. Instrument current recovery behavior before changing it.
+
+### Rule 89 — Keep repository retrieval model-selected and source-backed
+Keep exact lexical search, regex, direct reads, and structural navigation available throughout the native loop. Admit ranked retrieval through ToolRunner. Populate bounded worktree indexes on demand and integrate their invalidation with observed mutations, source revisions, and assignment resets. Report incomplete coverage, candidate provenance, and static, syntactic, ambiguous, or server-resolved relationships. Keep stale sources out of current observations and count equivalent cross-channel evidence once for semantic progress. Evidence Board validation establishes findings independently of rank. Require explicit opt-in to a supported embedding backend and explicit authorization before sending repository content externally.
+
+### Rule 90 — Validate retrieval and preserve roadmap lineage
+Freeze independently labeled calibration and held-out datasets. Compare matched scopes and source revisions, measure overhead alongside relevance, and preserve qualified artifacts. Stack each algorithm phase on its validated predecessor and keep it on its own feature branch. Keep the roadmap off protected `main` until the full roadmap has passed independent validation and integration has explicit authorization. Release approval remains separate.
+
+### Rule 91 — Keep every tool on the centralized runtime
+All tools must use the centralized tool runtime. Do not add a second registry, gateway, ToolRunner, or coding engine for scoring or selection.
+
+### Rule 92 — Take tool metadata from registration
+Tool metadata must originate from the authoritative registration system. Configured metadata stays distinct from observed runtime measurements. Unknown cost, latency, or capability remains explicit.
+
+### Rule 93 — Keep utility scoring advisory
+Tool utility scoring is advisory. Existing admission, permission, approval, workspace, and capability policies always take precedence. A high score never grants execution.
+
+### Rule 94 — Preserve model autonomy
+The model may select any authorized tool, including a lower-ranked valid tool. Do not force the highest-scoring tool, hide low-scoring tools, or introduce mandatory investigation-before-implementation stages.
+
+### Rule 95 — Bound model-facing recommendations
+Tool recommendations must remain contextual and bounded. Do not inject a full ranked inventory or numeric utility scores into every model request or the user activity panel.
+
+### Rule 96 — Classify tool failures accurately
+Permission denial, cancellation, empty search, unavailable backends, and failing tests are not interchangeable with tool unreliability. Isolated failures must not permanently blacklist a tool.
+
+### Rule 97 — Count equivalent cross-tool observations once
+Equivalent observations from different tools must not count as independent progress. A later read of a discovered range can still be useful.
+
+### Rule 98 — Prefer correctness over tool efficiency
+Tool efficiency must never override correctness, necessary verification, security checks, or recovery.
+
+### Rule 99 — Evaluate utility policies independently
+Utility policies must be independently evaluated on frozen calibration and held-out decision contexts. Do not generate expected labels from the scorer.
+
+### Rule 100 — Keep existing workflow stages optional
+Existing workflow stages must not become mandatory because a scoring policy exists.
+
+### Rule 101 — Record privacy-preserving decision telemetry
+Record recommendations and actual selections as distinct metadata-only events. Do not log credentials, private source, sensitive arguments, or hidden reasoning.
+
+### Rule 102 — Fail open to authorized selection
+If scoring fails, times out, or lacks metadata, preserve existing authorized tool-selection behavior.
+
+### Rule 103 — Keep algorithm phases on cumulative feature branches
+Algorithm phases must remain on cumulative feature branches until final integration is authorized. Do not merge P0 work into `main` or publish a release from an incomplete roadmap.
+
+### Rule 104 — Look up execution results by authoritative indexed identities
+Execution result lookup must use authoritative indexed identities for task, execution, attempt, workspace or recovery namespace, and result identity.
+
+### Rule 105 — Do not scan unrelated historical results during routine recovery
+Routine recovery must not scan unrelated historical execution results. An authoritative indexed miss is confirmed absence only after index coverage is complete.
+
+### Rule 106 — Share initialization recovery ownership
+Initialization recovery must use shared supervisor ownership and single-flight execution for each process and recovery domain.
+
+### Rule 107 — Keep required runtime recovery available
+Required runtime recovery must remain available after interruption, supervisor failure, process restart, checkpoint restoration, and authorized recovery operations.
+
+### Rule 108 — Reconcile stale tasks from authoritative execution evidence
+Stale tasks must be reconciled using authoritative execution evidence, inbox state, retry policy, and ownership. Age alone is not a terminal outcome.
+
+### Rule 109 — Incomplete index coverage is not confirmed absence
+Incomplete, corrupt, stale, or missing-reference index coverage must not be interpreted as confirmed absence of an execution result.
+
+### Rule 110 — Preserve recovery correctness during startup optimization
+Startup optimization must preserve recovery correctness, fail-closed behavior, and persisted task integrity.
+
+### Rule 111 — Reuse the existing execution supervisor for new recovery consumers
+New recovery consumers must reuse the existing execution supervisor architecture rather than creating a second startup recovery path.
+
+### Rule 112 — Keep verification demand-driven
+Verification remains a model-selected coding capability. Do not force investigation, implementation, debugging, retrieval, verification, patching, or reverification into a mandatory sequence, and do not require the full suite after every change.
+
+### Rule 113 — Ground test selection in repository evidence
+Select tests from mutation receipts, dependency relationships, framework configuration, and current source revisions. Filename similarity is a weak signal, not proof of coverage.
+
+### Rule 114 — Let risk and uncertainty determine verification scope
+Use actual change impact, dependency confidence, and unresolved coverage to decide whether targeted, affected-component, broad, or comprehensive checks are sufficient. Do not assign low risk merely because a diff is small.
+
+### Rule 115 — Do not treat a passing targeted test as full-suite success
+Keep recommended, required, selected, executed, passed, failed, and skipped test
+identities distinct. Derive verified scope only from current host-owned
+execution evidence. Test paths, the command working directory, framework
+filters, skips, and source and configuration freshness must support that
+scope. Block completion only when required scope lacks qualifying evidence.
+Accept equivalent authorized checks when their observed coverage satisfies
+the same requirements. Report any remaining unverified scope.
+
+### Rule 116 — Reject stale verification evidence
+Do not present results from an old source revision as evidence for a new patch. Invalidate affected receipts after relevant mutations and preserve unrelated current observations when source and dependency evidence still support them.
+
+### Rule 117 — Do not skip mandatory security checks for efficiency
+Utility, cost, or test-count reduction cannot override mandatory security, repository, or policy verification requirements.
+
+### Rule 118 — Fall back conservatively when impact coverage is incomplete
+If dependency or test mapping is incomplete, unsupported, or unresolved, recommend broader verification rather than claiming targeted coverage.
+
+### Rule 119 — Keep verification tools on centralized execution boundaries
+Test discovery, shell verification, and check execution must use the existing registry, ToolRunner admission, approvals, workspace confinement, and supervisor receipts. Do not add a second executor, registry, or verification agent.
+
+### Rule 120 — Permit a dynamic return from verification failure to debugging
+A failed check is evidence for inspection and corrective patching. Do not repeat an unchanged failing command without a justified retry, and do not weaken assertions to obtain a pass.
+
+### Rule 121 — Evaluate verification improvements against broader test execution
+Calibrate and freeze the selection policy before running held-out fixtures.
+Finalize candidate actions, escalation, and verification disposition using
+candidate evidence before executing the independent reference. Compare
+observed outcomes, including missed regressions, false verification,
+mandatory scope, and actual execution cost. Keep evaluator labels and oracle
+results out of candidate decisions.
+
+### Rule 122 — Derive scheduling effects from authoritative tool policies
+Scheduling effects and resource scopes must originate from registered tool
+policies and host classifiers. Model-provided declarations and command names
+alone are not proof of safe effects.
+
+### Rule 123 — Preserve explicit dependencies and success conditions
+Keep ordering dependencies distinct from success dependencies. Do not drop a
+required edge to enable parallel execution. An operation that requires a
+successful predecessor must not run after that predecessor failed.
+
+### Rule 124 — Serialize unknown resource effects
+Unknown, incomplete, Git, external, and unverified command effects require
+conservative scheduling. Incomplete repository-graph coverage is not proof of
+independence.
+
+### Rule 125 — Respect workspace and resource isolation during parallel execution
+Parallel execution must honor workspace confinement, ToolRunner locks, lane
+capacity, and shared verification resources. Do not raise default concurrency
+to improve synthetic benchmarks.
+
+### Rule 126 — Preserve valid completed work during local DAG repair
+Local repair may adjust only the affected subgraph. Keep completed operations
+whose receipts remain current. Do not invent replacement engineering actions
+without a model decision or an existing approved recovery policy.
+
+### Rule 127 — Keep scheduling subordinate to model autonomy and admission
+The scheduler coordinates already-selected operations. It may not grant
+permission, hide authorized tools, skip required verification, or replace the
+model's next action.
+
+### Rule 128 — Retain cancellation ownership until operations settle
+Cancellation must stop new dependent work and keep execution ownership until
+running operations settle. Do not release a mutating lease while a worker can
+still affect the workspace.
+
+### Rule 129 — Do not duplicate completed side effects during checkpoint recovery
+Restore validated completed receipts without replaying irreversible or
+uncertain operations. Duplicate delivery and lost responses follow existing
+reconciliation and approval policy.
+
+### Rule 130 — Do not remove verification requirements to reduce execution time
+Required verification scope remains mandatory. Recommended tests are not
+executed tests. Pending writes that affect verification inputs must settle
+before the check runs.
+
+### Rule 131 — Evaluate scheduling changes with independent execution traces
+Scheduling improvements require independently labeled fixtures and observed
+execution traces. Do not prove conflict safety solely by inspecting the
+candidate graph, and do not generate expected labels from the candidate
+scheduler.
 
 ## Minimal agent execution contract
 

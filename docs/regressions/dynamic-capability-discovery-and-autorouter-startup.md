@@ -183,3 +183,62 @@ venv/bin/python -m pytest -q tests/gateway/test_entry_routing.py -k invalid_entr
 
 Restart Desktop and replay `ping` on the same configured model to verify the
 live connection.
+
+## Expired Luna refresh timeout during entry routing
+
+On 2026-12-18, a Desktop coding turn stopped at `entry_route` before any
+response. The first attempt reported
+`openai/gpt-6-luna: output_text=STALE`. The retry then failed with
+`Model decision failed: entry_route. No response was generated. Reason:`
+and no detail after the colon.
+
+`gpt-6-luna` text and token-limit evidence comes from the public models.dev
+catalog. That catalog cache had expired on 2026-12-16. OpenAI's own model
+records identify the model and do not renew those capability fields. The
+foreground metadata refresh shared a ten-second deadline, while the catalog
+HTTP read itself allowed fifteen seconds. Activity for the failed turns shows
+the capability check ending at that ten-second boundary. The retry raised
+`TimeoutError` with an empty message, and entry routing copied that empty
+string into `Reason:`.
+
+The shared refresh deadline is now twenty seconds, which covers the catalog
+HTTP timeout. A refresh timeout keeps a non-empty error. If the refresh
+returns without current evidence, routing reports the stale capability and
+that automatic renewal did not complete. Blank exception messages fall back
+to the exception type. Expired evidence is still not treated as current, and
+a timed-out catalog still cannot renew it.
+
+On 2026-12-18, Ubuntu CI on Python 3.10 failed
+`test_metadata_refresh_has_a_total_deadline`. `asyncio.wait_for` raised
+`asyncio.TimeoutError` with an empty message. Python 3.10 keeps that class
+distinct from builtin `TimeoutError`, so the refresh path did not rewrite
+the timeout and the test's `timed out after` match saw `''`. Later Python
+versions alias the two classes, which is why 3.11+ jobs could pass. The
+refresh deadline now treats both timeout classes as the same failure,
+rewrites a blank message, and the engine metadata path catches both.
+
+**Do not reintroduce** a metadata timeout handler that checks only builtin
+`TimeoutError` on Python 3.10, or a refresh deadline that can surface an
+empty `TimeoutError` message.
+
+On 2026-12-18, a later `ping` on the same expired Luna evidence succeeded
+after the twenty-second deadline, but the first-turn capability check still
+waited about eight seconds for a cold models.dev download. Interactive chat
+and Desktop now start that public catalog read in the background when chat
+opens. Foreground refresh joins the in-flight warmup. Composer readiness
+still does not wait for the catalog, and expired evidence remains stale
+until the refresh renews it.
+
+**Do not reintroduce** a metadata deadline shorter than the catalog HTTP
+timeout, an entry-route failure whose `Reason:` is blank, a first-turn
+catalog download that chat could have started while the composer was idle,
+or a Python 3.10 timeout handler that ignores `asyncio.TimeoutError`.
+
+```sh
+venv/bin/python -m pytest -q tests/llm/test_engine.py -k 'luna_entry_route_refreshes or refresh_timeout_keeps_a_reason or blank_routing_exception'
+venv/bin/python -m pytest -q tests/test_tui_startup.py -k 'metadata_refresh_has_a_total_deadline or terminal_entry_opens_tui'
+venv/bin/python -m pytest -q tests/llm/test_discovery_and_probes.py -k 'warm_public_catalog or expired_public_catalog'
+```
+
+Restart Mana and resend the original request on `openai/gpt-6-luna`. The
+agent did not run these tests or replay the live turn.

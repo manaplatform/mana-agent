@@ -20,6 +20,30 @@ python -m pytest -q tests/gateway/test_lane_coordinator.py -k tool_permissions_a
 python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k adaptive_coding_edits_and_repairs_on_one_assignment
 ```
 
+### Windows CI approval binding fixture
+
+Windows Python 3.12 CI returned `EXECUTION_AUTHORITY_REJECTED` where
+`test_foreign_changed_and_unknown_approvals_fail_closed` expected
+`INVALID_APPROVAL`. The changed command and unknown grant shared a ToolRunner
+call ID even though their arguments differed. ToolRunner retains a failed
+command's receipt if its workspace snapshot records mutations or uncertain file
+observations. A later request reusing that ID with different arguments then
+fails before approval validation. The fixture also put `MANA_HOME` inside the
+workspace, exposing runtime state to those snapshots. The CI traceback omits
+the underlying authority error and file evidence.
+
+The fixture gives each independent request its own call ID and places runtime
+state outside the checkout. It checks the exact approval rejection, guards
+against command execution, and verifies that the genuine grant remains unused.
+**Do not reintroduce** shared call IDs for different requests or approval state
+inside this fixture's observed workspace.
+
+User verification on Windows with Python 3.12:
+
+```sh
+python -m pytest -q tests/coding/test_approval_binding_regressions.py::test_foreign_changed_and_unknown_approvals_fail_closed
+```
+
 ## Verified gaps
 
 `approval_request` used model judgment to approve or deny an inbox item and could submit under the assigned human reviewer's identity, or issue a grant itself. The internal coding dispatcher also converted foreign approvals into new grants by model judgment, and automatically retried failed commands with a model-suggested replacement. Such judgment is not a human decision. Standalone command requests and execution adapters use different task IDs, argv representations and execution metadata, while Git has its own adapter and exact action identity; a shell-command grant cannot authorize an independent Git action. An invalid grant was sometimes retried without the grant. Git commit previews previously did not fingerprint staged contents, so changes could retain the same porcelain status after approval.

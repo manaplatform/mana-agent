@@ -5,12 +5,13 @@ import logging
 from pathlib import Path
 from typing import Any, Callable
 
+from mana_agent.runtime.ownership import session_writer
 from mana_agent.memory.models import MemoryScope
 from mana_agent.services.chat_session_history import ChatSessionHistory
 from mana_agent.sessions.models import SessionActivation, SessionSummary
 from mana_agent.workspaces.models import SessionRecord
 from mana_agent.workspaces.service import WorkspaceService
-from mana_agent.workspaces.paths import mana_home
+from mana_agent.workspaces.paths import session_write_fence
 from mana_agent.workspaces.store import atomic_write_json
 
 logger = logging.getLogger(__name__)
@@ -133,7 +134,7 @@ class SessionService:
         )
 
     def rename(self, session_id: str, title: str) -> SessionRecord:
-        with self._lock:
+        with session_writer(session_id), self._lock:
             return self.workspaces.rename_session(session_id, title)
 
     def maybe_title_from_message(self, session_id: str, content: str) -> SessionRecord:
@@ -146,66 +147,68 @@ class SessionService:
         return self.workspaces.rename_session(session_id, meaningful[:72])
 
     def _fence_session(self, session_id: str) -> None:
-        tombstone = mana_home() / "runtime" / "session-tombstones" / f"{session_id}.json"
-        atomic_write_json(tombstone, {"session_id": session_id, "deleted": True})
+        with session_write_fence(session_id) as tombstone:
+            atomic_write_json(tombstone, {"session_id": session_id, "deleted": True})
 
     def delete(self, session_id: str, *, gateway: Any | None = None) -> None:
-        record = self.workspaces.store.get_session(session_id)
-        self._fence_session(session_id)
-        if gateway is not None and gateway.status(session_id) == "running":
-            if not gateway.cancel(session_id, reason="session deleted", source="delete"):
-                raise SessionBusyError("session has an active turn that could not be cancelled")
-        if self.process_manager is not None:
-            self.process_manager.stop_session_processes(session_id, transient_only=False)
-        if self.browser_closer is not None:
+        with session_writer(session_id):
+            record = self.workspaces.store.get_session(session_id)
+            if gateway is not None and gateway.status(session_id) == "running":
+                if not gateway.cancel(session_id, reason="session deleted", source="delete"):
+                    raise SessionBusyError("session has an active turn that could not be cancelled")
+            self._fence_session(session_id)
+            if self.process_manager is not None:
+                self.process_manager.stop_session_processes(session_id, transient_only=False)
+            if self.browser_closer is not None:
+                try:
+                    self.browser_closer(session_id)
+                except Exception:
+                    pass
+            with self._lock:
+                for frontend, active in list(self._active_by_frontend.items()):
+                    if active == session_id:
+                        self._active_by_frontend.pop(frontend, None)
+            self._clear_memory(record)
+            from mana_agent.canvas.store import CanvasStore
+
             try:
-                self.browser_closer(session_id)
+                CanvasStore().delete_session(session_id)
             except Exception:
                 pass
-        with self._lock:
-            for frontend, active in list(self._active_by_frontend.items()):
-                if active == session_id:
-                    self._active_by_frontend.pop(frontend, None)
-        self._clear_memory(record)
-        from mana_agent.canvas.store import CanvasStore
-
-        try:
-            CanvasStore().delete_session(session_id)
-        except Exception:
-            pass
-        self.workspaces.delete_session(session_id)
+            self.workspaces.delete_session(session_id)
 
     def replace(
         self, session_id: str, *, gateway: Any | None, frontend: str
     ) -> SessionRecord:
-        record = self.workspaces.store.get_session(session_id)
-        self._fence_session(session_id)
-        if gateway is not None and gateway.status(session_id) == "running":
-            gateway.cancel(session_id, reason="session replaced by /new", source="new")
-        if self.process_manager is not None:
-            self.process_manager.stop_session_processes(session_id, transient_only=False)
-        if self.browser_closer is not None:
+        with session_writer(session_id):
+            record = self.workspaces.store.get_session(session_id)
+            self._fence_session(session_id)
+            if gateway is not None and gateway.status(session_id) == "running":
+                gateway.cancel(session_id, reason="session replaced by /new", source="new")
+            if self.process_manager is not None:
+                self.process_manager.stop_session_processes(session_id, transient_only=False)
+            if self.browser_closer is not None:
+                try:
+                    self.browser_closer(session_id)
+                except Exception:
+                    pass
+            with self._lock:
+                new_record = self.workspaces.create_session(
+                    record.cwd, workspace_id=record.workspace_id
+                )
+                self._active_by_frontend[frontend] = new_record.session_id
+                for f_name, active in list(self._active_by_frontend.items()):
+                    if active == session_id:
+                        self._active_by_frontend.pop(f_name, None)
+            self._clear_memory(record)
+            from mana_agent.canvas.store import CanvasStore
+
             try:
-                self.browser_closer(session_id)
+                CanvasStore().delete_session(session_id)
             except Exception:
                 pass
-        with self._lock:
-            new_record = self.workspaces.create_session(
-                record.cwd, workspace_id=record.workspace_id
-            )
-            self._active_by_frontend[frontend] = new_record.session_id
-            for f_name, active in list(self._active_by_frontend.items()):
-                if active == session_id:
-                    self._active_by_frontend.pop(f_name, None)
-        self._clear_memory(record)
-        from mana_agent.canvas.store import CanvasStore
-
-        try:
-            CanvasStore().delete_session(session_id)
-        except Exception:
-            pass
-        self.workspaces.delete_session(session_id)
-        return new_record
+            self.workspaces.delete_session(session_id)
+            return new_record
 
     def _clear_memory(self, record: SessionRecord) -> None:
         self._fence_session(record.session_id)

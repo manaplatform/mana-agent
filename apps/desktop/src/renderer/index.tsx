@@ -5,7 +5,7 @@ import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 import {
   BookOpen, Inbox, PanelsTopLeft, Activity as ActivityIcon, ArrowRight, ArrowUp, CircleStop, Clock, FolderGit2, FolderOpen,
-  GitBranch, ListChecks, MessageSquare, PanelLeft, PanelRight, Paperclip, Plus, Settings as SettingsIcon,
+  GitBranch, ListChecks, MessageSquare, MoreHorizontal, PanelLeft, PanelRight, Paperclip, Plus, Settings as SettingsIcon, Trash2,
   Terminal as TerminalIcon, X,
 } from 'lucide-react'
 import type {
@@ -168,7 +168,7 @@ function ChatTranscript({ messages, events, approve }: {
   const eventsByMessage = new Map<Message, Activity[]>()
   const sessionEvents: Activity[] = []
   for (const event of events) {
-    const anchor = anchors.get(event.execution_id || event.turn_id || '')
+    const anchor = anchors.get(event.turn_id || '') ?? anchors.get(event.execution_id)
     if (!anchor) {
       sessionEvents.push(event)
       continue
@@ -514,11 +514,26 @@ const navigation = [
 type ChatState = {
   text: string; files: Attachment[]; replies: Message[]; prompt?: ModePrompt; notice?: string
 }
-type ActiveRun = { scope: ExecutionScope; project: Project; session: Session; message: Message }
+type ActiveRun = { scope: ExecutionScope; project: Project; session: Session; message: Message; started: number }
+
+function describeRun(event?: Activity) {
+  if (!event) return 'Submitting'
+  if (event.type === 'model.started' && event.status === 'running') {
+    const model = event.metadata?.model
+    return typeof model === 'string' && model ? `Waiting for ${model}` : 'Waiting for the model'
+  }
+  return event.title ?? 'Working'
+}
+
+function updateActivity(state: Activity[], rows: Activity[]) {
+  const joined = new Map(state.map((row) => [activityKey(row), row]))
+  for (const row of rows) if (row.type !== 'activity.omitted') joined.set(activityKey(row), row)
+  return [...joined.values()].sort((left, right) => (left.sequence ?? 0) - (right.sequence ?? 0)).slice(-300)
+}
 const emptyChat: ChatState = { text: '', files: [], replies: [] }
 const chatKey = (scope: SessionScope) => `${scope.project}:${scope.session}`
-const activityKey = (row: Activity) => row.type === 'agent.routing' && row.operation_id
-  ? `routing:${row.operation_id}` : row.event_id
+const activityKey = (row: Activity) => row.operation_id && (row.type === 'agent.routing' || row.type === 'model.metadata')
+  ? `${row.type}:${row.operation_id}` : row.event_id
 
 function mergeTurnMessages(saved: Message[], local: Message[]) {
   const messages = [...saved]
@@ -566,22 +581,28 @@ function App() {
   const [model, setModel] = useState('')
   const [provider, setProvider] = useState('')
   const [permission, setPermission] = useState<Permission>('default')
-  const [activeRun, setActiveRun] = useState<ActiveRun>()
-  const runRef = useRef<ActiveRun | undefined>(undefined)
+  const [activeRuns, setActiveRuns] = useState<ActiveRun[]>([])
+  const runRef = useRef(new Map<string, ActiveRun>())
+  const [runPhases, setRunPhases] = useState<Record<string, Activity>>({})
   const [preview, setPreview] = useState<{ turn: string; text: string }>()
-  const [cancelling, setCancelling] = useState(false)
-  const [cancelError, setCancelError] = useState<string>()
+  const cancelRequests = useRef(new Set<string>())
+  const [cancelState, setCancelState] = useState<Record<string, { pending?: boolean; error?: string }>>({})
+  const [now, setNow] = useState(Date.now)
   const [navigating, setNavigating] = useState(false)
   const navigationPending = useRef(false)
   const [notice, setNotice] = useState('')
   const timeline = useRef<HTMLDivElement>(null)
+  const timelineAtBottom = useRef(true)
   const projectId = project?.id
   const sessionId = session?.session_id
   const scope = projectId && sessionId ? { project: projectId, session: sessionId } : undefined
   const key = scope && chatKey(scope)
   const chat = (key && chats[key]) || emptyChat
   const { text, files, prompt } = chat
-  const running = activeRun && chatKey(activeRun.scope) === key ? activeRun.scope.turn : undefined
+  const activeRun = activeRuns.find((run) => chatKey(run.scope) === key)
+  const running = activeRun?.scope.turn
+  const cancelling = !!(running && cancelState[running]?.pending)
+  const hasActiveRuns = activeRuns.length > 0
   const visibleNotice = notice || chat.notice
   const catalog = useModelCatalog(page === 'chat' && project && !settingsOpen ? provider : '')
   const modelReady = !provider || catalog.models.some((item) => item.id === model)
@@ -603,6 +624,7 @@ function App() {
     catch (error) { setProviderError(errorMessage(error)); throw error }
   }, [])
   const selectSession = useCallback((candidate?: Session) => {
+    timelineAtBottom.current = true
     setEvents([])
     setExecutions([])
     setMessages([])
@@ -674,32 +696,66 @@ function App() {
   }), [chooseProject, exitSettings, newSession, prefs, projectId])
 
   useEffect(() => {
+    if (!hasActiveRuns) return
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [hasActiveRuns])
+
+  const updateRunPhase = useCallback((target: SessionScope, row: Activity) => {
+    if (row.type === 'agent.session_title' || row.type === 'activity.omitted') return
+    const active = runRef.current.get(chatKey(target))
+    if (!active || (row.turn_id !== active.scope.turn && row.execution_id !== active.scope.turn)) return
+    setRunPhases((all) => {
+      const previous = all[active.scope.turn]
+      return (previous?.sequence ?? 0) > (row.sequence ?? 0) ? all : { ...all, [active.scope.turn]: row }
+    })
+  }, [])
+
+  useEffect(() => mana.onActivity((row) => {
+    if (row.type === 'agent.session_title' && row.repository_id === projectId && row.title) {
+      const title = row.title
+      setSessions((rows) => rows.map((item) => item.session_id === row.conversation_id ? { ...item, title } : item))
+      setSession((item) => item?.session_id === row.conversation_id ? { ...item, title } : item)
+    }
+    updateRunPhase({ project: row.repository_id, session: row.conversation_id }, row)
+  }), [projectId, updateRunPhase])
+
+  useEffect(() => {
     if (!projectId || !sessionId) return
     const current = { project: projectId, session: sessionId }
     let stopped = false
     let timer: ReturnType<typeof setTimeout>
     let cursor = 0
+    const receive = mana.onActivity((row) => {
+      if (row.repository_id === projectId && row.conversation_id === sessionId && row.type !== 'agent.session_title') {
+        setEvents((state) => updateActivity(state, [row]))
+      }
+    })
     const refresh = async () => {
       try {
-        const rows = await mana.events(current, cursor)
+        await mana.watchSession(current)
         if (stopped) return
-        for (const row of rows) cursor = Math.max(cursor, row.sequence ?? 0)
-        if (rows.length) {
-          setEvents((state) => {
-            const joined = new Map(state.map((row) => [activityKey(row), row]))
-            for (const row of rows) if (row.type !== 'activity.omitted') joined.set(activityKey(row), row)
-            return [...joined.values()].slice(-300)
-          })
+        let more = true
+        while (more && !stopped) {
+          const rows = await mana.events(current, cursor)
+          if (stopped) return
+          const next = Math.max(cursor, ...rows.map((row) => row.sequence ?? 0))
+          more = rows.length >= 100 && cursor > 0 && next > cursor
+          cursor = next
+          if (rows.length) {
+            for (const row of rows) updateRunPhase(current, row)
+            setEvents((state) => updateActivity(state, rows.filter((row) => row.type !== 'agent.session_title')))
+          }
         }
       } catch (error) {
         if (!stopped) report(error)
       } finally {
-        if (!stopped) timer = setTimeout(() => void refresh(), 550)
+        if (!stopped) timer = setTimeout(() => void refresh(), 2500)
       }
     }
     void refresh()
-    return () => { stopped = true; clearTimeout(timer) }
-  }, [projectId, sessionId, report])
+    return () => { stopped = true; clearTimeout(timer); receive() }
+  }, [projectId, sessionId, report, updateRunPhase])
 
   useEffect(() => {
     if (!projectId || !sessionId) return
@@ -711,6 +767,10 @@ function App() {
         const saved = await mana.session(current)
         if (stopped) return
         setMessages(saved.messages)
+        setSession((current) => current?.session_id === saved.session.session_id && current.title !== saved.session.title
+          ? saved.session : current)
+        setSessions((rows) => rows.map((row) => row.session_id === saved.session.session_id && row.title !== saved.session.title
+          ? saved.session : row))
         updateChat(current, (state) => {
           const replies = state.replies.filter((message) => !saved.messages.some(
             (item) => item.turn_id === message.turn_id && item.role === message.role))
@@ -764,12 +824,12 @@ function App() {
     return () => { stopped = true; clearTimeout(timer) }
   }, [projectId, sessionId, showExecutionDetails, report])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const target = timeline.current
-    if (target && target.scrollHeight - target.clientHeight - target.scrollTop < 160) {
+    if (target && timelineAtBottom.current) {
       target.scrollTop = target.scrollHeight
     }
-  }, [messages, running])
+  }, [messages, running, events, preview])
   useEffect(() => {
     if (!projectId || !sessionId || !running) return
     const target = { project: projectId, session: sessionId, turn: running }
@@ -788,10 +848,10 @@ function App() {
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (!scope || !project || !session || navigationPending.current || (!text.trim() && !files.length)) return
-    const pending = runRef.current
+    if (!scope || !key || !project || !session || navigationPending.current || (!text.trim() && !files.length)) return
+    const pending = runRef.current.get(key)
     if (pending) {
-      if (chatKey(pending.scope) !== key || !text.trim()) return
+      if (!text.trim()) return
       try {
         await mana.steer({ ...pending.scope, instruction: text, request_id: crypto.randomUUID() })
         updateChat(scope, (state) => ({ ...state, text: state.text === text ? '' : state.text,
@@ -799,13 +859,14 @@ function App() {
       } catch (error) { updateChat(scope, (state) => ({ ...state, notice: errorMessage(error) })) }
       return
     }
-    if (!modelReady || cancelling) return
+    if (!modelReady) return
     const turn = crypto.randomUUID()
     const message: Message = { message_id: `msg_${turn}`, role: 'user', content: text, turn_id: turn,
       attachments: files.map((file) => ({ attachment_id: file.id, filename: file.name })) }
-    const run = { scope: { ...scope, turn }, message, project, session }
-    runRef.current = run
-    setActiveRun(run)
+    const run = { scope: { ...scope, turn }, message, project, session, started: Date.now() }
+    runRef.current.set(key, run)
+    setNow(run.started)
+    setActiveRuns((runs) => [...runs, run])
     setNotice('')
     updateChat(scope, (state) => ({ ...state, text: '', files: [], notice: undefined }))
     try {
@@ -817,12 +878,14 @@ function App() {
           { role: 'assistant', content: result.answer, turn_id: turn, message_id: turn }] : state.replies,
       }))
     } catch (error) {
-      updateChat(scope, (state) => ({ ...state, notice: errorMessage(error) }))
+      updateChat(scope, (state) => ({ ...state, notice: errorMessage(error),
+        text: state.text || text, files: state.files.length ? state.files : files }))
     } finally {
-      runRef.current = undefined
-      setActiveRun(undefined)
-      setPreview(undefined)
-      setCancelError(undefined)
+      runRef.current.delete(key)
+      setActiveRuns((runs) => runs.filter((item) => item.scope.turn !== turn))
+      setPreview((value) => value?.turn === turn ? undefined : value)
+      setRunPhases(({ [turn]: _finished, ...other }) => other)
+      setCancelState(({ [turn]: _finished, ...other }) => other)
     }
   }
   const returnToRun = (run: ActiveRun) => exitSettings(() => {
@@ -832,16 +895,33 @@ function App() {
     else setPage('chat')
   })
   const cancelRun = async (target: ExecutionScope) => {
-    setCancelling(true)
-    setCancelError(undefined)
+    if (cancelRequests.current.has(target.turn)) return
+    cancelRequests.current.add(target.turn)
+    setCancelState((all) => ({ ...all, [target.turn]: { pending: true } }))
+    let error: string | undefined
     try {
       const result = await mana.cancel(target)
-      if (!result.cancelled && runRef.current?.scope.turn === target.turn) {
-        setCancelError('Cancellation was not accepted. The run is still active.')
+      if (!result.cancelled) error = 'Cancellation was not accepted. The run is still active.'
+    } catch (cause) { error = errorMessage(cause) }
+    finally {
+      cancelRequests.current.delete(target.turn)
+      if (runRef.current.get(chatKey(target))?.scope.turn === target.turn) {
+        setCancelState((all) => ({ ...all, [target.turn]: { error } }))
       }
-    } catch (error) {
-      if (runRef.current?.scope.turn === target.turn) setCancelError(errorMessage(error))
-    } finally { setCancelling(false) }
+    }
+  }
+  const deleteSession = (target: Session) => {
+    if (!projectId) return
+    const owner = { project: projectId, session: target.session_id }
+    void navigate(async () => {
+      if (!(await mana.deleteSession(owner)).deleted) return
+      const remaining = sessions.filter((item) => item.session_id !== target.session_id)
+      setSessions(remaining)
+      setChats(({ [chatKey(owner)]: _removed, ...other }) => other)
+      if (sessionId === target.session_id) {
+        selectSession(remaining.find((item) => item.status !== 'archived'))
+      }
+    })
   }
   const respond = async (operation: 'approve' | 'deny' | 'answer', answers: Record<string, string> = {}) => {
     if (!prompt || !scope) return
@@ -879,19 +959,30 @@ function App() {
   const localMessages = running && activeRun ? [...chat.replies, activeRun.message] : chat.replies
   const transcript = localMessages.length ? mergeTurnMessages(messages, localMessages) : messages
   const hasReply = running && messages.some((message) => message.role === 'assistant' && message.turn_id === running)
-  const modelActivity = running ? events.filter((item) =>
-    item.execution_id === running && item.type.startsWith('model.')).at(-1) : undefined
-  const waitingModel = modelActivity?.type === 'model.started' ? modelActivity.metadata?.model : undefined
   return <div className="app">
-    {activeRun && <div className="notice run-banner" aria-label="Active run">
-      <span role="status" data-tone="progress"><ActivityIcon size={15} />Run in progress · {activeRun.project.name}
-        {typeof waitingModel === 'string' && waitingModel && <span>Waiting for {waitingModel}</span>}
-      </span>
-      {cancelError && <span role="alert">{cancelError}</span>}
-      <div>
-        <Button disabled={navigating} onClick={() => returnToRun(activeRun)}>Return to run</Button>
-        <Button disabled={cancelling} onClick={() => void cancelRun(activeRun.scope)}>{cancelling ? 'Cancelling…' : 'Cancel run'}</Button>
-      </div>
+    {hasActiveRuns && <div className="run-list" aria-label="Active runs">
+      {activeRuns.map((run) => {
+        const cancel = cancelState[run.scope.turn]
+        const phase = runPhases[run.scope.turn]
+        const modelProvider = phase?.type.startsWith('model.') && phase.metadata?.provider
+        const title = projectId === run.scope.project
+          ? sessions.find((item) => item.session_id === run.scope.session)?.title ?? run.session.title
+          : run.session.title
+        return <div className="notice run-banner" key={run.scope.turn}>
+          <span role="status" data-tone="progress"><ActivityIcon size={15} />
+            <span>Run in progress · {run.project.name}</span>
+            <span>{title}</span>
+            <span>{describeRun(phase)}</span>
+            {typeof modelProvider === 'string' && <small>{modelProvider}</small>}
+            <time>{Math.max(0, Math.floor((now - run.started) / 1000))}s</time>
+          </span>
+          {cancel?.error && <span role="alert">{cancel.error}</span>}
+          <div>
+            <Button disabled={navigating} onClick={() => returnToRun(run)}>Return to run</Button>
+            <Button disabled={cancel?.pending} onClick={() => void cancelRun(run.scope)}>{cancel?.pending ? 'Cancelling…' : 'Cancel run'}</Button>
+          </div>
+        </div>
+      })}
     </div>}
     <div className="app-workspace" hidden={settingsOpen}>
     <header className="top">
@@ -899,6 +990,7 @@ function App() {
         <Button label="Toggle project sidebar" className="icon" onClick={() => prefs.set({ left: !prefs.left })}><PanelLeft size={18} /></Button>
         <span className="brand"><img className="app-icon" src={appIcon} alt="" />Mana-Agent</span>
         {project && <span className="project-crumb">{project.name}</span>}
+        {page === 'chat' && session && <span className="chat-title">{session.title}</span>}
       </div>
       <div className="top-right">
         {(!project || !prefs.left) && <Button label="Settings" className="icon" onClick={() => openSettings()}>
@@ -922,14 +1014,27 @@ function App() {
             <Icon size={17} />{label}</Button>)}</nav>
           <div className="sidebar-section"><h2>Sessions</h2><Button label="New session" className="icon" disabled={navigating}
             onClick={() => void newSession()}><Plus size={16} /></Button></div>
-          <div className="session-list">{sessions.map((item) => <Button key={item.session_id}
-            className={item.session_id === sessionId ? 'selected' : ''} current={item.session_id === sessionId} disabled={navigating}
-            onClick={() => item.session_id === sessionId ? setPage('chat') : selectSession(item)}><Clock size={14} />{item.title}</Button>)}</div>
+          <div className="session-list">{sessions.map((item) => <div className="session-row" key={item.session_id}>
+            <Button className={item.session_id === sessionId ? 'selected session-link' : 'session-link'}
+              current={item.session_id === sessionId} disabled={navigating}
+              onClick={() => item.session_id === sessionId ? setPage('chat') : selectSession(item)}>
+              <Clock size={14} /><span>{item.title}</span>
+            </Button>
+            <details className="session-menu">
+              <summary aria-label={`Actions for ${item.title}`} title="Session actions"><MoreHorizontal size={16} /></summary>
+              <Button label={`Delete session ${item.title}`}
+                disabled={navigating || activeRuns.some((run) => run.scope.session === item.session_id)}
+                onClick={() => void deleteSession(item)}><Trash2 size={15} />Delete session</Button>
+            </details>
+          </div>)}</div>
           <div className="resize-grip right" onPointerDown={(event) => resize('width', prefs.width, event.clientX)} />
         </aside>}
         <main className="work-area">
           {page === 'chat' && <>
-            <div className="timeline" ref={timeline}>
+            <div className="timeline" ref={timeline} onScroll={(event) => {
+              const node = event.currentTarget
+              timelineAtBottom.current = node.scrollHeight - node.clientHeight - node.scrollTop < 160
+            }}>
               <ChatTranscript messages={transcript} events={events} approve={approve} />
               {running && preview?.turn === running && preview.text && !hasReply &&
                 <article className="message assistant"><strong>Mana-Agent</strong><div>{preview.text}</div></article>}
@@ -972,7 +1077,7 @@ function App() {
                 {running && scope && <Button className="icon" label="Cancel execution" disabled={cancelling}
                   onClick={() => void cancelRun({ ...scope, turn: running })}><CircleStop size={20} /></Button>}
                 <button className="primary icon" type="submit" aria-label={running ? 'Send steering' : 'Send message'}
-                  disabled={!session || navigating || (running ? !text.trim() : !!activeRun || cancelling ||
+                  disabled={!session || navigating || (running ? !text.trim() :
                     (!text.trim() && !files.length) || !modelReady)}><ArrowUp size={19} /></button>
               </div>
               {provider && !catalog.loading && (catalog.error || !catalog.models.length) &&

@@ -205,6 +205,19 @@ def test_repository_metadata_cache_refreshes_when_files_change(tmp_path):
     assert first.fingerprint != second.fingerprint
 
 
+def test_repository_routing_inspection_does_not_write_git_state(tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "staged.py").write_text("print('fixture')")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "staged.py"], check=True)
+    git = tmp_path / ".git"
+    index = (git / "index").read_bytes()
+    objects = set((git / "objects").glob("*/*"))
+
+    assert RepositoryMetadataInspector().inspect(tmp_path).file_count == 1
+    assert (git / "index").read_bytes() == index
+    assert set((git / "objects").glob("*/*")) == objects
+
+
 def test_missing_repository_metadata_is_empty(tmp_path):
     metadata = RepositoryMetadataInspector().inspect(tmp_path / "absent")
     assert not metadata.languages and metadata.file_count == 0

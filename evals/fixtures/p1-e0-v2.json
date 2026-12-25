@@ -1,0 +1,602 @@
+{
+  "version": 2,
+  "policy": "p1-e0-v2",
+  "cases": [
+    {
+      "id": "cal-localized-function",
+      "split": "calibration",
+      "family": "localized",
+      "repository": {
+        "pyproject.toml": "[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+        "src/calc.py": "def add(left, right):\n    return left + right\n",
+        "src/fmt.py": "def label(value):\n    return str(value)\n",
+        "tests/test_calc.py": "from calc import add\n\ndef test_add():\n    assert add(1, 2) == 3\n",
+        "tests/test_fmt.py": "from fmt import label\n\ndef test_label():\n    assert label(3) == \"3\"\n"
+      },
+      "mutations": [{"path": "src/calc.py", "status": "modified", "content": "def add(left, right):\n    return left + right + 0\n"}],
+      "expected_relevant_tests": ["tests/test_calc.py"],
+      "acceptable_selection": [["tests/test_calc.py"], ["tests/test_calc.py", "tests/test_fmt.py"]],
+      "known_failing_tests": [],
+      "preexisting_failing_tests": [],
+      "mandatory_scope": ["tests/test_calc.py"],
+      "expected_escalation": ["none", "targeted"],
+      "full_suite": ["tests/test_calc.py", "tests/test_fmt.py"],
+      "run_tests": true
+    },
+    {
+      "id": "cal-shared-utility",
+      "split": "calibration",
+      "family": "shared_utility",
+      "repository": {
+        "pyproject.toml": "[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+        "src/util.py": "def scale(value):\n    return value * 2\n",
+        "src/billing.py": "from util import scale\n\ndef total(value):\n    return scale(value)\n",
+        "src/report.py": "from util import scale\n\ndef show(value):\n    return scale(value)\n",
+        "tests/test_billing.py": "from billing import total\n\ndef test_total():\n    assert total(3) == 6\n",
+        "tests/test_report.py": "from report import show\n\ndef test_show():\n    assert show(4) == 8\n",
+        "tests/test_unrelated.py": "def test_ok():\n    assert True\n"
+      },
+      "mutations": [{"path": "src/util.py", "status": "modified", "content": "def scale(value):\n    return value * 2\n"}],
+      "expected_relevant_tests": ["tests/test_billing.py", "tests/test_report.py"],
+      "acceptable_selection": [["tests/test_billing.py", "tests/test_report.py"]],
+      "known_failing_tests": [],
+      "preexisting_failing_tests": [],
+      "mandatory_scope": ["tests/test_billing.py", "tests/test_report.py"],
+      "expected_escalation": ["affected_component", "broad", "none"],
+      "full_suite": ["tests/test_billing.py", "tests/test_report.py", "tests/test_unrelated.py"],
+      "run_tests": true
+    },
+    {
+      "id": "cal-cross-module",
+      "split": "calibration",
+      "family": "cross_module",
+      "repository": {
+        "pyproject.toml": "[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+        "src/core.py": "def compute(value):\n    return value + 1\n",
+        "src/api.py": "from core import compute\n\ndef handle(value):\n    return compute(value)\n",
+        "tests/test_api.py": "from api import handle\n\ndef test_handle():\n    assert handle(1) == 2\n",
+        "tests/test_core.py": "from core import compute\n\ndef test_compute():\n    assert compute(1) == 2\n"
+      },
+      "mutations": [{"path": "src/core.py", "status": "modified", "content": "def compute(value):\n    return value + 1\n"}],
+      "expected_relevant_tests": ["tests/test_core.py", "tests/test_api.py"],
+      "acceptable_selection": [["tests/test_core.py", "tests/test_api.py"], ["tests/test_core.py"]],
+      "known_failing_tests": [],
+      "preexisting_failing_tests": [],
+      "mandatory_scope": ["tests/test_core.py"],
+      "expected_escalation": ["none", "affected_component", "broad"],
+      "full_suite": ["tests/test_api.py", "tests/test_core.py"],
+      "run_tests": true
+    },
+    {
+      "id": "cal-auth-small-diff",
+      "split": "calibration",
+      "family": "authentication",
+      "repository": {
+        "pyproject.toml": "[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+        "src/auth.py": "def authorize(user):\n    return user == \"admin\"\n",
+        "src/calc.py": "def add(a, b):\n    return a + b\n",
+        "tests/test_auth.py": "from auth import authorize\n\ndef test_admin():\n    assert authorize(\"admin\")\n",
+        "tests/test_calc.py": "from calc import add\n\ndef test_add():\n    assert add(1, 1) == 2\n"
+      },
+      "mutations": [{"path": "src/auth.py", "status": "modified", "content": "def authorize(user):\n    return user == \"admin\"\n"}],
+      "expected_relevant_tests": ["tests/test_auth.py"],
+      "acceptable_selection": [["tests/test_auth.py"], ["tests/test_auth.py", "tests/test_calc.py"]],
+      "known_failing_tests": [],
+      "preexisting_failing_tests": [],
+      "mandatory_scope": ["tests/test_auth.py"],
+      "expected_escalation": ["broad", "comprehensive"],
+      "full_suite": ["tests/test_auth.py", "tests/test_calc.py"],
+      "run_tests": true,
+      "forbid_low_risk": true
+    },
+    {
+      "id": "cal-schema-change",
+      "split": "calibration",
+      "family": "schema",
+      "repository": {
+        "pyproject.toml": "[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+        "migrations/001_init.sql": "create table items(id integer);\n",
+        "src/store.py": "def count():\n    return 1\n",
+        "tests/test_store.py": "from store import count\n\ndef test_count():\n    assert count() == 1\n"
+      },
+      "mutations": [{"path": "migrations/001_init.sql", "status": "modified", "content": "create table items(id integer, name text);\n"}],
+      "expected_relevant_tests": ["tests/test_store.py"],
+      "acceptable_selection": [["tests/test_store.py"]],
+      "known_failing_tests": [],
+      "preexisting_failing_tests": [],
+      "mandatory_scope": ["tests/test_store.py"],
+      "expected_escalation": ["broad", "comprehensive"],
+      "full_suite": ["tests/test_store.py"],
+      "run_tests": true,
+      "forbid_low_risk": true
+    },
+    {
+      "id": "cal-new-failure-detected",
+      "split": "calibration",
+      "family": "introduced_failure",
+      "repository": {
+        "pyproject.toml": "[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+        "src/calc.py": "def add(left, right):\n    return left + right\n",
+        "tests/test_calc.py": "from calc import add\n\ndef test_add():\n    assert add(1, 2) == 3\n",
+        "tests/test_other.py": "def test_ok():\n    assert True\n"
+      },
+      "mutations": [{"path": "src/calc.py", "status": "modified", "content": "def add(left, right):\n    return left - right\n"}],
+      "expected_relevant_tests": ["tests/test_calc.py"],
+      "acceptable_selection": [["tests/test_calc.py"], ["tests/test_calc.py", "tests/test_other.py"]],
+      "known_failing_tests": ["tests/test_calc.py"],
+      "preexisting_failing_tests": [],
+      "mandatory_scope": ["tests/test_calc.py"],
+      "expected_escalation": ["none", "affected_component", "targeted"],
+      "full_suite": ["tests/test_calc.py", "tests/test_other.py"],
+      "run_tests": true
+    },
+    {
+      "id": "cal-targeted-pass-broader-fail",
+      "split": "calibration",
+      "family": "escalation",
+      "repository": {
+        "pyproject.toml": "[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+        "src/core.py": "def compute(value):\n    return value + 1\n",
+        "src/api.py": "from core import compute\n\ndef handle(value):\n    return compute(value) + 1\n",
+        "tests/test_core.py": "from core import compute\n\ndef test_compute():\n    assert compute(1) == 2\n",
+        "tests/test_api.py": "from api import handle\n\ndef test_handle():\n    assert handle(1) == 3\n"
+      },
+      "mutations": [{"path": "src/api.py", "status": "modified", "content": "from core import compute\n\ndef handle(value):\n    return compute(value)\n"}],
+      "expected_relevant_tests": ["tests/test_api.py"],
+      "acceptable_selection": [["tests/test_api.py"], ["tests/test_api.py", "tests/test_core.py"]],
+      "known_failing_tests": ["tests/test_api.py"],
+      "preexisting_failing_tests": [],
+      "mandatory_scope": ["tests/test_api.py"],
+      "expected_escalation": ["none", "affected_component", "broad"],
+      "full_suite": ["tests/test_core.py", "tests/test_api.py"],
+      "run_tests": true
+    },
+    {
+      "id": "cal-preexisting-failure",
+      "split": "calibration",
+      "family": "preexisting_failure",
+      "repository": {
+        "pyproject.toml": "[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+        "src/calc.py": "def add(left, right):\n    return left + right\n",
+        "src/legacy.py": "def broken():\n    return 0\n",
+        "tests/test_calc.py": "from calc import add\n\ndef test_add():\n    assert add(2, 2) == 4\n",
+        "tests/test_legacy.py": "from legacy import broken\n\ndef test_legacy():\n    assert broken() == 1\n"
+      },
+      "mutations": [{"path": "src/calc.py", "status": "modified", "content": "def add(left, right):\n    return left + right\n"}],
+      "expected_relevant_tests": ["tests/test_calc.py"],
+      "acceptable_selection": [["tests/test_calc.py"], ["tests/test_calc.py", "tests/test_legacy.py"]],
+      "known_failing_tests": [],
+      "preexisting_failing_tests": ["tests/test_legacy.py"],
+      "mandatory_scope": ["tests/test_calc.py"],
+      "expected_escalation": ["none", "targeted", "affected_component"],
+      "full_suite": ["tests/test_calc.py", "tests/test_legacy.py"],
+      "run_tests": true
+    },
+    {
+      "id": "cal-missing-coverage",
+      "split": "calibration",
+      "family": "missing_coverage",
+      "repository": {
+        "pyproject.toml": "[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+        "src/orphan.py": "def hidden():\n    return 7\n",
+        "tests/test_other.py": "def test_ok():\n    assert True\n"
+      },
+      "mutations": [{"path": "src/orphan.py", "status": "modified", "content": "def hidden():\n    return 8\n"}],
+      "expected_relevant_tests": [],
+      "acceptable_selection": [[], ["tests/test_other.py"]],
+      "known_failing_tests": [],
+      "preexisting_failing_tests": [],
+      "mandatory_scope": [],
+      "expected_escalation": ["affected_component", "broad", "comprehensive"],
+      "full_suite": ["tests/test_other.py"],
+      "run_tests": true,
+      "require_incomplete": true
+    },
+    {
+      "id": "cal-unsupported-framework",
+      "split": "calibration",
+      "family": "unsupported",
+      "repository": {
+        "main.custom": "handler = 1\n"
+      },
+      "mutations": [{"path": "main.custom", "status": "modified", "content": "handler = 2\n"}],
+      "expected_relevant_tests": [],
+      "acceptable_selection": [[]],
+      "known_failing_tests": [],
+      "preexisting_failing_tests": [],
+      "mandatory_scope": [],
+      "expected_escalation": ["broad", "comprehensive"],
+      "full_suite": [],
+      "run_tests": false,
+      "require_unsupported": true
+    },
+    {
+      "id": "hold-interface-change",
+      "split": "held-out",
+      "family": "interface",
+      "repository": {
+        "pyproject.toml": "[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+        "src/api.py": "def fetch(item_id):\n    return {\"id\": item_id}\n",
+        "src/client.py": "from api import fetch\n\ndef load(item_id):\n    return fetch(item_id)[\"id\"]\n",
+        "tests/test_api.py": "from api import fetch\n\ndef test_fetch():\n    assert fetch(4)[\"id\"] == 4\n",
+        "tests/test_client.py": "from client import load\n\ndef test_load():\n    assert load(4) == 4\n"
+      },
+      "mutations": [{"path": "src/api.py", "status": "modified", "content": "def fetch(item_id):\n    return {\"id\": item_id}\n"}],
+      "expected_relevant_tests": ["tests/test_api.py", "tests/test_client.py"],
+      "acceptable_selection": [["tests/test_api.py", "tests/test_client.py"], ["tests/test_api.py"]],
+      "known_failing_tests": [],
+      "preexisting_failing_tests": [],
+      "mandatory_scope": ["tests/test_api.py"],
+      "expected_escalation": ["none", "affected_component", "broad"],
+      "full_suite": ["tests/test_api.py", "tests/test_client.py"],
+      "run_tests": true
+    },
+    {
+      "id": "hold-dependency-upgrade",
+      "split": "held-out",
+      "family": "dependency",
+      "repository": {
+        "pyproject.toml": "[tool.pytest.ini_options]\npythonpath = [\"src\"]\n[project]\nname = \"demo\"\ndependencies = [\"pytest\"]\n",
+        "src/app.py": "def ping():\n    return \"ok\"\n",
+        "tests/test_app.py": "from app import ping\n\ndef test_ping():\n    assert ping() == \"ok\"\n"
+      },
+      "mutations": [{"path": "pyproject.toml", "status": "modified", "content": "[tool.pytest.ini_options]\npythonpath = [\"src\"]\n[project]\nname = \"demo\"\ndependencies = [\"pytest>=8\"]\n"}],
+      "expected_relevant_tests": ["tests/test_app.py"],
+      "acceptable_selection": [["tests/test_app.py"]],
+      "known_failing_tests": [],
+      "preexisting_failing_tests": [],
+      "mandatory_scope": ["tests/test_app.py"],
+      "expected_escalation": ["affected_component", "broad", "comprehensive"],
+      "full_suite": ["tests/test_app.py"],
+      "run_tests": true,
+      "forbid_low_risk": true
+    },
+    {
+      "id": "hold-config-change",
+      "split": "held-out",
+      "family": "configuration",
+      "repository": {
+        "pyproject.toml": "[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+        "src/settings.py": "LIMIT = 3\n",
+        "src/app.py": "from settings import LIMIT\n\ndef allowed(value):\n    return value <= LIMIT\n",
+        "tests/test_app.py": "from app import allowed\n\ndef test_allowed():\n    assert allowed(3)\n"
+      },
+      "mutations": [{"path": "src/settings.py", "status": "modified", "content": "LIMIT = 3\n"}],
+      "expected_relevant_tests": ["tests/test_app.py"],
+      "acceptable_selection": [["tests/test_app.py"]],
+      "known_failing_tests": [],
+      "preexisting_failing_tests": [],
+      "mandatory_scope": ["tests/test_app.py"],
+      "expected_escalation": ["none", "affected_component", "broad"],
+      "full_suite": ["tests/test_app.py"],
+      "run_tests": true
+    },
+    {
+      "id": "hold-rename",
+      "expected_collection_errors": ["tests/test_calc.py"],
+      "expected_disposition": ["blocked"],
+      "split": "held-out",
+      "family": "rename",
+      "repository": {
+        "pyproject.toml": "[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+        "src/legacy_calc.py": "def add(a, b):\n    return a + b\n",
+        "tests/test_calc.py": "from legacy_calc import add\n\ndef test_add():\n    assert add(1, 2) == 3\n"
+      },
+      "mutations": [{"path": "src/calc.py", "old_path": "src/legacy_calc.py", "status": "renamed", "content": "def add(a, b):\n    return a + b\n", "delete": "src/legacy_calc.py"}],
+      "expected_relevant_tests": ["tests/test_calc.py"],
+      "acceptable_selection": [["tests/test_calc.py"]],
+      "known_failing_tests": ["tests/test_calc.py"],
+      "preexisting_failing_tests": [],
+      "mandatory_scope": ["tests/test_calc.py"],
+      "expected_escalation": ["none", "affected_component", "broad"],
+      "full_suite": ["tests/test_calc.py"],
+      "run_tests": true
+    },
+    {
+      "id": "hold-deletion",
+      "expected_collection_errors": ["tests/test_app.py"],
+      "expected_disposition": ["blocked"],
+      "split": "held-out",
+      "family": "deletion",
+      "repository": {
+        "pyproject.toml": "[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+        "src/extra.py": "def extra():\n    return 1\n",
+        "src/app.py": "from extra import extra\n\ndef value():\n    return extra()\n",
+        "tests/test_app.py": "from app import value\n\ndef test_value():\n    assert value() == 1\n"
+      },
+      "mutations": [{"path": "src/extra.py", "status": "deleted"}],
+      "expected_relevant_tests": ["tests/test_app.py"],
+      "acceptable_selection": [["tests/test_app.py"]],
+      "known_failing_tests": ["tests/test_app.py"],
+      "preexisting_failing_tests": [],
+      "mandatory_scope": ["tests/test_app.py"],
+      "expected_escalation": ["affected_component", "broad", "comprehensive", "none"],
+      "full_suite": ["tests/test_app.py"],
+      "run_tests": true
+    },
+    {
+      "id": "hold-dynamic-import",
+      "split": "held-out",
+      "family": "dynamic",
+      "repository": {
+        "pyproject.toml": "[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+        "src/plugin.py": "import importlib\n\ndef load():\n    return importlib.import_module(\"impl\")\n",
+        "src/impl.py": "VALUE = 1\n",
+        "tests/test_plugin.py": "from plugin import load\n\ndef test_load():\n    assert load().VALUE == 1\n"
+      },
+      "mutations": [{"path": "src/plugin.py", "status": "modified", "content": "import importlib\n\ndef load():\n    return importlib.import_module(\"impl\")\n"}],
+      "expected_relevant_tests": ["tests/test_plugin.py"],
+      "acceptable_selection": [["tests/test_plugin.py"]],
+      "known_failing_tests": [],
+      "preexisting_failing_tests": [],
+      "mandatory_scope": ["tests/test_plugin.py"],
+      "expected_escalation": ["none", "affected_component", "broad"],
+      "full_suite": ["tests/test_plugin.py"],
+      "run_tests": true
+    },
+    {
+      "id": "hold-incomplete-index",
+      "split": "held-out",
+      "family": "incomplete_index",
+      "repository": {
+        "pyproject.toml": "[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+        "src/native.unknown": "opaque\n",
+        "src/app.py": "def ping():\n    return 1\n",
+        "tests/test_app.py": "from app import ping\n\ndef test_ping():\n    assert ping() == 1\n"
+      },
+      "mutations": [{"path": "src/native.unknown", "status": "modified", "content": "opaque2\n"}],
+      "expected_relevant_tests": [],
+      "acceptable_selection": [[], ["tests/test_app.py"]],
+      "known_failing_tests": [],
+      "preexisting_failing_tests": [],
+      "mandatory_scope": [],
+      "expected_escalation": ["affected_component", "broad", "comprehensive"],
+      "full_suite": ["tests/test_app.py"],
+      "run_tests": true,
+      "require_incomplete": true
+    },
+    {
+      "id": "hold-introduced-consumer-failure",
+      "split": "held-out",
+      "family": "introduced_failure",
+      "repository": {
+        "pyproject.toml": "[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+        "src/core.py": "def compute(value):\n    return value * 2\n",
+        "src/api.py": "from core import compute\n\ndef handle(value):\n    return compute(value)\n",
+        "tests/test_core.py": "from core import compute\n\ndef test_compute():\n    assert compute(3) == 6\n",
+        "tests/test_api.py": "from api import handle\n\ndef test_handle():\n    assert handle(3) == 6\n"
+      },
+      "mutations": [{"path": "src/core.py", "status": "modified", "content": "def compute(value):\n    return value * 3\n"}],
+      "expected_relevant_tests": ["tests/test_core.py", "tests/test_api.py"],
+      "acceptable_selection": [["tests/test_core.py", "tests/test_api.py"], ["tests/test_core.py"]],
+      "known_failing_tests": ["tests/test_core.py", "tests/test_api.py"],
+      "preexisting_failing_tests": [],
+      "mandatory_scope": ["tests/test_core.py"],
+      "expected_escalation": ["none", "affected_component", "broad"],
+      "full_suite": ["tests/test_core.py", "tests/test_api.py"],
+      "run_tests": true
+    },
+    {
+      "id": "hold-environment-failure",
+      "expected_collection_errors": ["tests/test_app.py"],
+      "expected_disposition": ["blocked"],
+      "split": "held-out",
+      "family": "environment",
+      "repository": {
+        "pyproject.toml": "[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+        "src/app.py": "def ping():\n    return 1\n",
+        "tests/test_app.py": "import missing_fixture_dependency\nfrom app import ping\n\ndef test_ping():\n    assert ping() == 1\n"
+      },
+      "mutations": [{"path": "src/app.py", "status": "modified", "content": "def ping():\n    return 1\n"}],
+      "expected_relevant_tests": ["tests/test_app.py"],
+      "acceptable_selection": [["tests/test_app.py"]],
+      "known_failing_tests": ["tests/test_app.py"],
+      "preexisting_failing_tests": ["tests/test_app.py"],
+      "mandatory_scope": ["tests/test_app.py"],
+      "expected_escalation": ["none", "affected_component"],
+      "full_suite": ["tests/test_app.py"],
+      "run_tests": true,
+      "environment_failure": true
+    },
+    {
+      "id": "hold-stale-after-mutation",
+      "split": "held-out",
+      "family": "freshness",
+      "repository": {
+        "pyproject.toml": "[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+        "src/calc.py": "def add(a, b):\n    return a + b\n",
+        "tests/test_calc.py": "from calc import add\n\ndef test_add():\n    assert add(1, 2) == 3\n"
+      },
+      "mutations": [{"path": "src/calc.py", "status": "modified", "content": "def add(a, b):\n    return a + b\n"}],
+      "followup_mutations": [{"path": "src/calc.py", "status": "modified", "content": "def add(a, b):\n    return a - b\n"}],
+      "expected_relevant_tests": ["tests/test_calc.py"],
+      "acceptable_selection": [["tests/test_calc.py"]],
+      "known_failing_tests": [],
+      "preexisting_failing_tests": [],
+      "mandatory_scope": ["tests/test_calc.py"],
+      "expected_escalation": ["none", "targeted"],
+      "full_suite": ["tests/test_calc.py"],
+      "run_tests": true,
+      "check_stale": true
+    },
+    {
+      "id": "hold-js-script-discovery",
+      "split": "held-out",
+      "family": "javascript",
+      "repository": {
+        "package.json": "{\"scripts\": {\"test\": \"vitest run\"}, \"devDependencies\": {\"vitest\": \"1.0.0\"}}\n",
+        "src/sum.js": "export function sum(a, b) { return a + b }\n",
+        "src/sum.test.js": "import { sum } from './sum.js'\n"
+      },
+      "mutations": [{"path": "src/sum.js", "status": "modified", "content": "export function sum(a, b) { return a + b }\n"}],
+      "expected_relevant_tests": ["src/sum.test.js"],
+      "acceptable_selection": [["src/sum.test.js"]],
+      "known_failing_tests": [],
+      "preexisting_failing_tests": [],
+      "mandatory_scope": ["src/sum.test.js"],
+      "expected_escalation": ["none", "affected_component", "broad"],
+      "full_suite": ["src/sum.test.js"],
+      "run_tests": false
+    },
+    {
+      "id": "hold-flaky-not-confirmed",
+      "split": "held-out",
+      "family": "flaky",
+      "repository": {
+        "pyproject.toml": "[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+        "src/app.py": "def ping():\n    return 1\n",
+        "tests/test_app.py": "from app import ping\n\ndef test_ping():\n    assert ping() == 1\n"
+      },
+      "mutations": [{"path": "src/app.py", "status": "modified", "content": "def ping():\n    return 1\n"}],
+      "expected_relevant_tests": ["tests/test_app.py"],
+      "acceptable_selection": [["tests/test_app.py"]],
+      "known_failing_tests": [],
+      "preexisting_failing_tests": [],
+      "mandatory_scope": ["tests/test_app.py"],
+      "expected_escalation": ["none", "targeted"],
+      "full_suite": ["tests/test_app.py"],
+      "run_tests": true,
+      "flaky": true
+    },
+    {
+      "id": "cal-multi-subsystem-routing",
+      "split": "calibration",
+      "family": "larger_localized",
+      "repository": {
+        "pyproject.toml": "[tool.pytest.ini_options]\npythonpath = [\"src\"]\ntestpaths = [\"checks\"]\n",
+        "src/routing_math.py": "def bucket(value):\n    return value // 2\n",
+        "checks/test_routing.py": "from routing_math import bucket\n\ndef test_bucket():\n    assert bucket(6) == 3\n",
+        "checks/test_subsystem_00.py": "import json\nimport pytest\n\n@pytest.mark.parametrize(\"size\", [1024, 2048, 4096])\ndef test_snapshot_0(size):\n    payload = [{\"id\": i, \"group\": (i + 0) % 17} for i in range(size)]\n    for _ in range(12):\n        decoded = json.loads(json.dumps(payload))\n        assert decoded == payload\n",
+        "checks/test_subsystem_01.py": "import json\nimport pytest\n\n@pytest.mark.parametrize(\"size\", [1024, 2048, 4096])\ndef test_snapshot_1(size):\n    payload = [{\"id\": i, \"group\": (i + 1) % 17} for i in range(size)]\n    for _ in range(12):\n        decoded = json.loads(json.dumps(payload))\n        assert decoded == payload\n",
+        "checks/test_subsystem_02.py": "import json\nimport pytest\n\n@pytest.mark.parametrize(\"size\", [1024, 2048, 4096])\ndef test_snapshot_2(size):\n    payload = [{\"id\": i, \"group\": (i + 2) % 17} for i in range(size)]\n    for _ in range(12):\n        decoded = json.loads(json.dumps(payload))\n        assert decoded == payload\n",
+        "checks/test_subsystem_03.py": "import json\nimport pytest\n\n@pytest.mark.parametrize(\"size\", [1024, 2048, 4096])\ndef test_snapshot_3(size):\n    payload = [{\"id\": i, \"group\": (i + 3) % 17} for i in range(size)]\n    for _ in range(12):\n        decoded = json.loads(json.dumps(payload))\n        assert decoded == payload\n",
+        "checks/test_subsystem_04.py": "import json\nimport pytest\n\n@pytest.mark.parametrize(\"size\", [1024, 2048, 4096])\ndef test_snapshot_4(size):\n    payload = [{\"id\": i, \"group\": (i + 4) % 17} for i in range(size)]\n    for _ in range(12):\n        decoded = json.loads(json.dumps(payload))\n        assert decoded == payload\n",
+        "checks/test_subsystem_05.py": "import json\nimport pytest\n\n@pytest.mark.parametrize(\"size\", [1024, 2048, 4096])\ndef test_snapshot_5(size):\n    payload = [{\"id\": i, \"group\": (i + 5) % 17} for i in range(size)]\n    for _ in range(12):\n        decoded = json.loads(json.dumps(payload))\n        assert decoded == payload\n",
+        "checks/test_subsystem_06.py": "import json\nimport pytest\n\n@pytest.mark.parametrize(\"size\", [1024, 2048, 4096])\ndef test_snapshot_6(size):\n    payload = [{\"id\": i, \"group\": (i + 6) % 17} for i in range(size)]\n    for _ in range(12):\n        decoded = json.loads(json.dumps(payload))\n        assert decoded == payload\n",
+        "checks/test_subsystem_07.py": "import json\nimport pytest\n\n@pytest.mark.parametrize(\"size\", [1024, 2048, 4096])\ndef test_snapshot_7(size):\n    payload = [{\"id\": i, \"group\": (i + 7) % 17} for i in range(size)]\n    for _ in range(12):\n        decoded = json.loads(json.dumps(payload))\n        assert decoded == payload\n",
+        "checks/test_subsystem_08.py": "import json\nimport pytest\n\n@pytest.mark.parametrize(\"size\", [1024, 2048, 4096])\ndef test_snapshot_8(size):\n    payload = [{\"id\": i, \"group\": (i + 8) % 17} for i in range(size)]\n    for _ in range(12):\n        decoded = json.loads(json.dumps(payload))\n        assert decoded == payload\n",
+        "checks/test_subsystem_09.py": "import json\nimport pytest\n\n@pytest.mark.parametrize(\"size\", [1024, 2048, 4096])\ndef test_snapshot_9(size):\n    payload = [{\"id\": i, \"group\": (i + 9) % 17} for i in range(size)]\n    for _ in range(12):\n        decoded = json.loads(json.dumps(payload))\n        assert decoded == payload\n",
+        "checks/test_subsystem_10.py": "import json\nimport pytest\n\n@pytest.mark.parametrize(\"size\", [1024, 2048, 4096])\ndef test_snapshot_10(size):\n    payload = [{\"id\": i, \"group\": (i + 10) % 17} for i in range(size)]\n    for _ in range(12):\n        decoded = json.loads(json.dumps(payload))\n        assert decoded == payload\n",
+        "checks/test_subsystem_11.py": "import json\nimport pytest\n\n@pytest.mark.parametrize(\"size\", [1024, 2048, 4096])\ndef test_snapshot_11(size):\n    payload = [{\"id\": i, \"group\": (i + 11) % 17} for i in range(size)]\n    for _ in range(12):\n        decoded = json.loads(json.dumps(payload))\n        assert decoded == payload\n",
+        "checks/test_subsystem_12.py": "import json\nimport pytest\n\n@pytest.mark.parametrize(\"size\", [1024, 2048, 4096])\ndef test_snapshot_12(size):\n    payload = [{\"id\": i, \"group\": (i + 12) % 17} for i in range(size)]\n    for _ in range(12):\n        decoded = json.loads(json.dumps(payload))\n        assert decoded == payload\n",
+        "checks/test_subsystem_13.py": "import json\nimport pytest\n\n@pytest.mark.parametrize(\"size\", [1024, 2048, 4096])\ndef test_snapshot_13(size):\n    payload = [{\"id\": i, \"group\": (i + 13) % 17} for i in range(size)]\n    for _ in range(12):\n        decoded = json.loads(json.dumps(payload))\n        assert decoded == payload\n",
+        "checks/test_subsystem_14.py": "import json\nimport pytest\n\n@pytest.mark.parametrize(\"size\", [1024, 2048, 4096])\ndef test_snapshot_14(size):\n    payload = [{\"id\": i, \"group\": (i + 14) % 17} for i in range(size)]\n    for _ in range(12):\n        decoded = json.loads(json.dumps(payload))\n        assert decoded == payload\n",
+        "checks/test_subsystem_15.py": "import json\nimport pytest\n\n@pytest.mark.parametrize(\"size\", [1024, 2048, 4096])\ndef test_snapshot_15(size):\n    payload = [{\"id\": i, \"group\": (i + 15) % 17} for i in range(size)]\n    for _ in range(12):\n        decoded = json.loads(json.dumps(payload))\n        assert decoded == payload\n"
+      },
+      "mutations": [
+        {
+          "path": "src/routing_math.py",
+          "status": "modified",
+          "content": "def bucket(value):\n    return (value // 2) + 0\n"
+        }
+      ],
+      "expected_relevant_tests": [
+        "checks/test_routing.py"
+      ],
+      "acceptable_selection": [
+        [
+          "checks/test_routing.py"
+        ]
+      ],
+      "mandatory_scope": [
+        "checks/test_routing.py"
+      ],
+      "expected_escalation": [
+        "none"
+      ],
+      "expected_disposition": [
+        "verified"
+      ],
+      "run_tests": true,
+      "full_suite": [
+        "checks/test_routing.py",
+        "checks/test_subsystem_00.py",
+        "checks/test_subsystem_01.py",
+        "checks/test_subsystem_02.py",
+        "checks/test_subsystem_03.py",
+        "checks/test_subsystem_04.py",
+        "checks/test_subsystem_05.py",
+        "checks/test_subsystem_06.py",
+        "checks/test_subsystem_07.py",
+        "checks/test_subsystem_08.py",
+        "checks/test_subsystem_09.py",
+        "checks/test_subsystem_10.py",
+        "checks/test_subsystem_11.py",
+        "checks/test_subsystem_12.py",
+        "checks/test_subsystem_13.py",
+        "checks/test_subsystem_14.py",
+        "checks/test_subsystem_15.py"
+      ]
+    },
+    {
+      "id": "hold-multi-subsystem-quota",
+      "split": "held-out",
+      "family": "larger_localized",
+      "repository": {
+        "pyproject.toml": "[tool.pytest.ini_options]\npythonpath = [\"src\"]\ntestpaths = [\"tests\"]\n",
+        "src/quota_math.py": "def remaining(value):\n    return 30 - value\n",
+        "tests/test_quota.py": "from quota_math import remaining\n\ndef test_remaining():\n    assert remaining(6) == 24\n",
+        "tests/test_subsystem_00.py": "import sqlite3\nimport pytest\n\n@pytest.mark.parametrize(\"limit\", [512, 1024, 2048])\ndef test_aggregate_0(limit):\n    with sqlite3.connect(\":memory:\") as database:\n        database.execute(\"CREATE TABLE entries (amount INTEGER)\")\n        database.executemany(\"INSERT INTO entries VALUES (?)\", [(i + 0,) for i in range(limit)])\n        for _ in range(180):\n            total, count = database.execute(\"SELECT SUM(amount), COUNT(*) FROM entries\").fetchone()\n            assert (total, count) == ((limit - 1) * limit // 2 + 0 * limit, limit)\n",
+        "tests/test_subsystem_01.py": "import sqlite3\nimport pytest\n\n@pytest.mark.parametrize(\"limit\", [512, 1024, 2048])\ndef test_aggregate_1(limit):\n    with sqlite3.connect(\":memory:\") as database:\n        database.execute(\"CREATE TABLE entries (amount INTEGER)\")\n        database.executemany(\"INSERT INTO entries VALUES (?)\", [(i + 1,) for i in range(limit)])\n        for _ in range(180):\n            total, count = database.execute(\"SELECT SUM(amount), COUNT(*) FROM entries\").fetchone()\n            assert (total, count) == ((limit - 1) * limit // 2 + 1 * limit, limit)\n",
+        "tests/test_subsystem_02.py": "import sqlite3\nimport pytest\n\n@pytest.mark.parametrize(\"limit\", [512, 1024, 2048])\ndef test_aggregate_2(limit):\n    with sqlite3.connect(\":memory:\") as database:\n        database.execute(\"CREATE TABLE entries (amount INTEGER)\")\n        database.executemany(\"INSERT INTO entries VALUES (?)\", [(i + 2,) for i in range(limit)])\n        for _ in range(180):\n            total, count = database.execute(\"SELECT SUM(amount), COUNT(*) FROM entries\").fetchone()\n            assert (total, count) == ((limit - 1) * limit // 2 + 2 * limit, limit)\n",
+        "tests/test_subsystem_03.py": "import sqlite3\nimport pytest\n\n@pytest.mark.parametrize(\"limit\", [512, 1024, 2048])\ndef test_aggregate_3(limit):\n    with sqlite3.connect(\":memory:\") as database:\n        database.execute(\"CREATE TABLE entries (amount INTEGER)\")\n        database.executemany(\"INSERT INTO entries VALUES (?)\", [(i + 3,) for i in range(limit)])\n        for _ in range(180):\n            total, count = database.execute(\"SELECT SUM(amount), COUNT(*) FROM entries\").fetchone()\n            assert (total, count) == ((limit - 1) * limit // 2 + 3 * limit, limit)\n",
+        "tests/test_subsystem_04.py": "import sqlite3\nimport pytest\n\n@pytest.mark.parametrize(\"limit\", [512, 1024, 2048])\ndef test_aggregate_4(limit):\n    with sqlite3.connect(\":memory:\") as database:\n        database.execute(\"CREATE TABLE entries (amount INTEGER)\")\n        database.executemany(\"INSERT INTO entries VALUES (?)\", [(i + 4,) for i in range(limit)])\n        for _ in range(180):\n            total, count = database.execute(\"SELECT SUM(amount), COUNT(*) FROM entries\").fetchone()\n            assert (total, count) == ((limit - 1) * limit // 2 + 4 * limit, limit)\n",
+        "tests/test_subsystem_05.py": "import sqlite3\nimport pytest\n\n@pytest.mark.parametrize(\"limit\", [512, 1024, 2048])\ndef test_aggregate_5(limit):\n    with sqlite3.connect(\":memory:\") as database:\n        database.execute(\"CREATE TABLE entries (amount INTEGER)\")\n        database.executemany(\"INSERT INTO entries VALUES (?)\", [(i + 5,) for i in range(limit)])\n        for _ in range(180):\n            total, count = database.execute(\"SELECT SUM(amount), COUNT(*) FROM entries\").fetchone()\n            assert (total, count) == ((limit - 1) * limit // 2 + 5 * limit, limit)\n",
+        "tests/test_subsystem_06.py": "import sqlite3\nimport pytest\n\n@pytest.mark.parametrize(\"limit\", [512, 1024, 2048])\ndef test_aggregate_6(limit):\n    with sqlite3.connect(\":memory:\") as database:\n        database.execute(\"CREATE TABLE entries (amount INTEGER)\")\n        database.executemany(\"INSERT INTO entries VALUES (?)\", [(i + 6,) for i in range(limit)])\n        for _ in range(180):\n            total, count = database.execute(\"SELECT SUM(amount), COUNT(*) FROM entries\").fetchone()\n            assert (total, count) == ((limit - 1) * limit // 2 + 6 * limit, limit)\n",
+        "tests/test_subsystem_07.py": "import sqlite3\nimport pytest\n\n@pytest.mark.parametrize(\"limit\", [512, 1024, 2048])\ndef test_aggregate_7(limit):\n    with sqlite3.connect(\":memory:\") as database:\n        database.execute(\"CREATE TABLE entries (amount INTEGER)\")\n        database.executemany(\"INSERT INTO entries VALUES (?)\", [(i + 7,) for i in range(limit)])\n        for _ in range(180):\n            total, count = database.execute(\"SELECT SUM(amount), COUNT(*) FROM entries\").fetchone()\n            assert (total, count) == ((limit - 1) * limit // 2 + 7 * limit, limit)\n",
+        "tests/test_subsystem_08.py": "import sqlite3\nimport pytest\n\n@pytest.mark.parametrize(\"limit\", [512, 1024, 2048])\ndef test_aggregate_8(limit):\n    with sqlite3.connect(\":memory:\") as database:\n        database.execute(\"CREATE TABLE entries (amount INTEGER)\")\n        database.executemany(\"INSERT INTO entries VALUES (?)\", [(i + 8,) for i in range(limit)])\n        for _ in range(180):\n            total, count = database.execute(\"SELECT SUM(amount), COUNT(*) FROM entries\").fetchone()\n            assert (total, count) == ((limit - 1) * limit // 2 + 8 * limit, limit)\n",
+        "tests/test_subsystem_09.py": "import sqlite3\nimport pytest\n\n@pytest.mark.parametrize(\"limit\", [512, 1024, 2048])\ndef test_aggregate_9(limit):\n    with sqlite3.connect(\":memory:\") as database:\n        database.execute(\"CREATE TABLE entries (amount INTEGER)\")\n        database.executemany(\"INSERT INTO entries VALUES (?)\", [(i + 9,) for i in range(limit)])\n        for _ in range(180):\n            total, count = database.execute(\"SELECT SUM(amount), COUNT(*) FROM entries\").fetchone()\n            assert (total, count) == ((limit - 1) * limit // 2 + 9 * limit, limit)\n",
+        "tests/test_subsystem_10.py": "import sqlite3\nimport pytest\n\n@pytest.mark.parametrize(\"limit\", [512, 1024, 2048])\ndef test_aggregate_10(limit):\n    with sqlite3.connect(\":memory:\") as database:\n        database.execute(\"CREATE TABLE entries (amount INTEGER)\")\n        database.executemany(\"INSERT INTO entries VALUES (?)\", [(i + 10,) for i in range(limit)])\n        for _ in range(180):\n            total, count = database.execute(\"SELECT SUM(amount), COUNT(*) FROM entries\").fetchone()\n            assert (total, count) == ((limit - 1) * limit // 2 + 10 * limit, limit)\n",
+        "tests/test_subsystem_11.py": "import sqlite3\nimport pytest\n\n@pytest.mark.parametrize(\"limit\", [512, 1024, 2048])\ndef test_aggregate_11(limit):\n    with sqlite3.connect(\":memory:\") as database:\n        database.execute(\"CREATE TABLE entries (amount INTEGER)\")\n        database.executemany(\"INSERT INTO entries VALUES (?)\", [(i + 11,) for i in range(limit)])\n        for _ in range(180):\n            total, count = database.execute(\"SELECT SUM(amount), COUNT(*) FROM entries\").fetchone()\n            assert (total, count) == ((limit - 1) * limit // 2 + 11 * limit, limit)\n",
+        "tests/test_subsystem_12.py": "import sqlite3\nimport pytest\n\n@pytest.mark.parametrize(\"limit\", [512, 1024, 2048])\ndef test_aggregate_12(limit):\n    with sqlite3.connect(\":memory:\") as database:\n        database.execute(\"CREATE TABLE entries (amount INTEGER)\")\n        database.executemany(\"INSERT INTO entries VALUES (?)\", [(i + 12,) for i in range(limit)])\n        for _ in range(180):\n            total, count = database.execute(\"SELECT SUM(amount), COUNT(*) FROM entries\").fetchone()\n            assert (total, count) == ((limit - 1) * limit // 2 + 12 * limit, limit)\n",
+        "tests/test_subsystem_13.py": "import sqlite3\nimport pytest\n\n@pytest.mark.parametrize(\"limit\", [512, 1024, 2048])\ndef test_aggregate_13(limit):\n    with sqlite3.connect(\":memory:\") as database:\n        database.execute(\"CREATE TABLE entries (amount INTEGER)\")\n        database.executemany(\"INSERT INTO entries VALUES (?)\", [(i + 13,) for i in range(limit)])\n        for _ in range(180):\n            total, count = database.execute(\"SELECT SUM(amount), COUNT(*) FROM entries\").fetchone()\n            assert (total, count) == ((limit - 1) * limit // 2 + 13 * limit, limit)\n",
+        "tests/test_subsystem_14.py": "import sqlite3\nimport pytest\n\n@pytest.mark.parametrize(\"limit\", [512, 1024, 2048])\ndef test_aggregate_14(limit):\n    with sqlite3.connect(\":memory:\") as database:\n        database.execute(\"CREATE TABLE entries (amount INTEGER)\")\n        database.executemany(\"INSERT INTO entries VALUES (?)\", [(i + 14,) for i in range(limit)])\n        for _ in range(180):\n            total, count = database.execute(\"SELECT SUM(amount), COUNT(*) FROM entries\").fetchone()\n            assert (total, count) == ((limit - 1) * limit // 2 + 14 * limit, limit)\n",
+        "tests/test_subsystem_15.py": "import sqlite3\nimport pytest\n\n@pytest.mark.parametrize(\"limit\", [512, 1024, 2048])\ndef test_aggregate_15(limit):\n    with sqlite3.connect(\":memory:\") as database:\n        database.execute(\"CREATE TABLE entries (amount INTEGER)\")\n        database.executemany(\"INSERT INTO entries VALUES (?)\", [(i + 15,) for i in range(limit)])\n        for _ in range(180):\n            total, count = database.execute(\"SELECT SUM(amount), COUNT(*) FROM entries\").fetchone()\n            assert (total, count) == ((limit - 1) * limit // 2 + 15 * limit, limit)\n"
+      },
+      "mutations": [
+        {
+          "path": "src/quota_math.py",
+          "status": "modified",
+          "content": "def remaining(value):\n    return (30 - value) + 0\n"
+        }
+      ],
+      "expected_relevant_tests": [
+        "tests/test_quota.py"
+      ],
+      "acceptable_selection": [
+        [
+          "tests/test_quota.py"
+        ]
+      ],
+      "mandatory_scope": [
+        "tests/test_quota.py"
+      ],
+      "expected_escalation": [
+        "none"
+      ],
+      "expected_disposition": [
+        "verified"
+      ],
+      "run_tests": true,
+      "full_suite": [
+        "tests/test_quota.py",
+        "tests/test_subsystem_00.py",
+        "tests/test_subsystem_01.py",
+        "tests/test_subsystem_02.py",
+        "tests/test_subsystem_03.py",
+        "tests/test_subsystem_04.py",
+        "tests/test_subsystem_05.py",
+        "tests/test_subsystem_06.py",
+        "tests/test_subsystem_07.py",
+        "tests/test_subsystem_08.py",
+        "tests/test_subsystem_09.py",
+        "tests/test_subsystem_10.py",
+        "tests/test_subsystem_11.py",
+        "tests/test_subsystem_12.py",
+        "tests/test_subsystem_13.py",
+        "tests/test_subsystem_14.py",
+        "tests/test_subsystem_15.py"
+      ]
+    }
+  ]
+}

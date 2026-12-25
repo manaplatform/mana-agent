@@ -9,7 +9,7 @@ from typing import Annotated, BinaryIO, Literal
 from pydantic import BaseModel, ConfigDict, Field
 from mana_agent.mcp.management import ImportFormat, ServerDefinition
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 MAX_FRAME_BYTES = 8 * 1024 * 1024
 Identifier = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,100}$")]
 
@@ -254,7 +254,10 @@ METHODS = {
     "inbox.respond": InboxResponse,
     "session.list": Workspace,
     "session.create": Workspace,
+    "session.describe": Session,
     "session.read": Session,
+    "session.watch": Session,
+    "session.delete": Session,
     "session.events": Events,
     "session.attach": Attachment,
     "canvas.surfaces": Session,
@@ -280,6 +283,7 @@ METHODS = {
     "settings.credential": Credential,
     "settings.preferences": Parameters,
     "settings.configure": RuntimePreferences,
+    "tools.catalog": Parameters,
     "mcp.read": Parameters,
     "mcp.save": McpSave,
     "mcp.state": McpState,

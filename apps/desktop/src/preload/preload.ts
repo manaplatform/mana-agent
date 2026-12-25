@@ -28,7 +28,14 @@ const api: DesktopAPI = {
   projectView: (params) => remote('project.view', params),
   sessions: (project) => remote('session.list', { project }),
   createSession: (project) => remote('session.create', { project }),
+  deleteSession: (scope) => ipcRenderer.invoke('mana:session:delete', scope),
   session: (scope) => remote('session.read', scope),
+  watchSession: (scope) => remote('session.watch', scope),
+  onActivity(listener) {
+    const receive: Parameters<typeof ipcRenderer.on>[1] = (_event, event) => listener(event)
+    ipcRenderer.on('mana:session:activity', receive)
+    return () => ipcRenderer.removeListener('mana:session:activity', receive)
+  },
   events: (scope, after) => remote('session.events', { ...scope, after }),
   executions: (scope) => remote('execution.inspect', scope),
   attach: (scope) => ipcRenderer.invoke('mana:attach', scope),

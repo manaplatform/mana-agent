@@ -47,6 +47,20 @@ def _automation(root: Path, *, trigger=None, target_runtime: str = "local") -> A
     )
 
 
+def test_not_due_scheduler_poll_does_not_initialize_execution_recovery(tmp_path, monkeypatch):
+    import mana_agent.execution_supervisor as execution_supervisor
+
+    automation = _automation(tmp_path, trigger=OnceTrigger(run_at=service.now_utc() + timedelta(hours=1), timezone="UTC"))
+
+    def unexpected_supervisor(*args, **kwargs):
+        pytest.fail("An idle scheduler poll opened the execution supervisor")
+
+    monkeypatch.setattr(execution_supervisor, "ExecutionSupervisor", unexpected_supervisor)
+    assert execute_automation(tmp_path, automation.id) == {
+        "ok": True, "executed": False, "reason": "not_due_or_already_claimed", "automation_id": automation.id,
+    }
+
+
 def test_interval_is_exact_across_midnight_restart_and_dst() -> None:
     anchor = datetime(2026, 3, 7, 23, 30, tzinfo=timezone.utc)
     trigger = IntervalTrigger(every_seconds=18_000, anchor_at=anchor)

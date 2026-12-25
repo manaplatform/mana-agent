@@ -390,6 +390,7 @@ DEFAULT_USER_CONFIG: dict[str, Any] = {
     "MANA_INTERNAL_PROGRAMMATIC_TOOL_CALLING": True,
     "MANA_INTERNAL_USE_REGISTERED_TOOLS": True,
     "MANA_INTERNAL_MAX_TOOL_CALLS": 50,
+    "MANA_TOOL_UTILITY_MODE": "shadow",
     "coding_engine": {
         "mode": "external",
         "internal": {
@@ -397,6 +398,7 @@ DEFAULT_USER_CONFIG: dict[str, Any] = {
             "programmatic_tool_calling": True,
             "use_registered_tools": True,
             "max_tool_calls": 50,
+            "tool_utility_mode": "shadow",
         },
         "external": {
             "provider": "codex",
@@ -641,6 +643,7 @@ FIELD_NAME_BY_ENV: dict[str, str] = {
     "MANA_INTERNAL_PROGRAMMATIC_TOOL_CALLING": "mana_internal_programmatic_tool_calling",
     "MANA_INTERNAL_USE_REGISTERED_TOOLS": "mana_internal_use_registered_tools",
     "MANA_INTERNAL_MAX_TOOL_CALLS": "mana_internal_max_tool_calls",
+    "MANA_TOOL_UTILITY_MODE": "mana_tool_utility_mode",
     "coding_engine": "coding_engine",
     "MANA_AUTO_CHAT_TOOL_SURFACE": "mana_auto_chat_tool_surface",
     "MANA_LANE_CONTRACTS": "mana_lane_contracts",
@@ -826,6 +829,7 @@ CONFIG_WRITE_ORDER = [
     "MANA_INTERNAL_PROGRAMMATIC_TOOL_CALLING",
     "MANA_INTERNAL_USE_REGISTERED_TOOLS",
     "MANA_INTERNAL_MAX_TOOL_CALLS",
+    "MANA_TOOL_UTILITY_MODE",
     "coding_engine",
     "MANA_AUTO_CHAT_TOOL_SURFACE",
     "MANA_LANE_CONTRACTS",
@@ -1530,6 +1534,7 @@ def validate_config_values(values: dict[str, Any]) -> dict[str, Any]:
             cleaned["MANA_INTERNAL_PROGRAMMATIC_TOOL_CALLING"] = ce_settings.internal.programmatic_tool_calling
             cleaned["MANA_INTERNAL_USE_REGISTERED_TOOLS"] = ce_settings.internal.use_registered_tools
             cleaned["MANA_INTERNAL_MAX_TOOL_CALLS"] = ce_settings.internal.max_tool_calls
+            cleaned["MANA_TOOL_UTILITY_MODE"] = ce_settings.internal.tool_utility_mode
         if ce_settings.external:
             cleaned["MANA_CODEX_ENABLED"] = ce_settings.external.enabled
     if "MANA_CODING_BACKEND" in cleaned:

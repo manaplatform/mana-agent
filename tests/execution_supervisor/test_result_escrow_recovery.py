@@ -19,7 +19,10 @@ from mana_agent.execution_supervisor.models import (
     EscrowResult,
     EscrowStatus,
     ExecutionState,
+    RecoveryAction,
+    RecoveryDecision,
     ResultAcknowledgement,
+    RetryCategory,
     SideEffectClassification,
     TaskRecord,
     VerificationReport,
@@ -84,6 +87,8 @@ def test_scenario_a_durable_recovery_after_caller_restart(supervisor_runtime):
     assert completed_task.state == ExecutionState.COMPLETED
 
     # Simulate restart by creating a new supervisor instance on the same store root
+    from mana_agent.execution_supervisor.recovery_runtime import invalidate_initialization_recovery
+    invalidate_initialization_recovery(supervisor.config.root)
     restarted = ExecutionSupervisor(supervisor.config, clock=clock)
 
     # Durable turn recovery lookup by authoritative execution_id
@@ -97,8 +102,11 @@ def test_scenario_a_durable_recovery_after_caller_restart(supervisor_runtime):
 
 def test_scenario_b_async_completion_and_verification(supervisor_runtime):
     """Lane and caller execute asynchronously: result persisted in escrow before verification."""
+    from mana_agent.observability.events import EventType, telemetry_scope
+
     supervisor, clock, tmp_path = supervisor_runtime
     task, attempt_id, token = _start_task(supervisor, tmp_path)
+    events = []
 
     # Set completion contract requiring an artifact
     supervisor.set_completion_contract(
@@ -114,12 +122,13 @@ def test_scenario_b_async_completion_and_verification(supervisor_runtime):
     )
 
     # Submit result before artifact is created (verification fails/remains pending)
-    supervisor.submit_result(
-        task.task_id,
-        attempt_id=attempt_id,
-        lease_token=token,
-        payload={"chat_result": {"answer": "Pending check.", "mode": "chat"}},
-    )
+    with telemetry_scope(events.append):
+        supervisor.submit_result(
+            task.task_id,
+            attempt_id=attempt_id,
+            lease_token=token,
+            payload={"chat_result": {"answer": "Pending check.", "mode": "chat"}},
+        )
 
     # Caller checks status while verification is pending
     lookup_pending = supervisor.get_verified_execution_result(task.task_id)
@@ -128,7 +137,13 @@ def test_scenario_b_async_completion_and_verification(supervisor_runtime):
 
     # Async worker creates expected artifact and triggers verification
     (tmp_path / "out.txt").write_text("completed artifact", encoding="utf-8")
-    supervisor.verify_completion(task.task_id)
+    with telemetry_scope(events.append):
+        supervisor.verify_completion(task.task_id)
+    checks = [event for event in events if event.event_type in {EventType.VERIFICATION_STARTED, EventType.VERIFICATION_COMPLETED}]
+    first, failure, retry, success = checks
+    assert first.span_id == failure.span_id and failure.status == "failed"
+    assert retry.span_id == success.span_id and success.status == "success"
+    assert retry.span_id != first.span_id
 
     lookup_done = supervisor.get_verified_execution_result(task.task_id)
     assert lookup_done.status == EscrowLookupStatus.FOUND
@@ -149,6 +164,8 @@ def test_scenario_c_in_memory_result_lost_gateway_recovery(supervisor_runtime):
     )
 
     # Clean supervisor instance with no in-memory cache
+    from mana_agent.execution_supervisor.recovery_runtime import invalidate_initialization_recovery
+    invalidate_initialization_recovery(supervisor.config.root)
     fresh_supervisor = ExecutionSupervisor(supervisor.config, clock=clock)
     lookup = fresh_supervisor.get_verified_execution_result(task.task_id)
     assert lookup.status == EscrowLookupStatus.FOUND
@@ -654,6 +671,46 @@ def test_scenario_p_terminal_failure_crash_repaired_from_escrow(tmp_path):
     assert recovered_task.state == ExecutionState.FAILED
     assert recovered_task.result_id == "res_fail_001"
     assert recovered_task.failure_reason == "unrecoverable sandbox error"
+
+
+@pytest.mark.parametrize("retry_succeeds", [True, False])
+def test_retry_escrow_is_fenced_to_its_attempt(supervisor_runtime, retry_succeeds):
+    supervisor, clock, tmp_path = supervisor_runtime
+    task, first_attempt, _ = _start_task(supervisor, tmp_path)
+    failed = supervisor.transition(task.task_id, ExecutionState.FAILED, reason="First attempt failed")
+    first_result = supervisor.store.get_result(failed.result_id)
+    assert first_result.attempt_id == first_attempt
+    supervisor.retry(task.task_id, RecoveryDecision(
+        decision_id="test-retry", task_id=task.task_id, action=RecoveryAction.RETRY,
+        retry_category=RetryCategory.MODEL, reason="Authorized retry", same_task_retry_authorized=True,
+        safe_to_continue=True,
+    ))
+    supervisor.recover()
+    assert supervisor.store.get_task(task.task_id).state == ExecutionState.RETRY_SCHEDULED
+    clock.advance(2)
+    supervisor.release_retry(task.task_id)
+    attempt, token = supervisor.acquire_lease(task.task_id, owner="retry-worker")
+    supervisor.start(task.task_id, attempt_id=attempt.attempt_id, lease_token=token)
+
+    # Existing stores may still have the historical result linked on the active task.
+    supervisor.store.update_task(task.task_id, lambda current: setattr(current, "result_id", first_result.result_id))
+    assert supervisor.get_verified_execution_result(task.task_id).status == EscrowLookupStatus.EXECUTION_STILL_RUNNING
+    assert task.task_id not in supervisor.recover().recovered
+    current = supervisor.store.get_task(task.task_id)
+    assert current.state == ExecutionState.RUNNING
+    assert current.lease_expires_at == attempt.lease_expires_at
+
+    if retry_succeeds:
+        supervisor.submit_result(task.task_id, attempt_id=attempt.attempt_id, lease_token=token,
+                                 payload={"chat_result": {"answer": "Retry succeeded", "mode": "chat"}})
+    else:
+        supervisor.transition(task.task_id, ExecutionState.FAILED, reason="Retry also failed")
+    supervisor.store.save_result(first_result)
+    final = supervisor.get_verified_execution_result(task.task_id)
+    assert final.result.attempt_id == attempt.attempt_id
+    assert final.is_verified == retry_succeeds
+    assert supervisor.store.get_result(first_result.result_id).attempt_id == first_attempt
+    assert supervisor.store.get_result_by_execution_id(task.task_id).result_id == final.result.result_id
 
 
 def test_scenario_q_concurrent_writers_and_conflicting_write_race(supervisor_runtime):

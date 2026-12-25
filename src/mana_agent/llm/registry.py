@@ -88,7 +88,7 @@ class ModelCapabilityRegistry:
                     saved.observations[name] = [fact for fact in saved.observations[name] if fact.source != "override"]
                 saved = self._refresh(saved)
                 profiles.append(saved.model_dump(mode="json"))
-            atomic_write_json(self.cache_path, {"schema_version": 1, "profiles": profiles})
+            atomic_write_json(self.cache_path, {"schema_version": 1, "profiles": profiles}, indent=None)
         self.cache_path.chmod(0o600)
 
     def register(self, profile: ModelProfile, *, persist: bool = False) -> None:
@@ -168,6 +168,7 @@ GLOBAL_CAPABILITY_REGISTRY = ModelCapabilityRegistry()
 def resolve_profile(provider: str, model: str, *, endpoint: str = "", api_version: str = "", transport: str = "",
                     configuration: dict[str, Any] | None = None, credential_revision: str = "",
                     catalog_records: Any = None) -> ModelProfile:
+    from mana_agent.config.model_catalog import is_qwen_token_plan
     from mana_agent.config.provider_registry import PROVIDERS, inference_protocol_for_model, model_id_for_provider
     from mana_agent.config.user_config import get_setting, load_model_cache
     try:
@@ -227,7 +228,8 @@ def resolve_profile(provider: str, model: str, *, endpoint: str = "", api_versio
                     profile = GLOBAL_CAPABILITY_REGISTRY.merge(profile, {name: fact.model_copy(update={"scope": scope})})
     # A refresh can explicitly omit previously known facts. Preserve that
     # observation instead of repopulating the profile from bootstrap defaults.
-    if not profile.is_known and not any(profile.observations.values()):
+    token_plan = is_qwen_token_plan(provider, endpoint)
+    if not token_plan and not profile.is_known and not any(profile.observations.values()):
         from mana_agent.config.model_catalog import normalize_capabilities, maintained_token_limits, ModelCapability
         caps = normalize_capabilities(provider, model)
         if caps:
@@ -264,7 +266,12 @@ def resolve_profile(provider: str, model: str, *, endpoint: str = "", api_versio
                 facts["max_output_tokens"] = observation(limits[1], source="provider", scope=scope)
             if facts:
                 profile = GLOBAL_CAPABILITY_REGISTRY.merge(profile, facts)
-    if profile.supports("tool_calling") and not profile.supports("tool_choice") and provider in {"openai", "anthropic", "azure", "azure_openai"}:
+    if (
+        profile.supports("tool_calling")
+        and not profile.supports("tool_choice")
+        and provider in {"openai", "anthropic", "azure", "azure_openai"}
+        and not token_plan
+    ):
         tool_choice_fact = observation(["auto", "required", "none", "function"], source="provider", scope=scope)
         profile = GLOBAL_CAPABILITY_REGISTRY.merge(profile, {"tool_choice": tool_choice_fact})
     overrides = get_setting("MANA_MODEL_CAPABILITY_OVERRIDES", []) or []

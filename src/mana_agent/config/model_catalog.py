@@ -6,6 +6,12 @@ from typing import Any, Iterable
 
 from mana_agent.config.provider_registry import qualify_model_id
 
+QWEN_TOKEN_PLAN_BASE_URL = "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1"
+
+
+def is_qwen_token_plan(provider: str, base_url: str) -> bool:
+    return provider in {"custom", "openai", "openrouter"} and base_url.rstrip("/") == QWEN_TOKEN_PLAN_BASE_URL
+
 
 class ModelCapability(str, Enum):
     TEXT_GENERATION = "text_generation"
@@ -24,6 +30,19 @@ class ModelCapability(str, Enum):
     REALTIME = "realtime"
     AUDIO_INPUT = "audio_input"
     VIDEO_INPUT = "video_input"
+
+
+# QwenCloud returns bare IDs for the whole plan, including media models.
+# https://docs.qwencloud.com/token-plan/personal/token-plan-personal-overview
+# These facts classify returned records only. They never seed a catalog.
+_QWEN_TOKEN_PLAN_TEXT_MODELS = frozenset({
+    "auto", "decision-model",
+    "qwen4-max", "qwen4-35b-a3b", "qwen3.8-max", "qwen3.8-flash",
+    "qwen3.7-max", "qwen3.7-plus", "qwen3.6-flash",
+    "glm-5.4", "glm-5.3", "glm-5.2",
+    "deepseek-v4-pro", "deepseek-v4-pro-0813", "deepseek-v4-flash-0731",
+    "deepseek-v4.1-flash", "deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1214",
+})
 
 
 class ModelPurpose(str, Enum):
@@ -1013,10 +1032,23 @@ def extract_capabilities_from_record(item: dict[str, Any]) -> set[ModelCapabilit
     return capabilities
 
 
-def descriptors_from_catalog(provider: str, records: Iterable[str | dict[str, Any]], *, source: str = "discovered") -> list[ModelDescriptor]:
+def descriptors_from_catalog(
+    provider: str,
+    records: Iterable[str | dict[str, Any]],
+    *,
+    source: str = "discovered",
+    base_url: str = "",
+) -> list[ModelDescriptor]:
     p_norm = str(provider or "").strip().lower()
     if p_norm in {"x-ai", "grok"}:
         p_norm = "xai"
+    token_plan = is_qwen_token_plan(p_norm, base_url)
+    public_models = {}
+    if token_plan:
+        from mana_agent.llm.capabilities import ModelProfile, metadata_facts
+        from mana_agent.llm.discovery import cached_token_plan_models
+
+        public_models = cached_token_plan_models(p_norm, base_url)
     result: list[ModelDescriptor] = []
     for record in records:
         if isinstance(record, str):
@@ -1027,10 +1059,28 @@ def descriptors_from_catalog(provider: str, records: Iterable[str | dict[str, An
             metadata = dict(record)
         if not model_id:
             continue
+        if token_plan and metadata.get("_mana_endpoint") == "/models":
+            # Older OpenRouter caches label every unclassified /models record as text.
+            # Reclassify from the original fields and the Token Plan catalog.
+            metadata.pop("capabilities", None)
         extracted_caps = extract_capabilities_from_record(metadata)
-        capabilities = normalize_capabilities(p_norm, model_id, extracted_caps)
+        capabilities = normalize_capabilities("custom" if token_plan else p_norm, model_id, extracted_caps)
         context_window = metadata.get("context_length") or metadata.get("context_window")
         max_output_tokens = metadata.get("max_output_tokens") or metadata.get("max_completion_tokens")
+        external = public_models.get(model_id)
+        if isinstance(external, dict) and external.get("id", model_id) == model_id:
+            facts = metadata_facts(external, source="models.dev")
+            provider_facts = metadata_facts(metadata, source="provider")
+            if "output_modalities" in provider_facts:
+                # An explicit output list supersedes public modality claims.
+                facts = {name: fact for name, fact in facts.items() if not name.startswith("output_")}
+            facts.update(provider_facts)
+            profile = ModelProfile(provider=p_norm, model_id=model_id, facts=facts)
+            capabilities |= _profile_capabilities(profile)
+            context_window = context_window or profile.context_window
+            max_output_tokens = max_output_tokens or profile.max_output_tokens
+        if token_plan and not capabilities and model_id in _QWEN_TOKEN_PLAN_TEXT_MODELS:
+            capabilities = frozenset({ModelCapability.TEXT_GENERATION})
         try:
             context_window = int(context_window) if context_window is not None else None
         except (TypeError, ValueError):

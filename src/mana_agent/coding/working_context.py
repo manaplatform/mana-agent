@@ -7,7 +7,7 @@ from hashlib import sha256
 from pydantic import BaseModel, ConfigDict, Field
 
 from mana_agent.repository_evidence.models import EvidenceRef, relative_source
-from mana_agent.repository_evidence.observations import source_rows
+from mana_agent.repository_evidence.observations import source_rows, source_stamps
 
 
 class CodingContextSelection(BaseModel):
@@ -34,9 +34,9 @@ def _fresh_sources(root, payload, check, allowed=()):
 
     versions = {}
     stale = set()
-    for row in source_rows(payload):
+    stamps = (stamp for row in source_rows(payload) for stamp in source_stamps(row))
+    for stamp in stamps:
         check()
-        stamp = row["source_evidence"]
         path = stamp.get("path")
         if stamp.get("source_kind") == "directory":
             continue
@@ -242,6 +242,15 @@ def working_context_summary(progress, execution_state) -> str:
             fields.append(f"Observed diagnostic: {diagnostic.get('message', '')[:160]}.")
             if latest.get("output_artifact_ref"):
                 fields.append(f"Retained output: {latest['output_artifact_ref']}.")
+        recommendation = latest.get("verification_recommendation") or latest.get("recommendation")
+        if isinstance(recommendation, str) and recommendation:
+            fields.append(recommendation[:240])
+        elif isinstance(recommendation, dict) and recommendation.get("recommendation"):
+            fields.append(str(recommendation["recommendation"])[:240])
+    elif execution_state.changed_files:
+        pending = getattr(execution_state, "verification_recommendation", None)
+        if isinstance(pending, dict) and pending.get("recommendation"):
+            fields.append(str(pending["recommendation"])[:240])
     if progress.recovering:
         fields.append("A bounded recovery window is active.")
     return " ".join(fields)

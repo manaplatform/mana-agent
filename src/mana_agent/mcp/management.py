@@ -287,8 +287,26 @@ def import_servers(prepared: list[tuple[McpServerConfig, dict[str, str]]]) -> No
 def connection_receipt(result: dict) -> dict:
     status = result["status"]
     if status == "connected":
-        tools = [{"name": safe_text(tool["name"], 160), "description": safe_text(tool["description"], 400)}
-                 for tool in result["tools"][:200]]
+        from mana_agent.mcp.tools import mcp_registrations
+
+        rows = result["tools"]
+        providers = {row.get("server_id", "") for row in rows}
+        try:
+            registered = {
+                (registration.provider.removeprefix("mcp:"), name): registration
+                for provider in providers
+                for name, registration in mcp_registrations(provider, rows)
+            }
+        except ValueError:
+            return {"status": "failed", "message": "The server reported conflicting tool names."}
+        tools = []
+        for row in rows[:200]:
+            item = registered.get((row.get("server_id", ""), row["name"]))
+            if item is None:
+                continue
+            tools.append({**item.describe(), "name": safe_text(row["name"], 160),
+                          "description": safe_text(item.description, 400),
+                          "available": True, "unavailability_reason": ""})
         return {"status": status, "tools": tools, "total": len(result["tools"]),
                 "verified_at": datetime.now(timezone.utc).isoformat()}
     messages = {

@@ -130,25 +130,42 @@ class QnAChain:
             provider=self.provider,
             model=self.model,
         )
-        tools = list(context_tools or [])
-        tool_map: dict[str, Any] = {
-            t.name: t for t in tools if hasattr(t, "name") and isinstance(t.name, str)
-        }
+        from pathlib import Path
 
-        active_llm = self.llm
-        if tool_map and hasattr(self.llm, "with_tools") and callable(getattr(self.llm, "with_tools", None)):
-            try:
-                active_llm = self.llm.with_tools(list(tool_map.values()))
-            except Exception:
-                active_llm = self.llm
+        from mana_agent.services.activity_context import current_activity_context
+        from mana_agent.tool_runtime.gateway import ToolCallGate, indexed_bindings
+
+        activity = current_activity_context()
+        tool_map = indexed_bindings(
+            tool for tool in context_tools or ()
+            if activity is not None or getattr(tool, "name", "") == "conversation_context_read"
+        )
         tool_gate = None
         if tool_map:
-            from mana_agent.services.activity_context import current_activity_context
-            from mana_agent.multi_agent.runtime.tool_call_gate import ToolCallGate
-            from pathlib import Path
-            context = current_activity_context()
-            if context is not None:
-                tool_gate = ToolCallGate(root=Path.cwd(), tools=tool_map, task_id=context.task_id, repository_read_only=True)
+            task_id = getattr(activity, "task_id", "") or f"conversation-{uuid.uuid4().hex}"
+            tool_gate = ToolCallGate(root=Path.cwd(), tools=tool_map, task_id=task_id,
+                                     repository_read_only=True, allow_local=activity is None)
+
+        active_llm = self.llm
+        if tool_map and callable(getattr(active_llm, "with_tools", None)):
+            try:
+                active_llm = active_llm.with_tools(list(tool_map.values()))
+            except Exception:
+                active_llm = self.llm
+
+        def read_context(name, args, call_id):
+            from mana_agent.context_cost.compression import normalize_permitted_result
+
+            try:
+                result = tool_gate.invoke(name, args, call_id=call_id)
+            except (ValueError, PermissionError) as exc:
+                result = json.dumps({"ok": False, "error": str(exc),
+                                     "error_code": getattr(exc, "code", "TOOL_REJECTED")})
+            governor = getattr(self.llm, "context_cost_governor", None)
+            if governor is not None and getattr(governor, "enabled", False):
+                return governor.prepare_tool_result(result, tool_name=name, tool_call_id=call_id, turn_id="qna_chat")
+            normalized = normalize_permitted_result(result)
+            return normalized if isinstance(normalized, str) else json.dumps(normalized, ensure_ascii=False, default=str)
 
         messages: list[Any] = [
             SystemMessage(
@@ -161,26 +178,35 @@ class QnAChain:
         user_content = multimodal_content if multimodal_content is not None else question
         messages.append(UserMessage(content=user_content))
 
-        if on_answer_delta and not tool_map and isinstance(active_llm, NativeLLMEngine) and active_llm.profile().supports("streaming"):
-            from mana_agent.execution.manager import run_sync
-
-            async def stream_answer() -> str:
-                final = None
-                async for event in active_llm.stream(messages):
-                    if event.type == "text.delta":
-                        on_answer_delta(event.delta)
-                    elif event.type == "completed":
-                        final = event.response
-                if final is None:
-                    raise RuntimeError("The conversational response stream did not complete.")
-                return extract_model_text(final.content)
-
-            return run_sync(stream_answer())
+        profile = active_llm.profile() if isinstance(active_llm, NativeLLMEngine) else None
+        can_stream = bool(
+            on_answer_delta
+            and profile is not None
+            and profile.supports("streaming")
+            and (not tool_map or profile.supports("tool_call_streaming"))
+        )
 
         continuation = None
         max_retrieval_rounds = 2
+        response = None
         for _ in range(max_retrieval_rounds + 1):
-            response = active_llm.generate_sync(messages, continuation=continuation)
+            if can_stream:
+                from mana_agent.execution.manager import run_sync
+
+                async def stream_answer():
+                    final = None
+                    async for event in active_llm.stream(messages, continuation=continuation):
+                        if event.type == "text.delta" and event.delta:
+                            on_answer_delta(event.delta)
+                        elif event.type == "completed":
+                            final = event.response
+                    if final is None:
+                        raise RuntimeError("The conversational response stream did not complete.")
+                    return final
+
+                response = run_sync(stream_answer())
+            else:
+                response = active_llm.generate_sync(messages, continuation=continuation)
             continuation = getattr(response, "continuation", None)
 
             # Check for structured tool calls first
@@ -195,79 +221,28 @@ class QnAChain:
                     args = tc.get("args") or {}
                     call_id = tc.get("id") or f"call_{uuid.uuid4().hex[:8]}"
                     if fn_name in tool_map:
-                        tool = tool_map[fn_name]
-                        try:
-                            if tool_gate is not None:
-                                tool_res = tool_gate.invoke(fn_name, args, call_id=call_id)
-                            elif hasattr(tool, "call") and callable(tool.call):
-                                tool_res = tool.call(args)
-                            elif hasattr(tool, "invoke") and callable(tool.invoke):
-                                tool_res = tool.invoke(args)
-                            elif callable(tool):
-                                tool_res = tool(**args)
-                            else:
-                                tool_res = str(tool)
-                        except Exception as exc:
-                            tool_res = f'{{"error": "{exc}"}}'
-                        governor = getattr(self.llm, "context_cost_governor", None)
-                        if governor is not None and getattr(governor, "enabled", False):
-                            rendered_res = governor.prepare_tool_result(
-                                tool_res,
-                                tool_name=fn_name,
-                                tool_call_id=call_id,
-                                turn_id="qna_chat",
-                            )
-                        else:
-                            from mana_agent.context_cost.compression import normalize_permitted_result
-                            norm = normalize_permitted_result(tool_res)
-                            rendered_res = norm if isinstance(norm, str) else json.dumps(norm, ensure_ascii=False, default=str)
+                        rendered_res = read_context(fn_name, args, call_id)
                         messages.append(ToolResultMessage(content=rendered_res, tool_call_id=call_id, caller=tc.get("caller")))
                 continue
 
-            content_text = extract_model_text(getattr(response, "content", response))
+            content_text = extract_model_text(getattr(response, "content", response)).strip()
+            # Older providers can emit an explicit text invocation for the single
+            # bounded conversation lookup. Decode that wire format into the same
+            # admitted call and keep the resulting data out of the user role.
+            legacy_call = re.fullmatch(r"(?:\*\*)?\[Tool Call:\s*(conversation_context_read)\](?:\*\*)?", content_text)
+            if legacy_call and legacy_call[1] in tool_map:
+                name = legacy_call[1]
+                call_id = f"call_{uuid.uuid4().hex[:8]}"
+                arguments = {"query": question, "max_turns": 3}
+                messages.append(AssistantMessage(content="", tool_calls=[
+                    {"name": name, "args": arguments, "id": call_id},
+                ]))
+                messages.append(ToolResultMessage(content=read_context(name, arguments, call_id), tool_call_id=call_id))
+                # The provider receipt describes the original text, so replay
+                # the locally translated history without that receipt.
+                continuation = None
+                continue
 
-            # Check for text-based tool call strings emitted directly by model
-            match = re.search(r"\[Tool Call:\s*([a-zA-Z0-9_]+)\]", content_text, re.IGNORECASE)
-            if match and tool_map:
-                matched_tool_name = match.group(1)
-                if matched_tool_name in tool_map:
-                    tool = tool_map[matched_tool_name]
-                    try:
-                        if tool_gate is not None:
-                            tool_res = tool_gate.invoke(matched_tool_name, {"query": question, "max_turns": 3}, call_id=f"call_{uuid.uuid4().hex[:8]}")
-                        elif hasattr(tool, "call") and callable(tool.call):
-                            tool_res = tool.call({"query": question, "max_turns": 3})
-                        elif hasattr(tool, "invoke") and callable(tool.invoke):
-                            tool_res = tool.invoke({"query": question, "max_turns": 3})
-                        elif callable(tool):
-                            tool_res = tool(query=question, max_turns=3)
-                        else:
-                            tool_res = str(tool)
-                    except Exception as exc:
-                        tool_res = f'{{"error": "{exc}"}}'
-                    governor = getattr(self.llm, "context_cost_governor", None)
-                    if governor is not None and getattr(governor, "enabled", False):
-                        rendered_res = governor.prepare_tool_result(
-                            tool_res,
-                            tool_name=matched_tool_name,
-                            tool_call_id=f"call_{uuid.uuid4().hex[:8]}",
-                            turn_id="qna_chat",
-                        )
-                    else:
-                        from mana_agent.context_cost.compression import normalize_permitted_result
-                        norm = normalize_permitted_result(tool_res)
-                        rendered_res = norm if isinstance(norm, str) else json.dumps(norm, ensure_ascii=False, default=str)
-                    messages.append(AssistantMessage(content=content_text))
-                    messages.append(
-                        UserMessage(
-                            content=(
-                                f"Retrieved context for `{matched_tool_name}`:\n{rendered_res}\n\n"
-                                "Please answer the user's conversational request now using the context above."
-                            )
-                        )
-                    )
-                    continue
-
-            return content_text.strip()
+            return content_text
 
         return extract_model_text(getattr(response, "content", response)).strip()

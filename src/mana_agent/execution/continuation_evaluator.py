@@ -11,6 +11,7 @@ from mana_agent.execution.continuation_decision import (
     ContinuationDecision,
     ContinuationDecisionError,
     CodingContinuationDecision,
+    DebuggingHandoffDecision,
 )
 from mana_agent.utils.text import extract_model_text
 from mana_agent.batch.policy import BatchPending
@@ -145,6 +146,7 @@ class ContinuationEvaluator:
         independent_verification_status: str | None = None,
         taskboard_progress: dict[str, Any] | None = None,
         coding_context: dict[str, Any] | None = None,
+        debugging_handoff: bool = False,
     ) -> ContinuationDecision:
         if self.llm is None or not callable(getattr(self.llm, "generate_sync", None)):
             raise ContinuationDecisionError(
@@ -192,10 +194,20 @@ class ContinuationEvaluator:
             }
 
         system_prompt = _CONTINUATION_PROMPT
+        decision_schema = ContinuationDecision
         if coding_context is not None:
             from mana_agent.coding_research_contracts import CODING_RESEARCH_DECISION_INSTRUCTION
             system_prompt += "\n" + CODING_RESEARCH_DECISION_INSTRUCTION
             payload["coding_context"] = coding_context
+            decision_schema = CodingContinuationDecision
+        if debugging_handoff:
+            decision_schema = DebuggingHandoffDecision
+            system_prompt += (
+                "\nThe current coding result is a pending debugging handoff. For this request, choose only "
+                "CONTINUE, REPLAN, WAIT_FOR_USER, or BLOCKED and set goal_satisfied to false. "
+                "Specify the next investigation or verification in remaining_work when work can continue, "
+                "including when research has identified a likely fix. Evaluate completion after a fresh coding result."
+            )
 
         messages = [
             SystemMessage(content=system_prompt),
@@ -203,7 +215,7 @@ class ContinuationEvaluator:
         ]
 
         try:
-            response = self.llm.decide_sync(messages, CodingContinuationDecision if coding_context is not None else ContinuationDecision)
+            response = self.llm.decide_sync(messages, decision_schema)
             decision = _coerce_continuation_decision(response, task_id=task_id, strict=coding_context is not None)
 
             if decision.task_id != task_id:

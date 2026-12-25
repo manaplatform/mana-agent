@@ -1,6 +1,7 @@
 """Production coding adapter delivery, steering and Activity regression coverage."""
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -8,6 +9,7 @@ import pytest
 from mana_agent.chat.activity import project_activity
 from mana_agent.chat.execution_trace import ExecutionTrace, classify_activity_category
 from mana_agent.execution.autonomous_controller import AutonomousExecutionController
+from mana_agent.execution.continuation_decision import CodingContinuationDecision
 from mana_agent.execution.continuation_evaluator import ContinuationEvaluator
 from mana_agent.gateway.config import ChatGatewayConfig
 from mana_agent.gateway.turn_engine import process_chat_turn
@@ -33,8 +35,17 @@ def run_turn(case, agent, **overrides):
 
 
 @pytest.mark.parametrize("backend", ["internal", "external"])
-def test_research_returns_to_same_task_backend_and_thread(coding_research_case, tmp_path, backend):
+def test_research_returns_to_same_task_backend_and_thread(coding_research_case, tmp_path, backend, monkeypatch):
     c = coding_research_case
+    schemas = []
+    decide_sync = c.model.decide_sync
+
+    def record_schema(messages, schema, **kwargs):
+        schemas.append(schema)
+        return decide_sync(messages, schema, **kwargs)
+
+    monkeypatch.setattr(c.model, "decide_sync", record_schema)
+
     class Agent:
         supports_gateway_task_identity = True
         active_engine_mode = backend
@@ -57,11 +68,18 @@ def test_research_returns_to_same_task_backend_and_thread(coding_research_case, 
         "summary": "Inspect the migration guide and match widget 2.0", "source_urls": ["https://docs.example.org/migration"], "applicability": "uncertain"}),
         c.decision("FINALIZE")]
     result = run_turn(c, agent)
+    assert len(schemas) == 3
+    for schema in schemas[:2]:
+        assert set(schema.model_json_schema()["properties"]["action"]["enum"]) == {
+            "CONTINUE", "REPLAN", "WAIT_FOR_USER", "BLOCKED",
+        }
+    assert schemas[2] is CodingContinuationDecision
     assert len(agent.calls) == 2
     assert agent.calls[1][1]["coding_continuation_id"].startswith("research-")
     assert len(c.router.calls) == 1
     assert agent.resume_thread_id == "original-thread"
-    assert result.used_coding_agent
+    assert result.used_coding_agent and not result.error
+    assert result.answer == "Applied researched fix"
 
 
 def test_invalid_main_decision_stops_without_another_coding_attempt(coding_research_case, tmp_path):
@@ -78,6 +96,75 @@ def test_invalid_main_decision_stops_without_another_coding_attempt(coding_resea
     assert result.error_code == "CODING_RESEARCH_DECISION_INVALID"
     assert result.retry_possible is False
     assert result.payload["pending_required_work"]
+
+
+@pytest.mark.parametrize("receipt_matches", [True, False])
+def test_retry_of_failed_native_handoff_requires_exact_missing_reply(coding_research_case, tmp_path, monkeypatch, receipt_matches):
+    from mana_agent.execution.continuation_decision import ContinuationDecision
+    from mana_agent.execution_supervisor.models import (
+        ExecutionState, RecoveryAction, RecoveryDecision, RetryCategory, SideEffectClassification,
+    )
+    from mana_agent.llm.engine import _conversation_fingerprint
+    from mana_agent.llm.messages import AssistantMessage, UserMessage, messages_from_records
+    from mana_agent.llm.types import ContinuationState
+
+    c = coding_research_case
+    c.supervisor.store.update_task(c.item.task_id, lambda task: setattr(task, "side_effect_classification", SideEffectClassification.READ_ONLY))
+    reply = json.dumps({"summary": "Need upstream evidence", "debugging_report": c.report})
+    saved_reply = reply if receipt_matches else reply.replace("Need upstream evidence", "Need another source")
+    history = [UserMessage(c.goal), AssistantMessage(reply)]
+    receipt = ContinuationState(
+        provider="openai", model="fixture", endpoint="responses", message_count=len(history),
+        message_fingerprint=_conversation_fingerprint(history),
+        items=[{"type": "message", "role": "assistant", "content": [
+            {"type": "output_text", "text": saved_reply},
+        ]}],
+    )
+    preserved = {"executed_operations": [], "changed_files": [], "commands_run": [], "verification_results": []}
+    saved = {**preserved, "native_messages": [history[0].model_dump(mode="json")],
+             "native_continuation": receipt.model_dump(mode="json"), "native_pending_calls": []}
+    runtime = c.runtime()
+    decision = ContinuationDecision.model_validate(c.decision(remaining_work="Continue the existing investigation"))
+    delivery = runtime.prepare_delivery(decision, {**c.result, "continuation_context": saved})
+    ticket = delivery["continuation_id"]
+    runtime.begin_delivery(ticket)
+    runtime.acknowledge_delivery(ticket, {
+        "status": "failed", "backend": "internal", "error_code": "INTERNAL_EXECUTION_FAILED",
+        "continuation_context": {**preserved, "coding_continuation_id": ticket,
+                                 "native_messages": [], "native_continuation": None, "native_pending_calls": []},
+    })
+    c.supervisor.transition(c.item.task_id, ExecutionState.FAILED, reason="INTERNAL_EXECUTION_FAILED")
+    monkeypatch.setattr(c.supervisor.retry_policy, "backoff_seconds", lambda *_: 0)
+    c.supervisor.retry(c.item.task_id, RecoveryDecision(
+        decision_id="retry-debugging-handoff", task_id=c.item.task_id,
+        action=RecoveryAction.RETRY, retry_category=RetryCategory.MODEL,
+        reason="Operator retry", same_task_retry_authorized=True, safe_to_continue=True,
+    ))
+    c.supervisor.release_retry(c.item.task_id)
+    c.task, c.lease = c.supervisor.acquire_lease(c.item.task_id, owner="retry-worker")
+    c.supervisor.start(c.item.task_id, attempt_id=c.task.attempt_id, lease_token=c.lease)
+
+    dispatched = []
+
+    def generate(request, **kwargs):
+        dispatched.append(kwargs["coding_continuation_id"])
+        context = kwargs["coding_resume_context"]
+        assert _conversation_fingerprint(messages_from_records(context["native_messages"])) == receipt.message_fingerprint
+        assert context["executed_operations"] == saved["executed_operations"]
+        assert kwargs["gateway_task_id"] == c.item.task_id
+        return {"status": "completed", "answer": "Resumed debugging"}
+
+    agent = SimpleNamespace(working_directory=tmp_path, active_engine_mode="internal",
+                            supports_gateway_task_identity=True, generate=generate)
+    c.model.responses = [c.decision("FINALIZE")]
+    result = run_turn(c, agent)
+    if receipt_matches:
+        new_ticket, = dispatched
+        assert new_ticket != ticket
+        assert result.answer == "Resumed debugging" and not result.error
+    else:
+        assert not dispatched
+        assert result.error_code == "INTERNAL_EXECUTION_FAILED"
 
 
 def test_live_steering_is_consumed_before_coding_resumes(coding_research_case, tmp_path):
@@ -112,9 +199,15 @@ def test_research_activity_is_public_and_stays_in_coding_box():
 
 
 def test_inspection_uses_only_observed_sources_and_no_mutation_tools(coding_research_case):
+    from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
+
     c = coding_research_case
     inspected = []
     def inspect(url):
+        request = current_operation().request
+        assert request.tool_identity == "browser:browser_inspect"
+        assert request.task_id == c.item.task_id
+        assert request.arguments == {"url": url}
         inspected.append(url)
         return {"ok": True, "url": url, "text": "Version 2 migration guide"}
     inspect_plan = {"objective": "Inspect version applicability", "inspect_urls": ["https://docs.example.org/migration"]}

@@ -258,12 +258,11 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
         engine.extra_tools.update(runtime.get("registered_tools", {}))
         for name in ("execution_registry", "tool_authorize", "execution_supervisor", "taskboard", "batch_manager", "batch_authorize",
                      "batch_authority", "batch_autonomous_config", "model", "provider", "charge_model", "charge_tool",
-                     "save_native_continuation", "validate_adaptive_completion", "allowed_tools", "renew_coding_budget",
-                     "renewal_tool_headroom", "renewal_turn_headroom", "resume_coding_action"):
+                     "save_native_continuation", "validate_adaptive_completion", "allowed_tools",
+                     "adaptive_usage_estimates_only", "resume_coding_action"):
             if name in runtime:
                 setattr(engine, name, runtime[name])
-        available_calls = engine.max_tool_calls + runtime.get("adaptive_tool_calls_added", 0) - runtime.get("adaptive_tool_calls_used", 0)
-        engine.max_tool_calls = max(0, min(available_calls, int(runtime.get("remaining_tool_calls", available_calls))))
+        engine.max_tool_calls = max(0, min(engine.max_tool_calls, int(runtime.get("remaining_tool_calls", engine.max_tool_calls))))
         engine.max_model_turns = int(runtime.get("remaining_model_turns", 120))
         if "max_no_progress_cycles" in runtime:
             engine.max_no_progress_cycles = runtime["max_no_progress_cycles"]
@@ -279,11 +278,13 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
         for tool in [*runtime.get("context_tools", []), *evidence_tools]:
             def invoke_context(_tool=tool, **arguments):
                 return _tool.call(arguments)
+            from mana_agent.tool_runtime.gateway import registration_for_binding
+
+            registration = registration_for_binding(tool)
+            if registration is None:
+                raise ValueError(f"Coding context tool {tool.name!r} has no registration")
+            invoke_context.tool_registration = registration
             invoke_context.input_model = tool.input_model
-            from mana_agent.tools.contracts import ToolContract
-            invoke_context.tool_contract = ToolContract(name=tool.name, description=tool.description,
-                input_schema=tool.input_model.model_json_schema(), output_schema={}, error_format={},
-                required_capability="context", effect="read_only", repository_operation=False)
             engine.extra_tools[tool.name] = invoke_context
         policy = TaskExecutionPolicy.model_validate(kwargs.get("execution_policy") or {})
         allowed_files: list[str] = list(kwargs.get("coding_mode_files") or [])

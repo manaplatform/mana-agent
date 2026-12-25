@@ -101,7 +101,7 @@ python scripts/benchmark_repository_intelligence.py --variant candidate --naviga
   --rounds 5 --approve-fixture-checks --output /tmp/mana-coding-paired.json
 python scripts/benchmark_repository_intelligence.py --variant candidate --navigation structure \
   --case ambiguous-method --rounds 5 --approve-fixture-checks --output /tmp/mana-coding-symbol.json
-python scripts/benchmark_verification_intelligence.py
+python scripts/benchmark_verification_intelligence.py --split calibration --output /tmp/p1-e0-calibration
 ```
 
 For an authorized live comparison, use the fixture runner's `--live` option,
@@ -175,7 +175,7 @@ python scripts/swe_bench/runner.py --dataset-revision c104f840cc67f8b6eec6f759eb
 ```
 
 [Dataset](https://huggingface.co/datasets/princeton-nlp/SWE-bench_Verified/tree/c104f840cc67f8b6eec6f759ebc8b2693d585d4a)
-· [Runner and grading commands](swe-bench.md#paired-native-comparisons)
+· [Runner and grading commands](swe-bench.md#run-the-panel)
 
 ## CI and release gate
 

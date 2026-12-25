@@ -86,6 +86,33 @@ def test_openrouter_structured_output_requires_parameters_and_preserves_endpoint
     assert "extra_body" not in adapter.encode(request())
 
 
+def test_qwen_token_plan_chat_function_round_trip():
+    from mana_agent.config.model_catalog import QWEN_TOKEN_PLAN_BASE_URL
+
+    adapter = OpenAIProvider(
+        provider="openrouter", api_key="fixture", base_url=QWEN_TOKEN_PLAN_BASE_URL,
+        endpoint="chat_completions",
+    )
+    selected = InferenceRequest(
+        provider="openrouter", model="deepseek-v4.1-flash", messages=[UserMessage("Call echo")],
+        tools=[{"name": "echo", "parameters": {"type": "object"}}],
+    )
+    body = adapter.encode(selected)
+    assert body["tools"][0]["function"]["name"] == "echo"
+    assert "tool_choice" not in body
+    response = adapter.normalize({"choices": [{
+        "finish_reason": "tool_calls",
+        "message": {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "call-1", "type": "function", "function": {"name": "echo", "arguments": "{}"},
+        }]},
+    }]}, selected)
+    assert response.tool_calls == [ToolCall(id="call-1", name="echo", args={})]
+    selected.messages.extend([response.message, ToolResultMessage(content="ok", tool_call_id="call-1")])
+    assert adapter.encode(selected)["messages"][-1]["tool_call_id"] == "call-1"
+    schema_request = selected.model_copy(update={"tools": [], "response_schema": {"type": "object"}})
+    assert "extra_body" not in adapter.encode(schema_request)
+
+
 def test_openrouter_claude_mode_schema_preserves_local_constraints():
     from mana_agent.agent.plan_service import ModeDecision
     from mana_agent.llm.providers.openai import strict_schema
@@ -147,6 +174,19 @@ def test_openrouter_reports_invalid_structured_output_without_exposing_response(
     assert "fixture-sensitive-output" not in str(error.value)
 
 
+def test_structured_output_error_reports_schema_path_without_rejected_data():
+    from mana_agent.llm.providers.openai import decode_structured
+
+    schema = {"type": "object", "properties": {"required_sources": {"type": "array", "minItems": 1}}}
+    with pytest.raises(StructuredOutputError, match="arguments.required_sources: outside registered array bounds") as error:
+        decode_structured('{"required_sources":[]}', schema)
+    assert error.value.public_detail == str(error.value)
+    with pytest.raises(StructuredOutputError) as error:
+        decode_structured('{"required_sources":["private-value"],"private-key":"private-value"}', schema)
+    assert "private" not in error.value.public_detail
+    assert "private" not in str(error.value)
+
+
 def test_anthropic_maps_native_tools_system_and_schema():
     adapter = AnthropicProvider(provider="anthropic", api_key="test", base_url="https://example.org", endpoint="anthropic_messages")
     selected = request(parameters={"max_output_tokens": 128}, tools=[{"name": "echo", "parameters": {"type": "object"}}], response_schema={"type": "object"})
@@ -182,6 +222,67 @@ def test_chat_stream_reassembles_arguments_and_reports_usage():
     assert events[-1].response.tool_calls[0].args == {"value": "a"}
     assert events[-1].response.usage.total_tokens == 5
     assert stream.closed
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(("name", "arguments", "diagnostic"), [
+    ("echo", '{"value": fixture-private-input}', "Tool arguments for echo"),
+    ("fixture-private-tool", "[]", "Tool arguments"),
+])
+def test_chat_rejects_invalid_tool_argument_json(stream, name, arguments, diagnostic):
+    selected = request(tools=[{"name": "echo", "parameters": {"type": "object"}}])
+    function = {"name": name, "arguments": arguments}
+    counts = {"prompt_tokens": 2, "completion_tokens": 3, "cost": 0.01}
+
+    class Stream:
+        closed = False
+
+        async def __aiter__(self):
+            yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call-1", "function": {
+                "name": name, "arguments": arguments[:1],
+            }}]}}]}
+            yield {"choices": [{"finish_reason": "tool_calls", "delta": {"tool_calls": [{
+                "index": 0, "function": {"arguments": arguments[1:]},
+            }]}}]}
+            yield {"choices": [], "usage": counts}
+
+        async def close(self):
+            self.closed = True
+
+    events = []
+    chunks = Stream()
+
+    async def create(**body):
+        if stream:
+            return chunks
+        return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+            {"id": "call-1", "function": function},
+        ]}}], "usage": counts}
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    adapter = OpenAIProvider(provider="openrouter", api_key="test", base_url="https://example.org",
+                             endpoint="chat_completions", client=client)
+
+    async def invoke():
+        if stream:
+            async for event in adapter.stream(selected):
+                events.append(event.type)
+        else:
+            await adapter.generate(selected)
+
+    with pytest.raises(StructuredOutputError, match=f"{diagnostic} must be a valid JSON object") as error:
+        asyncio.run(invoke())
+
+    assert error.value.reason_code == "tool_arguments_invalid"
+    assert error.value.response_accepted is True
+    assert error.value.provider_usage["total_tokens"] == 5
+    assert error.value.provider_usage["billed_cost_usd"] == 0.01
+    assert error.value.public_detail == str(error.value)
+    assert "fixture-private" not in str(error.value)
+    assert error.value.__cause__ is None and error.value.__context__ is None
+    if stream:
+        assert events == ["tool.arguments.delta", "tool.arguments.delta"]
+        assert chunks.closed
 
 
 def test_anthropic_stream_preserves_tool_arguments_and_public_text():

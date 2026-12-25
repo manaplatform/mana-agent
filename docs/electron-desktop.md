@@ -21,30 +21,55 @@ Codex CLI is needed when using the existing external Codex engine.
 
 ## Working while a run is active
 
-You can open Settings, create a chat, or switch projects while a chat turn is
-running. Use **Return to run** to reopen its chat, or **Cancel run** to ask the
-runtime to stop it. Draft text and attachments stay in their chats. Start another
-chat turn after the active one settles. The run banner names the model while
-the current chat is waiting on its response. Desktop keeps showing the run
-until the runtime settles it.
+Desktop supports four active turns per window, with one turn per chat. Send a
+message in another chat while the first one is working. Each chat can start
+routing right away. Work that needs the same checkout or Git common directory
+waits for the current writer, including an open project shell. A tool-free chat
+reply can finish during that wait.
 
-The previous composer used one pending message for the entire window. That
-disabled project and chat navigation and left the composer busy while it waited
-for transcript and Task Board reads. The active turn now retains its project,
-session, and turn IDs across navigation. Its result, approval prompt, and preview
-stay in the original chat. Activity, transcript, and Task Board reads run on
-independent polling schedules. New Chat creates local session metadata while
-repository execution still goes through the existing writer guard.
+Each run shows its current stage and elapsed time. Use **Return to run** to
+reopen the originating chat or **Cancel run** to stop its routing, checkout
+wait, or execution. Drafts, approvals, previews, and replies follow the chat.
+Desktop pushes activity to the box under the originating message and replays
+the journal after reconnecting.
 
-**Do not reintroduce** window-wide navigation locks tied to a pending turn or
-hold the composer busy for a transcript refresh. Build Desktop and check both
-the held-turn Electron regression and sidecar writer admission.
+Earlier releases reserved the checkout before routing and tracked one active
+turn for the whole window. Two chats could compete for the writer even before
+the model decided what work to do. A rejected lock acquisition surfaced as
+“Another Mana-Agent client is writing to this project.” In the December 15
+`mana-agent-test` investigation, the running Desktop sidecar held both the
+project-directory lock and the Git common-directory lock. That observation
+identified the writer at inspection time. The request in the reported stack
+trace was unavailable for correlation.
+
+**Do not reintroduce** window-wide run admission or take the checkout writer
+before ordinary Desktop model routing. Keep command execution, approved
+plans, and repository changes under OS-backed writer admission. See the
+[writer regression notes](regressions/desktop-writer-and-legacy-import.md).
 
 ```sh
-venv/bin/python -m pytest -q tests/runtime/test_desktop_protocol.py
+venv/bin/python -m pytest -q tests/runtime/test_desktop_protocol.py tests/runtime/test_desktop_settings_and_stream.py tests/test_model_routing.py tests/test_package_version.py
+npm --prefix apps/desktop run check
 npm --prefix apps/desktop run build
-MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- run-responsiveness.spec.ts
+MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- run-responsiveness.spec.ts workspace.spec.ts
 ```
+
+### Session titles and deletion
+
+Desktop generates short titles for new chats after their first answered turn
+and for existing untitled chats with a message when opened. A background
+request uses bounded, redacted message text and the configured provider.
+Existing names take precedence. If title generation fails, the chat keeps its
+current name and the reply stays available.
+
+Use **Session actions** beside the chat title and choose **Delete session**.
+The confirmation names the chat and permanently removes its stored history.
+Resolve or cancel active work for that chat before deleting it. Desktop opens
+the next chat if one is available.
+
+**Do not reintroduce** titles copied from the user's first message on Desktop,
+or recreate saved messages, metadata, or activity after a session tombstone
+has been written.
 
 ### Waiting for the routing model
 
@@ -54,11 +79,11 @@ took about 17 seconds to return the entry decision. The journal recorded a
 600-second inference deadline. Since routing takes place before a supervised
 task is created, the previous Cancel handler could not interrupt that request.
 
-Desktop now gives native entry routing one 45-second budget across metadata
-refresh, inference, and decision corrections. **Cancel run** interrupts the
-pending native request during routing. A timeout or accepted cancellation
-settles the turn without dispatching a task. The selected model stays in use,
-and admitted tasks continue to use their existing execution limits.
+Desktop starts the 45-second routing budget when the sidecar accepts the turn.
+The budget covers setup, model selection and capability checks, inference,
+and decision corrections. The checkout wait starts after the routing decision
+and remains cancellable. A routing timeout or cancellation before dispatch
+settles the turn without admitting execution.
 
 **Do not reintroduce** the general inference timeout for Desktop entry routing
 or rely on a Task Board task to cancel a model decision that precedes admission.
@@ -66,6 +91,44 @@ or rely on a Task Board task to cancel a model decision that precedes admission.
 ```sh
 venv/bin/python -m pytest -q tests/llm/test_engine.py -k foreground_entry_deadline
 venv/bin/python -m pytest -q tests/runtime/test_desktop_settings_and_stream.py -k active_desktop_entry_decision
+```
+
+### Cold model catalog refresh during a run
+
+On 2026-12-15 in the `mana-agent-test` workspace, the first `ping` turn
+returned in 21.3 seconds from the routing event. Desktop logged the start of
+the entry decision request 13.4 seconds after that event. The public model catalog
+and the authenticated provider list were refreshed during that interval.
+The decision itself took 6.2 seconds and the answer took 1.5 seconds.
+A second turn in the same session returned in 9.1 seconds with the warm cache.
+
+Previously the first prompt could wait for the public catalog to refresh
+before the selected model had current capability evidence. Desktop now starts
+that public read in the background when it first loads configured provider
+settings. If a turn needs it before it finishes, discovery joins the same
+bounded read. The authenticated provider check and capability expiry rules
+still apply. If foreground inference needs a refresh, the banner shows
+**Checking model capabilities** before it shows which model is responding.
+The Activity row records the refresh outcome and its duration.
+
+In a follow-up replay using a fresh temporary `mana-agent-test` checkout and
+the configured `gpt-6-luna` model, routing activity arrived after 0.29 seconds
+on the first turn and 0.01 seconds on the second. The first model request
+started after 0.83 and 0.33 seconds respectively. The complete replies took
+8.69 and 6.38 seconds, including provider inference. This replay used a fresh
+local state directory and observed no in-turn capability refresh.
+
+**Do not reintroduce** a serial first-prompt public catalog read when Desktop
+can start it ahead of the run, or use a failed refresh to renew expired facts.
+To check the live timing, start Desktop with expired model catalog evidence,
+open the workspace, and send `ping` with the same configured model. Compare
+the session journal timestamps for `agent.routing`, `model.metadata`,
+`model.started`, and `turn.response_ready`.
+
+```sh
+venv/bin/python -m pytest -q tests/llm/test_discovery_and_probes.py tests/llm/test_engine.py tests/runtime/test_desktop_settings_and_stream.py -k 'public_catalog or luna_entry_route_refreshes or desktop_catalog_reuses'
+npm --prefix apps/desktop run build
+MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- run-responsiveness.spec.ts
 ```
 
 ### macOS application name
@@ -421,6 +484,62 @@ status and fetches the catalog with the saved key. Use Desktop Settings to save
 or replace a key in the system credential store. A Python-only installation can
 install `mana-agent[secure-storage]` to resolve keys from that store. Desktop
 reports when a secure system backend is unavailable.
+
+### QwenCloud Token Plan models
+
+In `mana-agent configure`, select **OpenAI-compatible provider** and enter
+`https://token-plan.maas.qwencloudapi.com/compatible-mode/v1` with the dedicated
+Token Plan key. Select **Test**, choose a Main model and save. In Desktop,
+select the same provider and use **Refresh models**. The custom and OpenAI
+entries share the `OPENAI_BASE_URL` and `OPENAI_API_KEY` settings.
+[QwenCloud setup](https://docs.qwencloud.com/developer-guides/clients-and-developer-tools/other-tools)
+
+Existing OpenRouter configurations with the exact Token Plan base URL also
+use the Token Plan catalog. The OpenRouter parser previously labeled bare
+records as text and queried extra media endpoints. Configure and runtime
+discovery now request the plan's `/models` list. The picker reclassifies
+previously cached OpenRouter records, and the Chat Completions adapter
+omits OpenRouter's routing parameters for this URL.
+
+The December 24, 2026 catalog contained 25 records with only `id`, `object`,
+`created` and `owned_by`. The fetch succeeded, but the agent picker required
+`text_generation` and the generic classifier could not identify these text
+models. Earlier picker tests used records with explicit output modalities.
+
+The shared catalog and Configure wizard now pass the base URL to descriptor
+construction. For this endpoint, the picker recognizes exact documented text
+IDs in fresh and cached records that lack a classification. It respects
+explicit media capabilities and availability. A new ID needs capability
+metadata or a documented classification before it appears. Keep the raw
+catalog intact and use only returned IDs. No cache migration is required.
+[QwenCloud model capabilities](https://docs.qwencloud.com/token-plan/personal/token-plan-personal-overview)
+
+Runtime discovery previously looked for `custom` or `openai` in models.dev.
+The public catalog uses `alibaba-token-plan` for this endpoint. Discovery now
+checks the catalog's API URL and exact model ID before importing capability
+facts under the selected connection. Picker labels use the same public metadata
+when the local copy is less than 24 hours old. Provider facts take precedence.
+The picker can show text generation from documented IDs while runtime checks
+still require current evidence for the requested operation.
+
+The observed public catalog reported tool calling for 15 of the 17 text IDs.
+It lacked entries for `auto` and `decision-model`. Tool calling alone grants
+no tool-choice modes. Use **Model capabilities → Refresh metadata** to update
+the evidence for a model. **Test selected capability** requires consent and
+uses a paid request. [Qwen4-Max specifications](https://docs.qwencloud.com/developer-guides/getting-started/latest-model)
+
+For `deepseek-v4.1-flash`, the cached Token Plan entry reports function
+calling, reasoning, image input, a 1M-token context and a 384K-token output
+limit. It reports structured output as false, while QwenCloud documents JSON
+Schema support. Check `native_structured_output` separately for the configured
+connection. Client function calls use Chat Completions. The marketplace's
+hosted tools use their listed protocols.
+[QwenCloud structured output](https://docs.qwencloud.com/developer-guides/text-generation/structured-output)
+
+Verify with
+`venv/bin/python -m pytest -q tests/test_single_provider_model_catalog.py tests/llm/test_discovery_and_probes.py tests/llm/test_registry.py tests/llm/test_providers.py -k qwen_token_plan`.
+For the observed catalog, check that the picker offers 17 text models including
+`qwen4-max` and excludes `happywan` and `qwen-image-3.0-pro`.
 
 ### Incomplete provider and model selection
 

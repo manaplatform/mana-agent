@@ -72,8 +72,7 @@ def _acquire_lock(handle) -> None:
 
 
 @contextmanager
-def workspace_writer(root: Path):
-    paths = _lock_paths(root)
+def _write_claim(paths: frozenset[Path]):
     current = _current_claims.get()
     owned: set[Path] = set()
     for claim in current:
@@ -100,6 +99,23 @@ def workspace_writer(root: Path):
             _current_claims.reset(token)
             # Closing releases kernel locks. Keep each file on the same inode
             # for waiting contenders.
+
+
+def workspace_writer(root: Path):
+    return _write_claim(_lock_paths(root))
+
+
+@contextmanager
+def session_writer(session_id: str):
+    """Fence a session across sidecars, independently of its checkout."""
+    key = hashlib.sha256(session_id.encode()).hexdigest()
+    path = mana_home() / "runtime" / "session-locks" / f"{key}.lock"
+    with ExitStack() as claim:
+        try:
+            claim.enter_context(_write_claim(frozenset({path})))
+        except WorkspaceBusyError:
+            raise WorkspaceBusyError("This session already has an active turn or is being deleted.") from None
+        yield
 
 
 def requires_workspace_writer(method):

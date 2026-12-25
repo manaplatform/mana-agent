@@ -21,6 +21,7 @@ from mana_agent.config.model_catalog import (
     ModelCapability,
     ModelDescriptor,
     ModelPurpose,
+    QWEN_TOKEN_PLAN_BASE_URL,
     _is_model_available,
     descriptors_from_catalog,
     filter_models,
@@ -32,6 +33,7 @@ from mana_agent.media.config import MediaConfig, MediaModalityConfig
 from mana_agent.media.models import MediaType
 from mana_agent.tui.configuration_app import ManaConfigurationApp
 from mana_agent.tui.model_picker import (
+    choose_models,
     fetch_openai_compatible_models,
     fetch_provider_model_detail,
     fetch_provider_models,
@@ -283,6 +285,72 @@ def test_model_fetch_error_differentiation(monkeypatch: pytest.MonkeyPatch) -> N
         fetch_openai_compatible_models(
             base_url="https://api.openai.com/v1", api_key="test-api-key"
         )
+
+
+@pytest.mark.parametrize("provider", ["custom", "openai", "openrouter"])
+def test_qwen_token_plan_picker_uses_returned_text_models(tmp_path, monkeypatch, provider):
+    monkeypatch.setenv("MANA_HOME", str(tmp_path))
+    records = [
+        {"id": model_id, "object": "model", "owned_by": "system", "created": 0}
+        for model_id in (
+            "qwen4-max", "deepseek-v4.1-flash", "glm-5.4", "auto", "decision-model",
+            "happywan", "qwen-image-3.0-pro", "wan2.7-image", "wan3.0-video",
+            "qwen-audio-3.0-asr-flash", "unknown-model",
+        )
+    ]
+    records.extend([
+        {"id": "qwen3.7-max", "deprecated": True},
+        {"id": "qwen3.8-max", "output_modalities": ["image"]},
+    ])
+    response = MagicMock()
+    response.__enter__.return_value.read.return_value = json.dumps({"data": records}).encode()
+
+    def fetch(request, **_kwargs):
+        assert request.full_url == QWEN_TOKEN_PLAN_BASE_URL + "/models"
+        assert request.get_header("Authorization") == "Bearer fixture-key"
+        return response
+
+    request = MagicMock(side_effect=fetch)
+    monkeypatch.setattr("urllib.request.urlopen", request)
+    service = ModelCatalogService()
+    current = service.refresh(provider=provider, base_url=QWEN_TOKEN_PLAN_BASE_URL + "/", api_key="fixture-key")
+    cached = service.cached(provider=provider, base_url=QWEN_TOKEN_PLAN_BASE_URL)
+    expected = ["auto", "decision-model", "deepseek-v4.1-flash", "glm-5.4", "qwen4-max"]
+    for catalog in (current, cached):
+        agents = filter_models(catalog, ModelPurpose.AGENT)
+        assert [model.id for model in agents] == expected
+        assert all(model.capabilities == {ModelCapability.TEXT_GENERATION} for model in agents)
+        assert all("capabilities" not in model.metadata for model in agents)
+
+    def select(**kwargs):
+        if kwargs["title"] == "Embedding model":
+            return ""
+        assert kwargs["models"] == expected
+        return "qwen4-max"
+
+    monkeypatch.setattr("mana_agent.tui.model_picker.select_model", select)
+    selected = choose_models(
+        provider=provider, base_url=QWEN_TOKEN_PLAN_BASE_URL, api_key="fixture-key",
+        timeout_seconds=10, current={},
+    )
+    assert selected["OPENAI_CHAT_MODEL"] == "qwen4-max"
+    request.assert_called_once()
+
+
+def test_qwen_token_plan_classification_is_scoped_to_the_exact_endpoint():
+    for base_url in ("https://example.test/v1", QWEN_TOKEN_PLAN_BASE_URL + "/other"):
+        models = descriptors_from_catalog("custom", ["qwen4-max"], base_url=base_url)
+        assert not filter_models(models, ModelPurpose.AGENT)
+
+
+def test_qwen_token_plan_reclassifies_old_openrouter_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("MANA_HOME", str(tmp_path))
+    records = [
+        {"id": model, "_mana_endpoint": "/models", "capabilities": ["text_generation"]}
+        for model in ("deepseek-v4.1-flash", "happywan", "qwen-image-3.0-pro")
+    ]
+    models = descriptors_from_catalog("openrouter", records, base_url=QWEN_TOKEN_PLAN_BASE_URL)
+    assert [item.id for item in filter_models(models, ModelPurpose.AGENT)] == ["deepseek-v4.1-flash"]
 
 
 @pytest.mark.parametrize(

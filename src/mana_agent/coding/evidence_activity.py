@@ -6,6 +6,7 @@ from typing import Any
 
 _START_LABELS = {
     "repo_search": "Searching repository text",
+    "retrieve_repository_evidence": "Retrieving repository evidence",
     "repo_batch_search": "Running repository searches",
     "batch_search_files": "Running repository searches",
     "ls": "Listing repository entries",
@@ -103,6 +104,7 @@ def evidence_activity_summary(
         label = f"Listed {directories} and {_count(len(_rows(result, 'files')), 'file')}"
     elif status == "success":
         counts = {"matches": "matching line", "files": "file", "symbols": "symbol", "references": "reference",
+                  "candidates": "evidence candidate",
                   "edges": "call site" if tool == "call_graph" else "relationship"}
         label = next((f"Returned {_count(len(_rows(result, key)), noun)}" for key, noun in counts.items()
                       if isinstance(result.get(key), list)), f"{action} · completed")

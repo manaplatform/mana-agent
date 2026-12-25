@@ -11,7 +11,9 @@ from collections.abc import AsyncIterator, Callable
 from threading import Event
 from typing import Any
 from pydantic import BaseModel, ValidationError
+from mana_agent.config.model_catalog import is_qwen_token_plan
 from mana_agent.llm.capabilities import ModelProfile
+from mana_agent.observability.events import emit
 from mana_agent.llm.errors import (
     CapabilityError, InvalidResponseError, InferenceCancelledError, InferenceTimeoutError, ProviderRequestError,
     StructuredOutputError, classify_sdk_http_failure, describe_decision_validation,
@@ -32,6 +34,9 @@ def _emit_inference_activity(event_type: str, **fields: Any) -> None:
     context = current_activity_context()
     if context is not None and context.execution_lane == "coding":
         fields["backend"] = "internal"
+    metrics = fields.pop("telemetry", {})
+    if event_type in {"model.started", "model.completed", "model.failed"}:
+        emit(event_type, **fields, **metrics)
     emit_activity(event_type, **fields)
 
 
@@ -300,6 +305,7 @@ class NativeLLMEngine:
                 if call.name not in offered:
                     detail = "The provider called a tool outside the offered set."
                     error = InvalidResponseError(detail, public_detail=detail, reason_code="tool_not_offered")
+                    error.tool_name = call.name
                     error.selection_identity = hashlib.sha256(call.name.encode()).hexdigest()
                     raise error
                 validator = self._tool_argument_validators.get(call.name)
@@ -337,6 +343,16 @@ class NativeLLMEngine:
             "model": request.model, "task_id": request.task_id, "request_id": request.request_id,
             "usage": response.usage.model_dump(), "latency_seconds": time.perf_counter() - started})
         _emit_inference_activity("model.completed", title="Model responded", status="success", operation_id=request.request_id,
+                      telemetry={
+                          "usage": response.usage.model_dump(exclude_unset=True),
+                          "task_id": request.task_id,
+                          "prompt_fingerprint": _conversation_fingerprint([
+                              message for message in request.messages if message.role in {"system", "developer"}
+                          ]),
+                          "tools_fingerprint": hashlib.sha256(json.dumps(
+                              request.tools, sort_keys=True, default=str,
+                          ).encode()).hexdigest(),
+                      },
                       duration_ms=int((time.perf_counter() - started) * 1000),
                       metadata={"provider": request.provider, "model": request.model,
                                 "duration_ms": int((time.perf_counter() - started) * 1000)})
@@ -405,9 +421,44 @@ class NativeLLMEngine:
         from mana_agent.llm.discovery import ModelDiscoveryService
         if self.metadata_discovery is None:
             self.metadata_discovery = ModelDiscoveryService()
-        await self.metadata_discovery.refresh_metadata(provider=self.provider, base_url=self.base_url, api_key=self.api_key, model_id=self.model,
-            default_headers=self.headers, query_params=self.query)
-        return self.profile(parameters)
+        operation_id = uuid.uuid4().hex
+        metadata = {"provider": self.provider, "model": self.model}
+        title = "Checking model capabilities"
+        started = time.perf_counter()
+        _emit_inference_activity("model.metadata", title=title, status="running",
+                                 operation_id=operation_id, metadata=metadata)
+        status = "failed"
+        try:
+            await self.metadata_discovery.refresh_metadata(
+                provider=self.provider, base_url=self.base_url, api_key=self.api_key, model_id=self.model,
+                default_headers=self.headers, query_params=self.query,
+            )
+            selected = self.profile(parameters)
+            missing = tuple(name for name in required if not selected.supports(name))
+            if not missing:
+                status = "success"
+                return selected
+            detail = ", ".join(f"{name}={selected.fact(name).state.value}" for name in missing)
+            catalog_error = str(getattr(self.metadata_discovery, "last_catalog_error", "") or "").strip()
+            extra = " Automatic metadata refresh did not renew this evidence"
+            if catalog_error:
+                extra += f" ({catalog_error})"
+            raise CapabilityError(
+                f"{self.provider}/{self.model}: {detail}.{extra}. "
+                "Open model settings to refresh metadata, configure an override, or initiate a capability test."
+            )
+        except asyncio.CancelledError:
+            status = "cancelled"
+            raise
+        except (TimeoutError, asyncio.TimeoutError) as exc:
+            detail = str(exc).strip() or "Model metadata refresh timed out"
+            raise CapabilityError(
+                f"{self.provider}/{self.model}: {detail}. "
+                "Open model settings to refresh metadata, configure an override, or initiate a capability test."
+            ) from exc
+        finally:
+            _emit_inference_activity("model.metadata", title=title, status=status, operation_id=operation_id,
+                                     duration_ms=int((time.perf_counter() - started) * 1000), metadata=metadata)
 
     async def generate(
         self, messages: Any, *, schema: Any = None, continuation: Any = None,
@@ -481,10 +532,12 @@ class NativeLLMEngine:
         from mana_agent.multi_agent.tools.operation_policy import validate_arguments
 
         require_native = options.pop("require_native_structured_output", False)
-        # Use Claude's ordinary client tool for composite workflow decisions.
-        # Local validation retains the full contract without compiling a provider grammar.
-        use_tool = (complex_schema and not require_native and self.provider == "openrouter"
-                    and self.endpoint == "anthropic_messages")
+        # Select the client function before inference for complex decisions.
+        # The full application schema still gates dispatch on both transports.
+        use_tool = complex_schema and not require_native and (
+            (self.provider == "openrouter" and self.endpoint == "anthropic_messages")
+            or (self.endpoint == "chat_completions" and is_qwen_token_plan(self.provider, self.base_url))
+        )
         required = ("native_structured_output",) if require_native else ("tool_calling",) if use_tool else ()
         # Refresh capability evidence before choosing or validating the request format.
         prof = await self._refresh_metadata(options.get("parameters"), required_capabilities=required)

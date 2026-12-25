@@ -3,7 +3,7 @@ import type { FormEvent } from 'react'
 import { Download, Ellipsis, Plug, Plus, RefreshCw, Upload } from 'lucide-react'
 import type {
   CredentialRow, CredentialTarget, GitHubSource, IntegrationConnection, IntegrationMethods,
-  McpDefinition, McpImportSource, McpServer, McpTransport,
+  McpDefinition, McpImportSource, McpServer, McpTransport, RegisteredTool,
 } from '../../contracts'
 import { Button } from '../components/ui/button'
 import { errorMessage, Feedback, LoadError, Loading, NumberField, Row, Section, validRange } from './controls'
@@ -136,6 +136,7 @@ function McpCard({ server, edit, changed, report }: {
       <summary>Tools</summary>
       {connection.tools?.length ? <ul>{connection.tools.map(tool => <li key={tool.name}>
         <strong>{tool.name}</strong>{tool.description && <p>{tool.description}</p>}
+        {tool.effect && <p>{tool.effect.replaceAll('_', ' ')}</p>}
       </li>)}</ul> : <p>This server reported no tools.</p>}
       {(connection.total ?? 0) > (connection.tools?.length ?? 0) && <p>Showing the first 200 tools.</p>}
       <Button variant="ghost" className="integration-small-button" onClick={() => { void probe() }}>Refresh tools</Button>
@@ -293,6 +294,28 @@ function McpEditor({ server, close, saved }: {
   </Section>
 }
 
+function RegisteredTools() {
+  const [tools, setTools] = useState<RegisteredTool[]>()
+  const [error, setError] = useState('')
+  async function load() {
+    setError('')
+    try { setTools(await request('toolsCatalog', undefined)) }
+    catch (failure) { setError(errorMessage(failure)) }
+  }
+  return <details className="integration-tools" onToggle={event => {
+    if (event.currentTarget.open && !tools) void load()
+  }}>
+    <summary>Registered Tools</summary>
+    {error ? <p role="alert">{error}</p> : tools ? <ul>{tools.map(tool =>
+      <li key={tool.id}>
+        <strong>{tool.name}</strong>
+        <p>{tool.provider} · {tool.effect.replaceAll('_', ' ')} · {tool.available ? 'Available' : tool.unavailability_reason}</p>
+        <p>{tool.description}</p>
+      </li>
+    )}</ul> : <p role="status">Loading tools…</p>}
+  </details>
+}
+
 function McpSettings({ onDirty }: { onDirty: (dirty: boolean) => void }) {
   const { data, reload, error } = useRead('mcpRead')
   const [editor, setEditor] = useState<{ server?: McpServer }>()
@@ -341,6 +364,7 @@ function McpSettings({ onDirty }: { onDirty: (dirty: boolean) => void }) {
         <Download size={15} aria-hidden="true" />Export
       </Button>
     </div>
+    <RegisteredTools />
     <Feedback value={feedback} />
     {editor && <McpEditor server={editor.server} close={() => setEditor(undefined)}
       saved={async () => { setEditor(undefined); await reload() }} />}

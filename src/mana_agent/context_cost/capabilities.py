@@ -6,25 +6,19 @@ import json
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from mana_agent.context_cost.estimator import estimate_tool_schema_tokens
+from mana_agent.context_cost.estimator import estimate_tool_schema_tokens, estimate_value_tokens
 from mana_agent.context_cost.models import ActiveCapabilitySet, CapabilityManifestEntry
 
 CORE_CAPABILITIES = frozenset({
     "capability_search", "capability_load", "capability_unload", "context_read_artifact",
 })
 
-_MUTATION_NAMES = frozenset({
-    "edit_file", "multi_edit_file", "apply_patch", "apply_patch_batch", "write_file",
-    "create_file", "delete_file", "document_create", "document_update", "document_delete",
-})
-
-
 class CapabilityRegistry:
     def __init__(
         self,
         tools: Iterable[Any],
         *,
-        allowed_names: Iterable[str] = (),
+        allowed_names: Iterable[str] | None = None,
         core_tools: Iterable[Any] = (),
         event_callback: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
@@ -32,8 +26,9 @@ class CapabilityRegistry:
         self._tools = {str(tool.name): tool for tool in supplied}
         self._core_tools = {str(tool.name): tool for tool in core_tools}
         self._tools.update(self._core_tools)
-        requested = {str(name) for name in allowed_names if str(name)}
-        self._allowed = requested if requested else set(self._tools)
+        self._allowed = (set(self._tools) if allowed_names is None else
+                         {str(name) for name in allowed_names if str(name)} & self._tools.keys())
+        self._schema_tokens: dict[str, int] = {}
         self._allowed.update(name for name in CORE_CAPABILITIES if name in self._tools)
         self._event_callback = event_callback
         self.manifest = {name: self._entry(tool) for name, tool in self._tools.items()}
@@ -42,18 +37,19 @@ class CapabilityRegistry:
 
     def _entry(self, tool: Any) -> CapabilityManifestEntry:
         name = str(tool.name)
-        mutation = name in _MUTATION_NAMES or any(token in name for token in ("delete", "write", "update", "create", "apply"))
-        description = " ".join(str(getattr(tool, "description", "") or "").split())[:240]
-        category = name.split("_", 1)[0] if "_" in name else "general"
+        from mana_agent.tool_runtime.gateway import registration_for_binding
+
+        registration = registration_for_binding(tool)
+        description = " ".join(str(registration.description if registration else getattr(tool, "description", "")).split())[:240]
+        category = registration.category if registration else "extension"
+        effect = registration.effect if registration else "unknown"
         return CapabilityManifestEntry(
-            name=name,
-            category=category,
-            description=description,
-            risk_class="mutation" if mutation else "read",
-            permission_requirements=("existing_mutation_policy",) if mutation else ("existing_tool_policy",),
+            name=name, category=category, description=description,
+            risk_class="read" if effect == "read_only" else effect,
+            permission_requirements=(registration.capability,) if registration else (),
             factory_key=name,
-            estimated_schema_tokens=estimate_tool_schema_tokens(tool),
-            aliases=tuple(sorted({name.replace("_", " "), category})),
+            estimated_schema_tokens=estimate_value_tokens({"name": name, "description": description}),
+            aliases=registration.aliases if registration else (),
         )
 
     def initial(self, names: Iterable[str], *, include_core: bool = True) -> list[Any]:
@@ -78,7 +74,7 @@ class CapabilityRegistry:
             {
                 "name": entry.name, "category": entry.category, "description": entry.description,
                 "risk_class": entry.risk_class, "permission_requirements": list(entry.permission_requirements),
-                "estimated_schema_tokens": entry.estimated_schema_tokens,
+                "estimated_schema_tokens": self._schema_tokens.get(entry.name, entry.estimated_schema_tokens),
             }
             for _, entry in scored[: max(1, min(int(limit), 50))]
         ]
@@ -145,11 +141,15 @@ class CapabilityRegistry:
         return [self._tools[name] for name in sorted(self.active.loaded) if name in self._tools]
 
     def schema_tokens_for(self, names: Iterable[str]) -> int:
-        return sum(self.manifest[name].estimated_schema_tokens for name in set(names) if name in self.manifest)
+        selected = set(names).intersection(self._tools)
+        for name in selected.difference(self._schema_tokens):
+            self._schema_tokens[name] = estimate_tool_schema_tokens(self._tools[name])
+        return sum(self._schema_tokens[name] for name in selected)
 
     @property
     def avoided_schema_tokens(self) -> int:
-        return max(0, self.schema_tokens_for(self._allowed) - self.active.schema_tokens)
+        return sum(self._schema_tokens.get(name, self.manifest[name].estimated_schema_tokens)
+                   for name in self._allowed.difference(self.active.loaded))
 
     def _set_loaded(self, names: set[str], *, event_type: str, reason: str) -> None:
         before = self.active.schema_tokens
@@ -173,6 +173,23 @@ class CapabilityRegistry:
     def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
         if self._event_callback is not None:
             self._event_callback(event_type, payload)
+
+
+def capability_tool_registrations():
+    from mana_agent.tool_runtime.registry import ToolRegistration
+
+    search = {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "default": 20}},
+              "required": ["query"], "additionalProperties": False}
+    names = {"type": "object", "properties": {"names": {"type": "array", "items": {"type": "string"}}},
+             "required": ["names"], "additionalProperties": False}
+    return (
+        ToolRegistration("capability_search", "Search the authorized lightweight capability manifest. Does not load a tool.",
+                         "context", "context", "context", "read_only", search, lane_capabilities=("context",)),
+        ToolRegistration("capability_load", "Load named authorized capabilities for the next model step. Never widens permissions.",
+                         "context", "context", "context", "read_only", names, lane_capabilities=("context",)),
+        ToolRegistration("capability_unload", "Unload named non-core capabilities to reclaim context.",
+                         "context", "context", "context", "read_only", names, lane_capabilities=("context",)),
+    )
 
 
 def build_core_tools(
@@ -213,9 +230,9 @@ def build_core_tools(
         return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
 
     return [
-        ToolBinding.from_callable(capability_search, name="capability_search", description="Search the authorized lightweight capability manifest. Does not load a tool.", metadata=read_only_metadata),
-        ToolBinding.from_callable(capability_load, name="capability_load", description="Load named authorized capabilities for the next model step. Never widens permissions.", metadata=read_only_metadata),
-        ToolBinding.from_callable(capability_unload, name="capability_unload", description="Unload named non-core capabilities to reclaim context.", metadata=read_only_metadata),
+        ToolBinding.registered(func=capability_search, name="capability_search", metadata=read_only_metadata),
+        ToolBinding.registered(func=capability_load, name="capability_load", metadata=read_only_metadata),
+        ToolBinding.registered(func=capability_unload, name="capability_unload", metadata=read_only_metadata),
         ToolBinding.from_callable(context_read_artifact, name="context_read_artifact", description="Read an exact scoped tool-result artifact by offset, line range, JSON path, section, records, or bounded search.", metadata=read_only_metadata),
     ]
 

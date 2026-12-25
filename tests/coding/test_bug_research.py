@@ -13,14 +13,30 @@ from mana_agent.coding.models import CodingTask, WorkspaceContext
 from mana_agent.coding.programmatic import ToolExecutionDispatcher, operation_fingerprint
 from mana_agent.coding.research import CodingResearchError, sanitize_public_query
 from mana_agent.coding_research_contracts import parse_debugging_envelope
-from mana_agent.execution.continuation_decision import CodingContinuationDecision, ContinuationDecision
+from mana_agent.execution.continuation_decision import (
+    CodingContinuationDecision,
+    ContinuationDecision,
+    ContinuationDecisionError,
+)
 from mana_agent.execution.continuation_evaluator import _coerce_continuation_decision
 from mana_agent.integrations.codex.result_parser import parse_codex_result
 from mana_agent.search.github_provider import GitHubSearchProvider
 
 
-def test_unfamiliar_error_can_research_without_failed_fix_count(coding_research_case):
+def test_unfamiliar_error_can_research_without_failed_fix_count(coding_research_case, monkeypatch):
+    from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
+
     c = coding_research_case
+    run = c.router.run
+
+    def admitted_search(**kwargs):
+        request = current_operation().request
+        assert request.tool_identity == "search:web_search"
+        assert request.task_id == c.item.task_id
+        assert request.arguments["query"] == kwargs["user_query"]
+        return run(**kwargs)
+
+    monkeypatch.setattr(c.router, "run", admitted_search)
     c.model.responses = [c.decision(research_plan=c.plan), c.decision(research_recommendation={
         "summary": "Investigate the version 2 initializer signature", "source_urls": ["https://docs.example.org/migration"],
         "applicability": "uncertain", "limitations": ["Search excerpt only; inspect the installed signature before editing"],
@@ -71,9 +87,13 @@ def test_research_plan_cannot_attach_to_finalize(coding_research_case):
 
 def test_unresolved_report_cannot_finalize(coding_research_case):
     c = coding_research_case
-    c.model.responses = [c.decision("FINALIZE")]
-    with pytest.raises(CodingResearchError, match="cannot FINALIZE"):
-        c.runtime().decide(goal=c.goal, result=c.result)
+    c.model.responses = [c.decision("FINALIZE", verification_passed=True)]
+    runtime = c.runtime()
+    with pytest.raises(ContinuationDecisionError, match="action"):
+        runtime.decide(goal=c.goal, result=c.result)
+    assert len(c.model.calls) == 1
+    assert not c.router.calls
+    assert not runtime.state["delivery"]
 
 
 def test_identical_search_reuses_task_cache(coding_research_case):
@@ -207,6 +227,54 @@ def test_both_backends_yield_pending_reports(coding_research_case, tmp_path):
         assert result.debugging_report.unresolved_error == c.report["unresolved_error"]
         assert result.tests_passed is False
     assert "mutation_required_but_no_mutation_tool_attempted" not in external.errors
+
+
+def test_native_research_handoff_resumes_provider_accepted_history(coding_research_case, tmp_path):
+    from mana_agent.llm.engine import _conversation_fingerprint
+    from mana_agent.llm.types import ContinuationState, ModelResponse
+
+    c = coding_research_case
+    envelope = json.dumps({"summary": "Need upstream evidence", "debugging_report": c.report}, indent=2)
+
+    class Model:
+        async def generate(self, messages, *, continuation):
+            if continuation is None:
+                response = ModelResponse(content=envelope)
+                response.continuation = ContinuationState(
+                    provider="openai", model="fixture", endpoint="responses",
+                    response_id="research-handoff", message_count=len(messages) + 1,
+                    message_fingerprint=_conversation_fingerprint([*messages, response.message]),
+                )
+                return response
+            receipt = ContinuationState.model_validate(continuation)
+            prefix = messages[:receipt.message_count]
+            assert _conversation_fingerprint(prefix) == receipt.message_fingerprint
+            assert prefix[-1].role == "assistant" and prefix[-1].content == envelope
+            assert "Inspect installed documentation" in messages[-1].content
+            return ModelResponse(content="Observed the installed initializer signature.")
+
+    workspace = WorkspaceContext(repository_path=tmp_path, worktree_path=tmp_path, sandbox="readOnly")
+    task = CodingTask(task_id=c.item.task_id, goal=c.goal, requires_repository_write=False)
+    engine = InternalCodingEngine(llm_client=Model())
+    handoff = asyncio.run(engine.execute(task, workspace))
+    assert handoff.status == "waiting", handoff.errors
+
+    runtime = c.runtime()
+    result = handoff.model_dump(mode="json")
+    c.model.responses = [c.decision(remaining_work="Inspect installed documentation")]
+    decision = runtime.decide(goal=c.goal, result=result)
+    delivery = runtime.prepare_delivery(decision, result)
+    resumed = c.runtime()
+    assert resumed.begin_delivery(delivery["continuation_id"]) is None
+    saved_context = resumed.state["delivery"]["context"]
+    continued = task.model_copy(update={"context": {
+        "coding_continuation_id": delivery["continuation_id"],
+        "coding_research_context": saved_context,
+        "coding_resume_context": saved_context["continuation_context"],
+    }})
+    outcome = asyncio.run(engine.execute(continued, workspace))
+    assert outcome.status == "completed", outcome.errors
+    assert outcome.summary == "Observed the installed initializer signature."
 
 
 def test_malformed_reports_fail_without_becoming_success():

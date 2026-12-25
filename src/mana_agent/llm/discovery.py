@@ -6,7 +6,8 @@ from concurrent.futures import Future
 from datetime import datetime, timedelta, timezone
 import json
 import hashlib
-from threading import Lock
+from pathlib import Path
+from threading import Lock, Thread
 from time import monotonic
 from typing import Any
 from urllib.parse import quote
@@ -14,9 +15,58 @@ import httpx
 from mana_agent.llm.capabilities import ModelProfile, metadata_facts, observation
 from mana_agent.llm.registry import GLOBAL_CAPABILITY_REGISTRY, ModelCapabilityRegistry, metadata_binding
 from mana_agent.startup_timing import mark_startup, runtime_startup_cancellation
+from mana_agent.workspaces.paths import mana_home
 
 
-_REFRESH_DEADLINE_SECONDS = 10
+# Catalog HTTP reads allow 15s. Keep the shared refresh deadline above that
+# so a public models.dev download is not cancelled while it is still in budget.
+_REFRESH_DEADLINE_SECONDS = 20
+_CATALOG_HTTP_TIMEOUT_SECONDS = 15
+# Python 3.10 keeps asyncio.TimeoutError distinct from builtin TimeoutError.
+_REFRESH_TIMEOUT_ERRORS = (TimeoutError, asyncio.TimeoutError)
+_public_warmups: dict[Path, Future[tuple[dict[str, Any], datetime]]] = {}
+_public_warmups_lock = Lock()
+
+
+def _public_models(catalog: dict[str, Any], provider: str, base_url: str) -> dict[str, Any]:
+    from mana_agent.config.model_catalog import QWEN_TOKEN_PLAN_BASE_URL, is_qwen_token_plan
+
+    entry = catalog.get(provider)
+    if is_qwen_token_plan(provider, base_url):
+        entry = catalog.get("alibaba-token-plan")
+        if not isinstance(entry, dict) or entry.get("api") != QWEN_TOKEN_PLAN_BASE_URL:
+            return {}
+    models = entry.get("models") if isinstance(entry, dict) else None
+    return models if isinstance(models, dict) else {}
+
+
+def _read_cached_catalog(path: Path) -> tuple[dict[str, Any] | None, datetime | None]:
+    saved = json.loads(path.read_text()) if path.exists() else None
+    if not saved:
+        return None, None
+    observed = datetime.fromisoformat(saved["fetched_at"])
+    if observed + timedelta(days=1) <= datetime.now(timezone.utc):
+        return saved, None
+    return saved, observed
+
+
+def cached_token_plan_models(provider: str, base_url: str) -> dict[str, Any]:
+    """Read current public metadata for picker labels without initiating a request."""
+    try:
+        saved, observed = _read_cached_catalog(mana_home() / "cache" / "models-dev.json")
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    if observed is None or not saved or not isinstance(saved.get("catalog"), dict):
+        return {}
+    return _public_models(saved["catalog"], provider, base_url)
+
+
+def _refresh_timeout_error(exc: BaseException) -> BaseException:
+    detail = str(exc).strip() or (
+        f"Model metadata refresh timed out after {_REFRESH_DEADLINE_SECONDS:g} seconds"
+    )
+    timeout_type = type(exc) if isinstance(exc, _REFRESH_TIMEOUT_ERRORS) else TimeoutError
+    return timeout_type(detail)
 
 
 class ModelMetadataResolver:
@@ -46,6 +96,7 @@ class ModelDiscoveryService:
         self._refresh_lock = Lock()
         self._refreshes: dict[tuple[str, tuple[str, ...]], tuple[Future[list[ModelProfile]], float]] = {}
         self._detail_models: dict[str, set[str]] = {}
+        self.last_catalog_error = ""
 
     def bind_routing_models(self, models: list[tuple[str, str]]) -> None:
         by_provider: dict[str, set[str]] = {}
@@ -55,7 +106,7 @@ class ModelDiscoveryService:
             self._detail_models = by_provider
 
     async def refresh_metadata(self, *, provider: str, base_url: str, api_key: str,
-                               model_id: str, timeout_seconds: float = 10, default_headers: dict | None = None,
+                               model_id: str, timeout_seconds: float = _REFRESH_DEADLINE_SECONDS, default_headers: dict | None = None,
                                query_params: dict | None = None) -> list[ModelProfile]:
         """Share a bounded on-demand refresh across callers and event loops."""
         binding = self._connection_binding(provider, base_url, api_key, default_headers or {}, query_params or {})
@@ -75,9 +126,12 @@ class ModelDiscoveryService:
             else:
                 future = entry[0]
         if not owner:
-            return await asyncio.wait_for(
-                asyncio.shield(asyncio.wrap_future(future)), timeout=_REFRESH_DEADLINE_SECONDS,
-            )
+            try:
+                return await asyncio.wait_for(
+                    asyncio.shield(asyncio.wrap_future(future)), timeout=_REFRESH_DEADLINE_SECONDS,
+                )
+            except _REFRESH_TIMEOUT_ERRORS as exc:
+                raise _refresh_timeout_error(exc) from exc
 
         mark_startup("catalog_refresh_started")
         try:
@@ -97,11 +151,13 @@ class ModelDiscoveryService:
             mark_startup("catalog_refresh_finished", "cancelled")
             raise
         except Exception as exc:
+            if isinstance(exc, _REFRESH_TIMEOUT_ERRORS):
+                exc = _refresh_timeout_error(exc)
             with self._refresh_lock:
                 self._refreshes[key] = (future, monotonic() + 10)
                 future.set_exception(exc)
             mark_startup("catalog_refresh_finished", "failed")
-            raise
+            raise exc
         with self._refresh_lock:
             self._refreshes[key] = (future, monotonic() + 30)
             future.set_result(profiles)
@@ -154,6 +210,7 @@ class ModelDiscoveryService:
             headers["Authorization"] = f"Bearer {api_key}"
         base = base_url.rstrip("/")
         from urllib.parse import urlsplit
+        from mana_agent.config.model_catalog import is_qwen_token_plan
         parsed = urlsplit(base)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
             raise ValueError("Configure an HTTP(S) provider base URL without credentials, query fields, or a fragment")
@@ -162,7 +219,8 @@ class ModelDiscoveryService:
         client = self.client or httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False)
         records: dict[str, dict[str, Any]] = {}
         try:
-            for path_index, path in enumerate(definition.model_catalog_paths):
+            paths = ("/models",) if is_qwen_token_plan(provider, base) else definition.model_catalog_paths
+            for path_index, path in enumerate(paths):
                 params = dict(query)
                 cursors = set()
                 for _ in range(100):
@@ -208,29 +266,75 @@ class ModelDiscoveryService:
             if self.client is None:
                 await client.aclose()
 
+    def warm_public_catalog(self) -> None:
+        """Start a bounded read that foreground discovery can join."""
+        path = mana_home() / "cache" / "models-dev.json"
+        with _public_warmups_lock:
+            if path in _public_warmups:
+                return
+            result: Future[tuple[dict[str, Any], datetime]] = Future()
+            result.set_running_or_notify_cancel()
+            _public_warmups[path] = result
+
+        async def read() -> tuple[dict[str, Any], datetime]:
+            return await asyncio.wait_for(
+                self._read_public_catalog(path), timeout=_REFRESH_DEADLINE_SECONDS - 0.25,
+            )
+
+        def warm() -> None:
+            try:
+                result.set_result(asyncio.run(read()))
+            except Exception as exc:
+                # Deliver the error to any foreground waiter. The next refresh
+                # can retry, and the persisted evidence keeps its original age.
+                result.set_exception(exc)
+            finally:
+                with _public_warmups_lock:
+                    del _public_warmups[path]
+
+        thread = Thread(target=warm, name="mana-public-model-catalog", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:
+            with _public_warmups_lock:
+                del _public_warmups[path]
+            result.set_exception(OSError("The public catalog warmup could not start"))
+
     async def catalog(self) -> dict[str, Any]:
         """Public catalog fetch never receives provider credentials or prompt data."""
-        from mana_agent.workspaces.paths import mana_home
-        from mana_agent.workspaces.store import atomic_write_json
         path = mana_home() / "cache" / "models-dev.json"
-        saved = json.loads(path.read_text()) if path.exists() else None
-        if saved and datetime.fromisoformat(saved["fetched_at"]) + timedelta(days=1) > datetime.now(timezone.utc):
-            self.catalog_observed_at = datetime.fromisoformat(saved["fetched_at"])
-            return saved["catalog"]
+        with _public_warmups_lock:
+            warmup = _public_warmups.get(path) if self.client is None else None
+        if warmup is None:
+            catalog, observed_at = await self._read_public_catalog(path)
+        else:
+            # A cancelled wrapper cannot cancel the worker's running future.
+            catalog, observed_at = await asyncio.wrap_future(warmup)
+        self.catalog_observed_at = observed_at
+        return catalog
+
+    async def _read_public_catalog(self, path: Path) -> tuple[dict[str, Any], datetime]:
+        from mana_agent.workspaces.store import atomic_write_json
+
+        saved, observed_at = _read_cached_catalog(path)
+        if saved and observed_at is not None:
+            return saved["catalog"], observed_at
         # Reuse an injected transport for tests, but construct the public request
         # independently of its defaults, including auth, cookies and headers.
-        client = self.client or httpx.AsyncClient(timeout=15, follow_redirects=False)
+        client = self.client or httpx.AsyncClient(timeout=_CATALOG_HTTP_TIMEOUT_SECONDS, follow_redirects=False)
         try:
             headers = {"If-None-Match": saved["etag"]} if saved and saved.get("etag") else {}
             request = httpx.Request("GET", "https://models.dev/api.json?type=all", headers=headers,
-                                    extensions={"timeout": dict.fromkeys(("connect", "read", "write", "pool"), 15)})
+                                    extensions={"timeout": dict.fromkeys(
+                                        ("connect", "read", "write", "pool"), _CATALOG_HTTP_TIMEOUT_SECONDS,
+                                    )})
             response = await client.send(request, stream=True, auth=None, follow_redirects=False)
             try:
                 if response.status_code == 304 and saved:
-                    saved["fetched_at"] = datetime.now(timezone.utc).isoformat()
-                    atomic_write_json(path, saved)
-                    self.catalog_observed_at = datetime.fromisoformat(saved["fetched_at"])
-                    return saved["catalog"]
+                    observed_at = datetime.now(timezone.utc)
+                    saved["fetched_at"] = observed_at.isoformat()
+                    atomic_write_json(path, saved, indent=None)
+                    return saved["catalog"], observed_at
                 response.raise_for_status()
                 pieces, size = [], 0
                 async for piece in response.aiter_bytes():
@@ -241,9 +345,9 @@ class ModelDiscoveryService:
                 catalog = json.loads(b"".join(pieces))
                 if not isinstance(catalog, dict):
                     raise ValueError("Invalid models.dev catalog")
-                self.catalog_observed_at = datetime.now(timezone.utc)
-                atomic_write_json(path, {"fetched_at": self.catalog_observed_at.isoformat(), "etag": response.headers.get("etag"), "catalog": catalog})
-                return catalog
+                observed_at = datetime.now(timezone.utc)
+                atomic_write_json(path, {"fetched_at": observed_at.isoformat(), "etag": response.headers.get("etag"), "catalog": catalog}, indent=None)
+                return catalog, observed_at
             finally:
                 await response.aclose()
         finally:
@@ -261,12 +365,16 @@ class ModelDiscoveryService:
 
         try:
             if deadline is None:
-                return await read_catalog()
-            # Leave time for cancellation and merging before the outer deadline.
-            remaining = max(0, deadline - monotonic() - 0.25)
-            return await asyncio.wait_for(read_catalog(), timeout=remaining)
+                catalog = await read_catalog()
+            else:
+                # Leave time for cancellation and merging before the outer deadline.
+                remaining = max(0, deadline - monotonic() - 0.25)
+                catalog = await asyncio.wait_for(read_catalog(), timeout=remaining)
+            self.last_catalog_error = ""
+            return catalog
         except (httpx.HTTPError, ValueError, OSError, asyncio.TimeoutError) as exc:
             # A failed refresh cannot renew previously observed evidence.
+            self.last_catalog_error = str(exc).strip() or type(exc).__name__
             record_current("model.catalog.failed", {"source": "models.dev", "error_type": type(exc).__name__})
             return None, None
 
@@ -302,7 +410,7 @@ class ModelDiscoveryService:
         for record in selected:
             record["_mana_catalog_binding"] = binding
         save_model_cache(provider, base_url, records)
-        provider_models = ((catalog or {}).get(provider) or {}).get("models") or {}
+        provider_models = _public_models(catalog or {}, provider, base_url)
         profiles = []
         for record in selected:
             profile = self.resolver.resolve(record["id"], provider, record, binding=binding, endpoint=base_url)

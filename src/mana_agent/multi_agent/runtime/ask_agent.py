@@ -10,6 +10,7 @@ import subprocess
 import ast
 import re
 import time
+import uuid
 from time import perf_counter
 from typing import Any, Literal, Sequence
 from collections import defaultdict
@@ -17,7 +18,6 @@ from collections import defaultdict
 from mana_agent.llm.messages import UserMessage, SystemMessage, ToolResultMessage, AssistantMessage
 from mana_agent.llm.tools import ToolBinding
 from mana_agent.llm.engine import create_model
-from pydantic import BaseModel, Field
 
 from mana_agent.analysis.models import AskResponseWithTrace, SearchHit, ToolInvocationTrace
 from mana_agent.multi_agent.runtime.prompts import ASK_AGENT_SYSTEM_PROMPT
@@ -269,171 +269,6 @@ class _ApiWorkflowLoopState:
             err_code = str(payload_dict.get("error_code") or "").strip()
             if err_code in _API_TERMINAL_BLOCKER_CODES:
                 self.terminal_blocker = err_code
-
-
-class _ReadFileInput(BaseModel):
-    path: str = Field(description="Absolute or project-relative file path")
-    mode: Literal["line", "full"] = Field(default="line")
-    start_line: int = Field(default=1, ge=1)
-    end_line: int = Field(default=200, ge=1)
-
-
-class _RunCommandInput(BaseModel):
-    cmd: str = Field(description="Shell command to execute in project root")
-    expected_outputs: list[str] | None = Field(default=None, description="Optional expected output strings")
-    action_approval_id: str = Field(default="", description="Optional human approval token")
-    cwd: str | None = Field(default=None, description="Optional working directory relative to project root")
-    wait_for_approval: bool = Field(default=True, description="Whether to await human approval if required by security policy")
-    approval_wait_timeout_seconds: float = Field(default=60.0, description="Seconds to await approval if required")
-
-class _ShellInput(BaseModel):
-    action: dict[str, Any] | None = Field(default=None, description="Action object with commands, timeout_ms, max_output_length")
-    commands: list[str] | None = Field(default=None, description="Optional top-level shorthand list of commands")
-    timeout_ms: int = Field(default=60000, description="Execution timeout in milliseconds")
-    max_output_length: int = Field(default=4096, description="Maximum characters per stream")
-    environment: dict[str, str] | None = Field(default=None, description="Environment object specifying local mode")
-    action_approval_id: str = Field(default="", description="Optional human approval token")
-
-class _ChunkFileInput(BaseModel):
-    path: str = Field(description="Absolute or project-relative file path")
-
-class _ListToolsInput(BaseModel):
-    pass
-
-class _LsInput(BaseModel):
-    pass
-
-class _DiscoveryInput(BaseModel):
-    paths: list[str] = Field(default_factory=list)
-    glob: str = "**/*"
-    repository_reason: str = ""
-
-
-class _RepoSearchInput(_DiscoveryInput):
-    query: str
-    regex: bool = False
-    limit: int = 100
-
-class _RepoBatchReadInput(BaseModel):
-    files: list[str]
-
-class _RepoBatchSearchInput(BaseModel):
-    patterns: list[dict[str, Any]]
-
-class _RunScriptOnceInput(BaseModel):
-    script: str
-    cwd: str | None = None
-
-class _ApplyPatchBatchInput(BaseModel):
-    patches: list[dict[str, Any]]
-
-class _ReadSkillInput(BaseModel):
-    skill_name: str
-
-class _ListFilesInput(_DiscoveryInput):
-    limit: int = 200
-
-class _FindSymbolsInput(_DiscoveryInput):
-    query: str = ""
-    limit: int = 100
-
-class _CallGraphInput(_DiscoveryInput):
-    query: str = ""
-    limit: int = 100
-
-class _GitDiffInput(BaseModel):
-    path: str = ""
-
-class _GitGenericInput(BaseModel):
-    args: list[str]
-    repo_path: str | None = None
-    timeout: int | None = None
-    allow_protected: bool = False
-    action_approval_id: str = ""
-
-class _GitHelpInput(BaseModel):
-    command: str | None = None
-    all: bool = False
-    refresh: bool = False
-    repo_path: str | None = None
-    timeout: int | None = None
-
-class _GitBranchInput(BaseModel):
-    all: bool = False
-
-class _GitCreateBranchInput(BaseModel):
-    branch_name: str
-    switch_to: bool = True
-    action_approval_id: str = ""
-
-class _GitSwitchInput(BaseModel):
-    branch_name: str
-    action_approval_id: str = ""
-
-class _GitAddInput(BaseModel):
-    paths: list[str]
-    action_approval_id: str = ""
-
-class _GitCommitInput(BaseModel):
-    message: str
-    amend: bool = False
-    action_approval_id: str = ""
-
-class _GitPushInput(BaseModel):
-    remote: str = ""
-    branch_name: str = ""
-    set_upstream: bool = False
-    force: bool = False
-    action_approval_id: str = ""
-
-class _GitRemoteInput(BaseModel):
-    verbose: bool = True
-
-class _GitLogInput(BaseModel):
-    limit: int = 10
-    oneline: bool = True
-
-class _VerifyProjectInput(BaseModel):
-    quick: bool = False
-
-class _DocumentDetectInput(BaseModel):
-    path: str
-    mime_type: str | None = None
-
-class _DocumentReadInput(BaseModel):
-    path: str
-    use_cache: bool = True
-    max_chunks: int = 400
-
-class _DocumentAnalyzeInput(BaseModel):
-    path: str
-
-class _DocumentQueryInput(BaseModel):
-    query: str
-    paths: list[str] | None = None
-    file_types: list[str] | None = None
-    path_filter: str = ""
-    sheet: str = ""
-    page: int | None = None
-    section: str = ""
-    limit: int = 10
-
-class _DocumentCreateInput(BaseModel):
-    path: str
-    content: dict[str, Any]
-    file_type: str | None = None
-    overwrite: bool = False
-
-class _DocumentUpdateInput(BaseModel):
-    path: str
-    operation: str
-    payload: dict[str, Any]
-    backup: bool = True
-
-class _DocumentDeleteInput(BaseModel):
-    path: str
-    explicit: bool = False
-    backup: bool = True
 
 
 class AskAgent:
@@ -2075,233 +1910,185 @@ class AskAgent:
             return dumps_tool_result(document_service.delete(path, explicit=explicit, backup=backup, action_approval_id=action_approval_id))
 
         base_tools: list[ToolBinding] = [
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=read_file,
                 name="read_file",
-                description=(
-                    "Read a repository file: call read_file(path, mode='full') first; "
-                    "if full mode exceeds caps, call chunk_file(path). "
-                    "Use mode='line' for targeted slices."
-                ),
-                input_model=_ReadFileInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=run_command,
                 name="run_command",
-                description="Run a non-destructive shell command in project root and return JSON stdout/stderr.",
-                input_model=_RunCommandInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=shell,
                 name="shell",
-                description=(
-                    "Execute shell commands locally conforming to OpenAI Shell tool protocol. "
-                    "Accepts an action with commands list, timeout_ms, and max_output_length. "
-                    "Returns shell_call_output with items containing stdout, stderr, and outcome."
-                ),
-                input_model=_ShellInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=chunk_file,
                 name="chunk_file",
-                description="Chunk a file into text parts when full-mode read is blocked.",
-                input_model=_ChunkFileInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=list_tools,
                 name="list_tools",
-                description="List available tool names.",
-                input_model=_ListToolsInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=ls,
                 name="ls",
-                description="List immediate project directories without descending into them.",
-                input_model=_LsInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=repo_search,
                 name="repo_search",
-                description="Search repository text with regex or literal matching. Read-only. " + DISCOVERY_DESCRIPTION,
-                input_model=_RepoSearchInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=repo_batch_read,
                 name="repo_batch_read",
-                description="Read multiple repository files in one call with per-file errors and truncation metadata.",
-                input_model=_RepoBatchReadInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=repo_batch_search,
                 name="repo_batch_search",
-                description="Each pattern supplies its own scope. " + DISCOVERY_DESCRIPTION,
-                input_model=_RepoBatchSearchInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=run_script_once,
                 name="run_script_once",
-                description="Run one grouped, non-destructive shell script in the repository and return exit code/output/duration.",
-                input_model=_RunScriptOnceInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=apply_patch_batch,
                 name="apply_patch_batch",
-                description="Validate and apply multiple related Codex patch payloads in one call.",
-                input_model=_ApplyPatchBatchInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=read_skill,
                 name="read_skill",
-                description="Load one full skills/<skill_name>/SKILL.md body on demand after matching the compact skill index.",
-                input_model=_ReadSkillInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=list_files,
                 name="list_files",
-                description="List repository files. The default scope is top-level files. Read-only. "
-                            + DISCOVERY_DESCRIPTION,
-                input_model=_ListFilesInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=find_symbols,
                 name="find_symbols",
-                description="Find Python classes/functions/methods using AST. Read-only. " + DISCOVERY_DESCRIPTION,
-                input_model=_FindSymbolsInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=call_graph,
                 name="call_graph",
-                description="Inspect Python AST call edges by caller, callee, or file path. Read-only. " + DISCOVERY_DESCRIPTION,
-                input_model=_CallGraphInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=git_status,
                 name="git_status",
-                description="Return git status --short. Read-only.",
-                input_model=_LsInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=git_diff,
                 name="git_diff",
-                description="Return git diff, optionally for one project-relative path. Read-only.",
-                input_model=_GitDiffInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=git_help,
                 name="git_help",
-                description="Return Git help or dynamically discovered commands from git help -a. Use before git_generic for uncommon commands.",
-                input_model=_GitHelpInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=git_generic,
                 name="git_generic",
-                description="Run a model-selected Git argv list through the shared safe executor. Omit the leading git executable.",
-                input_model=_GitGenericInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=git_log,
                 name="git_log",
-                description="Inspect recent commit history. Read-only.",
-                input_model=_GitLogInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=git_branch,
                 name="git_branch",
-                description="List branches. Read-only.",
-                input_model=_GitBranchInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=git_create_branch,
                 name="git_create_branch",
-                description="Create a safely named branch after the model has inspected repository state.",
-                input_model=_GitCreateBranchInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=git_switch,
                 name="git_switch",
-                description="Switch to an existing safely named branch.",
-                input_model=_GitSwitchInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=git_add,
                 name="git_add",
-                description="Stage specific relevant paths only. Do not use for blanket staging unless the model verified all changes are relevant.",
-                input_model=_GitAddInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=git_commit,
                 name="git_commit",
-                description="Create or amend a commit with a message generated from staged diff, request, files changed, and verification.",
-                input_model=_GitCommitInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=git_push,
                 name="git_push",
-                description="Push after inspecting status, branch, remotes, and upstream. Force push is protected and blocked by default.",
-                input_model=_GitPushInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=git_remote,
                 name="git_remote",
-                description="Inspect configured remotes. Read-only.",
-                input_model=_GitRemoteInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=verify_project,
                 name="verify_project",
-                description="Run standard pytest/ruff/mypy/import/CLI smoke checks and report skipped tools.",
-                input_model=_VerifyProjectInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=tool_contracts,
                 name="tool_contracts",
-                description="Return strict name/schema/output/error/safety/examples contracts for coding tools.",
-                input_model=_ListToolsInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=document_detect,
                 name="document_detect",
-                description="Detect supported project document files by path, extension, and MIME when available.",
-                input_model=_DocumentDetectInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=document_read,
                 name="document_read",
-                description="Read DOCX, PDF, XLSX/XLSM, or CSV files into normalized chunks with citation metadata.",
-                input_model=_DocumentReadInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=document_analyze,
                 name="document_analyze",
-                description="Analyze document structure, key points, tables, PDF OCR needs, and workbook schemas/formulas.",
-                input_model=_DocumentAnalyzeInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=document_query,
                 name="document_query",
-                description="Search parsed document chunks with optional file-type, path, sheet, page, or section filters.",
-                input_model=_DocumentQueryInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=document_create,
                 name="document_create",
-                description=(
-                    "Create DOCX, XLSX/XLSM, CSV, or styled PDF artifacts without overwriting by default. "
-                    "PDF creation requires a successful read_skill('pdf-create') call first."
-                ),
-                input_model=_DocumentCreateInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=document_update,
                 name="document_update",
-                description="Safely update supported document files with backups unless disabled.",
-                input_model=_DocumentUpdateInput,
+                surface="chat",
             ),
-            ToolBinding.from_callable(
+            ToolBinding.registered(
                 func=document_delete,
                 name="document_delete",
-                description="Delete a supported document file only when explicit delete intent is validated.",
-                input_model=_DocumentDeleteInput,
+                surface="chat",
             ),
         ]
 
@@ -2421,26 +2208,16 @@ class AskAgent:
             *mcp_tools,
             *approval_tools,
             *batch_tools,
-            *list(getattr(self, "tools", []) or []),
         ]
-        # Metadata is assigned at the host registry boundary, never by model arguments.
-        from mana_agent.tools.contracts import coding_tool_contracts
-        registered_contracts = {item.name.replace(".", "_"): item for item in coding_tool_contracts()}
-        for tool in [*base_tools, *email_tools]:
-            contract = registered_contracts.get(tool.name.replace(".", "_"))
-            if contract and contract.required_capability and contract.effect != "unknown":
-                tool.metadata = {**(tool.metadata or {}), "execution_capability": contract.required_capability,
-                    "execution_effect": contract.effect, "repository_operation": contract.repository_operation}
-            if tool.name in {"chunk_file", "ls", "list_tools", "tool_contracts"}:
-                tool.metadata = {**(tool.metadata or {}), "execution_capability": "repository_read",
-                    "execution_effect": "read_only", "repository_operation": True}
-        for group, capability in ((context_tools, "context"), (browser_tools, "browser"),
-                (computer_tools, "computer"), (teach_tools, "teach"), (automation_tools, "automation"),
-                (canvas_tools, "canvas"), (media_tools, "media"), (api_manager_tools, "api"),
-                (mcp_tools, "mcp"), (approval_tools, "approval"), (batch_tools, "batch")):
-            for tool in group:
-                tool.metadata = {**(tool.metadata or {}), "execution_capability": capability,
-                    "execution_effect": "external", "repository_operation": False}
+        from mana_agent.tool_runtime.gateway import indexed_bindings, register_host_binding
+        from mana_agent.tool_runtime.registry import tool_key
+
+        # Explicit host overrides bind implementations to existing definitions.
+        # Provider-discovered bindings are never allowed to shadow another tool.
+        host_bindings = indexed_bindings(register_host_binding(tool) for tool in (getattr(self, "tools", []) or ()))
+        replaced = {tool_key(name) for name in host_bindings}
+        all_tools = [tool for tool in all_tools if tool_key(tool.name) not in replaced]
+        all_tools.extend(host_bindings.values())
         return all_tools, traces, sources, warnings
 
     def set_context_retrieval_tools(self, tools: Sequence[ToolBinding]) -> None:
@@ -2583,12 +2360,14 @@ class AskAgent:
         if pending_external_traces:
             traces.extend(pending_external_traces)
             self._pending_external_search_traces = []
-        tool_map = {tool.name: tool for tool in tools}
+        from mana_agent.tool_runtime.gateway import indexed_bindings
+
+        tool_map = indexed_bindings(tools)
         from mana_agent.multi_agent.runtime.tool_call_gate import ToolCallGate
         from mana_agent.services.activity_context import current_activity_context
         execution_context = current_activity_context()
-        delegated_task_id = str(getattr(execution_context, "task_id", "") or transactional_parent_task_id or flow_id or run_id or "")
-        tool_gate = ToolCallGate(root=Path(self.project_root), tools=tool_map, task_id=delegated_task_id,
+        delegated_task_id = str(getattr(execution_context, "task_id", "") or transactional_parent_task_id or flow_id or run_id or f"task_{uuid.uuid4().hex[:8]}")
+        tool_gate = ToolCallGate(root=Path(self.project_root), tools=tool_map, task_id=delegated_task_id, allow_local=execution_context is None,
             transport=getattr(self, "_operation_transport", None),
             repository_search_allowed=bool(policy.get("repository_search_allowed", True)),
             repository_read_only=bool(getattr(self, "_repository_read_only", False)))
@@ -2618,7 +2397,7 @@ class AskAgent:
             core_tools = build_core_tools(lambda: holder["registry"], governor.read_artifact)
             capability_registry = CapabilityRegistry(
                 tools,
-                allowed_names=allowed_tools,
+                allowed_names=allowed_tools if raw_allowed or mcp_provider_only else None,
                 core_tools=core_tools,
                 event_callback=lambda event_type, payload: governor._record_capability_event(event_type, payload),
             )
@@ -3208,6 +2987,7 @@ class AskAgent:
                                 actor="model_tool",
                                 originating_agent="ask_agent",
                                 server_revision=str(tool_metadata.get("mcp_server_revision") or ""),
+                                tool_revision=str(tool_metadata.get("mcp_tool_revision") or ""),
                             )
                             try:
                                 outcome = default_action_gateway(self.project_root).execute(
@@ -3436,15 +3216,19 @@ class AskAgent:
                                 tool_reservation_id,
                                 reason=f"tool failed before usage accounting: {type(exc).__name__}",
                             )
-                        content = json.dumps({"error": str(exc)})
+                        from mana_agent.chat.activity import safe_text
+
+                        error = {"ok": False, "error": safe_text(str(exc), limit=1000),
+                                 "error_code": getattr(exc, "code", "TOOL_EXECUTION_ERROR")}
+                        content = json.dumps(error)
                         traces.append(
                             ToolInvocationTrace(
                                 tool_name=name,
                                 args_summary=json.dumps(safe_tool_args(name, args if isinstance(args, dict) else {}), sort_keys=True, default=str)[:500],
                                 duration_ms=0.0,
                                 status="error",
-                                output_preview=str(exc)[:4000],
-                                result={"error": str(exc)},
+                                output_preview=error["error"],
+                                result=error,
                             )
                         )
                     persist_tool_call(

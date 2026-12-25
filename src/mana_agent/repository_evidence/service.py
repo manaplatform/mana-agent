@@ -145,7 +145,8 @@ class RepositoryEvidenceBoard:
         """Host ingestion only: callers must derive provenance from an actual receipt."""
         if not provenance.result_digest:
             raise ValueError("Repository observation requires an executed result digest")
-        if not all(self._source_current(s) for s in sources):
+        revisions = {(s.path, s.source_kind, s.sha256): s for s in sources}
+        if not all(self._source_current(s) for s in revisions.values()):
             raise StaleEvidenceSource("Observation sources no longer match the executed read")
         identity = json.dumps([self.repository_id, str(self.root), category, statement,
             [source.model_dump(mode="json") for source in sources] if sources else

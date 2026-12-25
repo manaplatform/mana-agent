@@ -13,7 +13,7 @@ from mana_agent.agent.mode import VerificationCommand
 from mana_agent.agent.plan_service import Question
 from mana_agent.coding.evidence_tools import INTEGRATE, INVESTIGATE
 from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
-from mana_agent.coding.scheduler import WRITE_TOOL_NAMES
+from mana_agent.coding.scheduler import OperationKind, classify_tool_operation
 from mana_agent.repository_evidence.models import RuntimeWiringEvidence
 
 
@@ -22,22 +22,22 @@ REPOSITORY_EVIDENCE_TOOLS = frozenset({
     "ls", "list_files", "batch_list_files", "read_file", "repo_batch_read", "batch_read_files",
     "repo_search", "repo_batch_search", "batch_search_files", "find_symbols", "call_graph",
     "read_symbol", "navigate_symbol", "repository_map", "context_read_artifact",
-    "repository_evidence_query", EVIDENCE_REFERENCE_TOOL, INVESTIGATE, INTEGRATE,
+    "repository_evidence_query", "retrieve_repository_evidence", EVIDENCE_REFERENCE_TOOL, INVESTIGATE, INTEGRATE,
 })
 SCOPED_SOURCE_TOOLS = frozenset({"ls", "read_file", "repo_search", "find_symbols", "call_graph",
-                                  "read_symbol", "navigate_symbol", "repository_map"})
+                                  "read_symbol", "navigate_symbol", "repository_map", "retrieve_repository_evidence"})
 SCOPED_DISCOVERY_TOOLS = frozenset({
     "repo_search", "list_files", "find_symbols", "call_graph", "read_symbol", "navigate_symbol", "repository_map",
-    "repo_batch_search", "batch_search_files", "batch_list_files",
+    "repo_batch_search", "batch_search_files", "batch_list_files", "retrieve_repository_evidence",
 })
 EVIDENCE_NEED = "evidence_need"
 EVIDENCE_NEED_MAX_LENGTH = 500
 EVIDENCE_NEED_DESCRIPTION = "Name the missing fact and the specific edit or check the answer could change."
-BUDGET_RENEWAL_TOOL = "renew_coding_budget"
 SHELL_TOOL_NAMES = frozenset({"run_command", "run_script_once", "shell"})
 USE_REPOSITORY_TOOL = "USE_REPOSITORY_TOOL"
 REPOSITORY_INSPECTION_DESCRIPTION = (
-    "Use read_file for a known range and repo_search for text. For an ambiguous identifier or a type "
+    "Use read_file for a known range and repo_search for text. Select retrieve_repository_evidence "
+    "to rank scoped source ranges or follow bounded dependency relationships. For an ambiguous identifier or a type "
     "definition, use find_symbols with the owning package and declaration kind. For a known method in "
     "a large file, read_symbol with its qualified name. Use navigate_symbol for references or callers. "
     "For advanced rg or grep, select run_command with literal argv, using -e for the pattern and -- before explicit source files. "
@@ -47,8 +47,25 @@ REPOSITORY_INSPECTION_DESCRIPTION = (
 VERIFICATION_DESCRIPTION = (
     "Run a focused check for the changed behavior in its owning package. Broaden for shared interfaces, "
     "integration risk or required checks. Select a baseline or diagnostic when investigating. "
-    "Use literal argv, a relative cwd, and setup_argv for prerequisites."
+    "Use literal argv, a relative cwd, and setup_argv for prerequisites. For pytest file coverage, "
+    "use -v and whole-file or directory selectors so the receipt can identify individual outcomes."
 )
+
+
+def verification_registration(*, read_only: bool = False):
+    from mana_agent.tool_runtime.registry import ToolRegistration
+
+    return ToolRegistration(
+        name=ISOLATED_CHECK_TOOL,
+        description=("Run a focused verification argv in a network-disabled source snapshot."
+                     if read_only else VERIFICATION_DESCRIPTION),
+        provider="coding", category="verify", capability="test_execution",
+        effect="read_only" if read_only else "command",
+        schema=VerificationCommand if read_only else AdaptiveVerificationCommand,
+        repository=True, lane_capabilities=("test_execution",),
+        revision="1-snapshot" if read_only else "1-checkout",
+        output_kind="diagnostics",
+    )
 
 
 def compact_tool_schema(schema: dict) -> dict:
@@ -70,7 +87,6 @@ _PATCH_TOOLS = frozenset({"apply_patch", "apply_patch_batch", "batch_apply_patch
 _SOURCE_INSPECTION_PROGRAMS = frozenset({"cat", "find", "grep", "egrep", "fgrep", "head", "ls", "rg", "sed", "tail", "wc"})
 _POSIX_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish"})
 _WINDOWS_SHELLS = frozenset({"cmd", "powershell", "pwsh"})
-_EDIT_AND_CHECK_TOOLS = WRITE_TOOL_NAMES | {ISOLATED_CHECK_TOOL}
 _SEARCH_FORMAT_OPTIONS = frozenset({
     "-n", "--line-number", "-i", "--ignore-case", "-S", "--smart-case", "-F", "--fixed-strings",
     "-x", "--line-regexp", "-w", "--word-regexp", "-o", "--only-matching", "-v", "--invert-match",
@@ -100,7 +116,7 @@ class AdaptiveWriteBudget:
             return True
         if self.result_only:
             return False
-        if name in WRITE_TOOL_NAMES:
+        if classify_tool_operation(name) is OperationKind.WRITE:
             return self.remaining_tools >= 2
         if name == ISOLATED_CHECK_TOOL:
             return True
@@ -121,8 +137,8 @@ class AdaptiveWriteBudget:
     def reject_group(self, names: list[str]) -> tuple[str, str] | None:
         if self.result_only:
             return "RESULT_REQUIRED", f"Call {CODING_RESULT_TOOL} alone with the current outcome or blocker."
-        last_edit = max((index for index, name in enumerate(names) if name in WRITE_TOOL_NAMES), default=-1)
-        optional = sum(name not in _EDIT_AND_CHECK_TOOLS for name in names)
+        last_edit = max((index for index, name in enumerate(names) if classify_tool_operation(name) is OperationKind.WRITE), default=-1)
+        optional = sum(name != ISOLATED_CHECK_TOOL and classify_tool_operation(name) is not OperationKind.WRITE for name in names)
         if last_edit == -1 and self.tool_reserve == 2:
             # A diagnostic check can run before a repair when there is capacity for both.
             optional += names.count(ISOLATED_CHECK_TOOL)
@@ -135,17 +151,33 @@ class AdaptiveWriteBudget:
         return None
 
 
+def isolated_check_follows_latest_write(operations: list[dict[str, Any]]) -> bool:
+    """Return whether a focused check ran after the latest repository write."""
+    last_write = last_check = -1
+    for index, operation in enumerate(operations):
+        name = str(operation.get("tool") or "")
+        if classify_tool_operation(name) is OperationKind.WRITE:
+            last_write = index
+        elif name == ISOLATED_CHECK_TOOL:
+            last_check = index
+    return last_check > last_write
+
+
 def validate_adaptive_group(
-    calls: list[dict[str, Any]], budget: AdaptiveWriteBudget, offered_names: set[str],
+    calls: list[dict[str, Any]], budget: AdaptiveWriteBudget | None, offered_names: set[str],
+    *, unauthorized_names: frozenset[str] = frozenset(),
 ) -> tuple[list[dict[str, Any]], tuple[str, str] | None, str | None]:
     from mana_agent.tools.repository import DiscoveryScopeRequired, validate_delegated_discovery
     from mana_agent.tools.repository_search import InvalidSearchPattern
 
     names = [call["name"] for call in calls]
-    if rejection := budget.reject_group(names):
+    for call in calls:
+        if call["name"] in unauthorized_names:
+            return [], ("TOOL_NOT_AUTHORIZED", "This tool is outside the assignment's authorization."), call["id"]
+    if budget is not None and (rejection := budget.reject_group(names)):
         return [], rejection, None
     if not offered_names.issuperset(names):
-        return [], ("TOOL_NOT_OFFERED", "Select an offered tool within the assignment and remaining budget."), None
+        return [], ("TOOL_NOT_OFFERED", "Select an offered tool within the assignment."), None
     if len(names) > 1 and INVESTIGATE in names:
         return [], ("SELECT_INVESTIGATION_ALONE", "Select investigate_repository on its own."), None
     if len(names) > 1 and any(call["name"] == "navigate_symbol" and (call.get("args") or {}).get("backend") == "lsp"
@@ -256,10 +288,19 @@ class AdaptiveCodingResult(BaseModel):
         return self
 
 
-class AdaptiveBudgetRenewal(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class RealtimeCodingResult(AdaptiveCodingResult):
+    blocker_kind: Literal["repository", "tool_failure", "authorization", "no_progress"] | None = Field(
+        default=None, description="Required for a blocked result. The host reports accounting and provider limits directly.",
+    )
 
-    reason: str = Field(pattern=r"\S", max_length=500, description="What advanced and which edit or check still needs budget.")
+    @model_validator(mode="after")
+    def validate_blocker(self):
+        if (self.blocker_kind is not None) != (self.disposition == "blocked"):
+            raise PydanticCustomError(
+                "coding_result_blocker_kind",
+                "A blocked result requires a concrete blocker kind. Report usage estimates through accounting.",
+            )
+        return self
 
 
 class AdaptiveVerificationCommand(VerificationCommand):
@@ -340,17 +381,9 @@ def validate_adaptive_tool(name: str, arguments: dict[str, Any]) -> tuple[str, s
     return None
 
 
-def renewal_tool():
-    return {"type": "function", "function": {
-        "name": BUDGET_RENEWAL_TOOL,
-        "description": "Request an accounting-backed extension to finish this assignment. Call this tool alone.",
-        "parameters": AdaptiveBudgetRenewal.model_json_schema(),
-    }}
-
-
-def result_tool():
+def result_tool(result_model: type[AdaptiveCodingResult] = AdaptiveCodingResult):
     return {"type": "function", "function": {
         "name": CODING_RESULT_TOOL,
         "description": "Return a completed coding result, material clarification questions, or a concrete blocker.",
-        "parameters": AdaptiveCodingResult.model_json_schema(),
+        "parameters": result_model.model_json_schema(),
     }}

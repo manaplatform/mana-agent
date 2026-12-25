@@ -2,7 +2,7 @@
 """Generate SWE-bench Verified predictions.jsonl using mana-agent.
 
 Loads ``princeton-nlp/SWE-bench_Verified``, checks out each instance at
-``base_commit`` into an isolated git worktree, runs mana-agent once on the
+``base_commit`` into a standalone shallow Git snapshot, runs mana-agent once on the
 issue text, captures the final git diff as ``model_patch``, and writes one
 JSONL prediction per instance in the official harness format:
 
@@ -28,7 +28,7 @@ Instance selection (explicit contract):
 * **With** ``--instance-ids`` / ``--instance-ids-file`` → run **only** those
   ids (still subject to ``--limit``).
 
-Scope: prediction generation (smoke grading is documented separately).
+Scope: isolated prediction generation and optional official local grading.
 Does not cover SWE-bench Pro, Terminal-Bench, pass@k packaging, or automatic
 leaderboard upload.
 """
@@ -41,8 +41,8 @@ import logging
 import os
 import re
 import shlex
-import signal
 import subprocess
+import shutil
 import sys
 import tempfile
 import time
@@ -50,6 +50,21 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 from mana_agent.compat import process_exists
+from mana_agent.evals.ids import execution_id
+from mana_agent.evals.manifest import read_manifest, source_identity, verify_artifacts
+from mana_agent.evals.redaction import redact_text
+from mana_agent.evals.snapshot import create_public_github_snapshot
+from mana_agent.evals.storage import atomic_write
+from mana_agent.execution.providers.local_docker import LocalDockerProvider
+
+if __package__ in {None, ""}:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from scripts.swe_bench.provenance import (
+    AgentTask, VERIFIED_REVISION, benchmark_tool_fingerprint, dataset_identity,
+    grade, runner_configuration, select_panel, write_trial,
+)
+from scripts.swe_bench.sandbox import ProviderBroker, run_guest
 
 
 LOG = logging.getLogger("mana_agent.swe_bench")
@@ -66,7 +81,6 @@ DEFAULT_TIMEOUT_SECONDS = 600
 UNLIMITED_TIMEOUT_SENTINEL = 0
 DEFAULT_OUTPUT = "predictions.jsonl"
 DEFAULT_WORK_DIR = ".swe-bench"
-GITHUB_URL = "https://github.com/{repo}.git"
 # Mana provider ids that may appear as a MANA_PRIMARY_MODEL prefix.
 _KNOWN_MANA_PROVIDERS = frozenset({"openai", "nvidia", "openrouter", "custom"})
 # Optional env overrides when CLI --timeout is omitted (same-line flags preferred).
@@ -112,6 +126,10 @@ class InstanceResult:
     duration_seconds: float = 0.0
     worktree: str = ""
     empty_patch: bool = True
+    run_id: str = field(default_factory=lambda: execution_id("swe"))
+    prompt: str | None = None
+    telemetry: list = field(default_factory=list)
+    telemetry_health: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +170,13 @@ class RunnerConfig:
     exclude_test_files: bool = True
     max_prompt_chars: int = 48_000
     continue_on_error: bool = True
+    docker_image: str | None = None
+    panel_size: int | None = None
+    trial: int = 1
+    grade_results: bool = False
+    grader_workers: int = 1
+    replayed_from: str | None = None
+    replay_manifest: Path | None = None
 
 
 def sanitize_model_token(value: str) -> str:
@@ -368,7 +393,9 @@ def _run(
 
 
 def _git(args: Sequence[str], *, cwd: Path, timeout: int | None = 120) -> subprocess.CompletedProcess[str]:
-    return _run(["git", *args], cwd=cwd, timeout=timeout)
+    env = {key: os.environ[key] for key in ("PATH", "SystemRoot", "WINDIR") if key in os.environ}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
+    return _run(["git", "-c", f"core.hooksPath={os.devnull}", *args], cwd=cwd, timeout=timeout, env=env)
 
 
 def resolve_mana_bin(explicit: str | None = None) -> list[str]:
@@ -404,6 +431,10 @@ def load_dataset_rows(*, dataset_name: str, split: str, revision: str | None = N
 
     LOG.info("Loading dataset %s split=%s", dataset_name, split)
     ds = load_dataset(dataset_name, split=split, revision=revision)
+    if revision and re.fullmatch(r"[a-f0-9]{40}", revision):
+        files = getattr(ds, "cache_files", ())
+        if not files or any(revision not in Path(item["filename"]).parts for item in files):
+            raise SweBenchRunnerError("Dataset cache cannot attest the requested pinned revision")
     return [dict(row) for row in ds]
 
 
@@ -492,67 +523,6 @@ def load_instances(
     return select_instances(rows, instance_ids=instance_ids, limit=limit)
 
 
-def ensure_repo_clone(repo: str, repos_dir: Path) -> Path:
-    """Clone or update a GitHub mirror under repos_dir."""
-    repos_dir.mkdir(parents=True, exist_ok=True)
-    dest = repos_dir / repo.replace("/", "__")
-    url = GITHUB_URL.format(repo=repo)
-
-    if dest.exists() and (dest / ".git").exists():
-        LOG.info("Using cached clone %s", dest)
-        # Best-effort fetch so rare base commits are available.
-        fetch = _git(["fetch", "--all", "--tags", "--prune"], cwd=dest, timeout=600)
-        if fetch.returncode != 0:
-            LOG.warning("git fetch failed for %s: %s", dest, (fetch.stderr or "").strip())
-        return dest
-
-    if dest.exists():
-        raise SweBenchRunnerError(f"Clone path exists but is not a git repo: {dest}")
-
-    LOG.info("Cloning %s -> %s", url, dest)
-    clone = _run(
-        ["git", "clone", "--filter=blob:none", url, str(dest)],
-        timeout=1800,
-    )
-    if clone.returncode != 0:
-        raise SweBenchRunnerError(
-            f"Failed to clone {repo}: {(clone.stderr or clone.stdout or '').strip()}"
-        )
-    return dest
-
-
-def ensure_base_commit(repo_path: Path, base_commit: str) -> str:
-    """Ensure base_commit is present locally; return the resolved SHA."""
-    probe = _git(["rev-parse", "--verify", f"{base_commit}^{{commit}}"], cwd=repo_path)
-    if probe.returncode == 0:
-        return probe.stdout.strip()
-
-    LOG.info("Fetching base_commit %s in %s", base_commit, repo_path)
-    # Prefer fetching the exact commit; fall back to a broader fetch.
-    for args in (
-        ["fetch", "--depth", "1", "origin", base_commit],
-        ["fetch", "origin", base_commit],
-        ["fetch", "--unshallow"],
-        ["fetch", "--all"],
-    ):
-        result = _git(args, cwd=repo_path, timeout=1800)
-        if result.returncode == 0:
-            probe = _git(["rev-parse", "--verify", f"{base_commit}^{{commit}}"], cwd=repo_path)
-            if probe.returncode == 0:
-                return probe.stdout.strip()
-
-    raise SweBenchRunnerError(
-        f"Unable to resolve base_commit {base_commit!r} in {repo_path}"
-    )
-
-
-def worktree_is_dirty(path: Path) -> bool:
-    status = _git(["status", "--porcelain"], cwd=path)
-    if status.returncode != 0:
-        return True
-    return bool(status.stdout.strip())
-
-
 def _worktree_lock_path(worktrees_dir: Path, instance_id: str) -> Path:
     return worktrees_dir / f".{_sanitize_id(instance_id)}.lock"
 
@@ -613,112 +583,11 @@ def release_worktree_lock(lock_path: Path | None) -> None:
             pass
 
 
-def create_isolated_worktree(
-    repo_path: Path,
-    *,
-    base_commit: str,
-    worktrees_dir: Path,
-    instance_id: str,
-) -> Path:
-    """Create a clean detached worktree at base_commit."""
-    worktrees_dir.mkdir(parents=True, exist_ok=True)
-    slug = _sanitize_id(instance_id)
-    target = worktrees_dir / slug
-
-    holder = worktree_lock_holder(worktrees_dir, instance_id)
-    if holder is not None and holder != os.getpid():
-        raise SweBenchRunnerError(
-            f"Refusing to recreate worktree for {instance_id}: locked by pid={holder}. "
-            "A concurrent SWE-bench run is still using this checkout."
-        )
-
-    if target.exists():
-        # Leftover from a prior failed run — remove before recreating.
-        remove_worktree(repo_path, target, force=True)
-
-    resolved = ensure_base_commit(repo_path, base_commit)
-    add = _git(
-        ["worktree", "add", "--detach", str(target), resolved],
-        cwd=repo_path,
-        timeout=300,
-    )
-    if add.returncode != 0:
-        raise SweBenchRunnerError(
-            f"Checkout failed for {instance_id} @ {base_commit}: "
-            f"{(add.stderr or add.stdout or '').strip()}"
-        )
-
-    if not target.is_dir():
-        raise SweBenchRunnerError(f"Worktree path missing after create: {target}")
-    if not (target / ".git").exists():
-        remove_worktree(repo_path, target, force=True)
-        raise SweBenchRunnerError(
-            f"Worktree for {instance_id} is missing .git after checkout: {target}"
-        )
-
-    if worktree_is_dirty(target):
-        remove_worktree(repo_path, target, force=True)
-        raise SweBenchRunnerError(
-            f"Worktree for {instance_id} was dirty immediately after checkout"
-        )
-
-    # Confirm HEAD matches the requested commit.
-    head = _git(["rev-parse", "HEAD"], cwd=target)
-    if head.returncode != 0 or head.stdout.strip() != resolved:
-        remove_worktree(repo_path, target, force=True)
-        raise SweBenchRunnerError(
-            f"Worktree HEAD mismatch for {instance_id}: "
-            f"expected {resolved}, got {(head.stdout or '').strip()}"
-        )
-
-    return target
-
-
-def remove_worktree(repo_path: Path, worktree: Path, *, force: bool = True) -> None:
-    if not worktree.exists():
-        return
-    # Sibling lock lives next to the worktree directory.
-    lock_path = worktree.parent / f".{worktree.name}.lock"
-    holder = None
-    if lock_path.is_file():
-        try:
-            holder = int(lock_path.read_text(encoding="utf-8").strip().splitlines()[0])
-        except (OSError, ValueError, IndexError):
-            holder = None
-    if (
-        holder is not None
-        and holder != os.getpid()
-        and process_exists(holder)
-    ):
-        raise SweBenchRunnerError(
-            f"Refusing to remove worktree {worktree}: locked by live pid={holder}"
-        )
-    args = ["worktree", "remove"]
-    if force:
-        args.append("--force")
-    args.append(str(worktree))
-    result = _git(args, cwd=repo_path, timeout=300)
-    if result.returncode != 0 and worktree.exists():
-        # Last resort: prune + delete directory (still safe for runner-owned trees).
-        _git(["worktree", "prune"], cwd=repo_path, timeout=60)
-        try:
-            import shutil
-
-            shutil.rmtree(worktree, ignore_errors=True)
-        except Exception as exc:  # pragma: no cover
-            LOG.warning("Failed to remove worktree %s: %s", worktree, exc)
-
-
 def build_prompt(instance: dict[str, Any], *, worktree: Path, max_chars: int) -> str:
-    instance_id = str(instance.get("instance_id") or "")
-    repo = str(instance.get("repo") or "")
-    problem = str(instance.get("problem_statement") or "").strip()
-    hints = str(instance.get("hints_text") or "").strip()
+    problem = AgentTask.project(instance).problem
 
     parts = [
         "You are solving a single SWE-bench issue inside an isolated git checkout.",
-        f"Repository: {repo}",
-        f"Instance ID: {instance_id}",
         f"Working directory (repository root): {worktree}",
         "",
         "Task:",
@@ -740,14 +609,11 @@ def build_prompt(instance: dict[str, Any], *, worktree: Path, max_chars: int) ->
         "Issue / problem statement:",
         problem or "(empty problem statement)",
     ]
-    if hints:
-        parts.extend(["", "Hints:", hints])
 
     prompt = "\n".join(parts).strip() + "\n"
     if len(prompt) > max_chars:
         LOG.warning(
-            "Truncating prompt for %s from %d to %d chars",
-            instance_id,
+            "Truncating issue prompt from %d to %d chars",
             len(prompt),
             max_chars,
         )
@@ -1012,32 +878,6 @@ def write_prediction_line(output: Path, record: dict[str, str]) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-
-
-def _kill_process_group(proc: subprocess.Popen[str]) -> None:
-    if proc.poll() is not None:
-        return
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError, OSError):
-        try:
-            proc.terminate()
-        except Exception:
-            pass
-    try:
-        proc.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            try:
-                proc.kill()
-            except Exception:
-                pass
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
 
 
 def _toml_quote(value: str) -> str:
@@ -1394,413 +1234,80 @@ def _seed_isolated_mana_home(
     return target
 
 
-def _wait_with_heartbeat(
-    proc: subprocess.Popen[str],
-    *,
-    timeout_seconds: int,
-    stdout_path: Path,
-    stderr_path: Path,
-    heartbeat_seconds: int = 30,
-    worktree: Path | None = None,
-) -> tuple[int, bool]:
-    """Wait for proc with periodic progress logs; return (returncode, timed_out).
-
-    ``timeout_seconds <= 0`` means unlimited (no wall-clock kill).
-    """
-    started = time.monotonic()
-    unlimited = int(timeout_seconds) <= 0
-    deadline = None if unlimited else started + max(1, int(timeout_seconds))
-    beat = max(5, int(heartbeat_seconds))
-    while True:
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return (proc.returncode if proc.returncode is not None else 124), True
-            wait_for = min(beat, remaining)
-        else:
-            wait_for = beat
-        try:
-            returncode = proc.wait(timeout=wait_for)
-            return returncode, False
-        except subprocess.TimeoutExpired:
-            if worktree is not None and not worktree.is_dir():
-                LOG.error(
-                    "Worktree disappeared under live mana-agent (pid=%s, path=%s); "
-                    "killing process group to avoid getcwd/Codex hang",
-                    proc.pid,
-                    worktree,
-                )
-                _kill_process_group(proc)
-                return (
-                    proc.returncode if proc.returncode is not None else 125
-                ), False
-            elapsed = time.monotonic() - started
-            out_size = stdout_path.stat().st_size if stdout_path.exists() else 0
-            err_size = stderr_path.stat().st_size if stderr_path.exists() else 0
-            err_tail = _tail_text(stderr_path, max_chars=400).replace("\n", " | ")
-            LOG.info(
-                "mana-agent still running (elapsed=%.0fs / %s, pid=%s, stdout=%dB, stderr=%dB)%s",
-                elapsed,
-                format_timeout_label(timeout_seconds),
-                proc.pid,
-                out_size,
-                err_size,
-                f" stderr_tail={err_tail!r}" if err_tail.strip() else "",
-            )
-
-
 def run_mana_agent(
-    *,
-    worktree: Path,
-    prompt: str,
-    agent_model: str,
-    agent_provider: str = DEFAULT_AGENT_PROVIDER,
-    timeout_seconds: int,
-    mana_argv: Sequence[str],
-    run_dir: Path,
-) -> tuple[int, str, str]:
-    """Invoke mana-agent once, non-interactively, with a hard wall-clock timeout.
+    *, workspace: Path, prompt: str, cfg: RunnerConfig, launch, broker: ProviderBroker,
+    run_id: str, record_event,
+) -> dict:
+    step_timeout = max(30, cfg.timeout_seconds - 30) if cfg.timeout_seconds else 0
+    settings = _benchmark_config_overrides(cfg.agent_model, agent_provider=cfg.agent_provider)
+    settings.update(MANA_CHAT_UI="plain", MANA_CHAT_ANIMATION="0", MANA_CHAT_QUIET="1",
+                    MANA_MCP_ENABLED=False, MANA_BENCH_RESTRICT_TOOLS="1")
+    settings = {key: (str(value).lower() if isinstance(value, bool) else str(value))
+                for key, value in settings.items()}
+    config = {
+        "probe": False, "run_id": run_id, "settings": settings,
+        "credential_name": benchmark_credential(cfg.agent_provider)[0],
+        "argv": [
+            "--no-interactive", "--no-banner", "--approval-mode", "default", "chat", "--no-tui",
+            "--root-dir", "/workspace", "--model", cfg.agent_model, "--full-auto",
+            "--no-auto-index-missing", "--no-coding-memory", "--auto-continue",
+            "--execution-profile", "full-auto", "--auto-execute-max-passes", "10",
+            "--agent-timeout-seconds", str(step_timeout), "--", prompt,
+        ],
+    }
+    return run_guest(launch, workspace, config, broker, timeout=cfg.timeout_seconds or None,
+                     record_event=record_event)
 
-    Uses the chat CLI with a single prompt and closed stdin so the session
-    exits after the coding turn (EOF / single-shot non-TTY), leaving patches in
-    the worktree.
-    """
-    credential_name, credential = benchmark_credential(agent_provider)
-    run_dir.mkdir(parents=True, exist_ok=True)
-    stdout_path = run_dir / "mana_stdout.log"
-    stderr_path = run_dir / "mana_stderr.log"
-    prompt_path = run_dir / "prompt.txt"
-    prompt_path.write_text(prompt, encoding="utf-8")
 
-    # Reused run directories may contain state or credentials from older
-    # runners. Each attempt starts with its own config and approval store.
-    runtime_dir = Path(tempfile.mkdtemp(prefix="runtime-", dir=run_dir))
-    mana_home = _seed_isolated_mana_home(
-        runtime_dir / "mana_home",
-        agent_model=agent_model,
-        agent_provider=agent_provider,
-    )
-
-    env = {name: os.environ[name] for name in ("PATH", "SystemRoot", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL")
-           if name in os.environ}
-    env[credential_name] = credential
-    env["HOME"] = str(runtime_dir)
-    env["USERPROFILE"] = str(runtime_dir)
-    env["MANA_HOME"] = str(mana_home)
-    # Also set env (fills gaps if a key is missing from the rewritten config).
-    for key, value in _benchmark_config_overrides(
-        agent_model,
-        agent_provider=agent_provider,
-    ).items():
-        if isinstance(value, bool):
-            env[key] = "true" if value else "false"
-        else:
-            env[key] = str(value)
-    # Prefer non-interactive defaults.
-    env.setdefault("TERM", "dumb")
-    env["PYTHONUNBUFFERED"] = "1"
-    # Keep chat console quieter; runner heartbeats + log files show progress.
-    env.setdefault("MANA_CHAT_ANIMATION", "0")
-    # Skip the 179-tool catalog dump that pollutes SWE-bench mana_stdout.log.
-    env["MANA_CHAT_QUIET"] = "1"
-    env.setdefault("MANA_CHAT_UI", "plain")
-    # Ensure bare `python` in agent shell tools is Python 3 (not host Python 2.7).
-    prepare_agent_python_path(run_dir=run_dir, env=env)
-
-    # Per-step agent timeout should leave headroom under the hard wall clock.
-    # 0 = unlimited (mana-agent normalizes to a long finite ceiling; no 600s cap).
-    if int(timeout_seconds) <= 0:
-        agent_step_timeout = 0
-    else:
-        agent_step_timeout = max(
-            30, min(int(timeout_seconds), max(30, int(timeout_seconds) - 30))
-        )
-
-    cmd = [
-        *mana_argv,
-        "--no-interactive",
-        "--no-banner",
-        "--approval-mode",
-        "default",
-        "chat",
-        "--no-tui",
-        "--root-dir",
-        str(worktree),
-        "--model",
-        agent_model,
-        "--full-auto",
-        # Do NOT use --ephemeral-index: it builds a full semantic index
-        # synchronously and freezes for large SWE-bench repos (e.g. astropy).
-        # Skip auto-index so chat starts immediately with direct project search.
-        "--no-auto-index-missing",
-        "--no-coding-memory",
-        "--auto-continue",
-        "--execution-profile",
-        "full-auto",
-        "--auto-execute-max-passes",
-        "10",
-        "--agent-timeout-seconds",
-        str(agent_step_timeout),
-        # Single coding task prompt (positional).
-        prompt,
-    ]
-
-    LOG.info(
-        "Starting mana-agent (timeout=%s, provider=%s, model=%s, root=%s, mana_home=%s, agent_timeout=%s)",
-        format_timeout_label(timeout_seconds),
-        agent_provider,
-        agent_model,
-        worktree,
-        mana_home,
-        format_timeout_label(agent_step_timeout),
-    )
-    LOG.debug("Command: %s", " ".join(shlex.quote(c) for c in cmd))
-    (run_dir / "mana_cmd.txt").write_text(
-        " ".join(shlex.quote(c) for c in cmd) + "\n",
-        encoding="utf-8",
-    )
-
+def process_instance(instance: dict[str, Any], *, cfg: RunnerConfig,
+                     worktrees_dir: Path, launch=None, broker=None) -> InstanceResult:
+    instance_id = str(instance["instance_id"])
+    repo, commit = str(instance.get("repo") or ""), str(instance.get("base_commit") or "").lower()
+    result = InstanceResult(instance_id=instance_id)
     started = time.monotonic()
-    # Line-buffered logs so partial progress is visible while the agent runs.
-    with stdout_path.open("w", encoding="utf-8", buffering=1) as out_f, stderr_path.open(
-        "w", encoding="utf-8", buffering=1
-    ) as err_f:
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(worktree),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=out_f,
-                stderr=err_f,
-                text=True,
-                start_new_session=True,
-            )
-        except FileNotFoundError as exc:
-            raise SweBenchRunnerError(
-                f"mana-agent executable not found: {mana_argv[0]!r}"
-            ) from exc
-
-        LOG.info("mana-agent spawned pid=%s", proc.pid)
-        returncode, timed_out = _wait_with_heartbeat(
-            proc,
-            timeout_seconds=timeout_seconds,
-            stdout_path=stdout_path,
-            stderr_path=stderr_path,
-            heartbeat_seconds=30,
-            worktree=worktree,
-        )
-        if timed_out:
-            LOG.error(
-                "mana-agent timed out after %ss for worktree %s — killing process group",
-                timeout_seconds,
-                worktree,
-            )
-            _kill_process_group(proc)
-            returncode = proc.returncode if proc.returncode is not None else 124
-
-    elapsed = time.monotonic() - started
-    stdout_tail = _tail_text(stdout_path, max_chars=4000)
-    stderr_tail = _tail_text(stderr_path, max_chars=4000)
-    summary = (
-        f"returncode={returncode} elapsed={elapsed:.1f}s timed_out={timed_out}\n"
-        f"--- stdout (tail) ---\n{stdout_tail}\n"
-        f"--- stderr (tail) ---\n{stderr_tail}\n"
-    )
-    (run_dir / "mana_summary.txt").write_text(summary, encoding="utf-8")
-    LOG.info(
-        "mana-agent finished returncode=%s elapsed=%.1fs timed_out=%s",
-        returncode,
-        elapsed,
-        timed_out,
-    )
-    return returncode, stdout_tail, stderr_tail
-
-
-def _tail_text(path: Path, *, max_chars: int) -> str:
-    if not path.exists():
-        return ""
+    workspace = worktrees_dir / result.run_id
+    trusted_git = worktrees_dir / f"{result.run_id}.git"
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-    if len(text) <= max_chars:
-        return text
-    return text[-max_chars:]
-
-
-def process_instance(
-    instance: dict[str, Any],
-    *,
-    cfg: RunnerConfig,
-    repos_dir: Path,
-    worktrees_dir: Path,
-    logs_dir: Path,
-    mana_argv: Sequence[str],
-) -> InstanceResult:
-    instance_id = str(instance.get("instance_id") or "").strip()
-    if not instance_id:
-        return InstanceResult(
-            instance_id="(missing)",
-            status="error",
-            error="instance_id missing from dataset row",
-        )
-
-    repo = str(instance.get("repo") or "").strip()
-    base_commit = str(instance.get("base_commit") or "").strip()
-    if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*", repo) or not re.fullmatch(
-        r"[0-9a-fA-F]{40}", base_commit
-    ):
-        return InstanceResult(
-            instance_id=instance_id,
-            status="error",
-            error="dataset row must name a GitHub owner/repository and a full base commit",
-        )
-
-    started = time.monotonic()
-    run_dir = logs_dir / _sanitize_id(instance_id)
-    run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "instance.json").write_text(
-        json.dumps(
-            {
-                "instance_id": instance_id,
-                "repo": repo,
-                "base_commit": base_commit,
-                "difficulty": instance.get("difficulty"),
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
-    repo_path: Path | None = None
-    worktree: Path | None = None
-    worktree_lock: Path | None = None
-    try:
-        worktree_lock = acquire_worktree_lock(worktrees_dir, instance_id)
-        repo_path = ensure_repo_clone(repo, repos_dir)
-        worktree = create_isolated_worktree(
-            repo_path,
-            base_commit=base_commit,
-            worktrees_dir=worktrees_dir,
-            instance_id=instance_id,
-        )
-
-        if worktree_is_dirty(worktree):
-            raise SweBenchRunnerError(f"Worktree dirty before agent run: {worktree}")
-
+        create_public_github_snapshot(repo, workspace, commit)
+        result.worktree = str(workspace)
         if cfg.skip_agent:
-            LOG.warning("Skipping agent for %s (--skip-agent)", instance_id)
-            patch = ""
-            status = "skipped_agent"
-            error = "agent skipped"
-        else:
-            prompt = build_prompt(
-                instance, worktree=worktree, max_chars=cfg.max_prompt_chars
-            )
-            try:
-                rc, _out, err = run_mana_agent(
-                    worktree=worktree,
-                    prompt=prompt,
-                    agent_model=cfg.agent_model,
-                    agent_provider=cfg.agent_provider,
-                    timeout_seconds=cfg.timeout_seconds,
-                    mana_argv=mana_argv,
-                    run_dir=run_dir,
-                )
-            except subprocess.TimeoutExpired:
-                rc, err = 124, "timeout"
-            if rc == 124:
-                status = "timeout"
-                error = f"mana-agent exceeded hard timeout of {cfg.timeout_seconds}s"
-            elif rc == 125:
-                status = "agent_error"
-                error = (
-                    f"mana-agent worktree disappeared during the run: {worktree}"
-                )
-            elif rc != 0:
-                status = "agent_error"
-                error = f"mana-agent exited with code {rc}"
-                if err:
-                    error = f"{error}: {err[:500]}"
-            else:
-                status = "ok"
-                error = ""
-
-            if worktree is not None and worktree.is_dir():
-                change_summary = summarize_worktree_changes(worktree)
-                patch, reject_reason = capture_model_patch(
-                    worktree, exclude_test_files=cfg.exclude_test_files
-                )
-            else:
-                change_summary = WorktreeChangeSummary()
-                patch, reject_reason = "", "worktree missing after agent run"
-            if reject_reason:
-                status = "destructive_patch"
-                error = reject_reason
-                patch = ""
-            elif status == "ok" and change_summary.total == 0:
-                # Explicit diagnostics when agent exits 0 with a clean tree.
-                LOG.warning(
-                    "No worktree changes after agent for %s "
-                    "(deleted=%s modified=%s added=%s)",
-                    instance_id,
-                    change_summary.deleted,
-                    change_summary.modified,
-                    change_summary.added,
-                )
-
-        empty = not bool(patch.strip())
-        if empty:
-            LOG.warning(
-                "Empty model_patch for %s (status=%s). Writing empty prediction.",
-                instance_id,
-                status,
-            )
-            if status == "ok":
-                status = "empty_patch"
-                error = error or "agent finished without producing a patch"
-
-        return InstanceResult(
-            instance_id=instance_id,
-            model_patch=patch,
-            status=status,
-            error=error,
-            duration_seconds=time.monotonic() - started,
-            worktree=str(worktree),
-            empty_patch=empty,
-        )
-    except SweBenchRunnerError as exc:
-        LOG.error("Instance %s failed: %s", instance_id, exc)
-        return InstanceResult(
-            instance_id=instance_id,
-            model_patch="",
-            status="error",
-            error=str(exc),
-            duration_seconds=time.monotonic() - started,
-            worktree=str(worktree) if worktree else "",
-            empty_patch=True,
-        )
-    except Exception as exc:  # noqa: BLE001 — isolate per-instance failures
-        LOG.exception("Unexpected failure for %s", instance_id)
-        return InstanceResult(
-            instance_id=instance_id,
-            model_patch="",
-            status="error",
-            error=f"{type(exc).__name__}: {exc}",
-            duration_seconds=time.monotonic() - started,
-            worktree=str(worktree) if worktree else "",
-            empty_patch=True,
-        )
+            result.status = "skipped_agent"
+            return result
+        result.prompt = build_prompt(instance, worktree=Path("/workspace"), max_chars=cfg.max_prompt_chars)
+        shutil.copytree(workspace / ".git", trusted_git)
+        reply = run_mana_agent(workspace=workspace, prompt=result.prompt, cfg=cfg, launch=launch,
+                               broker=broker, run_id=result.run_id, record_event=result.telemetry.append)
+        result.telemetry_health = reply.get("telemetry_health") or {}
+        if rc := int(reply["returncode"]):
+            result.status, result.error = "agent_error", f"Mana-Agent exited with code {rc}"
+            return result
+        # Patch extraction uses the pristine Git index/config. The guest's
+        # Git metadata, hooks, and any newly created objects are discarded.
+        guest_git = workspace / ".git"
+        if guest_git.is_symlink() or guest_git.is_file():
+            guest_git.unlink()
+        elif guest_git.is_dir():
+            shutil.rmtree(guest_git)
+        trusted_git.rename(guest_git)
+        result.model_patch, reason = capture_model_patch(workspace, exclude_test_files=cfg.exclude_test_files)
+        result.empty_patch = not bool(result.model_patch.strip())
+        if reason:
+            result.status, result.error = "destructive_patch", reason
+        elif result.empty_patch:
+            result.status = "empty_patch"
+        return result
+    except subprocess.TimeoutExpired:
+        result.status, result.error = "timeout", f"Benchmark exceeded the configured {cfg.timeout_seconds}s"
+        return result
+    except (OSError, RuntimeError, ValueError) as exc:
+        result.status, result.error = "error", redact_text(str(exc))
+        return result
     finally:
-        if worktree is not None and repo_path is not None and not cfg.retain_worktrees:
-            try:
-                remove_worktree(repo_path, worktree, force=True)
-            except Exception as cleanup_exc:  # pragma: no cover
-                LOG.warning("Cleanup failed for %s: %s", worktree, cleanup_exc)
-        release_worktree_lock(worktree_lock)
+        result.duration_seconds = time.monotonic() - started
+        if trusted_git.exists():
+            shutil.rmtree(trusted_git, ignore_errors=True)
+        if not cfg.retain_worktrees:
+            shutil.rmtree(workspace, ignore_errors=True)
 
 
 def parse_instance_ids(values: Sequence[str] | None) -> list[str]:
@@ -1969,7 +1476,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--work-dir",
         type=Path,
         default=Path(DEFAULT_WORK_DIR),
-        help=f"Cache/work directory for clones, worktrees, logs (default: {DEFAULT_WORK_DIR})",
+        help=f"Directory for experiment snapshots, manifests and logs (default: {DEFAULT_WORK_DIR})",
     )
     parser.add_argument(
         "--model",
@@ -2063,6 +1570,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable debug logging.",
     )
+    parser.add_argument("--docker-image", help="Locally installed benchmark image; required for live runs")
+    parser.add_argument("--panel-size", type=int, help="Select a deterministic repository-diverse panel")
+    parser.add_argument("--trial", type=int, default=1, help="One-based independent trial number")
+    parser.add_argument("--grade", action="store_true", help="Run the pinned official harness on the trusted host")
+    parser.add_argument("--grader-workers", type=int, default=1)
+    parser.add_argument("--replay-manifest", type=Path, help="Reconstruct a pinned SWE-bench trial")
     return parser
 
 
@@ -2086,122 +1599,99 @@ def benchmark_credential(provider: str) -> tuple[str, str]:
 
 
 def run(cfg: RunnerConfig) -> list[InstanceResult]:
+    launch = broker = None
     if not cfg.skip_agent:
-        benchmark_credential(cfg.agent_provider)
+        _, credential = benchmark_credential(cfg.agent_provider)
+        if not cfg.docker_image or not re.fullmatch(r"[a-f0-9]{40}", cfg.dataset_revision or ""):
+            raise SweBenchRunnerError("Live runs require --docker-image and a full --dataset-revision commit")
+        if cfg.mana_bin:
+            raise SweBenchRunnerError("Live runs use the Mana-Agent build inside --docker-image")
+        try:
+            launch = LocalDockerProvider().benchmark_launch(cfg.docker_image)
+        except (OSError, RuntimeError) as exc:
+            raise SweBenchRunnerError(f"Offline Docker preflight failed: {exc}") from exc
+        broker = ProviderBroker(cfg.agent_provider, cfg.agent_model, credential)
+
+    build = source_identity()
+    experiment_id = execution_id("swe-exp")
     work_dir = cfg.work_dir.expanduser().resolve()
-    repos_dir = work_dir / "repos"
-    worktrees_dir = work_dir / "worktrees"
-    logs_dir = work_dir / "logs"
-    for path in (repos_dir, worktrees_dir, logs_dir):
+    directory = work_dir / "experiments" / experiment_id
+    worktrees_dir, logs_dir = directory / "snapshots", directory / "runs"
+    for path in (worktrees_dir, logs_dir):
         path.mkdir(parents=True, exist_ok=True)
 
-    output = cfg.output.expanduser().resolve()
-    mana_argv = resolve_mana_bin(cfg.mana_bin)
-    model_name_or_path = resolve_model_name_or_path(cfg)
-    LOG.info("mana-agent argv: %s", mana_argv)
-    LOG.info("Agent name: %s", cfg.agent_name)
-    LOG.info(
-        "Agent provider: %s (source: %s)",
-        cfg.agent_provider,
-        cfg.provider_source,
-    )
-    LOG.info(
-        "Agent model (LLM): %s (source: %s)",
-        cfg.agent_model,
-        cfg.model_source,
-    )
-    LOG.info("Predictions model_name_or_path: %s", model_name_or_path)
-    LOG.info("Exclude test files from model_patch: %s", cfg.exclude_test_files)
-    LOG.info(
-        "Per-instance timeout: %s (source: %s)",
-        format_timeout_label(cfg.timeout_seconds),
-        cfg.timeout_source,
-    )
-
-    instances = load_instances(
-        dataset_name=cfg.dataset_name,
-        split=cfg.split,
-        limit=cfg.limit,
-        instance_ids=cfg.instance_ids,
-        revision=cfg.dataset_revision,
-    )
+    instances = load_instances(dataset_name=cfg.dataset_name, split=cfg.split,
+                               limit=cfg.limit, instance_ids=cfg.instance_ids, revision=cfg.dataset_revision)
     if not instances:
-        raise SweBenchRunnerError(
-            "No instances selected. Check --limit / --instance-ids / "
-            "--instance-ids-file (omit id filters to run all dataset ids)."
-        )
-    if output.exists():
-        LOG.info("Replacing predictions for this run at %s", output)
-        output.unlink()
+        raise SweBenchRunnerError("No SWE-bench instances selected")
+    if cfg.panel_size:
+        instances = select_panel(instances, cfg.dataset_revision or VERIFIED_REVISION, cfg.panel_size)
+    if not cfg.skip_agent:
+        # Check the entire selected scope before any paid request.
+        for instance in instances:
+            AgentTask.project(instance)
+    dataset = dataset_identity(cfg, instances)
 
+    runtime = {}
+    if launch:
+        with tempfile.TemporaryDirectory(prefix="probe-", dir=worktrees_dir) as probe:
+            runtime = run_guest(launch, Path(probe), {"probe": True, "settings": {}},
+                                None, timeout=30, record_event=None)
+        runtime.update(image=launch.image_id, os="Linux")
+        from mana_agent import __version__
+        if runtime.get("version") != __version__:
+            raise SweBenchRunnerError("Docker image does not contain the intended Mana-Agent version")
+        build = (runtime.get("mana_commit"), runtime.get("uncommitted"))
+
+    config = _benchmark_config_overrides(cfg.agent_model, agent_provider=cfg.agent_provider)
+    if cfg.replay_manifest:
+        previous = read_manifest(cfg.replay_manifest)
+        verify_artifacts(previous, cfg.replay_manifest.parent)
+        if (previous.inputs.dataset != dataset or previous.inputs.runtime.image != runtime.get("image")
+                or previous.inputs.runtime.mana_commit != build[0]
+                or previous.inputs.tool_policy_fingerprint != benchmark_tool_fingerprint(config, runtime)
+                or previous.inputs.configuration_fingerprint != runner_configuration(cfg, config)):
+            raise SweBenchRunnerError("SWE-bench replay configuration is different from the source manifest")
+    output = cfg.output.expanduser().resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        output.touch(exist_ok=False)
+    except FileExistsError as exc:
+        raise SweBenchRunnerError("Predictions already exist. Select a new --output to preserve the earlier run") from exc
+
+    if cfg.replay_manifest:
+        instances = [instance for instance in instances if instance["instance_id"] == previous.task_id]
     results: list[InstanceResult] = []
+    trial_dirs = {}
+    model_name_or_path = resolve_model_name_or_path(cfg)
     for index, instance in enumerate(instances, start=1):
-        instance_id = str(instance.get("instance_id") or f"row-{index}")
+        instance_id = str(instance["instance_id"])
         LOG.info("[%d/%d] Starting %s", index, len(instances), instance_id)
-        result = process_instance(
-            instance,
-            cfg=cfg,
-            repos_dir=repos_dir,
-            worktrees_dir=worktrees_dir,
-            logs_dir=logs_dir,
-            mana_argv=mana_argv,
-        )
-        record = prediction_record(
-            instance_id=result.instance_id,
-            model_name_or_path=model_name_or_path,
-            agent_name=cfg.agent_name,
-            agent_model=cfg.agent_model,
-            agent_provider=cfg.agent_provider,
-            model_patch=result.model_patch,
-        )
+        result = process_instance(instance, cfg=cfg, worktrees_dir=worktrees_dir,
+                                  launch=launch, broker=broker)
+        trial_dir = logs_dir / result.run_id
+        trial_dir.mkdir(mode=0o700)
+        trial_dirs[instance_id] = trial_dir
+        record = prediction_record(instance_id=instance_id, model_name_or_path=model_name_or_path,
+                                   agent_name=cfg.agent_name, agent_model=cfg.agent_model,
+                                   agent_provider=cfg.agent_provider, model_patch=result.model_patch)
+        write_prediction_line(trial_dir / "prediction.jsonl", record)
         write_prediction_line(output, record)
-        (logs_dir / _sanitize_id(result.instance_id) / "result.json").write_text(
-            json.dumps(
-                {
-                    "instance_id": result.instance_id,
-                    "status": result.status,
-                    "error": result.error,
-                    "duration_seconds": result.duration_seconds,
-                    "empty_patch": result.empty_patch,
-                    "patch_chars": len(result.model_patch or ""),
-                    "worktree": result.worktree,
-                    "agent_name": cfg.agent_name,
-                    "agent_provider": cfg.agent_provider,
-                    "agent_model": cfg.agent_model,
-                    "model_name_or_path": model_name_or_path,
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
+        atomic_write(trial_dir / "result.json", json.dumps({
+            "instance_id": instance_id, "status": result.status, "error": result.error,
+            "duration_seconds": result.duration_seconds,
+        }) + "\n")
+        write_trial(trial_dir, result=result, cfg=cfg, dataset=dataset,
+                    base_commit=str(instance["base_commit"]).lower(), build=build, runtime=runtime,
+                    prompt=result.prompt, config=config, experiment_id=experiment_id, telemetry=result.telemetry)
         results.append(result)
-        LOG.info(
-            "[%d/%d] Finished %s status=%s empty_patch=%s duration=%.1fs",
-            index,
-            len(instances),
-            result.instance_id,
-            result.status,
-            result.empty_patch,
-            result.duration_seconds,
-        )
-
         if not cfg.continue_on_error and result.status in {"error", "timeout"}:
-            raise SweBenchRunnerError(
-                f"Fail-fast: {result.instance_id} failed with {result.status}: {result.error}"
-            )
+            raise SweBenchRunnerError(f"Fail-fast: {instance_id} failed with {result.status}: {result.error}")
 
-    _write_run_summary(work_dir / "run_summary.json", results, output, cfg, model_name_or_path)
-    LOG.info("Wrote %d prediction(s) to %s", len(results), output)
-    LOG.info(
-        "Prediction identity: agent_name=%s agent_provider=%s agent_model=%s "
-        "model_name_or_path=%s",
-        cfg.agent_name,
-        cfg.agent_provider,
-        cfg.agent_model,
-        model_name_or_path,
-    )
+    if cfg.grade_results:
+        grade(directory, instances, output, trial_dirs, max_workers=cfg.grader_workers)
+    _write_run_summary(directory / "run_summary.json", results, output, cfg, model_name_or_path)
+    LOG.info("Predictions: %s. Run artifacts: %s", output, directory)
     return results
 
 
@@ -2330,12 +1820,38 @@ def main(argv: Sequence[str] | None = None) -> int:
         skip_agent=bool(args.skip_agent),
         exclude_test_files=not bool(args.keep_test_files),
         max_prompt_chars=max(2000, int(args.max_prompt_chars)),
-        continue_on_error=not bool(args.fail_fast),
+        continue_on_error=not bool(args.fail_fast), docker_image=args.docker_image,
+        panel_size=args.panel_size, trial=args.trial, grade_results=args.grade,
+        grader_workers=args.grader_workers, replay_manifest=args.replay_manifest,
     )
 
     try:
+        if min(cfg.trial, cfg.grader_workers, cfg.panel_size or 1) < 1 or cfg.panel_size == 0:
+            raise SweBenchRunnerError("Trial, panel size and grader worker count must be positive")
+        if cfg.panel_size and not cfg.dataset_revision:
+            cfg.dataset_revision = VERIFIED_REVISION
+        if cfg.grade_results and cfg.skip_agent:
+            raise SweBenchRunnerError("A format smoke check cannot be graded as a live run")
+        if cfg.replay_manifest:
+            previous = read_manifest(cfg.replay_manifest)
+            if previous.kind != "swe-bench" or previous.inputs.measurement_profile != "live":
+                raise SweBenchRunnerError("Replay requires a live SWE-bench manifest")
+            cfg.dataset_name = previous.inputs.dataset.name
+            cfg.dataset_revision = previous.inputs.dataset.version
+            cfg.split = previous.inputs.dataset.split
+            cfg.instance_ids = list(previous.inputs.dataset.task_ids)
+            cfg.panel_size = cfg.limit = None
+            cfg.agent_provider = previous.inputs.models["coding"].provider
+            cfg.agent_model = previous.inputs.models["coding"].model
+            cfg.trial = previous.trial
+            cfg.replayed_from = previous.run_id
+            cfg.timeout_seconds = int(previous.inputs.budgets["timeout_seconds"])
+            if previous.inputs.swe_bench is not None:
+                cfg.exclude_test_files = previous.inputs.swe_bench.exclude_test_files
+                cfg.max_prompt_chars = previous.inputs.swe_bench.max_prompt_chars
+            cfg.docker_image = previous.inputs.runtime.image
         results = run(cfg)
-    except SweBenchRunnerError as exc:
+    except (SweBenchRunnerError, ValueError, OSError, subprocess.SubprocessError) as exc:
         LOG.error("%s", exc)
         return 2
     except KeyboardInterrupt:

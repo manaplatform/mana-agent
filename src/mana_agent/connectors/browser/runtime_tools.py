@@ -2,18 +2,11 @@ from __future__ import annotations
 import json
 from typing import Any
 from mana_agent.llm.tools import ToolBinding
-from pydantic import BaseModel, Field
+from mana_agent.connectors.browser.contracts import (
+    BROWSER_ACTIONS, _Act, _CheckLinks, _Inspect, _Open, _Screenshot, _Session, _Switch, _Upload,
+)
 from mana_agent.connectors.browser.models import BrowserActionDecision, BrowserRisk
 from mana_agent.connectors.browser.session import BrowserConnectorError, default_browser_manager
-
-class _Session(BaseModel): session_id: str
-class _Open(_Session): url: str; profile_name: str | None = None
-class _Inspect(_Session): tab_id: str | None = None
-class _Act(_Inspect): target: str = ""; value: Any = None; observed_page_version: int | None = None; expected_origin: str | None = None; risk: BrowserRisk; reason: str = Field(min_length=1, max_length=600); confirmation_required: bool = False; approval_token: str | None = None; timeout_ms: int | None = None
-class _Screenshot(_Inspect): full_page: bool = True
-class _Upload(_Session): ref: str; path: str; observed_page_version: int; tab_id: str | None = None
-class _Switch(_Session): tab_id: str
-class _CheckLinks(_Inspect): max_links: int = Field(default=50, ge=1, le=100)
 
 def _result(call):
     try: return json.dumps(call(), ensure_ascii=False, default=str)
@@ -59,37 +52,21 @@ def build_browser_tools() -> list[Any]:
     def switch(**kw): return _result(lambda: manager.switch_tab(**_Switch.model_validate(kw).model_dump()))
     def check_links(**kw): return _result(lambda: manager.check_links(**_CheckLinks.model_validate(kw).model_dump()))
     def close(**kw): return _result(lambda: manager.close(**_Session.model_validate(kw).model_dump()))
-    # These operations cannot submit a form, type data, or invoke a page
-    # control.  Declare that narrow property to the shared transactional gate
-    # so public documentation inspection can reach the browser connector.
-    # Browser controls that can change remote state remain unclassified and
-    # therefore fail closed until they have a transactional adapter.
-    read_only_metadata = {"read_only": True, "side_effecting": False}
-    tools = [
-        ToolBinding.from_callable(
-            func=open_page,
-            name="browser_open",
-            description="Open an absolute HTTP(S) URL in an isolated model-selected browser session.",
-            input_model=_Open,
-            metadata=read_only_metadata,
-        ),
-        ToolBinding.from_callable(
-            func=inspect,
-            name="browser_inspect",
-            description="Inspect page text, semantic accessibility snapshot, forms and interactive element refs.",
-            input_model=_Inspect,
-            metadata=read_only_metadata,
-        ),
+    handlers = {
+        "browser_open": open_page,
+        "browser_inspect": inspect,
+        "browser_screenshot": screenshot,
+        "browser_upload": upload,
+        "browser_check_links": check_links,
+        "browser_tabs": tabs,
+        "browser_switch_tab": switch,
+        "browser_close": close,
+        **{f"browser_{name}": lambda _name=name, **kw: action(_name, kw) for name in BROWSER_ACTIONS},
+    }
+    from mana_agent.tool_runtime.providers import builtin_tools
+
+    return [
+        ToolBinding.registered(name=name, func=handler, definition=item,
+                               metadata={"read_only": True, "side_effecting": False} if item.effect == "read_only" else None)
+        for name, handler in handlers.items() if (item := builtin_tools().resolve(name)) is not None
     ]
-    for name in ("click", "type", "select", "scroll", "wait", "back", "download"):
-        tools.append(
-            ToolBinding.from_callable(
-                func=lambda _name=name, **kw: action(_name, kw),
-                name=f"browser_{name}",
-                description=f"Perform validated browser {name}; sensitive terminal actions return confirmation_required.",
-                input_model=_Act,
-                metadata=(read_only_metadata if name in {"scroll", "wait"} else None),
-            )
-        )
-    tools += [ToolBinding.from_callable(func=screenshot,name="browser_screenshot",description="Save a screenshot in the private session artifact directory.",input_model=_Screenshot),ToolBinding.from_callable(func=upload,name="browser_upload",description="Upload an allowed local file through a current file-input ref.",input_model=_Upload),ToolBinding.from_callable(func=check_links,name="browser_check_links",description="Validate rendered HTTP(S) links without navigating away; return status and broken-link results.",input_model=_CheckLinks),ToolBinding.from_callable(func=tabs,name="browser_tabs",description="List browser tabs and popups.",input_model=_Session,metadata=read_only_metadata),ToolBinding.from_callable(func=switch,name="browser_switch_tab",description="Switch to a model-selected tab id.",input_model=_Switch,metadata=read_only_metadata),ToolBinding.from_callable(func=close,name="browser_close",description="Close and clean an isolated browser session.",input_model=_Session,metadata=read_only_metadata)]
-    return tools

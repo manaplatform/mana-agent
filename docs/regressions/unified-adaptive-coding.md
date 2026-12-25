@@ -372,16 +372,14 @@ observation as progress even when the model had made no progress toward an edit.
 The allowance appeared only after a group was rejected. The earlier staged
 patch-handoff reserve did not apply to realtime write assignments.
 
-Realtime AUTO and DEBUG admit targeted reads, edits, and focused checks in one
-loop. The runtime bounds each whole group, exposes the remaining allowance in
-the offered result tool, and adjusts the reserve based on observed changes and
-focused checks. The assignment retains observations after a rejected
-selection. The [Part 1 follow-up](#activity-novelty-correction-identity-and-transactional-waits)
-makes the evidence explanation optional.
+The initial fix reserved capacity for edits and focused checks and retained
+observations after a rejected selection. The [Part 1 follow-up](#activity-novelty-correction-identity-and-transactional-waits)
+made the evidence explanation optional. Realtime AUTO and DEBUG now use the
+[usage accounting policy](#usage-estimates-stopped-investigation-before-the-first-edit).
 
-**Do not reintroduce** a mandatory discovery phase or allow optional tool work
-to consume the capacity needed to edit, check, and submit the result. Preserve
-the model's ability to select a scoped read after an edit or check.
+**Do not reintroduce** a mandatory discovery phase or a tool count that hides
+authorized actions. Preserve the model's ability to select a scoped read after
+an edit or check.
 
 User-owned verification covers a reduced-budget replay, bounded rejection,
 interleaving reads and repairs, and resuming with source evidence. The agent
@@ -405,18 +403,106 @@ The adaptive loop had no route to the accounting renewal policy. It also
 charged before checking patch syntax or the verification command contract.
 Direct shell inspection bypassed the source tools and their evidence needs.
 
-The model can now request renewal near the limit, including at zero remaining
-tool calls. The gateway checks live task authority, observed progress,
-remaining accounting capacity, and the configured renewal count. The grant
-persists with the assignment. It extends tool and model-turn counts within
-existing token and monetary enforcement. Replaying a grant cannot add it
-twice. Patch syntax, shell source inspection, and invalid verification inputs
-are checked before dispatch. Direct setup commands and the final check can
-share one isolated snapshot. A failed setup leaves the final command unrun.
+The initial fix offered a model-selected accounting renewal and retained grants
+with the assignment. The [usage accounting policy](#usage-estimates-stopped-investigation-before-the-first-edit)
+supersedes that renewal for supervised realtime Internal Coding. Patch syntax,
+shell source inspection, and invalid verification inputs are checked before
+dispatch. Direct setup commands and the final check can share one isolated
+snapshot. A failed setup leaves the final command unrun.
 
 **Do not reintroduce** attempt-local renewal allowances, charges for rejected
 tool selections, or mixed edit and verification scripts in the isolated
 checker. Keep approved mutations and check receipts on the same assignment.
+
+## Allowance corrections hid an available renewal
+
+On December 24, realtime DEBUG child `task_20261224_000012` used 48 of 50
+tool calls while investigating a NetPeek report. A passing baseline had
+already earned renewal credit. The last two calls were reserved for an edit
+and its check. The provider returned nine `tool_not_offered` responses after
+that boundary. The saved progress was exhausted, with credit still set and
+zero applied grants. Two follow-ups resumed the assignment and returned a
+blocked report. A later TUI quit cancelled the task.
+
+The [native loop](../../src/mana_agent/coding/internal_engine.py) advertised
+renewal in the result tool description but gave only a generic correction for
+an unavailable selection. Repeated selection rejections then triggered a
+result-only state that removed the renewal tool. The checkpoint restored the
+same state on retry. The incident contains no accounting rejection.
+
+The interim fix gave explicit renewal guidance, kept renewal available during
+a stall with unused progress credit, and reconciled a persisted grant on retry.
+A later attempt reached the same threshold without credit, leading to the
+[usage accounting change](#usage-estimates-stopped-investigation-before-the-first-edit).
+
+## Usage estimates stopped investigation before the first edit
+
+On December 24, the NetPeek DEBUG attempt `task_20261224_000022` recorded 48
+tool calls and 46 model requests. At the two-call edit and verification reserve,
+further inspection disappeared from the offered tool schemas. Renewal required
+a new observed change or check, and the workflow had no edit or accepted check.
+The provider returned unavailable-tool errors, recovery exhausted its attempts,
+and the assignment reported a blocker. The journal records a progress-based
+renewal rejection. It contains no spending or provider quota denial.
+
+The realtime facade, model loop, session, and gateway each enforced local usage
+counts. Clearing one counter would have left another dispatch boundary in
+place. Realtime Internal AUTO and DEBUG now record model requests and admitted
+tool calls in the existing workflow state. Configured estimates generate
+Activity milestones. They do not change the offered tools, reserve a result
+turn, or require a renewal decision. The provider and lane still enforce
+capacity, authorized token and spending limits, and the Supervisor's lifecycle
+conditions. A model result supplies a typed work blocker. Admission failures
+come from the host.
+
+An authorized retry reassesses legacy recovery when the checkpoint had reached
+the old allowance. Existing observations and operation receipts still bind to
+the original assignment. The new checkpoint records its usage policy so later
+retries preserve real no-progress state. No configuration migration is
+required. PLAN, Batch, external Codex, and general autonomous execution retain
+their configured policies.
+
+**Do not reintroduce** estimate-based tool selection or dispatch, an edit or
+verification prerequisite for exceeding a usage estimate, or replay of a
+settled write to move a usage counter. Completion still requires current
+verification evidence.
+
+The regression covers continued work through both estimates, resume before and
+after an edit, malformed and unauthorized selections, real host admission
+denials, and repeated builds without progress. Tests and live NetPeek replay
+remain pending.
+
+```sh
+venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'realtime_coding or adaptive_checkout_build_continues or deadline_stops_checkpointing or p1_e0_host_completion'
+```
+
+## Retained receipts after a later write
+
+On December 18, Ubuntu CI failed
+`test_adaptive_coding_renews_through_accounting_on_the_same_assignment[True]`.
+The assignment wrote `app.py`, ran a failing checkout check, renewed two tool
+calls through accounting, then patched `caller.py`. The next turn offered only
+`submit_coding_result`, so the scripted model could not call
+`verify_coding_change`.
+
+P1-E0 stopped clearing every verification receipt on write and now retains
+receipts whose bound scope misses the new path. The first check was bound to
+the earlier `app.py` mutation, so the failed receipt survived the `caller.py`
+repair. The write budget then treated that retained failure as a current
+check, raised the reserve to two calls, and with one call left entered
+result-only mode. Before receipt retention, the write cleared the failed
+check and the remaining call could still verify.
+
+The initial fix reserved the remaining call for a focused check after a later
+write. Supervised realtime Coding now keeps focused checks available through
+its usage milestones. Retained receipts stay available as diagnostic history.
+
+**Do not reintroduce** a verification reserve that treats a retained
+pre-write receipt as proof that the latest write has already been checked.
+
+```sh
+venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'realtime_coding_continues_past_usage_estimates or p1_e0_host_completion'
+```
 
 The agent did not run these checks or replay the live assignment.
 
@@ -493,7 +579,7 @@ The fixtures cover a malformed `ls` response, a later mixed inspection and
 build request, a passing direct check, and a scoped rejection after resume.
 
 ```sh
-venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/test_internal_coding_engine_workflow.py -k 'recovers_from_shell_inspection or keeps_shell_available_after_legacy_saved_inspection or corrects_shell_and_search_scope or preserves_patch_budget_after_evidence_rejection or rejects_repeated_oversized_groups'
+venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/test_internal_coding_engine_workflow.py -k 'recovers_from_shell_inspection or keeps_shell_available_after_legacy_saved_inspection or corrects_shell_and_search_scope or keeps_valid_actions_after_evidence_rejection or rejects_repeated_oversized_groups'
 ```
 
 ## Windows CI paths, source bytes, and Batch wait
@@ -556,16 +642,15 @@ available for incremental builds. The source receipt includes tracked paths
 and non-ignored candidates. Checks bind to the observed source versions.
 [Gateway workflow](../../src/mana_agent/gateway/mode_workflow.py)
 
-The model can repair and rerun a failed build on the same assignment. The
-default realtime renewal policy uses accounting capacity and observed
-progress instead of a fixed renewal count. An explicit configuration cap
-still applies. The same failed build against the same source and setup
-registers as repeated work even if timestamps or other output vary. Coding
-Activity reports the condition before the no-progress stop.
+The model can repair and rerun a failed build on the same assignment.
+Crossing a usage estimate leaves that check available. The same failed build
+against the same source and setup registers as repeated work even if
+timestamps or other output vary. Coding Activity reports the condition before
+the no-progress stop.
 
-**Do not reintroduce** dependence on diff capture for mutation certainty, a
-fixed default renewal count for progressing realtime repair, or treating
-identical failed builds as progress because their output text changed.
+**Do not reintroduce** dependence on diff capture for mutation certainty,
+estimate-based build admission, or treatment of identical failed builds as
+progress because their output text changed.
 
 The agent did not run these checks or replay either cancelled assignment.
 
@@ -705,7 +790,42 @@ The agent did not run these checks.
 
 ```sh
 python -m pytest -q tests/llm/test_engine.py -k 'native_shell_schema or unregistered_and_invalid_tool_calls'
-python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k preserves_patch_budget_after_evidence_rejection
+python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k keeps_valid_actions_after_evidence_rejection
+```
+
+## Malformed Chat Completions tool arguments
+
+On December 24, 2026, the Internal Coding attempt `task_20261224_000020`
+stopped in the NetPeek workspace while using OpenRouter Chat Completions. The
+session journal recorded two earlier argument schema rejections that Coding
+could correct. The final response raised `JSONDecodeError` in the adapter,
+and the user saw the decoder's line and column while the task waited with
+verification pending.
+
+The adapter decoded the function's argument string before the engine could
+validate the registered tool schema. Invalid JSON escaped as a decoder
+exception, and well-formed JSON with a non-object root failed when constructing
+the tool call. The existing correction path covered typed schema rejections
+after decoding had succeeded.
+
+The Chat Completions adapter now reports either argument failure as
+`tool_arguments_invalid` for both non-streamed and completed streamed replies.
+The rejection includes available provider usage and a safe diagnostic. Adaptive
+Coding uses its existing selection correction path with the same assignment,
+prior observations, and remaining model allowance. The next model reply still
+has to pass tool schema validation and action authorization before dispatch.
+This change requires no stored state or configuration migration.
+
+**Do not reintroduce** dispatch of any sibling call from a reply containing
+malformed arguments, or replay rejected arguments in a correction request.
+
+The regression cases are pending execution. They cover provider usage and
+stream completion, and a corrected assignment that keeps its prior read,
+rejects a sibling write, and completes the intended edit and focused check.
+
+```sh
+venv/bin/python -m pytest -q tests/llm/test_providers.py -k 'chat_rejects_invalid_tool_argument_json or chat_stream_reassembles_arguments'
+venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k malformed_chat_json
 ```
 
 ## Workspace changes after a tool receipt

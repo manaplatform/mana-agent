@@ -20,7 +20,7 @@ def test_diagnostic_locations(argv, output, path, code):
     diagnostic = result["diagnostics"][0]
     assert diagnostic["path"] == path and diagnostic["line"] > 0
     assert diagnostic.get("code", "") == code
-    assert diagnostic["cause"] == "unconfirmed"
+    assert diagnostic["cause"] in {"unresolved", "supported_hypothesis", "environmental_blocker"}
 
 
 def test_redacted_large_output_retains_early_assertion_and_artifact():
@@ -83,3 +83,55 @@ def test_provider_schema_projection_keeps_constraints_and_property_names():
         "properties": {"title": {"type": "string", "enum": ["value"]}},
     }
     assert original["properties"]["title"]["title"] == "Field"
+
+
+def test_verbose_pytest_captures_complete_comparable_inventory():
+    from mana_agent.coding.verification_diagnostics import command_observation
+
+    argv = ["pytest", "-v", "tests/test_app.py"]
+    rows = [f"tests/test_app.py::test_{index} {'FAILED' if index < 8 else 'PASSED'} [10%]"
+            for index in range(10)]
+    output = "\n".join([*rows, "===== 8 failed, 2 passed in 0.42s ====="])
+    structured = command_observation(argv, output, passed=False, exit_code=1)
+    assert len(structured["diagnostics"]) <= 5
+    assert len(structured["failure_coverage"]["failed"]) == 8
+    assert structured["failure_coverage"]["count"] == 10
+
+    truncated = command_observation(argv, output, passed=False, exit_code=1, capture_truncated=True)
+    assert "failure_coverage" not in truncated
+    incomplete = command_observation(argv, "\n".join(rows[:2] + [
+        "stopping after 2 failures", "===== 2 failed in 0.02s =====",
+    ]), passed=False, exit_code=1)
+    assert "failure_coverage" not in incomplete
+
+
+def test_comparable_failures_use_coverage_and_keep_locations():
+    from mana_agent.coding.adaptive_progress import AdaptiveProgress, ProgressKind
+    from mana_agent.coding.models import ISOLATED_CHECK_TOOL
+    from mana_agent.coding.verification_diagnostics import VerificationDiagnostic
+
+    progress = AdaptiveProgress()
+    selection = {"argv": ["pytest", "-v", "tests/test_app.py"]}
+
+    def assess(version, failed, *, inventory="complete-inventory", environment="fixture-venv"):
+        return progress.assess(ISOLATED_CHECK_TOOL, selection, {
+            "ok": False, "passed": False, "exit_code": 1, "verification_progress_digest": version,
+            "command_identity": "same-command", "environment_identity": environment,
+            "source_versions": {"app.py": version},
+            "failure_coverage": {"count": 8, "inventory": inventory, "failed": failed},
+            "diagnostics": [{"id": test} for test in failed],
+        }, goal="Repair app.py", targets={"app.py"})
+
+    assert assess("v1", ["a", "b", "c"]).classification == ProgressKind.DIAGNOSTIC_PROGRESS
+    reduction = assess("v2", ["a", "b"])
+    assert reduction.reason == "fewer_comparable_failures"
+    assert reduction.receipt_credit
+    regression = assess("v3", ["a", "c", "d"])
+    assert regression.classification == ProgressKind.REGRESSION
+    assert not regression.receipt_credit
+    assert assess("v4", ["a"], inventory="different-tests").classification == ProgressKind.INSUFFICIENT_EVIDENCE
+    assert assess("v5", ["d"], environment="different-environment").classification == ProgressKind.INSUFFICIENT_EVIDENCE
+    before = VerificationDiagnostic("diagnostic", "Failed at 1ms at 0xaaaa", "pytest", path="app.py", line=8).observation()
+    after = VerificationDiagnostic("diagnostic", "Failed at 9 ms at 0xbbbb", "pytest", path="app.py", line=10).observation()
+    assert before["id"] == after["id"]
+    assert before["line"] == 8 and after["line"] == 10

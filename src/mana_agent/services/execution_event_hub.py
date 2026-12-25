@@ -24,7 +24,7 @@ from typing import Any, Callable
 from mana_agent.cli.events import ChatEvent, make_event, normalize_event_kind, utc_now_iso
 from mana_agent.chat.activity import normalize_activity, project_activity, is_public_activity, delivery_key, sanitize_legacy_envelope
 from mana_agent.utils.redaction import redact_json_line, redact_secrets
-from mana_agent.workspaces.paths import repository_dir, repository_id_for_path, session_dir
+from mana_agent.workspaces.paths import repository_dir, repository_id_for_path, session_dir, session_write_fence
 
 logger = logging.getLogger(__name__)
 
@@ -156,6 +156,10 @@ class ExecutionEventHub:
 
     @contextmanager
     def _journal_lock(self, repository: str, conversation: str):
+        if conversation.startswith("session_"):
+            with session_write_fence(conversation) as tombstone:
+                yield not tombstone.exists()
+            return
         # Share the existing portable file-lock implementation, including Windows.
         from mana_agent.execution_supervisor.store import (
             _acquire_file_lock, _release_file_lock, _thread_lock_for_store_path,
@@ -166,7 +170,7 @@ class ExecutionEventHub:
             with path.open("a+b") as handle:
                 _acquire_file_lock(handle)
                 try:
-                    yield
+                    yield True
                 finally:
                     _release_file_lock(handle)
 
@@ -265,7 +269,9 @@ class ExecutionEventHub:
                     if duplicate is not None:
                         return deepcopy(duplicate)
                 durable = persist and bool(conversation and repository)
-                with self._journal_lock(repository, conversation) if durable else nullcontext():
+                with self._journal_lock(repository, conversation) if durable else nullcontext(True) as writable:
+                    if not writable:
+                        return {"event_id": payload["event_id"], "visibility": "internal", "sequence": 0}
                     if durable:
                         self._repositories[conversation] = repository
                         self._repair_journal_tail(repository, conversation)

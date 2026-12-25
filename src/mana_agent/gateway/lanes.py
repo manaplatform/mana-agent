@@ -6,7 +6,6 @@ from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from typing import Any, Mapping
 
-from mana_agent.server.tools import SERVER_TOOL_SPECS
 
 
 class _ValueEnum(str, Enum):
@@ -363,93 +362,12 @@ def select_lane(*, entry_route: str = "", intent: str = "", model_lane: str | La
     raise ValueError("No valid specialist lane decision was available. No fallback action was executed.")
 
 
-TOOL_CAPABILITIES: dict[str, frozenset[str]] = {
-    "verify_coding_change": frozenset({"test_execution"}),
-    **dict.fromkeys(("batch_read_files", "batch_search_files", "batch_list_files"), frozenset({"repository_read"})),
-    **dict.fromkeys(("batch_write_files", "batch_apply_patches", "batch_move_files", "batch_delete_files"), frozenset({"repository_write"})),
-    "investigate_repository": frozenset({"repository_read"}),
-    "integrate_repository_evidence": frozenset({"repository_read"}),
-    "repository_evidence_query": frozenset({"repository_read"}),
-    "repository_evidence_get": frozenset({"repository_read"}),
-    "repo_search": frozenset({"repository_read"}), "repo_batch_search": frozenset({"repository_read"}),
-    "read_file": frozenset({"repository_read"}), "repo_batch_read": frozenset({"repository_read"}),
-    "generate_image": frozenset({"media.image.generate", "media.artifact.write"}),
-    "generate_voice": frozenset({"media.voice.generate", "media.artifact.write"}),
-    "generate_video": frozenset({"media.video.generate", "media.artifact.write"}),
-    "get_media_generation_status": frozenset({"media.status.read"}),
-    "cancel_media_generation": frozenset({"media.generation.cancel"}),
-    "ls": frozenset({"repository_read"}), "list_files": frozenset({"repository_read"}),
-    "find_symbols": frozenset({"repository_read"}),
-    "read_symbol": frozenset({"repository_read"}), "navigate_symbol": frozenset({"repository_read"}),
-    "repository_map": frozenset({"repository_read"}),
-    "repo_search": frozenset({"repository_read"}), "call_graph": frozenset({"repository_read"}),
-    "read_skill": frozenset({"repository_read"}),
-    "edit_file": frozenset({"repository_write"}), "multi_edit_file": frozenset({"repository_write"}),
-    "apply_patch": frozenset({"repository_write"}), "apply_patch_batch": frozenset({"repository_write"}),
-    "write_file": frozenset({"repository_write"}), "create_file": frozenset({"repository_write"}),
-    "delete_file": frozenset({"repository_write"}), "run_command": frozenset({"shell_write"}),
-    "run_script_once": frozenset({"shell_write"}),
-    "shell": frozenset({"shell_write", "shell_read"}),
-    "verify_project": frozenset({"test_execution"}), "run_tests": frozenset({"test_execution"}),
-    "run_lint": frozenset({"test_execution"}), "web_search": frozenset({"web_search"}),
-    "github_search": frozenset({"web_search"}), "git_status": frozenset({"git_read"}),
-    "git_diff": frozenset({"git_read"}),
-    "remote_ssh_execute": frozenset({"remote_ssh_execute"}),
-}
+def registered_lane_capabilities() -> dict[str, frozenset[str]]:
+    from mana_agent.tool_runtime.providers import builtin_tools
+    from mana_agent.tool_runtime.registry import tool_key
 
-for _server_tool in SERVER_TOOL_SPECS:
-    TOOL_CAPABILITIES[_server_tool] = frozenset({"server"})
-
-for _automation_tool in (
-    "automation_create", "automation_get", "automation_list", "automation_status",
-    "automation_update", "automation_delete", "automation_enable",
-    "automation_disable", "automation_run_now",
-):
-    TOOL_CAPABILITIES[_automation_tool] = frozenset({"automation"})
-
-for _api_tool in (
-    "api_workflow_decide", "api_workflow_terminal", "api_docs_inspect", "api_docs_import", "api_docs_import_semantic",
-    "api_integrations_list", "api_integration_get",
-    "api_integration_update", "api_integration_delete", "api_operations_search",
-    "api_request_preview", "api_request_execute",
-):
-    TOOL_CAPABILITIES[_api_tool] = frozenset({"api"})
-
-for _canvas_tool in (
-    "canvas_create_surface", "canvas_update_components", "canvas_update_data",
-    "canvas_delete_surface", "canvas_get_surface", "canvas_list_surfaces",
-    "canvas_wait_for_action",
-):
-    TOOL_CAPABILITIES[_canvas_tool] = frozenset({"canvas"})
-
-for _approval_tool in ("approval_request", "request_user_approval", "wait_for_approval"):
-    TOOL_CAPABILITIES[_approval_tool] = frozenset({"repository_read", "human_inbox"})
-
-for _git_read_tool in (
-    "git_log", "git_show", "git_branch", "git_remote", "git_help", "git_config_get",
-):
-    TOOL_CAPABILITIES[_git_read_tool] = frozenset({"git_read"})
-for _git_write_tool in (
-    "git_switch", "git_checkout", "git_create_branch", "git_add", "git_restore", "git_stash",
-    "git_commit", "git_push", "git_pull", "git_fetch", "git_tag", "git_merge", "git_rebase",
-    "git_revert", "git_reset", "git_clean", "git_config", "git_generic",
-):
-    TOOL_CAPABILITIES[_git_write_tool] = frozenset({"git_write"})
-for _document_read_tool in ("document_detect", "document_read", "document_analyze", "document_query"):
-    TOOL_CAPABILITIES[_document_read_tool] = frozenset({"repository_read"})
-for _document_write_tool in ("document_create", "document_update", "document_delete"):
-    TOOL_CAPABILITIES[_document_write_tool] = frozenset({"repository_write"})
-for _context_tool in (
-    "capability_search", "capability_load", "capability_unload", "context_read_artifact",
-):
-    TOOL_CAPABILITIES[_context_tool] = frozenset({"context"})
-try:
-    from mana_agent.integrations.computer_control.tool_contracts import computer_tool_contracts
-except ImportError:  # optional integration packaging failure remains fail-closed
-    pass
-else:
-    for _computer_tool in computer_tool_contracts():
-        TOOL_CAPABILITIES[_computer_tool.name] = frozenset({"computer"})
+    return {tool_key(tool.name): frozenset(tool.lane_capabilities) for tool in builtin_tools().list()
+            if tool.lane_capabilities}
 
 
 class LanePermissionError(PermissionError):
@@ -457,13 +375,13 @@ class LanePermissionError(PermissionError):
 
 
 def validate_tool_permission(contract: LaneContract, tool_name: str, *, task_capabilities: tuple[str, ...] = ()) -> frozenset[str]:
-    capabilities = TOOL_CAPABILITIES.get(tool_name)
-    if capabilities is None:
-        prefixes = {"browser_": "browser", "email_": "email", "calendar_": "calendar", "deploy_": "deployment", "release_": "release"}
-        capability = next((value for prefix, value in prefixes.items() if tool_name.startswith(prefix)), None)
-        if capability is None:
-            raise LanePermissionError(f"Tool {tool_name!r} has no registered capability category")
-        capabilities = frozenset({capability})
+    from mana_agent.tool_runtime.gateway import authorizing_registration
+    from mana_agent.tool_runtime.providers import builtin_tools
+
+    tool = authorizing_registration(tool_name) or builtin_tools().resolve(tool_name)
+    if tool is None or not tool.lane_capabilities:
+        raise LanePermissionError(f"Tool {tool_name!r} has no registered capability category")
+    capabilities = frozenset(tool.lane_capabilities)
     denied = capabilities.intersection(contract.denied_tools)
     missing = capabilities.difference(contract.allowed_tools)
     task_missing = (

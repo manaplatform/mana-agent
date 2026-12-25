@@ -63,6 +63,7 @@ class EvalTask(StrictModel):
     resource_limits: dict[str, Any] = Field(default_factory=dict)
     reference_patch: dict[str, Any] | None = None
     scoring_rubric: dict[str, Any] | None = None
+    independent_verifier: str | None = None
 
     @field_validator("task_id", "suite_name", "suite_version", "description", "repository", "repository_commit")
     @classmethod
@@ -112,7 +113,7 @@ class EvalVariant(StrictModel):
     context_limits: dict[str, int] = Field(default_factory=dict)
     token_budgets: dict[str, int] = Field(default_factory=dict)
     cost_budgets: dict[str, float] = Field(default_factory=dict)
-    workspace_backend: Literal["local-worktree", "execution-fabric", "fleet"] = "local-worktree"
+    workspace_backend: Literal["local-worktree", "standalone-snapshot", "execution-fabric", "fleet"] = "local-worktree"
     environment_specification: str = "local"
     random_seed: int = 0
     trial_number: int = 1

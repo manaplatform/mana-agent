@@ -80,3 +80,10 @@ class EscrowNotFoundError(EscrowError):
     def __init__(self, message: str, *, code: str = "RESULT_NOT_FOUND") -> None:
         super().__init__(message, code=code)
 
+
+class EscrowIndexError(EscrowError):
+    """Raised when the escrow identity index is incomplete, corrupt, or inconsistent."""
+
+    def __init__(self, message: str, *, code: str = "RESULT_INDEX_ERROR") -> None:
+        super().__init__(message, code=code)
+

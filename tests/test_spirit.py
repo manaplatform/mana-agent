@@ -424,11 +424,17 @@ def test_stable_layer_order_starts_with_spirit() -> None:
 
 
 def test_conversation_executor_executes_context_tool_call() -> None:
-    class _Tool:
-        name = "conversation_context_read"
+    from mana_agent.llm.tools import ToolBinding
+    from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
 
-        def call(self, args):
-            return json.dumps({"turns": [{"role": "user", "content": "previous turn"}]})
+    calls = []
+
+    def retrieve(max_turns):
+        calls.append((current_operation().request.tool_call_id, max_turns))
+        return {"turns": [{"role": "user", "content": "previous turn"}]}
+
+    tool = ToolBinding.registered(name="conversation_context_read", func=retrieve,
+                                  input_model={"type": "object", "required": ["max_turns"]})
 
     class _BoundLLM:
         def __init__(self):
@@ -464,17 +470,23 @@ def test_conversation_executor_executes_context_tool_call() -> None:
     chain.model = "claude-sonnet-5"
     chain.provider = "openrouter"
 
-    tool = _Tool()
     answer = chain.chat("what was that?", context_tools=[tool])
+    assert calls == [("call_123", 1)]
     assert answer == "Based on our previous turn, here is the answer."
 
 
 def test_conversation_executor_recovers_from_text_tool_call() -> None:
-    class _Tool:
-        name = "conversation_context_read"
+    from mana_agent.llm.tools import ToolBinding
+    from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
 
-        def call(self, args):
-            return json.dumps({"turns": [{"role": "user", "content": "previous message"}]})
+    calls = []
+
+    def retrieve(query, max_turns):
+        calls.append((current_operation().request.tool_identity, query, max_turns))
+        return {"turns": [{"role": "user", "content": "previous message"}]}
+
+    tool = ToolBinding.registered(name="conversation_context_read", func=retrieve,
+                                  input_model={"type": "object", "required": ["query", "max_turns"]})
 
     class _LLM:
         def __init__(self):
@@ -486,7 +498,9 @@ def test_conversation_executor_recovers_from_text_tool_call() -> None:
                 return SimpleNamespace(
                     content="**[Tool Call: conversation_context_read]**",
                     tool_calls=[],
+                    continuation=object(),
                 )
+            assert _native_options["continuation"] is None
             return SimpleNamespace(content="I checked our conversation: you said previous message.")
 
         def decide_sync(self, messages, schema, **kwargs):
@@ -506,7 +520,7 @@ def test_conversation_executor_recovers_from_text_tool_call() -> None:
     chain.model = "claude-sonnet-5"
     chain.provider = "openrouter"
 
-    tool = _Tool()
     answer = chain.chat("check earlier", context_tools=[tool])
+    assert calls and calls[0][1:] == ("check earlier", 3)
     assert answer == "I checked our conversation: you said previous message."
 

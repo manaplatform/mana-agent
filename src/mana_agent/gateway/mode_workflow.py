@@ -243,13 +243,17 @@ class ModeWorkflow:
         stage = target.value.replace("_", " ").capitalize()
         description = summary or stage
         task = self.board.get_task(task_id)
+        tool_operations = state.get("tool_operations", len(state["evidence"]))
+        usage = {"tool_budget_used": tool_operations}
+        if state.get("adaptive_coding"):
+            usage["model_turns_used"] = state.get("decision_count", 0)
+        else:
+            usage["tool_budget_remaining"] = max(0, self._remaining_tools(state))
         emit_activity(event_type, title=f"{state['mode'].upper()} · {stage}", summary=description, task_id=task_id,
                       conversation_id=task.session_id,
                       status="failed" if target == Phase.BLOCKED else "success",
                       operation_id=f"{task_id}:{target.value}",
-                      metadata={"task_status": task.status.value, "mode": state["mode"],
-                                "tool_budget_used": state.get("tool_operations", len(state["evidence"])),
-                                "tool_budget_remaining": max(0, self._remaining_tools(state)),
+                      metadata={"task_status": task.status.value, "mode": state["mode"], **usage,
                                 "mode_reason": state.get("mode_reason", ""),
                                 "revision": state["revision"], "step_id": state.get("step_id", "")})
 
@@ -487,7 +491,7 @@ class ModeWorkflow:
         return self._advance_decision(task_id, state, service)
 
     def _execute_adaptive(self, task_id, state, *, action_response=None):
-        from mana_agent.coding.adaptive import AdaptiveCodingResult
+        from mana_agent.coding.adaptive import RealtimeCodingResult
 
         configured = self.gateway._coding_agent
         if (getattr(configured, "active_engine_mode", "") != "internal"
@@ -512,7 +516,7 @@ class ModeWorkflow:
             receipt = supervisor.get_verified_execution_result(child.task_id)
             if not receipt.is_verified:
                 raise PermissionError("The saved coding result has no verified supervisor receipt.")
-            outcome = AdaptiveCodingResult.model_validate(state["adaptive_outcome"])
+            outcome = RealtimeCodingResult.model_validate(state["adaptive_outcome"])
         else:
             waiting_for_action = None
             with self.lane.workflow_step_capacity(task_id, child.task_id):
@@ -546,7 +550,7 @@ class ModeWorkflow:
             if waiting_for_action:
                 self.inbox._resume_terminal_if_needed(self.inbox.repository.get(waiting_for_action.inbox_item_id))
                 return self._describe_adaptive_action_wait(task_id, state)
-        self._adaptive_checks(state, root, write=write)
+        self._adaptive_checks(state, root, write=write, child_id=child.task_id)
         if write and state.get("runtime_capability_change"):
             if outcome.wiring is None:
                 raise RuntimeError("The coding result did not identify runtime reachability evidence.")
@@ -555,10 +559,11 @@ class ModeWorkflow:
         return self._complete(task_id, state, outcome.summary)
 
     def _finish_adaptive_child(self, task_id, child_id, state, root, write, result):
-        from mana_agent.coding.adaptive import AdaptiveCodingResult
+        from mana_agent.coding.adaptive import RealtimeCodingResult
 
-        outcome = AdaptiveCodingResult.model_validate(result["adaptive_result"])
+        outcome = RealtimeCodingResult.model_validate(result["adaptive_result"])
         if outcome.disposition == "blocked":
+            self._adaptive_checks(state, root, write=write, enforce=False, child_id=child_id)
             raise RuntimeError(outcome.summary)
         if outcome.disposition == "clarify":
             self.lane.mark_blocked(child_id, reason=outcome.summary)
@@ -571,7 +576,7 @@ class ModeWorkflow:
                 redact_secrets(question.model_dump(mode="json")) for question in outcome.questions
             ])
             return self._describe_item(task_id, state, item)
-        self._adaptive_checks(state, root, write=write)
+        self._adaptive_checks(state, root, write=write, child_id=child_id)
         state["adaptive_outcome"] = redact_secrets(outcome.model_dump(mode="json"))
         self._persist(task_id, state)
         finished = self.lane.finish(child_id,
@@ -590,10 +595,24 @@ class ModeWorkflow:
             context = state.get("adaptive_continuation", {})
             completed = {row["call_id"] for row in context.get("executed_operations", [])}
             actions = self.lane.execution_supervisor.store.actions_for_task(child.task_id)
-            if any(action.verification_state.get("operation_attempt_id") not in completed or action.request_state in {
+            unsettled = next((action for action in actions if action.request_state in {
                 ActionRequestState.PREPARED, ActionRequestState.STARTED, ActionRequestState.OUTCOME_UNKNOWN,
-            } for action in actions):
-                raise PermissionError("Reconcile the coding action receipts before resuming this checkout.")
+            }), None)
+            if unsettled is not None:
+                detail = unsettled.verification_state
+                reason = f"{unsettled.tool_name} action {unsettled.action_id} is {unsettled.request_state.value}"
+                if detail.get("status") == "timed_out":
+                    reason += " after a tool timeout"
+                if detail.get("checkout_observation_complete") is True:
+                    reason += " (checkout effects captured)"
+                raise PermissionError(f"Reconcile the coding action receipts before resuming this checkout. {reason}.")
+            missing = next((action for action in actions
+                            if action.verification_state.get("operation_attempt_id") not in completed), None)
+            if missing is not None:
+                raise PermissionError(
+                    f"The coding checkpoint has no saved result for {missing.tool_name} action {missing.action_id}. "
+                    "Reconcile the checkpoint with its durable receipt before resuming."
+                )
             if action_response is not None:
                 if saved.state != ExecutionState.QUEUED:
                     raise PermissionError("The action response has no queued coding checkpoint.")
@@ -625,9 +644,9 @@ class ModeWorkflow:
         self.lane.start(reservation)
 
     def _run_adaptive_model(self, task_id, child_id, state, root, write, configured, *, action_response=None):
-        from mana_agent.coding.adaptive import AdaptiveVerificationCommand, VERIFICATION_DESCRIPTION
+        from mana_agent.coding.adaptive import verification_registration
         from mana_agent.execution.steering import SteeringCoordinator
-        from mana_agent.gateway.lanes import TOOL_CAPABILITIES
+        from mana_agent.gateway.lanes import registered_lane_capabilities
         from mana_agent.repository_evidence.tasks import assignment_for
         from mana_agent.tools.contracts import ToolContract
 
@@ -654,11 +673,19 @@ class ModeWorkflow:
                 self.lane.authorize_tool(child_id, "run_command")
             return self.lane.authorize_tool(child_id, name)
 
-        def charge(operation):
+        def record_usage(counter, estimate, unit):
             with current_activity_context().publication():
                 self._check_live(task_id)
                 self._check_live(child_id)
-                operation(task_id, state)
+                used = state.get(counter, 0) + 1
+                state[counter] = used
+                self._persist(task_id, state)
+                if used == estimate:
+                    emit_activity("coding.progress", title="Coding usage estimate reached",
+                        summary=f"Recorded {used} {unit}. Authorized work can continue.", status="running",
+                        operation_id=f"{child_id}:{counter}:{estimate}",
+                        metadata={"reason_code": "CODING_USAGE_ESTIMATE_REACHED", "unit": unit,
+                                  "actual": used, "estimate": estimate})
 
         receipt_versions = self._adaptive_mutations(child_id, root=root)
         source_stamps = lru_cache(maxsize=128)(self._adaptive_source_stamps)
@@ -734,28 +761,16 @@ class ModeWorkflow:
             return self._verify_adaptive(task_id, child_id, root, state, verifier.model_validate(arguments),
                                          approval_id=approval_id)
 
-        verifier = AdaptiveVerificationCommand if write else VerificationCommand
-        verify.input_model = verifier
-        verify.tool_contract = ToolContract(name=ISOLATED_CHECK_TOOL,
-            description=VERIFICATION_DESCRIPTION if write else "Run a focused verification argv in a network-disabled source snapshot.",
-            input_schema=verifier.model_json_schema(), output_schema={}, error_format={}, required_capability="test_execution",
-            effect="command" if write else "read_only", repository_operation=True)
-        controller = self.gateway._autonomous_controller
-        renewal = controller.config.auto_renew
-        accounting_runtime = {}
-        if write:
-            accounting_runtime = {"adaptive_tool_calls_used": state.get("tool_operations", len(state["evidence"])),
-                                  "adaptive_tool_calls_added": self._renewed_budget(state, "tool_calls")}
-        if (write and renewal.enabled and renewal.strategy == "accounting_based" and controller.accounting_service is not None
-                and renewal.adaptive_renewals_remaining(len(state.get("adaptive_budget_renewals", []))) != 0):
-            accounting_runtime.update(
-                renew_coding_budget=lambda decision_id, reason, observed: self._renew_adaptive_budget(
-                    task_id, child_id, state, decision_id, reason, observed=observed),
-                renewal_tool_headroom=controller.config.soft_limit_tools_headroom,
-                renewal_turn_headroom=controller.config.soft_limit_turns_headroom,
-            )
+        verify.tool_registration = verification_registration(read_only=not write)
+        verifier = verify.input_model = verify.tool_registration.schema
+        verify.tool_contract = verify.tool_registration.contract()
+        config = self.gateway._autonomous_controller.config
+        # Older continuations may be stalled on the former local or workflow allowance.
+        if resume and not resume.get("adaptive_usage_estimates_only"):
+            resume = {**resume, "legacy_model_allowance_reached": self._remaining_decisions(state) <= 1,
+                      "legacy_tool_allowance_reached": self._remaining_tools(state) <= 2}
         caps = set(self.lane.inspect_task(child_id).capabilities)
-        allowed = frozenset(name for name, required in TOOL_CAPABILITIES.items()
+        allowed = frozenset(name for name, required in registered_lane_capabilities().items()
                             if (required <= caps and name != "verify_project") or name == "context_read_artifact")
         worker = configured.for_assignment(root=root, task_id=child_id)
         try:
@@ -771,12 +786,13 @@ class ModeWorkflow:
                 execution_runtime={"taskboard": self.board, "execution_supervisor": self.lane.execution_supervisor,
                     "execution_registry": current_activity_context().execution_registry, "tool_authorize": authorize,
                     "allowed_tools": allowed, "registered_tools": {ISOLATED_CHECK_TOOL: verify},
-                    "charge_model": lambda: charge(self._charge_model), "charge_tool": lambda: charge(self._charge_tool),
-                    "save_native_continuation": synchronize, "remaining_model_turns": self._remaining_decisions(state),
-                    "validate_adaptive_completion": lambda: self._adaptive_checks(state, root, write=write),
-                    "remaining_tool_calls": self._remaining_tools(state),
-                    "max_no_progress_cycles": controller.config.max_no_progress_cycles,
-                    "resume_coding_action": action_response, **accounting_runtime})
+                    "charge_model": lambda: record_usage("decision_count", config.max_model_turns, "model turns"),
+                    "charge_tool": lambda: record_usage("tool_operations", config.max_tool_calls, "tool calls"),
+                    "save_native_continuation": synchronize, "adaptive_usage_estimates_only": True,
+                    "validate_adaptive_completion": lambda: self._adaptive_checks(
+                        state, root, write=write, child_id=child_id),
+                    "max_no_progress_cycles": config.max_no_progress_cycles,
+                    "resume_coding_action": action_response})
         finally:
             worker.close()
 
@@ -837,59 +853,6 @@ class ModeWorkflow:
                 result = self._block(task_id, state, str(redact_secrets(str(exc))))
         self._publish_result(task_id, result)
 
-    def _renew_adaptive_budget(self, task_id, child_id, state, decision_id, reason, *, observed):
-        controller = self.gateway._autonomous_controller
-        renewal = controller.config.auto_renew
-        activity = current_activity_context()
-        with activity.publication():
-            parent = self._check_live(task_id)
-            child = self._check_live(child_id)
-            grants = state.get("adaptive_budget_renewals", [])
-            if any(row["decision_id"] == decision_id for row in grants):
-                return {"ok": False, "error": "This budget decision was already applied."}
-            if not renewal.enabled or renewal.strategy != "accounting_based" or controller.accounting_service is None:
-                return {"ok": False, "error": "Accounting-backed renewal is unavailable."}
-            if renewal.adaptive_renewals_remaining(len(grants)) == 0:
-                return {"ok": False, "error": "The assignment reached its accounting renewal limit."}
-
-            versions = self._adaptive_mutations(child_id, root=self._workspace_root(state).resolve())
-            checks = {canonical_digest([row["argv"], row["cwd"], row["image"], row["source_versions"], row["exit_code"]])
-                      for row in state.get("verification", [])}
-            progress = canonical_digest([versions, sorted(checks)])
-            verification_progress = canonical_digest(sorted({
-                row["verification_progress_digest"] for row in state.get("verification", [])
-                if row.get("verification_progress_digest")
-            }))
-            repeated = any(row["progress"] == progress
-                           and row.get("verification_progress", verification_progress) == verification_progress
-                           for row in grants)
-            if (renewal.require_progress or grants) and (not observed or not (versions or checks) or repeated):
-                return {"ok": False, "error": "Renewal needs a new observed change or check.", "retry_after_progress": True}
-
-            capacity = [task.token_budget - task.token_usage for task in (parent, child) if task.token_budget is not None]
-            budget = self.lane.inspect_task(child_id).budget
-            capacity.append(budget.reserved_tokens - budget.consumed_tokens)
-            cost_exhausted = any(task.monetary_budget is not None and task.actual_cost >= task.monetary_budget
-                                 for task in (parent, child))
-            if min(capacity) <= 0 or cost_exhausted or not self.lane.can_continue_turn(child_id, required_reserve=1):
-                return {"ok": False, "error": "The active accounting reservation has no remaining capacity."}
-
-            valid, detail = controller.accounting_service.validate_autonomous_renewal(
-                task_id=task_id, session_id=parent.session_id, renew_turns=renewal.renew_model_turns,
-                renew_tool_calls=renewal.renew_tool_calls, token_estimate=max(parent.token_usage, budget.consumed_tokens),
-                task_budget_remaining=min(capacity), respect_budget=True,
-            )
-            if not valid:
-                return {"ok": False, "error": safe_text(str(redact_secrets(str(detail))), limit=240, protected=activity.protected_text)}
-
-            grant = {"decision_id": decision_id, "progress": progress, "verification_progress": verification_progress,
-                     "reason": safe_text(str(redact_secrets(reason)), limit=500, protected=activity.protected_text),
-                     "model_turns": renewal.renew_model_turns, "tool_calls": renewal.renew_tool_calls}
-            state["adaptive_budget_renewals"] = [*grants, grant]
-            self._persist(task_id, state)
-            return {"ok": True, "model_turns": grant["model_turns"], "tool_calls": grant["tool_calls"],
-                    "renewals_remaining": renewal.adaptive_renewals_remaining(len(grants) + 1)}
-
     def _reconcile_adaptive_context(self, root: Path, state: dict, resume: dict,
                                     receipts: dict[str, str], *, poll: bool, source_stamps=None) -> dict:
         # A settled tool receipt identifies an edit. The checkout supplies the inputs for the next check.
@@ -919,23 +882,25 @@ class ModeWorkflow:
             messages.append({"role": "user", "content": notice})
             emit_activity("coding.progress", title="Repository changes detected", summary=notice, status="running")
         return {**resume, "changed_files": sorted(owned), "adaptive_source_changes": bool(versions),
+                "native_progress_drift": sorted(set(resume.get("native_progress_drift", ())) | set(changed) | set(stale_reads)),
                 "native_messages": messages,
                 "native_continuation": None if stale_reads or changed else resume.get("native_continuation"),
                 "native_seen_evidence": [] if stale_reads else resume.get("native_seen_evidence", []),
                 "verification_results": [row for row in resume.get("verification_results", [])
                                          if row.get("tool") != ISOLATED_CHECK_TOOL
-                                         or row.get("result", {}).get("source_versions") == versions]}
+                                         or self._receipt_still_current(row.get("result") or {}, versions)]}
 
     @staticmethod
     def _adaptive_source_rows(result: dict):
-        from mana_agent.repository_evidence.observations import source_rows
+        from mana_agent.repository_evidence.observations import source_rows, source_stamps
 
         for row in source_rows(result):
-            source = row["source_evidence"]
-            if (not row.get("stale") and isinstance(source, dict) and source.get("source_kind") == "file"
-                    and isinstance(source.get("path"), str) and source["path"]
-                    and isinstance(source.get("sha256"), str) and source["sha256"]):
-                yield row, source
+            if not row.get("stale"):
+                for source in source_stamps(row):
+                    if (source.get("source_kind") == "file"
+                            and isinstance(source.get("path"), str) and source["path"]
+                            and isinstance(source.get("sha256"), str) and source["sha256"]):
+                        yield row, source
 
     @classmethod
     def _adaptive_source_stamps(cls, content: str) -> tuple[tuple[str, str], ...]:
@@ -976,13 +941,20 @@ class ModeWorkflow:
                         row.pop(key, None)
                     source.pop("excerpt", None)
                     row.update(ok=False, stale=True, error="The file changed since this observation. Refresh only if needed.")
+                    if "freshness" in row:
+                        row["freshness"] = "historical"
             stale.update(changed)
             messages.append({**message, "content": json.dumps(result, ensure_ascii=False)})
         return messages, stale
 
     def _verify_adaptive(self, task_id, child_id, root, state, command, *, approval_id=""):
         from mana_agent.coding.adaptive import AdaptiveVerificationCommand
-        from mana_agent.coding.verification_evidence import check_identity, compare_check, verification_kind
+        from mana_agent.coding.verification_evidence import (
+            check_identity, compare_check, pytest_arguments, pytest_input_paths, verification_kind,
+        )
+        from mana_agent.coding.verification_intelligence import (
+            discover_tests, mutations_from_receipts, recommend_verification, verification_assessment,
+        )
         from mana_agent.multi_agent.agents.tool_runner_agent import assert_tool_runner, current_operation
         from mana_agent.transactional_actions.adapters import _redact_argv
 
@@ -991,7 +963,17 @@ class ModeWorkflow:
         receipts = self._adaptive_mutations(child_id, root=root)
         versions = {path: self._file_digest(root, path)
                     for path in sorted(receipts.keys() | set(state.get("adaptive_read_drift_paths", ())))}
+        recommendation = recommend_verification(root, mutations_from_receipts(receipts))
         inputs = set(getattr(command, "inputs", ()))
+        inputs.update(recommendation.frameworks.config_files)
+        if pytest_arguments(command.argv) is not None:
+            tests = discover_tests(root, limit=4096)
+            inputs.update(pytest_input_paths(root, command.argv, command.cwd, tests))
+            affected_sources = {mapping.source for mapping in recommendation.mappings if mapping.test in inputs}
+            inputs.update(link.target for link in recommendation.dependencies if link.source in affected_sources
+                          and link.resolution in {"confirmed", "static", "syntactic"}
+                          and (root / link.target).is_file())
+
         for argv in (*getattr(command, "setup_argv", ()), command.argv):
             for argument in argv[1:]:
                 if not argument or argument.startswith("-"):
@@ -1074,6 +1056,21 @@ class ModeWorkflow:
                 getattr(command, "setup_argv", ()), versions, input_versions, outcome["passed"], outcome["exit_code"],
                 [setup["exit_code"] for setup in outcome.get("setup_receipts", ())],
             ])
+            scope = recommendation.as_dict()
+            receipt.update({
+                **verification_assessment([receipt], scope, source_versions=versions | input_versions),
+                "bound_scope": sorted(versions.keys() | input_versions.keys()),
+                "coverage_limitations": list(recommendation.coverage_limitations),
+                "verification_recommendation": recommendation.recommendation,
+                "verification_policy_scope": {key: scope[key] for key in (
+                    "recommendation", "recommended_tests", "mandatory_tests", "risk_level", "escalation",
+                    "incomplete_coverage", "requires_runtime", "unresolved_requirement",
+                )},
+                "risk_level": recommendation.risk_level,
+                "escalation": recommendation.escalation,
+                "workspace": str(root),
+            })
+            state["verification_recommendation"] = scope
             state.setdefault("verification", []).append(receipt)
             self._persist(task_id, state)
         operation.emit("tool.verification", metadata={
@@ -1093,7 +1090,12 @@ class ModeWorkflow:
         command_tools = SHELL_TOOL_NAMES | {ISOLATED_CHECK_TOOL}
         for receipt in ToolQueueStore(self.board.store.db).operation_receipts(child_id):
             paths = command_paths if receipt.get("tool_name") in command_tools else explicit_paths
-            for mutation in receipt.get("mutations", []):
+            mutations = receipt.get("mutations", [])
+            if receipt.get("status") == "timed_out" and any(mutation["status"] == "unknown" for mutation in mutations):
+                operation_id = safe_text(str(receipt.get("operation_id") or ""), limit=160)
+                raise PermissionError(f"Checkout observation was incomplete after coding operation {operation_id} "
+                                      "timed out. Review its action receipt and checkout before resuming.")
+            for mutation in mutations:
                 # Older receipts used the host's path separator.
                 path = mutation["path"].replace(os.sep, "/")
                 if mutation["status"] == "unknown":
@@ -1122,31 +1124,64 @@ class ModeWorkflow:
                 changed.pop(os.fsdecode(path), None)
         return changed
 
-    def _adaptive_checks(self, state, root, *, write):
-        from mana_agent.coding.verification_evidence import check_identity, qualifies_for_completion
+    @staticmethod
+    def _receipt_still_current(receipt, versions):
+        bound = receipt.get("bound_scope")
+        source_versions = receipt.get("source_versions") or {}
+        if bound:
+            return all(versions.get(path, source_versions.get(path)) == source_versions.get(path, versions.get(path))
+                       for path in bound if path in source_versions or path in versions)
+        return source_versions == versions or (
+            bool(source_versions) and all(versions.get(path) == digest for path, digest in source_versions.items())
+        )
+
+    def _adaptive_checks(self, state, root, *, write, enforce=True, child_id=None):
+        if not write:
+            return
+        from mana_agent.coding.verification_evidence import qualifies_for_completion
+        from mana_agent.coding.verification_intelligence import (
+            mutations_from_receipts, recommend_verification, verification_assessment,
+        )
 
         versions = state.get("adaptive_source_versions", state.get("adaptive_file_versions", {}))
-        if any(self._file_digest(root, path) != digest for path, digest in versions.items()):
+        observed_sources = {path: self._file_digest(root, path) for path in versions}
+        if enforce and observed_sources != versions:
             raise ValueError("Repository files changed. Refresh affected evidence and verify the current versions.")
-        checks = {}
-        require_runtime = state.get("runtime_capability_change", False)
-        input_digests = dict(versions)
-        for row in state.get("verification", []):
-            if row["expected"] == "pass" and row.get("purpose", "acceptance") == "acceptance":
-                key = check_identity(row)
-                identity = row.get("command_identity") or canonical_digest(key)
-                inputs = row.get("input_versions", {})
-                for path in inputs.keys() - input_digests.keys():
-                    input_digests[path] = self._file_digest(root, path)
-                current = row["source_versions"] == versions and all(input_digests[path] == digest for path, digest in inputs.items())
-                checks[identity] = (key, current and qualifies_for_completion(row),
-                                    current and qualifies_for_completion(row, require_runtime=True))
-        if write and (not checks or not all(passed for _, passed, _ in checks.values())):
-            missing = [f"{shlex.join(key[0])} in {key[1]}" for key, passed, _ in checks.values() if not passed]
-            raise ValueError("Completion requires passing focused verification against the current changes."
-                             + (f" Re-run {', '.join(missing)}." if missing else ""))
-        if write and require_runtime and not any(runtime for _, _, runtime in checks.values()):
+        mutations = mutations_from_receipts(state.get("adaptive_file_versions") or versions)
+        recommendation = recommend_verification(root, mutations).as_dict() if mutations else (
+            state.get("verification_recommendation") or {})
+        if state.get("runtime_capability_change"):
+            recommendation = {**recommendation, "requires_runtime": True}
+        state["verification_recommendation"] = recommendation
+        receipts = [row for row in state.get("verification", ()) if row.get("workspace", str(root)) == str(root)]
+        if child_id is not None:
+            from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+            settled = {
+                (row["operation_id"], row["attempt_id"]): row
+                for row in ToolQueueStore(self.board.store.db).operation_receipts(child_id)
+                if row["tool_name"] == ISOLATED_CHECK_TOOL and row["status"] in {"success", "failed"}
+            }
+            receipts = [row for row in receipts if (
+                (operation := settled.get((row.get("operation_id"), row.get("attempt_id")))) is not None
+                and operation["exit_code"] == row.get("exit_code")
+                and (not row.get("passed") or operation["status"] == "success")
+            )]
+        inputs = set().union(*(set(row.get("input_versions") or ()) | set(row.get("source_versions") or ())
+                               for row in receipts))
+        current = observed_sources | {path: self._file_digest(root, path) for path in inputs - versions.keys()}
+        assessment = verification_assessment(receipts, recommendation, source_versions=current)
+        state["verification_assessment"] = assessment
+        if assessment["sufficient"] or not enforce:
+            return
+        if (state.get("runtime_capability_change") and not recommendation.get("mandatory_tests")
+                and any(qualifies_for_completion(row) for row in receipts)
+                and not any(qualifies_for_completion(row, require_runtime=True) for row in receipts)):
             raise ValueError("Run a check that exercises the changed runtime path. Static checks only cover syntax or types.")
+        missing = assessment["missing_required_scope"]
+        detail = f" Required without passing coverage: {', '.join(missing[:8])}." if missing else ""
+        raise ValueError("Completion requires passing focused verification against the current changes. "
+                         + assessment["sufficiency_reason"] + detail)
 
     def _saved_investigation(self, task_id: str, child_id: str) -> tuple[TaskBoardItem, TaskRecord, SavedInvestigation] | None:
         child = self.board.store.repository.get_task_or_none(child_id) if child_id else None
@@ -1492,10 +1527,10 @@ class ModeWorkflow:
     def _repository_reader(self, task_id: str, service: PlanService, *, record_inspections: bool = False):
         from mana_agent.coding.models import WorkspaceContext
         from mana_agent.gateway.lanes import validate_tool_permission
-        from mana_agent.multi_agent.agents.tool_runner_agent import ToolRunnerAgent, bind_tool_authority
+        from mana_agent.tool_runtime.gateway import bind_runner
+        from mana_agent.tool_runtime.providers import builtin_tools
         from mana_agent.multi_agent.core.types import AgentRole
         from mana_agent.multi_agent.registry.agent_registry import AgentRegistry
-        from mana_agent.multi_agent.tools.operation_policy import builtin_policy
 
         activity = current_activity_context()
         execution = self.lane.inspect_task(task_id)
@@ -1510,8 +1545,8 @@ class ModeWorkflow:
         }
         if not schemas:
             raise PermissionError("The task is not authorized to use repository investigation tools.")
-        policies = {name: builtin_policy(name) for name in schemas}
-        if any(policy is None or policy.effect != "read_only" or not policy.repository for policy in policies.values()):
+        registrations = {name: builtin_tools().resolve(name) for name in schemas}
+        if any(item is None or item.effect != "read_only" or not item.repository for item in registrations.values()):
             raise PermissionError("An investigation tool has no registered repository read policy.")
 
         def authorize(name):
@@ -1527,14 +1562,13 @@ class ModeWorkflow:
             if actor.agent_id not in task.assigned_agent_ids:
                 self.board.assign(task_id, actor.agent_id)
         with activity_scope(replace(activity, agent_id=actor.agent_id, parent_agent_id=actor.parent_agent_id or "")):
-            authority = bind_tool_authority(
+            yield bind_runner(
                 registry=registry, actor_id=actor.agent_id, task_id=task_id,
                 workspace=WorkspaceContext(repository_path=self.gateway.root, worktree_path=service.repo_root,
                                            sandbox="readOnly"),
-                policies=policies, schemas=schemas, taskboard=self.board, authorize=authorize,
+                registrations=registrations, schemas=schemas, taskboard=self.board, authorize=authorize,
                 record_taskboard_evidence=record_inspections or task.task_kind in {"investigation", "understanding"},
             )
-            yield ToolRunnerAgent(authority)
 
     def execute_investigation_task(self, task_id):
         """Execute a TaskBoard-selected child using the existing lane and engine."""
@@ -3190,6 +3224,7 @@ class ModeWorkflow:
         data = {"task_id": task_id, "phase": state["phase"], "mode": state["mode"],
                 "mode_reason": state.get("mode_reason", ""), "changed_files": state["files_changed"],
                 "goal_satisfied": completed, "repository_observations": report,
+                **({"verification_assessment": state["verification_assessment"]} if state.get("verification_assessment") else {}),
                 "used_coding_agent": state.get("used_coding_agent", False),
                 "verification": state.get("verification", []), "strategy": state.get("strategy", state["mode"])}
         if completed:
@@ -3204,7 +3239,8 @@ class ModeWorkflow:
         if not current:
             inspection = {}
         stop = inspection.get("stop", "")
-        if not stop and inspection and (self._remaining_tools(state) <= 0 or self._remaining_decisions(state) <= 0):
+        if (not stop and inspection and not state.get("adaptive_coding")
+                and (self._remaining_tools(state) <= 0 or self._remaining_decisions(state) <= 0)):
             stop = "The shared workflow budget was exhausted."
         native_report = state.get("investigation", {}).get("report", {})
         plan_findings = (state.get("plan") or {}).get("draft", {}).get("findings")
@@ -3281,7 +3317,7 @@ async def run_checkout_verification(root: Path, command: AdaptiveVerificationCom
                 diagnostic_pass = bool(marker and marker == command.output_marker and marker in safe_output)
             return {**command_observation(argv, output, passed=exit_code == 0,
                                          exit_code=exit_code, operation=operation,
-                                         capture_truncated=capture_truncated, setup=setup),
+                                         capture_truncated=capture_truncated, setup=setup, cwd=command.cwd),
                     "expected_failure_observed": diagnostic_pass}
 
         adapter = ShellActionAdapter(
@@ -3301,12 +3337,24 @@ async def run_checkout_verification(root: Path, command: AdaptiveVerificationCom
             observed = observe(result)
         command_receipt = {"exit_code": exit_code, "action_id": result.get("action_id"), **observed}
         if not setup:
+            import sys
+
+            executable = shutil.which(argv[0])
+            try:
+                binary = Path(executable).resolve() if executable else None
+                stamp = binary.stat() if binary else None
+            except OSError:
+                stamp = None
+            environment_identity = canonical_digest([
+                "checkout", sys.platform, sys.version_info[:3], str(binary), stamp.st_size, stamp.st_mtime_ns,
+            ]) if stamp else None
             passed = (exit_code == 0 and result.get("ok") is True if command.expected == "pass"
                       else observed["expected_failure_observed"])
             if passed and command.expected == "pass" and not observed["verification_available"]:
                 return {**command_receipt, "passed": False, "setup_receipts": setup_receipts,
                         "error_code": "VERIFICATION_UNAVAILABLE", "error": "The check reported no executed tests."}
-            return {**command_receipt, "passed": passed, "setup_receipts": setup_receipts}
+            return {**command_receipt, "passed": passed, "setup_receipts": setup_receipts,
+                    "environment_identity": environment_identity}
         setup_receipts.append(command_receipt)
         if exit_code != 0 or result.get("ok") is not True:
             return {**command_receipt, "exit_code": None, "passed": False, "setup_receipts": setup_receipts,
@@ -3390,8 +3438,10 @@ async def run_isolated_verification(root: Path, command: VerificationCommand, *,
               (result.exit_code == 0 if command.expected == "pass" else
                result.exit_code > 0 and result.exit_code not in {126, 127} and command.output_marker in output))
     observed = command_observation(command.argv, output, passed=result.exit_code == 0,
-        exit_code=result.exit_code, operation=current_operation(), capture_truncated=result.capture_truncated)
+        exit_code=result.exit_code, operation=current_operation(), capture_truncated=result.capture_truncated,
+        cwd=command.cwd)
     return {"argv": list(command.argv), "cwd": command.cwd, "exit_code": result.exit_code,
             "passed": passed and observed["verification_available"], **observed,
+            "environment_identity": canonical_digest(["isolated", image_lookup.stdout.strip()]),
             "execution_receipt": result.model_dump(mode="json", exclude={"stdout", "stderr", "resource_usage"}),
             **({"setup_receipts": setup_receipts} if setup_receipts else {})}

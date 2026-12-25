@@ -2,45 +2,14 @@ name: eval-regression
 
 on:
   pull_request:
-    paths:
-      - "src/mana_agent/coding/**"
-      - "src/mana_agent/context_cost/**"
-      - "src/mana_agent/gateway/**"
-      - "src/mana_agent/multi_agent/routing/**"
-      - "src/mana_agent/multi_agent/runtime/**"
-      - "src/mana_agent/integrations/codex/**"
-      - "src/mana_agent/tools/**"
-      - "src/mana_agent/evals/**"
-      - "src/mana_agent/multi_agent/prompts/**"
-      - "evals/**"
-      - ".github/workflows/eval-regression.yml"
   push:
     branches: [main]
-    paths:
-      - "src/mana_agent/coding/**"
-      - "src/mana_agent/context_cost/**"
-      - "src/mana_agent/gateway/**"
-      - "src/mana_agent/multi_agent/routing/**"
-      - "src/mana_agent/multi_agent/runtime/**"
-      - "src/mana_agent/integrations/codex/**"
-      - "src/mana_agent/tools/**"
-      - "src/mana_agent/evals/**"
-      - "src/mana_agent/multi_agent/prompts/**"
-      - "evals/**"
   workflow_dispatch:
     inputs:
-      require_live_provider:
-        description: "Require the live protected suite and fail if credentials are absent"
-        required: false
-        default: false
+      run_live:
+        description: "Run the representative suite using the approved evaluation environment"
         type: boolean
-      full_suite:
-        description: "Run both baseline and candidate variants"
-        required: false
         default: false
-        type: boolean
-  schedule:
-    - cron: "23 3 * * *"
 
 concurrency:
   group: eval-regression-${{ github.workflow }}-${{ github.ref }}
@@ -48,123 +17,208 @@ concurrency:
 
 permissions:
   contents: read
-  checks: write
 
 env:
   PYTHONPATH: src
-  NO_COLOR: "1"
-  CLICOLOR: "0"
-  TERM: dumb
+  MANA_EVAL_PYTHON_IMAGE: python@sha256:cdc9be880719e3c7b313f29e76c1ace1732d0c3631bea462a113f8bd210302ab
 
 jobs:
-  protected-eval:
+  contracts:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
-      - name: Check out complete history
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
+      - run: python -m pip install -e ".[dev,repository-intelligence]"
 
-      - name: Install Mana-Agent and evaluation dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]"
-
-      - name: Validate evaluation suites
+      - name: Validate suite configurations
         run: |
           python - <<'PY'
           from pathlib import Path
           from mana_agent.evals.config import load_suite
           for path in Path("evals/suites").glob("*.yaml"):
-              suite = load_suite(path)
-              print(f"validated {path}: {len(suite.tasks)} tasks, {len(suite.variants)} variants")
+              load_suite(path)
           PY
 
-      - name: Run deterministic Eval Lab contracts and gate tests
-        run: python -m pytest -q tests/evals
+      - name: Calibrate and replay semantic progress receipts
+        run: |
+          python scripts/benchmark_semantic_progress.py --split calibration --output "$RUNNER_TEMP/p0-e1/calibration"
+          python scripts/benchmark_semantic_progress.py --split held-out --output "$RUNNER_TEMP/p0-e1/held-out"
 
-      - name: Check provider credential availability
-        id: provider
+      - name: Calibrate and evaluate contextual tool utility
+        run: |
+          python scripts/benchmark_tool_utility.py --split calibration --output "$RUNNER_TEMP/p0-e3/calibration"
+          python scripts/benchmark_tool_utility.py --split held-out --output "$RUNNER_TEMP/p0-e3/held-out"
+          python -m pytest -q tests/tool_runtime/test_utility.py tests/tool_runtime/test_runtime.py \
+            tests/test_tool_policy.py \
+            tests/test_tool_worker_process.py::test_run_tool_request_expands_file_system_alias
+
+      - name: Calibrate and evaluate adaptive scheduling
+        run: |
+          python scripts/benchmark_adaptive_scheduling.py --split calibration --require-clean --output "$RUNNER_TEMP/p1-e1/calibration"
+          python scripts/benchmark_adaptive_scheduling.py --split held-out --require-clean --output "$RUNNER_TEMP/p1-e1/held-out"
+          python -m pytest -q tests/test_parallel_tool_scheduler.py tests/test_coding_benchmarks.py \
+            tests/test_internal_coding_engine_workflow.py::test_internal_coding_engine_parallel_workflow
+          python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py \
+            -k "resumes_after_a_model_wait_failure or destructive_patch_resumes_the_exact_action or realtime_coding_continues_past_usage_estimates" \
+            --junitxml="$RUNNER_TEMP/p1-e1/runtime-recovery.xml"
+
+      - name: Calibrate and evaluate verification intelligence
+        run: |
+          python scripts/benchmark_verification_intelligence.py --split calibration --require-clean --output "$RUNNER_TEMP/p1-e0/calibration"
+          python scripts/benchmark_verification_intelligence.py --split held-out --require-clean --output "$RUNNER_TEMP/p1-e0/held-out"
+          python -m pytest -q tests/coding/test_verification_intelligence.py \
+            tests/coding/test_verification_diagnostics.py tests/coding/test_adaptive_progress.py
+          python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k "p1_e0_host or verification_runs_setup_in_the_same_snapshot"
+          python -m pytest -q tests/gateway/test_chat_startup_recovery.py \
+            tests/execution_supervisor/test_startup_recovery_runtime.py \
+            tests/execution_supervisor/test_result_escrow_recovery.py
+
+      - name: Calibrate and evaluate hybrid repository retrieval
+        run: |
+          python scripts/benchmark_hybrid_retrieval.py --split calibration --require-clean --output "$RUNNER_TEMP/p0-e2/calibration"
+          python scripts/benchmark_hybrid_retrieval.py --split held-out --require-clean --output "$RUNNER_TEMP/p0-e2/held-out"
+          python -m pytest -q tests/coding/test_hybrid_retrieval.py tests/coding/test_repository_intelligence.py \
+            tests/coding/test_language_server.py tests/test_project_search.py tests/test_intent_driven_discovery.py \
+            tests/evidence tests/test_tool_policy.py \
+            tests/test_tool_worker_process.py::test_run_tool_request_expands_file_system_alias
+
+      - name: Build and validate the offline benchmark image
+        run: |
+          git archive HEAD | docker build -f scripts/swe_bench/Dockerfile \
+            --build-arg "PYTHON_IMAGE=$MANA_EVAL_PYTHON_IMAGE" \
+            --build-arg "MANA_BUILD_COMMIT=$(git rev-parse HEAD)" \
+            --tag mana-agent-p0-e0:ci -
+
+      - name: Run evaluation, isolation, and telemetry contracts
         env:
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          MANA_TEST_DOCKER_IMAGE: mana-agent-p0-e0:ci
+          MANA_TEST_FULL_BENCHMARK_IMAGE: "1"
         run: |
-          if [[ -n "$OPENAI_API_KEY" ]]; then
-            echo 'available=true' >> "$GITHUB_OUTPUT"
-          else
-            echo 'available=false' >> "$GITHUB_OUTPUT"
-          fi
+          python -m pytest -q tests/evals tests/test_swe_bench_runner_config.py \
+            tests/test_observability.py tests/gateway/test_coding_lifecycle_observability.py \
+            tests/gateway/test_codex_interruption_recovery.py tests/tool_runtime
 
-      - name: Require configured provider
-        if: ${{ (github.event_name == 'schedule' || inputs.require_live_provider) && steps.provider.outputs.available == 'false' }}
+      - name: Evaluate, replay and compare sealed representative trials
         run: |
-          echo "Live evaluation is required, but OPENAI_API_KEY is unavailable. No alternate model or recorded response was used." >&2
-          exit 3
+          evidence="$RUNNER_TEMP/p0-e0"
+          reference="$RUNNER_TEMP/p0-e0-reference-source"
+          git worktree add --detach "$reference" 25636b22266bc5e7e3ddf54579ae798f710dae70
+          (
+            cd "$reference"
+            PYTHONPATH="$PWD/src:$PWD" python scripts/benchmark_evaluation_baseline.py --output "$evidence/reference"
+            original=$(find "$evidence/reference/eval/runs" -name manifest.json | sort | sed -n '1p')
+            PYTHONPATH="$PWD/src:$PWD" python scripts/benchmark_evaluation_baseline.py --output "$evidence/replay" --replay-manifest "$original"
+          )
+          python scripts/benchmark_evaluation_baseline.py --output "$evidence/candidate"
+          mana-agent eval baseline create "$evidence/reference/eval/runs" --name p0-e0 \
+            --fixture-reference --output-dir "$evidence"
+          mana-agent eval compare --baseline "$evidence/p0-e0.json" --candidate "$evidence/candidate/eval/runs" \
+            --manifests --eval-root "$evidence/comparison" --json
+          python - "$evidence/reference/evaluation-baseline.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          report = json.loads(Path(sys.argv[1]).read_text())
+          if report["summary"]["metrics"]["verified_success_rate"]["value"] != 1:
+              raise SystemExit("Representative acceptance failed")
+          PY
 
-      - name: Explain live-suite skip
-        if: ${{ github.event_name != 'schedule' && !inputs.require_live_provider && steps.provider.outputs.available == 'false' }}
-        run: echo "Live provider evaluation skipped explicitly because this run does not require provider credentials. Deterministic protected contracts still ran."
-
-      - name: Run protected live routing suite
-        if: ${{ steps.provider.outputs.available == 'true' }}
-        env:
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-        run: |
-          if [[ "${{ github.event_name }}" == "schedule" || "${{ inputs.full_suite }}" == "true" ]]; then
-            mana-agent eval run evals/suites/routing-smoke.yaml --json > eval-run.json
-          else
-            mana-agent eval run evals/suites/routing-smoke.yaml --variant candidate --json > eval-run.json
-          fi
-
-      - name: Compare live candidate with checked-in baseline
-        if: ${{ steps.provider.outputs.available == 'true' }}
-        run: |
-          candidate_id=$(python -c 'import json; print(json.load(open("eval-run.json"))["experiment_id"])')
-          mana-agent eval gate --suite evals/suites/routing-smoke.yaml --baseline evals/baselines/routing-smoke.json --candidate "$candidate_id" --json > regression-gate.json
-
-      - name: Write evaluation summary
-        if: always()
-        run: |
-          {
-            echo "## Mana Eval Lab"
-            echo
-            echo "- Deterministic contracts: completed"
-            if [[ -f regression-gate.json ]]; then
-              echo "- Live regression gate: see uploaded regression reports"
-            else
-              echo "- Live regression gate: not produced"
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Publish JUnit regression result
-        if: always() && hashFiles('.mana/evals/reports/**/regression.junit.xml') != ''
-        uses: dorny/test-reporter@v1
-        with:
-          name: Mana Eval Regression
-          path: .mana/evals/reports/**/regression.junit.xml
-          reporter: java-junit
-
-      - name: Upload sanitized evaluation artifacts
+      - name: Preserve deterministic evaluation evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: mana-eval-${{ github.run_id }}
+          name: mana-eval-contracts-${{ github.run_id }}
           path: |
-            eval-run.json
-            regression-gate.json
-            .mana/evals/reports/**
-            .mana/evals/runs/**/run.json
-            .mana/evals/runs/**/events.jsonl
-            .mana/evals/runs/**/environment.json
-            .mana/evals/runs/**/route.json
-            .mana/evals/runs/**/tests.json
-            .mana/evals/runs/**/outcome.json
-            .mana/evals/runs/**/final.patch
-          if-no-files-found: warn
-          retention-days: 14
+            ${{ runner.temp }}/p0-e0/**/*.json
+            ${{ runner.temp }}/p0-e0/**/*.jsonl
+            ${{ runner.temp }}/p0-e0/**/*.md
+            ${{ runner.temp }}/p0-e0/**/config.yaml
+            ${{ runner.temp }}/p0-e0/**/final.patch
+            ${{ runner.temp }}/p0-e0/**/stdout.log
+            ${{ runner.temp }}/p0-e0/**/stderr.log
+            ${{ runner.temp }}/p0-e1/**/*.json
+            ${{ runner.temp }}/p0-e1/**/*.jsonl
+            ${{ runner.temp }}/p0-e1/**/*.md
+            ${{ runner.temp }}/p0-e2/**/*.json
+            ${{ runner.temp }}/p0-e2/**/*.jsonl
+            ${{ runner.temp }}/p0-e2/**/*.md
+            ${{ runner.temp }}/p0-e3/**/*.json
+            ${{ runner.temp }}/p0-e3/**/*.jsonl
+            ${{ runner.temp }}/p0-e3/**/*.md
+            ${{ runner.temp }}/p1-e0/**/*.json
+            ${{ runner.temp }}/p1-e0/**/*.jsonl
+            ${{ runner.temp }}/p1-e0/**/*.md
+            ${{ runner.temp }}/p1-e1/**/*.json
+            ${{ runner.temp }}/p1-e1/**/*.jsonl
+            ${{ runner.temp }}/p1-e1/**/*.md
+            ${{ runner.temp }}/p1-e1/**/*.xml
+
+  live-representative:
+    if: github.event_name == 'workflow_dispatch' && inputs.run_live && github.ref_name == github.event.repository.default_branch
+    needs: contracts
+    environment: evaluation-live
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install -e .
+      - name: Require approved live configuration
+        env:
+          MANA_SWE_BENCH_API_KEY: ${{ secrets.MANA_EVAL_API_KEY }}
+          MANA_EVAL_PROVIDER: ${{ vars.MANA_EVAL_PROVIDER }}
+          MANA_EVAL_MODEL: ${{ vars.MANA_EVAL_MODEL }}
+          MANA_EVAL_APPROVED_USD: ${{ vars.MANA_EVAL_APPROVED_USD }}
+        run: |
+          python - <<'PY'
+          import os
+          import math
+          if not all(os.environ.get(key) for key in
+                     ("MANA_SWE_BENCH_API_KEY", "MANA_EVAL_PROVIDER", "MANA_EVAL_MODEL", "MANA_EVAL_APPROVED_USD")):
+              raise SystemExit("Live evaluation requires the evaluation-live credential, provider, model and approved cap.")
+          cap = float(os.environ["MANA_EVAL_APPROVED_USD"])
+          if not math.isfinite(cap) or cap <= 0:
+              raise SystemExit("The approved cap must be positive and finite.")
+          PY
+      - name: Build reviewed guest
+        run: |
+          git archive HEAD | docker build -f scripts/swe_bench/Dockerfile \
+            --build-arg "PYTHON_IMAGE=$MANA_EVAL_PYTHON_IMAGE" \
+            --build-arg "MANA_BUILD_COMMIT=$(git rev-parse HEAD)" \
+            --tag mana-agent-p0-e0:ci -
+      - name: Execute the representative live suite
+        env:
+          MANA_SWE_BENCH_API_KEY: ${{ secrets.MANA_EVAL_API_KEY }}
+          MANA_EVAL_PROVIDER: ${{ vars.MANA_EVAL_PROVIDER }}
+          MANA_EVAL_MODEL: ${{ vars.MANA_EVAL_MODEL }}
+        run: |
+          evidence="$RUNNER_TEMP/p0-e0-live"
+          python scripts/benchmark_evaluation_baseline.py --output "$evidence" \
+            --provider "$MANA_EVAL_PROVIDER" --model "$MANA_EVAL_MODEL" --docker-image mana-agent-p0-e0:ci
+          mana-agent eval baseline create "$evidence/eval/runs" --name p0-e0-live \
+            --manifests --output-dir "$evidence"
+      - name: Preserve live evaluation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mana-eval-live-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/p0-e0-live/**/*.json
+            ${{ runner.temp }}/p0-e0-live/**/*.jsonl
+            ${{ runner.temp }}/p0-e0-live/**/*.md
+            ${{ runner.temp }}/p0-e0-live/**/config.yaml
+            ${{ runner.temp }}/p0-e0-live/**/final.patch
+            ${{ runner.temp }}/p0-e0-live/**/stdout.log
+            ${{ runner.temp }}/p0-e0-live/**/stderr.log

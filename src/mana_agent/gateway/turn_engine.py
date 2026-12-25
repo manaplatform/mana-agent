@@ -1260,11 +1260,9 @@ def process_chat_turn(
                     authorize=coding_research_authorizer, evaluator=research_evaluator,
                     backend=str(getattr(coding_agent, "active_engine_mode", "coding")), settings=research_settings,
                 )
-                recorded_delivery = research_runtime.state.get("delivery") or {}
                 research_runtime.state.setdefault("coding_goal", request_for_generation)
-                if recorded_delivery:
-                    delivery = {"continuation_id": recorded_delivery["id"], "context": recorded_delivery["context"]}
-                else:
+                delivery = research_runtime.restore_delivery()
+                if delivery is None:
                     recovered_coding_result = research_runtime.state.get("coding_result")
         saved_integration_checkpoint = session_state.get("feature_integration_checkpoint")
         resume_core_result = (

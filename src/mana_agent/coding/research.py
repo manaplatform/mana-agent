@@ -6,6 +6,7 @@ Model selects every search; the supervisor fences state and TaskBoard exposes it
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 import hashlib
 import ipaddress
 import json
@@ -115,8 +116,9 @@ class CodingResearchRuntime:
         self.backend = backend
         self.max_tool_calls, self.max_model_turns = max_tool_calls, max_model_turns
         self.max_no_progress_cycles = max_no_progress_cycles
-        self._generation = self._authority().attempt_generation
-        saved = self._authority().provider_metadata.get("coding_research", {})
+        task = self._authority()
+        self._generation = task.attempt_generation
+        saved = self._loaded_research_state(task)
         self.state = deepcopy(saved) if saved else {
             "schema_version": 1, "searches_used": 0, "rounds_used": 0, "decisions_used": 0,
             "max_searches": self.settings.mana_coding_research_max_searches,
@@ -132,6 +134,32 @@ class CodingResearchRuntime:
         if saved.get("workspace_path"):
             self.root = Path(saved["workspace_path"]).resolve()
         self.assert_backend(backend)
+
+    def _loaded_research_state(self, task: Any) -> dict[str, Any]:
+        saved = task.provider_metadata.get("coding_research", {})
+        delivery = saved.get("delivery") or {}
+        if ((delivery.get("result") or {}).get("status") != "failed"
+                or not task.retry_usage.get("model", 0) or not task.checkpoint_id):
+            return saved
+        checkpoint = self.supervisor.store.get_checkpoint(task.checkpoint_id)
+        if (checkpoint is None or checkpoint.task_id != self.task_id
+                or checkpoint.resume_cursor != "coding_research_before_decision"
+                or checkpoint.attempt_id not in task.attempt_ids):
+            return saved
+        # Older recovery could overwrite provider metadata with an earlier failed
+        # result. A newer delivered report and its saved decision request need no tool replay.
+        latest = checkpoint.resume_payload.get("coding_research") or {}
+        newer = latest.get("delivery") or {}
+        if (newer.get("status") == "delivered" and newer.get("attempt_id") == checkpoint.attempt_id
+                and delivery.get("attempt_generation", 0) < newer.get("attempt_generation", 0) < self._generation
+                and (newer.get("result") or {}).get("debugging_report")
+                and (latest.get("pending_evaluation") or {}).get("task_id") == self.task_id
+                and latest.get("workspace_path") == saved.get("workspace_path")
+                and latest.get("backend") == saved.get("backend")):
+            attempt = self.supervisor.store.get_attempt(checkpoint.attempt_id)
+            if attempt is not None and attempt.task_id == self.task_id and attempt.generation == newer["attempt_generation"]:
+                return latest
+        return saved
 
     def assert_backend(self, backend: str) -> None:
         selected = "external" if backend == "codex" else backend
@@ -218,6 +246,36 @@ class CodingResearchRuntime:
         if task.monetary_budget is not None and task.actual_cost >= task.monetary_budget:
             raise CodingResearchError("Parent task spending budget exhausted")
 
+    def _invoke(self, tool: str, arguments: dict, implementation, *, call_id: str,
+                decision_id: str, surface: str = "") -> dict:
+        from mana_agent.coding.models import WorkspaceContext
+        from mana_agent.multi_agent.core.types import AgentRole
+        from mana_agent.multi_agent.registry.agent_registry import AgentRegistry
+        from mana_agent.services.activity_context import ActivityContext, activity_scope, current_activity_context
+        from mana_agent.tool_runtime.gateway import bind_runner, invoke_admitted
+        from mana_agent.tool_runtime.providers import builtin_tools
+
+        self._authority()
+        context = current_activity_context() or ActivityContext(conversation_id="", execution_id=self.task_id)
+        if context.task_id and context.task_id != self.task_id:
+            raise CodingResearchError("Research tool does not belong to the admitted activity task")
+        context = replace(context, task_id=self.task_id, attempt_id=self.attempt_id, attempt_generation=self._generation,
+                          supervisor=self.supervisor, lease_token=self.lease_token)
+        registry = context.execution_registry or AgentRegistry()
+        actor = registry.find_by_role(AgentRole.TOOL)
+        self.taskboard.assign(self.task_id, actor.agent_id)
+        registration = builtin_tools().resolve(tool)
+        with activity_scope(context):
+            runner = bind_runner(
+                registry=registry, actor_id=actor.agent_id, task_id=self.task_id, taskboard=self.taskboard,
+                workspace=WorkspaceContext(repository_path=self.root, worktree_path=self.root, sandbox="readOnly"),
+                registrations={tool: registration}, schemas={tool: lambda: registration.input_schema(surface)},
+                authorize=self._permission, cancel=lambda: self.supervisor.cancellation_requested(self.task_id),
+            )
+            result = invoke_admitted(runner, tool, arguments, implementation, call_id=call_id, decision_id=decision_id)
+        self._authority()
+        return result.result
+
     def context(self, result: dict[str, Any]) -> dict[str, Any]:
         # Keep query history for semantic deduplication, but inject only a compact
         # window of evidence rather than replaying every cached body each turn.
@@ -291,6 +349,10 @@ class CodingResearchRuntime:
                 if self.taskboard is not None:
                     evaluation["taskboard_progress"] = self.taskboard.get_progress(root_task_id=task.root_task_id or self.task_id)
                 evaluation["independent_verification_status"] = task.verification_status.value
+                if result.get("debugging_report"):
+                    # Persist the schema choice with the request. Older pending Batch requests
+                    # keep their original prompt and schema so recovery can consume their receipt.
+                    evaluation["debugging_handoff"] = True
                 self.state["pending_evaluation"] = self._safe_context(evaluation)
                 evaluation = self.state["pending_evaluation"]
                 self._save("coding_research_before_decision", model_call=True)
@@ -422,17 +484,25 @@ class CodingResearchRuntime:
             self.state["searches_used"] += 1
             self._save("coding_research_search_reserved", tool_call=True)
             self._event("search", "Searching for version-compatible debugging evidence", operation_id=fingerprint, tool_name=tool)
-            forced = SearchDecision(needs_search=True, targets=[query.target], reason="Validated Main Model coding research",
-                                    confidence=1.0, queries=[query], reuse_memory_first=False,
-                                    max_results=self.config.max_results, mode=query.target)
             router = self.router or SearchRouter(root=str(self.root), config=self.config)
+
+            def search(arguments):
+                admitted = SearchQuery(**arguments)
+                forced = SearchDecision(needs_search=True, targets=[admitted.target], reason="Validated Main Model coding research",
+                                        confidence=1.0, queries=[admitted], reuse_memory_first=False,
+                                        max_results=self.config.max_results, mode=admitted.target)
+                found = router.run(user_query=admitted.query, task_id=self.task_id, decision_override=forced,
+                                   use_memory=False, redact_errors=True)
+                return {"ok": True, "partial": bool(found.warnings),
+                        "sources": [safe for item in found.results if (safe := self._safe_result(item)) is not None]}
+
             started = time.perf_counter()
             try:
-                found = router.run(user_query=query.query, task_id=self.task_id, decision_override=forced, use_memory=False, redact_errors=True)
-                self._authority()
-                row["status"] = "failed" if found.warnings else "succeeded"
-                row["results"] = [safe for item in found.results if (safe := self._safe_result(item)) is not None]
-                if found.warnings:
+                found = self._invoke(tool, query.to_dict(), search, call_id=f"research:{fingerprint}",
+                                     decision_id=decision_id, surface="research")
+                row["status"] = "succeeded" if found.get("ok") and not found.get("partial") else "failed"
+                row["results"] = found.get("sources", [])
+                if row["status"] == "failed":
                     row["limitation"] = "Search provider failed or returned incomplete results"
             except (CodingResearchError, PermissionError):
                 raise
@@ -445,7 +515,7 @@ class CodingResearchRuntime:
             self._event("searched", "Search outcome recorded", operation_id=fingerprint, status="success" if row["status"] == "succeeded" else "failed",
                         tool_name=tool, duration_ms=row["duration_ms"], summary=f"{len(row['results'])} source(s); excerpts are unverified")
         for url in plan.inspect_urls:
-            self._inspect(url, scope=scope)
+            self._inspect(url, scope=scope, decision_id=decision_id)
 
     def _safe_result(self, item: Any) -> dict[str, Any] | None:
         from mana_agent.chat.activity import safe_text
@@ -461,7 +531,7 @@ class CodingResearchRuntime:
                 "issue_body": safe_text(data.get("metadata", {}).get("issue_body", ""), 6000),
                 "evidence_kind": "search_excerpt", "trust": "untrusted_reference"})
 
-    def _inspect(self, url: str, *, scope: str) -> None:
+    def _inspect(self, url: str, *, scope: str, decision_id: str) -> None:
         url = public_source_url(url)
         if url not in {row["url"] for row in self._results()}:
             raise CodingResearchError("Source inspection must reference an observed search result")
@@ -481,17 +551,23 @@ class CodingResearchRuntime:
         started = time.perf_counter()
         try:
             if self.inspector is not None:
-                result = self.inspector(url)
+                result = self._invoke("browser_inspect", {"url": url}, lambda args: self.inspector(args["url"]),
+                                      call_id=f"research:inspect:{key}", decision_id=decision_id, surface="research")
             else:
                 from mana_agent.connectors.browser.runtime_tools import build_browser_tools
+                from mana_agent.tool_runtime.gateway import normalize_result
+
                 tools = {tool.name: tool for tool in build_browser_tools()}
                 session_id = f"coding-research-{_hash(self.task_id)}"
-                opened = json.loads(tools["browser_open"].call({"session_id": session_id, "url": url}))
+                opened = self._invoke("browser_open", {"session_id": session_id, "url": url},
+                                      lambda args: normalize_result(tools["browser_open"].call(args)),
+                                      call_id=f"research:open:{key}", decision_id=decision_id)
                 if not opened.get("ok"):
                     raise CodingResearchError("Source could not be opened")
-                self._authority()
                 self._save("coding_research_before_inspect", tool_call=True)
-                result = json.loads(tools["browser_inspect"].call({"session_id": session_id, "tab_id": opened["tab_id"]}))
+                result = self._invoke("browser_inspect", {"session_id": session_id, "tab_id": opened["tab_id"]},
+                                      lambda args: normalize_result(tools["browser_inspect"].call(args)),
+                                      call_id=f"research:inspect:{key}", decision_id=decision_id)
             self._authority()
             if not result.get("ok", True):
                 raise CodingResearchError("Source could not be inspected")
@@ -537,10 +613,80 @@ class CodingResearchRuntime:
             raise CodingResearchError("Coding continuation receipt does not match its delivery")
         delivery.update(status="suspended" if result.get("pending_operation") else "delivered", result={k: result.get(k) for k in (
             "status", "answer", "changed_files", "commands_run", "debugging_report", "continuation_context", "thread_id", "turn_id", "tests_run", "tests_passed", "backend"
-        ) + ("pending_operation", "human_input", "error_code", "warnings", "workspace_path", "flow_id")})
+        ) + ("pending_operation", "human_input", "error_code", "errors", "warnings", "workspace_path", "flow_id")})
         delivery["result"] = self._safe_context(delivery["result"])
         self.state["coding_result"] = delivery["result"]
         self._save("coding_research_delivered")
+
+    def restore_delivery(self) -> dict[str, Any] | None:
+        """Recover a delivery under the active attempt before dispatch."""
+        task = self._authority()
+        delivery = self.state["delivery"]
+        if not delivery:
+            return None
+        result = delivery.get("result") or {}
+        if (delivery["status"] == "delivered" and result.get("status") == "failed"
+                and result.get("backend") == "internal" and result.get("error_code") == "INTERNAL_EXECUTION_FAILED"
+                and task.retry_usage.get("model", 0) and not task.irreversible_side_effect_started
+                and delivery["attempt_generation"] < self._generation):
+            original = self.supervisor.store.get_attempt(delivery["attempt_id"])
+            if (original is not None and original.task_id == self.task_id and original.state == "failed"
+                    and original.failure_reason == result["error_code"]
+                    and original.generation == delivery["attempt_generation"]):
+                restored = self._restore_debugging_reply(delivery)
+                if restored is not None:
+                    context = {**delivery["context"], "continuation_context": restored}
+                    ticket = f"research-{_hash([delivery['id'], self.attempt_id])}"
+                    delivery = {"id": ticket, "status": "pending", "context": context,
+                                "attempt_id": self.attempt_id, "attempt_generation": self._generation}
+                    self.state["delivery"] = delivery
+                    self.state["continuation_context"] = context
+                    self._save("coding_research_retry_restored_reply")
+                    self._event("resume", "Restored the saved debugging reply for retry", operation_id=ticket)
+        return {"continuation_id": delivery["id"], "context": delivery["context"]}
+
+    @staticmethod
+    def _restore_debugging_reply(delivery: dict[str, Any]) -> dict[str, Any] | None:
+        """Repair only the legacy missing reply proven by a stateless Responses receipt."""
+        from mana_agent.coding_research_contracts import parse_debugging_envelope
+        from mana_agent.llm.engine import _conversation_fingerprint
+        from mana_agent.llm.messages import AssistantMessage, messages_from_records, validate_conversation
+        from mana_agent.llm.types import ContinuationState
+
+        saved = delivery["context"]["continuation_context"]
+        failed = delivery["result"].get("continuation_context") or {}
+        if (failed.get("coding_continuation_id") != delivery["id"] or failed.get("native_messages") != []
+                or failed.get("native_continuation") is not None or failed.get("native_pending_calls") != []
+                or saved.get("native_pending_calls")):
+            return None
+        for key in ("executed_operations", "changed_files", "commands_run", "verification_results"):
+            if key not in failed or failed[key] != saved.get(key):
+                return None
+
+        try:
+            receipt = ContinuationState.model_validate(saved.get("native_continuation"))
+            history = messages_from_records(saved.get("native_messages") or [])
+            if ((receipt.endpoint, receipt.mode) != ("responses", "stateless")
+                    or receipt.message_count != len(history) + 1 or not receipt.items):
+                return None
+            item = receipt.items[-1]
+            if (item.get("type"), item.get("role")) != ("message", "assistant"):
+                return None
+            parts = item.get("content") or []
+            if any(not isinstance(part, dict) or part.get("type") != "output_text"
+                   or not isinstance(part.get("text"), str) for part in parts):
+                return None
+            content = "".join(part["text"] for part in parts)
+            _, report = parse_debugging_envelope(content)
+            if report is None:
+                return None
+            history.append(AssistantMessage(content=content))
+            validate_conversation(history)
+        except (TypeError, ValueError):
+            return None
+        if _conversation_fingerprint(history) != receipt.message_fingerprint:
+            return None
+        return {**saved, "native_messages": [message.model_dump(mode="json") for message in history]}
 
     def begin_delivery(self, ticket: str) -> dict[str, Any] | None:
         self._authority()

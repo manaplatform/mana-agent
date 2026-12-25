@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from mana_agent.llm.tools import ToolBinding
+from mana_agent.tool_runtime.registry import ToolRegistration
 from pydantic import BaseModel, Field
 
 from mana_agent.canvas.models import CanvasSource, OwnerRef
@@ -138,19 +139,9 @@ def _create_surface_with_content(
 
 def build_canvas_tools(root: str | Path) -> list[Any]:
     service = canvas_service_for_root(root)
-    common = (
-        "Use only after a structured model decision selects Canvas. All UI is validated against "
-        "the allowlisted catalog; never include HTML, JavaScript, CSS, commands, prompts, or secrets."
-    )
     return [
-        ToolBinding.from_callable(
-            name="canvas_create_surface",
-            description=(
-                "Create a complete durable A2UI surface. The same call must include a validated "
-                "component adjacency list containing id='root' and its initial data model. "
-                f"{common}"
-            ),
-            input_model=_Create,
+        ToolBinding.registered(
+            name='canvas_create_surface',
             metadata={"transactional_adapter": "canvas"},
             func=lambda source_decision_id, session_id, conversation_id, surface_id, owner, components, data_model=None, retain_on_complete=True: (
                 _json(
@@ -168,13 +159,8 @@ def build_canvas_tools(root: str | Path) -> list[Any]:
                 )
             ),
         ),
-        ToolBinding.from_callable(
-            name="canvas_update_components",
-            description=(
-                "Add or replace validated components using the same supported A2UI wire shapes "
-                f"as canvas_create_surface. {common}"
-            ),
-            input_model=_Components,
+        ToolBinding.registered(
+            name='canvas_update_components',
             metadata={"transactional_adapter": "canvas"},
             func=lambda source_decision_id, session_id, conversation_id, surface_id, components: (
                 _json(
@@ -188,10 +174,8 @@ def build_canvas_tools(root: str | Path) -> list[Any]:
                 )
             ),
         ),
-        ToolBinding.from_callable(
-            name="canvas_update_data",
-            description=f"Update a validated surface data model. {common}",
-            input_model=_Data,
+        ToolBinding.registered(
+            name='canvas_update_data',
             metadata={"transactional_adapter": "canvas"},
             func=lambda source_decision_id, session_id, conversation_id, surface_id, value, path: (
                 _json(
@@ -206,10 +190,8 @@ def build_canvas_tools(root: str | Path) -> list[Any]:
                 )
             ),
         ),
-        ToolBinding.from_callable(
-            name="canvas_delete_surface",
-            description="Delete a surface from its owning session.",
-            input_model=_Surface,
+        ToolBinding.registered(
+            name='canvas_delete_surface',
             metadata={"transactional_adapter": "canvas"},
             func=lambda source_decision_id, session_id, conversation_id, surface_id: (
                 _json(
@@ -222,18 +204,14 @@ def build_canvas_tools(root: str | Path) -> list[Any]:
                 )
             ),
         ),
-        ToolBinding.from_callable(
-            name="canvas_get_surface",
-            description="Load one durable Canvas snapshot.",
-            input_model=_Surface,
+        ToolBinding.registered(
+            name='canvas_get_surface',
             func=lambda source_decision_id, session_id, conversation_id, surface_id: (
                 _json(lambda: service.get_surface(session_id, surface_id))
             ),
         ),
-        ToolBinding.from_callable(
-            name="canvas_list_surfaces",
-            description="List surfaces owned by a session.",
-            input_model=_List,
+        ToolBinding.registered(
+            name='canvas_list_surfaces',
             func=lambda source_decision_id, session_id, conversation_id, include_deleted: (
                 _json(
                     lambda: [
@@ -245,10 +223,8 @@ def build_canvas_tools(root: str | Path) -> list[Any]:
                 )
             ),
         ),
-        ToolBinding.from_callable(
-            name="canvas_wait_for_action",
-            description="Pause the owning runtime until the exact declared renderer action arrives.",
-            input_model=_Wait,
+        ToolBinding.registered(
+            name='canvas_wait_for_action',
             func=lambda source_decision_id, session_id, conversation_id, surface_id, action_name, timeout_seconds: (
                 _json(
                     lambda: service.wait_for_action(
@@ -263,12 +239,58 @@ def build_canvas_tools(root: str | Path) -> list[Any]:
     ]
 
 
-CANVAS_TOOL_NAMES = (
-    "canvas_create_surface",
-    "canvas_update_components",
-    "canvas_update_data",
-    "canvas_delete_surface",
-    "canvas_get_surface",
-    "canvas_list_surfaces",
-    "canvas_wait_for_action",
+
+
+
+_GUIDANCE = (
+    "Use only after a structured model decision selects Canvas. All UI is validated against "
+    "the allowlisted catalog; never include HTML, JavaScript, CSS, commands, prompts, or secrets."
 )
+
+TOOL_REGISTRATIONS = (
+    ToolRegistration(
+        name='canvas_create_surface',
+        description=f"Create a complete durable A2UI surface. The same call must include a validated component adjacency list containing id='root' and its initial data model. {_GUIDANCE}",
+        lane_capabilities=('canvas',), provider='canvas', category='canvas', capability='canvas', effect='external',
+        schema=_Create, surfaces=frozenset(('chat_catalog',)),
+    ),
+    ToolRegistration(
+        name='canvas_update_components',
+        description=f'Add or replace validated components using the same supported A2UI wire shapes as canvas_create_surface. {_GUIDANCE}',
+        lane_capabilities=('canvas',), provider='canvas', category='canvas', capability='canvas', effect='external',
+        schema=_Components, surfaces=frozenset(('chat_catalog',)),
+    ),
+    ToolRegistration(
+        name='canvas_update_data',
+        description=f'Update a validated surface data model. {_GUIDANCE}',
+        lane_capabilities=('canvas',), provider='canvas', category='canvas', capability='canvas', effect='external',
+        schema=_Data, surfaces=frozenset(('chat_catalog',)),
+    ),
+    ToolRegistration(
+        name='canvas_delete_surface',
+        description='Delete a surface from its owning session.',
+        lane_capabilities=('canvas',), provider='canvas', category='canvas', capability='canvas', effect='external',
+        schema=_Surface, surfaces=frozenset(('chat_catalog',)),
+    ),
+    ToolRegistration(
+        name='canvas_get_surface',
+        description='Load one durable Canvas snapshot.',
+        lane_capabilities=('canvas',), provider='canvas', category='canvas', capability='canvas', effect='read_only',
+        schema=_Surface, surfaces=frozenset(('chat_catalog',)),
+    ),
+    ToolRegistration(
+        name='canvas_list_surfaces',
+        description='List surfaces owned by a session.',
+        lane_capabilities=('canvas',), provider='canvas', category='canvas', capability='canvas', effect='read_only',
+        schema=_List, surfaces=frozenset(('chat_catalog',)),
+    ),
+    ToolRegistration(
+        name='canvas_wait_for_action',
+        description='Pause the owning runtime until the exact declared renderer action arrives.',
+        lane_capabilities=('canvas',), provider='canvas', category='canvas', capability='canvas', effect='read_only',
+        schema=_Wait, surfaces=frozenset(('chat_catalog',)),
+    ),
+)
+
+
+CANVAS_TOOL_NAMES = tuple(tool.name for tool in TOOL_REGISTRATIONS)

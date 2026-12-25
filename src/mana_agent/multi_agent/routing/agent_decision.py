@@ -8,7 +8,6 @@ from typing import Any, Literal
 
 from mana_agent.llm.messages import UserMessage, SystemMessage
 
-from mana_agent.tools.contracts import coding_tool_contracts
 from mana_agent.evals.ids import stable_hash
 from mana_agent.evals.recorder import record_current
 
@@ -45,58 +44,6 @@ _REPOSITORY_READ_TOOLS = frozenset(
 )
 _REPOSITORY_MUTATION_TOOLS = frozenset(
     {"apply_patch", "apply_patch_batch", "edit_file", "multi_edit_file", "write_file", "create_file", "delete_file"}
-)
-
-KNOWN_AGENT_TOOLS = frozenset(
-    {
-        "web_search",
-        "github_search",
-        "repo_search",
-        "repo_batch_search",
-        "read_file",
-        "repo_batch_read",
-        "apply_patch",
-        "apply_patch_batch",
-        "edit_file",
-        "multi_edit_file",
-        "write_file",
-        "create_file",
-        "delete_file",
-        "run_command",
-        "shell",
-        "verify_project",
-        "git",
-        "git_status",
-        "git_diff",
-                "list_files",
-        "ls",
-        "find_symbols",
-        "call_graph",
-        "read_skill",
-        "browser_open",
-        "browser_inspect",
-        "browser_click",
-        "browser_type",
-        "browser_select",
-        "browser_scroll",
-        "browser_wait",
-        "browser_screenshot",
-        "browser_upload",
-        "browser_download",
-        "browser_check_links",
-        "browser_back",
-        "browser_tabs",
-        "browser_switch_tab",
-        "browser_close",
-        "batch_create_job",
-        "batch_get_status",
-        "batch_list_jobs",
-        "batch_cancel_job",
-        "batch_download_results",
-        "batch_submit_requests",
-        "batch_check_status",
-        "batch_retrieve_results",
-    }
 )
 
 SAFETY_COMMAND_RE = re.compile(r"\b(git reset|git clean|sudo|rm -rf|force push)\b", re.I)
@@ -139,58 +86,14 @@ class AgentDecisionVerification:
 
 
 def agent_tool_descriptions() -> list[dict[str, Any]]:
-    descriptions = [
-        {
-            "name": "web_search",
-            "description": (
-                "Search the public web for current facts, official docs, unknown terms, "
-                "recent information, and topics not answerable from the local repository."
-            ),
-            "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
-        },
-        {
-            "name": "github_search",
-            "description": (
-                "Search public GitHub repositories, code, issues, and project metadata for external open-source "
-                "projects or examples. Use with web_search when the user asks for internet and GitHub research."
-            ),
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string"},
-                    "github_kind": {"enum": ["repositories", "code", "issues"]},
-                    "repo": {"type": "string"},
-                },
-                "required": ["query"],
-            },
-        }
-    ]
-    for contract in coding_tool_contracts():
-        descriptions.append(
-            {
-                "name": contract.name,
-                "description": contract.description,
-                "input_schema": contract.input_schema,
-            }
-        )
-    from mana_agent.config.user_config import get_setting
+    from mana_agent.tool_runtime.providers import described_tools
 
-    browser_tool_contracts = None
-    if bool(get_setting("MANA_BROWSER_ENABLED", True)):
-        try:
-            from mana_agent.connectors.browser.contracts import browser_tool_contracts
-        except ImportError:
-            browser_tool_contracts = None
-    if browser_tool_contracts is not None:
-        for contract in browser_tool_contracts():
-            descriptions.append(
-                {
-                    "name": contract.name,
-                    "description": contract.description,
-                    "input_schema": contract.input_schema,
-                }
-            )
-    return descriptions
+    scopes = {"routing_model", "coding"}
+    return [
+        {"name": tool.name, "description": tool.description, "input_schema": tool.input_schema()}
+        for tool, available, _reason in described_tools(surface="")
+        if available and (scopes.intersection(tool.surfaces) or tool.provider == "browser")
+    ]
 
 
 AGENT_DECISION_PROMPT = """You are Mana-Agent's routing decision layer.
@@ -525,9 +428,13 @@ def verify_agent_decision(
     tool_descriptions: list[dict[str, Any]] | None = None,
     require_flow_action: bool = False,
 ) -> AgentDecisionVerification:
+    from mana_agent.tool_runtime.providers import availability, builtin_tools
+
     available = {str(item.get("name") or "") for item in (tool_descriptions or agent_tool_descriptions())}
     warnings: list[str] = []
-    unknown = [tool for tool in decision.selected_tools if tool not in available and tool not in KNOWN_AGENT_TOOLS]
+    registry = builtin_tools()
+    unknown = [name for name in decision.selected_tools if name not in available
+               and ((item := registry.resolve(name)) is None or not availability(item)[0])]
     if unknown:
         warnings.append(f"unknown tools selected: {', '.join(unknown)}")
     if decision.web_search_needed and not any(tool in decision.selected_tools for tool in ("web_search", "github_search")):

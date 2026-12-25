@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from mana_agent.runtime.ownership import workspace_writer
-from mana_agent.runtime.protocol import InvalidFrame, encode_frame, read_frame
+from mana_agent.runtime.protocol import PROTOCOL_VERSION, InvalidFrame, encode_frame, read_frame
 
 
 def test_frame_round_trip_and_truncated_input():
@@ -76,7 +76,8 @@ def test_sidecar_handshake_validation_and_project_access(tmp_path, monkeypatch):
         try:
             assert call("runtime.health")["error"]["code"] == "not_initialized"
             assert call("runtime.hello", protocol=9)["error"]["code"] == "protocol_mismatch"
-            assert call("runtime.hello", protocol=1)["result"]["protocol"] == 1
+            assert call("runtime.hello", protocol=1)["error"]["code"] == "protocol_mismatch"
+            assert call("runtime.hello", protocol=PROTOCOL_VERSION)["result"]["protocol"] == PROTOCOL_VERSION
             assert call("settings.models", provider="openai", base_url="https://example.test")["error"]["code"] == "invalid_parameters"
             assert call("settings.models", provider="openai")["error"]["code"] == "request_failed"
             assert call("project.open", directory=str(project), shell=True)["error"]["code"] == "invalid_parameters"
@@ -86,12 +87,21 @@ def test_sidecar_handshake_validation_and_project_access(tmp_path, monkeypatch):
             with workspace_writer(project):
                 # Creating an empty chat only writes session metadata in Mana home.
                 session = call("session.create", project=selected["id"])["result"]
-                blocked = call("execution.start", project=selected["id"], session=session["session_id"],
-                               turn="blocked", text="Do not admit a second writer")
-                assert blocked["error"]["code"] == "workspace_busy"
             assert call("session.read", project=selected["id"], session=session["session_id"])["result"]["messages"] == []
             assert call("session.events", project=selected["id"], session="../../other")["error"]["code"] == "invalid_parameters"
             assert call("settings.read")["result"]["providers"]
+            assert call("session.watch", project=selected["id"], session=session["session_id"])["result"]["watching"]
+            from mana_agent.services.execution_event_hub import ExecutionEventHub
+
+            hub = ExecutionEventHub()
+            observed = hub.publish({"type": "agent.routing", "title": "Route started"},
+                                   repository_id=selected["id"], conversation_id=session["session_id"],
+                                   execution_id="streamed")
+            pushed = json.loads(reader.submit(read_frame, child.stdout).result(timeout=5))
+            assert pushed["event"] == "session.activity"
+            assert pushed["activity"]["event_id"] == observed["event_id"]
+            assert pushed["activity"]["conversation_id"] == session["session_id"]
+            assert pushed["activity"]["sequence"] == observed["sequence"]
         finally:
             child.stdin.close()
             try:
@@ -101,6 +111,107 @@ def test_sidecar_handshake_validation_and_project_access(tmp_path, monkeypatch):
                 child.wait()
                 raise
         assert child.returncode == 0
+
+
+def test_desktop_routes_two_chats_before_checkout_admission(tmp_path, monkeypatch):
+    from threading import Event
+    from types import SimpleNamespace
+
+    from mana_agent.runtime import protocol as p
+    from mana_agent.runtime.desktop import DesktopRuntime
+    from mana_agent.runtime.turn_admission import current_desktop_admission
+    from mana_agent.services.activity_context import emit_activity
+
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "home"))
+    root = tmp_path / "project"
+    root.mkdir()
+    pushed = Event()
+    release_a = Event()
+    routed = {name: Event() for name in ("first", "second", "third")}
+    entered = []
+
+    def receive(event):
+        if event.get("type") == "agent.checkout" and event.get("status") == "running":
+            pushed.set()
+
+    runtime = DesktopRuntime(activity_sink=receive)
+    project = runtime.project_open(p.OpenProject(directory=str(root)))["id"]
+    targets = {name: p.Start(project=project, session=runtime.session_create(p.Workspace(project=project))["session_id"],
+                             turn=name, text=name) for name in routed}
+
+    class Gateway:
+        settings = SimpleNamespace()
+
+        def process_turn(self, session_id, _text, *, turn_id, entry_routing_control, **_kwargs):
+            emit_activity("agent.routing", title="Routed request", status="success")
+            entry_routing_control.commit_decision()
+            routed[turn_id].set()
+            current_desktop_admission(root, session_id).enter_dispatch()
+            entered.append(turn_id)
+            if turn_id == "first":
+                assert release_a.wait(5)
+            return SimpleNamespace(answer="", error=None, mode="done", changed_files=[], warnings=[],
+                                   execution_id=None, checkpoint_available=False, payload={})
+
+    monkeypatch.setattr(runtime, "_gateway", lambda *_args, **_kwargs: Gateway())
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        try:
+            with workspace_writer(root):
+                first = executor.submit(runtime.execution_start, targets["first"])
+                assert routed["first"].wait(1)
+                assert pushed.wait(1)
+                second = executor.submit(runtime.execution_start, targets["second"])
+                assert routed["second"].wait(1)
+                assert not entered
+                scope = p.Execution(project=project, session=targets["second"].session, turn="second")
+                assert runtime.execution_cancel(scope) == {"cancelled": True}
+                assert second.result(timeout=2)["error"] == "cancelled"
+                third = executor.submit(runtime.execution_start, targets["third"])
+                assert routed["third"].wait(1)
+            deadline = time.monotonic() + 2
+            while not entered and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert entered == ["first"]
+            release_a.set()
+            assert first.result(timeout=2)["mode"] == third.result(timeout=2)["mode"] == "done"
+            assert entered == ["first", "third"]
+        finally:
+            release_a.set()
+            runtime.close()
+
+
+def test_desktop_delete_rejects_wrong_project_and_fences_late_writes(tmp_path, monkeypatch):
+    from mana_agent.runtime import protocol as p
+    from mana_agent.runtime.desktop import DesktopRuntime
+    from mana_agent.runtime.ownership import WorkspaceBusyError, session_writer
+
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "home"))
+    runtime = DesktopRuntime()
+    roots = [tmp_path / name for name in ("first", "second")]
+    for root in roots:
+        root.mkdir()
+    first, second = (runtime.project_open(p.OpenProject(directory=str(root)))["id"] for root in roots)
+    session = runtime.session_create(p.Workspace(project=first))["session_id"]
+    record = runtime.projects.get_session(session)
+    args = p.Session(project=first, session=session)
+    try:
+        with pytest.raises(ValueError, match="does not belong"):
+            runtime.session_delete(p.Session(project=second, session=session))
+        with ThreadPoolExecutor(max_workers=1) as executor, session_writer(session):
+            with pytest.raises(WorkspaceBusyError, match="active turn"):
+                executor.submit(runtime.session_delete, args).result(timeout=5)
+        assert runtime.session_delete(args) == {"deleted": True}
+        assert runtime.session_list(p.Workspace(project=first)) == []
+        with pytest.raises(FileNotFoundError):
+            runtime.projects.save_session(record)
+        with pytest.raises(FileNotFoundError):
+            runtime.sessions.history.append(session, role="assistant", content="late", turn_id="late")
+        event = runtime.hub.publish({"type": "agent.started", "title": "late"}, conversation_id=session,
+                                    execution_id="late", repository_id=first)
+        assert event["visibility"] == "internal"
+        assert not runtime.sessions.history.path(session).parent.exists()
+    finally:
+        runtime.close()
 
 
 def test_execution_inspector_projects_scoped_durable_records(tmp_path, monkeypatch):

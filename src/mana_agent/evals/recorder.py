@@ -5,6 +5,9 @@ import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from contextlib import nullcontext
+
+from mana_agent.observability.events import BufferedTelemetry, telemetry_scope
 from typing import Any, Iterator, Protocol
 
 from .events import EvalEvent
@@ -71,8 +74,14 @@ def current_eval_context() -> Any:
 @contextmanager
 def use_eval_context(context: EvalExecutionContext | Any) -> Iterator[EvalExecutionContext | Any]:
     token = _CURRENT.set(context)
+    recorder = getattr(context, "recorder", None)
+    scope = (
+        telemetry_scope(recorder.telemetry.submit, trace_id=context.run_id, run_id=context.run_id,
+                        task_id=context.task_id) if hasattr(recorder, "telemetry") else nullcontext()
+    )
     try:
-        yield context
+        with scope:
+            yield context
     finally:
         _CURRENT.reset(token)
 
@@ -80,10 +89,13 @@ def use_eval_context(context: EvalExecutionContext | Any) -> Iterator[EvalExecut
 def record_current(event_type: str, payload: dict[str, Any] | None = None) -> None:
     context = current_eval_context()
     if context is not None:
-        if hasattr(context, "recorder"):
-            context.recorder.record(event_type, payload or {})
-        elif hasattr(context, "record"):
-            context.record(event_type, payload or {})
+        try:
+            if hasattr(context, "recorder"):
+                context.recorder.record(event_type, payload or {})
+            elif hasattr(context, "record"):
+                context.record(event_type, payload or {})
+        except Exception:
+            return
 
 
 class ArtifactEvalRecorder:
@@ -97,6 +109,15 @@ class ArtifactEvalRecorder:
         self.extra_redaction_patterns = extra_redaction_patterns
         self._lock = threading.RLock()
         self._sequence = self._recover_sequence()
+        self.telemetry_path = self.run_dir / "telemetry.jsonl"
+        self.telemetry = BufferedTelemetry(self._write_telemetry)
+
+    def _write_telemetry(self, event) -> None:
+        with self.telemetry_path.open("a", encoding="utf-8") as handle:
+            handle.write(event.model_dump_json() + "\n")
+
+    def finish(self) -> dict[str, dict[str, int | bool]]:
+        return {"telemetry": self.telemetry.flush(close=True)}
 
     def _recover_sequence(self) -> int:
         if not self.events_path.exists():
@@ -105,6 +126,13 @@ class ArtifactEvalRecorder:
             return sum(1 for line in handle if line.strip())
 
     def record(self, event_type: str, payload: dict[str, Any] | None = None) -> None:
+        try:
+            self._write_event((event_type, redact(payload or {}, self.extra_redaction_patterns)))
+        except Exception:
+            return
+
+    def _write_event(self, item) -> None:
+        event_type, payload = item
         with self._lock:
             self._sequence += 1
             event = EvalEvent(
@@ -113,7 +141,7 @@ class ArtifactEvalRecorder:
                 run_id=self.run_id,
                 task_id=self.task_id,
                 variant_id=self.variant_id,
-                payload=redact(payload or {}, self.extra_redaction_patterns),
+                payload=payload,
             )
             with self.events_path.open("a", encoding="utf-8") as handle:
                 handle.write(event.model_dump_json() + "\n")
