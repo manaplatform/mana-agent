@@ -181,6 +181,41 @@ def test_model_cache_round_trip(isolated_user_config: Path) -> None:
     assert json.loads((isolated_user_config / "model_cache.json").read_text(encoding="utf-8"))
 
 
+@pytest.mark.parametrize(("winerror", "retries"), [(5, True), (32, True), (None, False)])
+def test_model_cache_replace_after_permission_error(
+    isolated_user_config: Path, monkeypatch: pytest.MonkeyPatch, winerror: int | None, retries: bool
+) -> None:
+    openai_url = "https://openai.example.test/v1"
+    nvidia_url = "https://nvidia.example.test/v1"
+    user_config.save_model_cache("openai", openai_url, ["openai-live"])
+    user_config.save_model_cache("nvidia", nvidia_url, ["nvidia-live"])
+    real_replace = user_config.os.replace
+    attempts = 0
+
+    def replace_once_denied(source: Path, destination: Path) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            error = PermissionError(13, "Access is denied")
+            error.winerror = winerror
+            raise error
+        real_replace(source, destination)
+
+    monkeypatch.setattr(user_config.os, "replace", replace_once_denied)
+    if retries:
+        user_config.save_model_cache("openai", openai_url, ["openai-late"])
+    else:
+        with pytest.raises(PermissionError, match="Access is denied"):
+            user_config.save_model_cache("openai", openai_url, ["openai-late"])
+
+    assert attempts == (2 if retries else 1)
+    openai = user_config.load_model_cache("openai", openai_url)
+    nvidia = user_config.load_model_cache("nvidia", nvidia_url)
+    assert openai is not None and openai.models == ["openai-late" if retries else "openai-live"]
+    assert nvidia is not None and nvidia.models == ["nvidia-live"]
+    assert not list(isolated_user_config.glob(".model_cache.*.tmp"))
+
+
 def test_choose_models_persists_model_level_targets(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("mana_agent.tui.model_picker.load_or_fetch_models", lambda **_kwargs: ["embed", "main", "planner", "tool"])
     selections = iter(["main", "tool", "planner", "embed"])

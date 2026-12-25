@@ -580,6 +580,33 @@ assertions still run. [Failed macOS job](https://github.com/manaplatform/mana-ag
 for workspace startup and catalog discovery. Run `npm --prefix apps/desktop run build`
 and `MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- model-selector.spec.ts`.
 
+### Late provider catalog on Windows
+
+The December 25 Windows smoke test held an authenticated OpenAI catalog request
+while switching chat to NVIDIA. NVIDIA loaded, but `model_cache.json` retained
+the original OpenAI catalog after the fixture released the response. The job
+reported a timeout while polling the cache, leaving the sidecar outcome unknown.
+[Failed Windows job](https://github.com/manaplatform/mana-agent/actions/runs/51695263000/job/159803270674)
+
+The cache writer made one atomic replacement attempt. A Windows reader or
+scanner holding the file open can deny that replacement and leave the previous
+catalog in place. The writer now retries Windows access-denied and sharing
+violations with bounded backoff, keeping the previous cache intact until the
+replacement succeeds. Writers and invalidation use the existing configuration
+lock so another provider cannot write between reading the cache and replacing
+it.
+
+**Do not reintroduce** single-attempt atomic model-cache replacement on Windows.
+The Python regression simulates a denied replacement. The Desktop smoke test
+checks that the held connection is still open, the OpenAI reply reaches the
+cache, and the active dropdown keeps its NVIDIA options.
+
+```sh
+python -m pytest -q tests/test_tui_user_config.py -k model_cache
+npm --prefix apps/desktop run build
+npm --prefix apps/desktop run test:e2e -- model-selector.spec.ts
+```
+
 ## Desktop updates
 
 Settings can check the stable or prerelease channel and download the matching

@@ -22,7 +22,7 @@ test('Desktop loads the selected provider catalog and shares Configure model set
   })
   const requests: string[] = []
   let holdOpenAI = false
-  let releaseOpenAI: (() => void) | undefined
+  let releaseOpenAI: (() => boolean) | undefined
   const server = createServer((request, response) => {
     const provider = request.url === '/openai/v1/models' ? 'openai' :
       request.url === '/nvidia/v1/models' ? 'nvidia' : undefined
@@ -41,7 +41,9 @@ test('Desktop loads the selected provider catalog and shares Configure model set
     if (provider === 'openai' && holdOpenAI) {
       releaseOpenAI = () => {
         releaseOpenAI = undefined
+        if (response.destroyed) return false
         send()
+        return true
       }
     } else send()
   })
@@ -131,9 +133,12 @@ draft.save()
     await expect.poll(() => Boolean(releaseOpenAI), sidecarWait).toBe(true)
     await chatProvider.selectOption('nvidia')
     await expect(chatModel.locator('option[value="nvidia/fixture-main"]')).toHaveCount(1, sidecarWait)
-    releaseOpenAI?.()
-    await expect.poll(() => readFile(join(env.MANA_HOME, 'model_cache.json'), 'utf-8'), sidecarWait).toContain('fixture-openai-late')
+    expect(releaseOpenAI?.(), 'The held OpenAI connection should still accept the late response').toBe(true)
+    await expect.poll(() => readFile(join(env.MANA_HOME, 'model_cache.json'), 'utf-8'), {
+      ...sidecarWait, message: 'The sidecar should cache the late OpenAI catalog after switching providers',
+    }).toContain('fixture-openai-late')
     await expect(chatModel.locator('option[value="fixture-openai-late"]')).toHaveCount(0)
+    await expect(chatModel.locator('option[value="nvidia/fixture-main"]')).toHaveCount(1)
 
     const draft = page.getByRole('textbox', { name: 'Message', exact: true })
     const send = page.getByRole('button', { name: 'Send message' })

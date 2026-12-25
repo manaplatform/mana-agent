@@ -4,6 +4,16 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
+### Desktop
+
+- 2026-12-25 — Retry transient Windows model-cache replacements and serialize
+  cache updates. Check that a delayed OpenAI catalog reaches the cache while
+  NVIDIA remains the selected provider. Verify with
+  `python -m pytest -q tests/test_tui_user_config.py -k model_cache` and, after
+  `npm --prefix apps/desktop run build`,
+  `npm --prefix apps/desktop run test:e2e -- model-selector.spec.ts`.
+  See the [Windows catalog regression](docs/electron-desktop.md#late-provider-catalog-on-windows).
+
 ### Adaptive coding
 
 - 2026-12-25 — Stabilize P1-E1 approval recovery, verification, and local

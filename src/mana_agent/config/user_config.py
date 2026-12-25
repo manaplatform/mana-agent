@@ -8,6 +8,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
 from pathlib import Path
+from time import sleep
 from typing import Any
 
 from mana_agent.compat import tomllib
@@ -1624,6 +1625,13 @@ def save_model_cache(
 ) -> None:
     ensure_user_config_dir()
     cache_file = model_cache_file()
+    with config_lock(cache_file):
+        _save_model_cache_locked(cache_file, provider, base_url, models)
+
+
+def _save_model_cache_locked(
+    cache_file: Path, provider: str, base_url: str, models: list[str | dict[str, Any]]
+) -> None:
     data: dict[str, Any] = {}
     if cache_file.exists():
         try:
@@ -1656,7 +1664,7 @@ def save_model_cache(
     }
     payload = json.dumps(data, indent=2, sort_keys=True) + "\n"
     fd, temp_name = tempfile.mkstemp(
-        prefix=".model_cache.", suffix=".tmp", dir=str(config_dir())
+        prefix=".model_cache.", suffix=".tmp", dir=str(cache_file.parent)
     )
     temp_path = Path(temp_name)
     try:
@@ -1665,7 +1673,15 @@ def save_model_cache(
             handle.flush()
             os.fsync(handle.fileno())
         temp_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
-        os.replace(temp_path, cache_file)
+        # Windows can reject atomic replacement while another process holds the file open.
+        for attempt in range(6):
+            try:
+                os.replace(temp_path, cache_file)
+                break
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in {5, 32} or attempt == 5:
+                    raise
+                sleep(0.01 * (2**attempt))
     except OSError:
         temp_path.unlink(missing_ok=True)
         raise
@@ -1676,7 +1692,9 @@ def save_model_cache(
 
 
 def invalidate_model_cache() -> None:
-    model_cache_file().unlink(missing_ok=True)
+    cache_file = model_cache_file()
+    with config_lock(cache_file):
+        cache_file.unlink(missing_ok=True)
 
 
 def migrate_legacy_config() -> list[str]:
