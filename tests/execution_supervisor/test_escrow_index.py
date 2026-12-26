@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from mana_agent.execution_supervisor.errors import EscrowIndexError
-from mana_agent.execution_supervisor.models import EscrowIndexStatus, EscrowResult, TaskRecord
+from mana_agent.execution_supervisor.models import CheckpointRecord, EscrowIndexStatus, EscrowResult, TaskRecord
 from mana_agent.execution_supervisor.store import LocalExecutionStore
 
 
@@ -40,6 +40,44 @@ def test_authoritative_missing_task_lookup_does_not_inspect_payloads(tmp_path: P
     assert lookup.status is EscrowIndexStatus.CONFIRMED_ABSENCE
     assert lookup.results == []
     assert loads == []
+
+
+def test_warm_hits_reuse_inventory_and_a_second_writer_invalidates_coverage(tmp_path, monkeypatch):
+    store = LocalExecutionStore(tmp_path)
+    store.save_result(_result("result_1", "task_1"))
+    counts = []
+    count = store._json_count
+
+    def tracked(path):
+        counts.append(path.name)
+        return count(path)
+
+    monkeypatch.setattr(store, "_json_count", tracked)
+    assert store.lookup_results_for_task("task_1").status is EscrowIndexStatus.HIT
+    assert counts
+    counts.clear()
+    assert store.lookup_results_for_task("task_1").status is EscrowIndexStatus.HIT
+    assert counts == []
+    second = LocalExecutionStore(tmp_path)
+    second.save_result(_result("result_2", "task_2"))
+    assert store.lookup_results_for_task("task_2").status is EscrowIndexStatus.HIT
+    assert counts
+    counts.clear()
+    assert store.lookup_results_for_task("absent").status is EscrowIndexStatus.CONFIRMED_ABSENCE
+    assert counts
+
+
+def test_recovery_checkpoint_inventory_refreshes_after_a_second_writer(tmp_path, monkeypatch):
+    store = LocalExecutionStore(tmp_path)
+    checkpoint = CheckpointRecord(task_id="task_1", attempt_id="attempt_1", state_version=1)
+    store.save_checkpoint(checkpoint)
+    latest = store.recovery_checkpoints({"task_1", "task_2"})
+    assert latest("task_1") == (checkpoint, 1)
+    assert latest("task_2") == (None, 0)
+    second = LocalExecutionStore(tmp_path)
+    later = CheckpointRecord(task_id="task_1", attempt_id="attempt_2", state_version=2)
+    second.save_checkpoint(later)
+    assert latest("task_1") == (later, 2)
 
 
 def test_multiple_attempts_are_indexed_separately(tmp_path: Path) -> None:

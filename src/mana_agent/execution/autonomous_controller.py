@@ -430,6 +430,7 @@ class AutonomousExecutionController:
                 task_id=task_id,
                 user_goal=user_goal,
                 strategy_hint=strategy_hint,
+                workspace_root=workspace_root,
                 event_sink=event_sink,
             )
 
@@ -556,7 +557,7 @@ class AutonomousExecutionController:
             try:
                 past_learnings = self.global_memory.retrieve_relevant(
                     action_or_query=user_goal,
-                    limit=5,
+                    project_id=str(workspace_root) if workspace_root else None, workspace_root=workspace_root, limit=5,
                 )
                 if past_learnings:
                     ctx["learning_memories"] = past_learnings
@@ -1384,20 +1385,6 @@ class AutonomousExecutionController:
                             tb_task.crossed_off = True
                             self.taskboard.save()
 
-                    # Reinforce verified learning memories
-                    if self.global_memory is not None:
-                        try:
-                            if self.taskboard is not None:
-                                tb_task = self.taskboard.get_task(task_id)
-                                for ref_id in getattr(tb_task, "learning_references", []):
-                                    self.global_memory.verify_learning(
-                                        ref_id,
-                                        success=True,
-                                        evidence=final_answer,
-                                        execution_id=task_id,
-                                    )
-                        except Exception as gm_exc:
-                            logger.debug("GlobalMemory verify_learning reinforcement failed safely: %s", gm_exc)
                     return _finish(AutonomousExecutionResult(
                         task_id=task_id,
                         status="completed",
@@ -1883,21 +1870,6 @@ class AutonomousExecutionController:
                         self.taskboard.add_learning_reference(child_id, fail_mem.id)
                 except Exception as gm_exc:
                     logger.debug("Failed recording subtask failure in global memory: %s", gm_exc)
-        else:
-            if self.global_memory is not None:
-                try:
-                    if self.taskboard is not None:
-                        tb_task = self.taskboard.get_task(child_id)
-                        for ref_id in getattr(tb_task, "learning_references", []):
-                            self.global_memory.verify_learning(
-                                ref_id,
-                                success=True,
-                                evidence=result_output[:200],
-                                execution_id=root_task_id,
-                            )
-                except Exception as gm_exc:
-                    logger.debug("Failed verifying subtask learning in global memory: %s", gm_exc)
-
         if result_output or error_msg:
             ctx.setdefault("evidence", []).append({
                 "subtask_id": child_id,
@@ -2015,6 +1987,7 @@ class AutonomousExecutionController:
         task_id: str,
         user_goal: str,
         strategy_hint: str | None = None,
+        workspace_root: str | None = None,
         event_sink: Callable[[dict[str, Any]], None] | None = None,
     ) -> Callable[[int, dict[str, Any]], dict[str, Any]]:
         """Construct the unified internal execution runner for the autonomous continuation loop."""
@@ -2071,7 +2044,8 @@ class AutonomousExecutionController:
                             try:
                                 past_learnings = self.global_memory.retrieve_relevant(
                                     action_or_query=f"{bf_task.title} {getattr(bf_task, 'result_summary', '')}",
-                                    limit=3,
+                                    project_id=str(workspace_root) if workspace_root else None,
+                                    workspace_root=workspace_root, limit=3,
                                 )
                                 if past_learnings:
                                     rules_text = self.global_memory.format_retrieved_rules(past_learnings)

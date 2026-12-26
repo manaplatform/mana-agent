@@ -627,7 +627,7 @@ def run_web_research_answer(
                 {
                     "tool_name": "+".join(decision.selected_tools) or "external_search",
                     "status": "ok",
-                    "args_summary": "; ".join(query.query for query in queries),
+                    "args_summary": "; ".join(query.query for query in result.decision.queries),
                     "result_summary": "0 result(s)",
                 }
             ],
@@ -647,7 +647,7 @@ def run_web_research_answer(
         {
             "tool_name": "web_search",
             "status": "ok",
-            "args_summary": "; ".join(query.query for query in queries),
+            "args_summary": "; ".join(query.query for query in result.decision.queries),
             "result_summary": (
                 f"{len(result.results)} result(s), {len(result.memory_hits)} memory hit(s)"
                 + (f", warnings={len(result.warnings)}" if result.warnings else "")

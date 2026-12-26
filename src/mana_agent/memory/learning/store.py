@@ -6,6 +6,8 @@ import json
 import logging
 import sqlite3
 import threading
+import uuid
+from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -104,6 +106,13 @@ class LearningMemoryStore:
                     details_json TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS learning_receipts (
+                    receipt_id TEXT PRIMARY KEY,
+                    memory_id TEXT NOT NULL,
+                    binding_json TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_learning_receipt_memory ON learning_receipts(memory_id);
+
                 CREATE INDEX IF NOT EXISTS idx_learning_category_scope ON learning_memories(category, scope);
                 CREATE INDEX IF NOT EXISTS idx_learning_failure_sig ON learning_memories(failure_signature);
                 CREATE INDEX IF NOT EXISTS idx_learning_project ON learning_memories(project_id);
@@ -147,94 +156,187 @@ class LearningMemoryStore:
         )
 
     def save(self, memory: LearningMemory) -> LearningMemory:
-        now = utc_now().isoformat()
         with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO learning_memories (
-                    id, category, scope, context, attempted_action, failure_signature,
-                    error, root_cause, correction, prevention_rule, status, confidence,
-                    source_execution_id, evidence_references_json, created_at, updated_at,
-                    last_applied_at, success_count, failure_count, project_id,
-                    environment_fingerprint, dependency_versions_json, ownership,
-                    provenance_json, expires_at, superseded_by, replaces_memory_id,
-                    is_hypothesis, metadata_json
-                ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-                )
-                ON CONFLICT(id) DO UPDATE SET
-                    category = excluded.category,
-                    scope = excluded.scope,
-                    context = excluded.context,
-                    attempted_action = excluded.attempted_action,
-                    failure_signature = excluded.failure_signature,
-                    error = excluded.error,
-                    root_cause = excluded.root_cause,
-                    correction = excluded.correction,
-                    prevention_rule = excluded.prevention_rule,
-                    status = excluded.status,
-                    confidence = excluded.confidence,
-                    source_execution_id = excluded.source_execution_id,
-                    evidence_references_json = excluded.evidence_references_json,
-                    updated_at = excluded.updated_at,
-                    last_applied_at = excluded.last_applied_at,
-                    success_count = excluded.success_count,
-                    failure_count = excluded.failure_count,
-                    project_id = excluded.project_id,
-                    environment_fingerprint = excluded.environment_fingerprint,
-                    dependency_versions_json = excluded.dependency_versions_json,
-                    ownership = excluded.ownership,
-                    provenance_json = excluded.provenance_json,
-                    expires_at = excluded.expires_at,
-                    superseded_by = excluded.superseded_by,
-                    replaces_memory_id = excluded.replaces_memory_id,
-                    is_hypothesis = excluded.is_hypothesis,
-                    metadata_json = excluded.metadata_json;
-                """,
-                (
-                    memory.id,
-                    memory.category.value,
-                    memory.scope.value,
-                    memory.context,
-                    memory.attempted_action,
-                    memory.failure_signature,
-                    memory.error,
-                    memory.root_cause,
-                    memory.correction,
-                    memory.prevention_rule,
-                    memory.status.value,
-                    memory.confidence,
-                    memory.source_execution_id,
-                    json.dumps(memory.evidence_references),
-                    memory.created_at.isoformat(),
-                    now,
-                    memory.last_applied_at.isoformat() if memory.last_applied_at else None,
-                    memory.success_count,
-                    memory.failure_count,
-                    memory.project_id,
-                    memory.environment_fingerprint,
-                    json.dumps(memory.dependency_versions),
-                    memory.ownership,
-                    json.dumps(memory.provenance),
-                    memory.expires_at.isoformat() if memory.expires_at else None,
-                    memory.superseded_by,
-                    memory.replaces_memory_id,
-                    1 if memory.is_hypothesis else 0,
-                    json.dumps(memory.metadata),
-                ),
+            self._save(conn, memory)
+            return self._get(conn, memory.id) or memory
+
+    def create_observation(self, memory: LearningMemory, entry: LearningHistoryEntry) -> LearningMemory:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = self._get(conn, memory.id)
+            if existing is not None:
+                return existing
+            self._save(conn, memory)
+            self._record_history(conn, entry)
+            return memory
+
+    @staticmethod
+    def _save(conn: sqlite3.Connection, memory: LearningMemory) -> None:
+        now = utc_now().isoformat()
+        conn.execute(
+            """
+            INSERT INTO learning_memories (
+                id, category, scope, context, attempted_action, failure_signature,
+                error, root_cause, correction, prevention_rule, status, confidence,
+                source_execution_id, evidence_references_json, created_at, updated_at,
+                last_applied_at, success_count, failure_count, project_id,
+                environment_fingerprint, dependency_versions_json, ownership,
+                provenance_json, expires_at, superseded_by, replaces_memory_id,
+                is_hypothesis, metadata_json
+            ) VALUES (
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             )
-        return self.get(memory.id) or memory
+            ON CONFLICT(id) DO UPDATE SET
+                category = excluded.category,
+                scope = excluded.scope,
+                context = excluded.context,
+                attempted_action = excluded.attempted_action,
+                failure_signature = excluded.failure_signature,
+                error = excluded.error,
+                root_cause = excluded.root_cause,
+                correction = excluded.correction,
+                prevention_rule = excluded.prevention_rule,
+                status = excluded.status,
+                confidence = excluded.confidence,
+                source_execution_id = excluded.source_execution_id,
+                evidence_references_json = excluded.evidence_references_json,
+                updated_at = excluded.updated_at,
+                last_applied_at = excluded.last_applied_at,
+                success_count = excluded.success_count,
+                failure_count = excluded.failure_count,
+                project_id = excluded.project_id,
+                environment_fingerprint = excluded.environment_fingerprint,
+                dependency_versions_json = excluded.dependency_versions_json,
+                ownership = excluded.ownership,
+                provenance_json = excluded.provenance_json,
+                expires_at = excluded.expires_at,
+                superseded_by = excluded.superseded_by,
+                replaces_memory_id = excluded.replaces_memory_id,
+                is_hypothesis = excluded.is_hypothesis,
+                metadata_json = excluded.metadata_json;
+            """,
+            (
+                memory.id,
+                memory.category.value,
+                memory.scope.value,
+                memory.context,
+                memory.attempted_action,
+                memory.failure_signature,
+                memory.error,
+                memory.root_cause,
+                memory.correction,
+                memory.prevention_rule,
+                memory.status.value,
+                memory.confidence,
+                memory.source_execution_id,
+                json.dumps(memory.evidence_references),
+                memory.created_at.isoformat(),
+                now,
+                memory.last_applied_at.isoformat() if memory.last_applied_at else None,
+                memory.success_count,
+                memory.failure_count,
+                memory.project_id,
+                memory.environment_fingerprint,
+                json.dumps(memory.dependency_versions),
+                memory.ownership,
+                json.dumps(memory.provenance),
+                memory.expires_at.isoformat() if memory.expires_at else None,
+                memory.superseded_by,
+                memory.replaces_memory_id,
+                1 if memory.is_hypothesis else 0,
+                json.dumps(memory.metadata),
+            ),
+        )
 
     def get(self, memory_id: str) -> LearningMemory | None:
         with self._connect() as conn:
-            cursor = conn.execute(
-                "SELECT * FROM learning_memories WHERE id = ?;",
-                (memory_id,),
-            )
-            row = cursor.fetchone()
-            if row is None:
+            return self._get(conn, memory_id)
+
+    def _get(self, conn: sqlite3.Connection, memory_id: str) -> LearningMemory | None:
+        row = conn.execute("SELECT * FROM learning_memories WHERE id = ?", (memory_id,)).fetchone()
+        return self._row_to_memory(row) if row is not None else None
+
+    def mutate(self, memory_id: str, update: Callable[[LearningMemory], LearningHistoryEntry | None]) -> LearningMemory | None:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = self._get(conn, memory_id)
+            if current is None:
                 return None
-            return self._row_to_memory(row)
+            entry = update(current)
+            if entry is not None:
+                self._save(conn, current)
+                self._record_history(conn, entry)
+            return current
+
+    def record_receipt(self, memory: LearningMemory, receipt_id: str, binding: dict,
+                       publish: Callable[[LearningMemory], LearningHistoryEntry], *,
+                       changed_paths: tuple[str, ...] = ()) -> LearningMemory:
+        """Bind and consume the host receipt in the same transaction as its audit."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = self._get(conn, memory.id) or memory
+            claimed = conn.execute(
+                "INSERT OR IGNORE INTO learning_receipts VALUES (?, ?, ?)",
+                (receipt_id, memory.id, json.dumps(binding, sort_keys=True)),
+            )
+            if not claimed.rowcount:
+                previous = conn.execute("SELECT memory_id, binding_json FROM learning_receipts WHERE receipt_id = ?",
+                                        (receipt_id,)).fetchone()
+                if previous is None or previous["memory_id"] != memory.id or json.loads(previous["binding_json"]) != binding:
+                    raise ValueError("A learning receipt is already bound to a different observation")
+                return current
+            entry = publish(current)
+            self._save(conn, current)
+            self._record_history(conn, entry)
+            if current.status == LearningStatus.VERIFIED and current.failure_signature:
+                candidates = conn.execute(
+                    "SELECT * FROM learning_memories WHERE failure_signature = ? AND project_id = ? "
+                    "AND status = 'VERIFIED' AND id != ?", (current.failure_signature, current.project_id, current.id),
+                ).fetchall()
+                for row in candidates:
+                    prior = self._row_to_memory(row)
+                    proof = conn.execute("SELECT binding_json FROM learning_receipts WHERE memory_id = ? AND receipt_id = ?",
+                                         (prior.id, prior.provenance.get("verification_receipt", ""))).fetchone()
+                    if proof is None:
+                        continue
+                    previous = json.loads(proof["binding_json"])
+                    if not any(path in previous["sources"] and previous["sources"][path] != binding["sources"].get(path)
+                               for path in changed_paths):
+                        continue
+                    self._supersede(conn, prior, current, "A verified repair superseded the previous source versions.")
+            return current
+
+    def supersede(self, old_id: str, new_id: str, reason: str) -> tuple[LearningMemory | None, LearningMemory | None]:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            old, new = self._get(conn, old_id), self._get(conn, new_id)
+            if (old_id != new_id and old is not None and new is not None
+                    and (old.scope, old.project_id, old.environment_fingerprint) ==
+                        (new.scope, new.project_id, new.environment_fingerprint)):
+                self._supersede(conn, old, new, reason)
+            return old, new
+
+    def _supersede(self, conn: sqlite3.Connection, old: LearningMemory, new: LearningMemory, reason: str) -> None:
+        if old.status == LearningStatus.SUPERSEDED and old.superseded_by == new.id:
+            return
+        old.status = LearningStatus.SUPERSEDED
+        old.superseded_by = new.id
+        new.replaces_memory_id = old.id
+        self._save(conn, old)
+        self._save(conn, new)
+        self._record_history(conn, LearningHistoryEntry(
+            id=uuid.uuid4().hex, memory_id=old.id, action="superseded", evidence=reason,
+            previous_confidence=old.confidence, new_confidence=old.confidence,
+            details={"superseded_by": new.id},
+        ))
+
+    def receipt_binding(self, memory_id: str, receipt_id: str) -> dict | None:
+        if not receipt_id:
+            return None
+        with self._connect() as conn:
+            row = conn.execute("SELECT binding_json FROM learning_receipts WHERE memory_id = ? AND receipt_id = ?",
+                               (memory_id, receipt_id)).fetchone()
+        return json.loads(row["binding_json"]) if row is not None else None
 
     def find_by_signature(
         self,
@@ -302,7 +404,7 @@ class LearningMemoryStore:
         params: list[Any] = []
 
         if active_only:
-            clauses.append("status != 'SUPERSEDED' AND status != 'DISPUTED'")
+            clauses.append("status NOT IN ('SUPERSEDED', 'DISPUTED', 'QUARANTINED')")
         elif status:
             stat_val = status.value if isinstance(status, LearningStatus) else str(status)
             clauses.append("status = ?")
@@ -317,7 +419,7 @@ class LearningMemoryStore:
             scp_val = scope.value if isinstance(scope, LearningScope) else str(scope)
             clauses.append("scope = ?")
             params.append(scp_val)
-        elif project_id:
+        if project_id:
             clauses.append("(project_id = ? OR scope = 'GLOBAL')")
             params.append(project_id)
 
@@ -363,25 +465,29 @@ class LearningMemoryStore:
 
     def record_history(self, entry: LearningHistoryEntry) -> None:
         with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO learning_memory_history (
-                    id, memory_id, action, timestamp, execution_id, evidence,
-                    previous_confidence, new_confidence, details_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
-                """,
-                (
-                    entry.id,
-                    entry.memory_id,
-                    entry.action,
-                    entry.timestamp.isoformat(),
-                    entry.execution_id,
-                    entry.evidence,
-                    entry.previous_confidence,
-                    entry.new_confidence,
-                    json.dumps(entry.details),
-                ),
-            )
+            self._record_history(conn, entry)
+
+    @staticmethod
+    def _record_history(conn: sqlite3.Connection, entry: LearningHistoryEntry) -> None:
+        conn.execute(
+            """
+            INSERT INTO learning_memory_history (
+                id, memory_id, action, timestamp, execution_id, evidence,
+                previous_confidence, new_confidence, details_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                entry.id,
+                entry.memory_id,
+                entry.action,
+                entry.timestamp.isoformat(),
+                entry.execution_id,
+                entry.evidence,
+                entry.previous_confidence,
+                entry.new_confidence,
+                json.dumps(entry.details),
+            ),
+        )
 
     def get_history(self, memory_id: str) -> list[LearningHistoryEntry]:
         with self._connect() as conn:

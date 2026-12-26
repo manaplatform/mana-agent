@@ -49,6 +49,41 @@ def global_memory(memory_db_path: Path) -> GlobalMemory:
     return GlobalMemory(store=store, default_project_id="test_repo")
 
 
+@pytest.fixture
+def verified_repair(monkeypatch):
+    from mana_agent.memory.freshness import WorkspaceFreshness
+    from mana_agent.memory.learning.receipts import verified_repairs
+
+    revision = ["fixture-revision"]
+    monkeypatch.setattr(WorkspaceFreshness, "revision", property(lambda _context: revision[0]))
+
+    def build(root, project_id, number=0, *, scenario="fixture repair", cases=None):
+        source = f"source_{number}.py"
+        test = f"test_source_{number}.py"
+        (root / source).write_text("after", encoding="utf-8")
+        (root / test).write_text("unit test", encoding="utf-8")
+        snapshot = WorkspaceFreshness(root)
+        input_versions = {test: snapshot.digest(test)}
+        common = {
+            "attempt_id": "attempt", "workspace": str(root), "command_identity": f"command-{number}",
+            "learning_dependencies": snapshot.dependencies(), "learning_revision": revision[0],
+            "verification_available": True, "verification_progress_digest": "host-observed",
+            "argv": ["pytest", test, "-k", scenario], "input_versions": input_versions,
+        }
+        baseline = {**common, "operation_id": f"failure-{number}", "purpose": "baseline", "expected": "pass",
+                    "passed": False, "exit_code": 1, "source_versions": {source: "before"},
+                    "test_execution": {"files": {test: {"failed": 1}}, "complete_files": [test]}}
+        current = {**common, "operation_id": f"repair-{number}", "purpose": "acceptance", "expected": "pass",
+                   "passed": True, "exit_code": 0, "source_versions": {source: snapshot.digest(source)},
+                   "verified_scope": [test]}
+        receipts = [baseline, current] if cases is None else cases(baseline, current)
+        repairs = verified_repairs(task_id=f"task-{number}", project_id=project_id, snapshot=snapshot,
+                                   receipts=receipts, changed=current["source_versions"])
+        return repairs[0] if cases is None else repairs
+
+    return build, revision
+
+
 # 1. A failed coding command can produce a learning record
 def test_1_failed_command_produces_learning_candidate(global_memory: GlobalMemory):
     mem = global_memory.record_failure(
@@ -87,33 +122,38 @@ def test_tool_failure_category_is_normalized_before_analysis(global_memory: Glob
 
 
 # 2. The corrected command is retrieved in a later execution
-def test_2_corrected_command_verified_and_retrieved(global_memory: GlobalMemory):
-    mem = global_memory.record_failure(
-        attempted_action="npm run bulid",
-        error="Missing script: 'bulid'",
-        category=LearningCategory.COMMAND,
-        execution_id="exec_1",
-    )
-    assert mem is not None
-
-    # Verify the learning with positive evidence
-    verified = global_memory.verify_learning(mem.id, success=True, evidence="Exit code 0; bundle generated.")
-    assert verified is not None
+def test_2_corrected_command_verified_and_retrieved(global_memory: GlobalMemory, tmp_path, verified_repair):
+    build, revision = verified_repair
+    observation = build(tmp_path, "test_repo", scenario="bundle build")
+    verified = global_memory.record_verified_repair(observation)
     assert verified.status == LearningStatus.VERIFIED
     assert verified.success_count == 1
-    assert verified.confidence > 0.5
+    assert global_memory.record_verified_repair(observation).success_count == 1
 
-    # Retrieve before next execution
-    relevant = global_memory.retrieve_relevant("npm run bulid")
-    assert len(relevant) >= 1
-    assert relevant[0].id == mem.id
-    assert relevant[0].correction == "npm run build"
-
-    formatted = global_memory.format_retrieved_rules(relevant)
-    assert "npm run build" in formatted
+    relevant = global_memory.retrieve_relevant("bundle build", project_id="test_repo", workspace_root=tmp_path)
+    assert [item.id for item in relevant] == [verified.id]
+    assert "source_0.py" in global_memory.format_retrieved_rules(relevant)
+    revision[0] = "another-revision"
+    assert not global_memory.retrieve_relevant("bundle build", project_id="test_repo", workspace_root=tmp_path)
 
 
-# 3. An invalid API call produces reusable knowledge after its correction is verified
+@pytest.mark.parametrize("case", ["no-baseline", "unbound-baseline", "stale-receipt", "contradictory-rerun"])
+def test_incomplete_or_contradicted_verification_cannot_promote(tmp_path, verified_repair, case):
+    build, _ = verified_repair
+
+    def cases(baseline, current):
+        if case == "no-baseline":
+            return [current]
+        if case == "unbound-baseline":
+            return [{**baseline, "source_versions": {}}, current]
+        if case == "stale-receipt":
+            return [baseline, {**current, "outcome_classification": "stale"}]
+        return [baseline, current, {**current, "operation_id": "rerun", "passed": False, "exit_code": 1}]
+
+    assert build(tmp_path, "test_repo", cases=cases) == []
+
+
+# 3. An API response does not verify a learned correction
 def test_3_invalid_api_call_produces_reusable_knowledge(global_memory: GlobalMemory):
     # Failed API call
     mem = global_memory.record_failure(
@@ -138,25 +178,16 @@ def test_3_invalid_api_call_produces_reusable_knowledge(global_memory: GlobalMem
     assert corrected.prevention_rule is not None
     assert "X-Organization-Id" in corrected.prevention_rule
 
-    global_memory.verify_learning(mem.id, success=True, evidence="201 Created")
-
-    # In a later execution, retrieve knowledge for this endpoint
-    retrieved = global_memory.retrieve_relevant("POST https://api.example.com/v1/users", category="API")
-    assert len(retrieved) >= 1
-    assert "X-Organization-Id" in retrieved[0].prevention_rule
+    assert global_memory.verify_learning(mem.id, success=True, evidence="201 Created") is None
+    assert global_memory.store.get(mem.id).status == LearningStatus.CANDIDATE
+    assert global_memory.format_retrieved_rules([corrected]) == ""
 
 
 # 4. Different engines can access the same authorized memory
-def test_4_different_engines_share_same_authorized_memory(global_memory: GlobalMemory, tmp_path: Path):
-    # Record verified rule in GlobalMemory
-    mem = global_memory.record_failure(
-        attempted_action="python -m pyetst",
-        error="No module named pyetst",
-        category=LearningCategory.COMMAND,
-        execution_id="shared_1",
-    )
-    assert mem is not None
-    global_memory.verify_learning(mem.id, success=True, evidence="pytest passed")
+def test_4_different_engines_share_same_authorized_memory(global_memory: GlobalMemory, tmp_path: Path, verified_repair):
+    build, _ = verified_repair
+    observation = build(tmp_path, "test_repo", scenario="pytest repair")
+    verified = global_memory.record_verified_repair(observation)
 
     # Internal engine access
     internal_engine = InternalCodingEngine(
@@ -164,9 +195,10 @@ def test_4_different_engines_share_same_authorized_memory(global_memory: GlobalM
         global_memory=global_memory,
     )
     assert internal_engine.global_memory is global_memory
-    internal_rules = internal_engine.global_memory.retrieve_relevant("python -m pyetst")
-    assert len(internal_rules) >= 1
-    assert internal_rules[0].correction == "python -m pytest"
+    internal_rules = internal_engine.global_memory.retrieve_relevant(
+        "pytest repair", project_id="test_repo", workspace_root=tmp_path,
+    )
+    assert [row.id for row in internal_rules] == [verified.id]
 
     # External engine access (Codex - Rule 32 compliant)
     class DummyCodexAdapter:
@@ -179,44 +211,27 @@ def test_4_different_engines_share_same_authorized_memory(global_memory: GlobalM
         global_memory=global_memory,
     )
     assert external_engine.global_memory is global_memory
-    external_rules = external_engine.global_memory.retrieve_relevant("python -m pyetst")
-    assert len(external_rules) >= 1
-    assert external_rules[0].correction == "python -m pytest"
+    external_rules = external_engine.global_memory.retrieve_relevant(
+        "pytest repair", project_id="test_repo", workspace_root=tmp_path,
+    )
+    assert [row.id for row in external_rules] == [verified.id]
 
 
 # 5. Learning persists after process and application restarts
-def test_5_learning_persists_across_restarts(memory_db_path: Path):
-    # Session 1: Create and verify memory
-    gm1 = GlobalMemory(store=LearningMemoryStore(db_path=memory_db_path), default_project_id="repo1")
-    mem = gm1.record_failure(
-        attempted_action="git comit -m 'fix'",
-        error="git: 'comit' is not a git command. See 'git --help'.",
-        category=LearningCategory.COMMAND,
-    )
-    assert mem is not None
-    gm1.verify_learning(mem.id, success=True, evidence="commit created")
-    mem_id = mem.id
+def test_5_learning_persists_across_restarts(memory_db_path: Path, tmp_path, verified_repair):
+    build, _ = verified_repair
+    gm1 = GlobalMemory(store=LearningMemoryStore(db_path=memory_db_path))
+    observation = build(tmp_path, "repo1", scenario="compile repair")
+    verified = gm1.record_verified_repair(observation)
 
-    # Simulate restart: reset singleton and re-open from same SQLite database
     reset_global_memory()
-    gm2 = GlobalMemory(store=LearningMemoryStore(db_path=memory_db_path), default_project_id="repo1")
-
-    persisted = gm2.store.get(mem_id)
-    assert persisted is not None
-    assert persisted.attempted_action == "git comit -m 'fix'"
-    assert persisted.correction == "git commit -m 'fix'"
-    assert persisted.status == LearningStatus.VERIFIED
-    assert persisted.success_count == 1
-
-    # Check history is also persisted
-    history = gm2.get_learning_history(mem_id)
-    assert len(history) >= 2
-    actions = [h["action"] for h in history]
-    assert "created" in actions
-    assert "verified" in actions
+    gm2 = GlobalMemory(store=LearningMemoryStore(db_path=memory_db_path))
+    retrieved = gm2.retrieve_relevant("compile repair", project_id="repo1", workspace_root=tmp_path)
+    assert [row.id for row in retrieved] == [verified.id]
+    assert gm2.record_verified_repair(observation).success_count == 1
+    assert [row["action"] for row in gm2.get_learning_history(verified.id)] == ["receipt_observed"]
 
 
-# 6. Duplicate failures do not produce unlimited duplicate records
 def test_6_duplicate_failures_merge_and_bound(global_memory: GlobalMemory):
     for i in range(5):
         global_memory.record_failure(
@@ -246,7 +261,6 @@ def test_7_contradictory_memories_handled_safely(global_memory: GlobalMemory):
         correction="use_async_client",
         prevention_rule="Always use async client in async contexts.",
     )
-    global_memory.verify_learning(mem1.id, success=True)
 
     # Later discovery: a newer or different convention supersedes
     mem2 = global_memory.record_failure(
@@ -273,31 +287,15 @@ def test_7_contradictory_memories_handled_safely(global_memory: GlobalMemory):
 
 
 # 8. Project-specific rules do not leak into unrelated projects
-def test_8_project_specific_rules_do_not_leak(global_memory: GlobalMemory):
-    # Record project-specific rule in repo_alpha
-    alpha_mem = global_memory.record_failure(
-        attempted_action="pytest tests/unit",
-        error="Target directory tests/unit not found; use tests/core instead",
-        category=LearningCategory.COMMAND,
-        scope=LearningScope.PROJECT,
-        project_id="repo_alpha",
-    )
-    assert alpha_mem is not None
-    global_memory.record_correction(
-        alpha_mem.id,
-        correction="pytest tests/core",
-        prevention_rule="In repo_alpha, unit tests are in tests/core.",
-    )
-    global_memory.verify_learning(alpha_mem.id, success=True)
-
-    # Search from repo_beta: must NOT retrieve repo_alpha's rule
-    beta_results = global_memory.retrieve_relevant("pytest tests/unit", project_id="repo_beta")
-    assert len(beta_results) == 0
-
-    # Search from repo_alpha: must retrieve it
-    alpha_results = global_memory.retrieve_relevant("pytest tests/unit", project_id="repo_alpha")
-    assert len(alpha_results) == 1
-    assert alpha_results[0].id == alpha_mem.id
+def test_8_project_specific_rules_do_not_leak(global_memory: GlobalMemory, tmp_path, verified_repair):
+    build, _ = verified_repair
+    alpha = global_memory.record_verified_repair(build(tmp_path, "repo_alpha", scenario="unit test"))
+    assert not global_memory.retrieve_relevant("unit test", project_id="repo_beta", workspace_root=tmp_path)
+    assert not global_memory.retrieve_relevant("unit test", project_id="repo_alpha", workspace_root=tmp_path.parent)
+    results = global_memory.retrieve_relevant("unit test", project_id="repo_alpha", workspace_root=tmp_path)
+    assert [row.id for row in results] == [alpha.id]
+    (tmp_path / "requirements.txt").write_text("changed dependency", encoding="utf-8")
+    assert not global_memory.retrieve_relevant("unit test", project_id="repo_alpha", workspace_root=tmp_path)
 
 
 # 9. Sensitive information is not persisted
@@ -334,22 +332,13 @@ def test_10_unverified_corrections_remain_hypotheses(global_memory: GlobalMemory
 
 
 # 11. Memory retrieval does not cause unbounded latency or context growth
-def test_11_memory_retrieval_bounded(global_memory: GlobalMemory):
-    # Insert 25 memories
-    for i in range(25):
-        global_memory.record_failure(
-            attempted_action=f"action_number_{i}",
-            error=f"Error code {i} happened during test",
-            category=LearningCategory.GENERAL,
-        )
-
-    # Retrieval should be strictly bounded by limit
-    results = global_memory.retrieve_relevant("action_number", limit=5)
+def test_11_memory_retrieval_bounded(global_memory: GlobalMemory, tmp_path, verified_repair):
+    build, _ = verified_repair
+    for number in range(25):
+        global_memory.record_verified_repair(build(tmp_path, "test_repo", number, scenario="bounded search"))
+    results = global_memory.retrieve_relevant("bounded search", project_id="test_repo", workspace_root=tmp_path, limit=5)
     assert len(results) == 5
-
-    formatted = global_memory.format_retrieved_rules(results)
-    # Ensure compact representation
-    assert len(formatted.splitlines()) <= 10
+    assert len(global_memory.format_retrieved_rules(results).splitlines()) <= 10
 
 
 # 12. Parallel actions cannot corrupt memory state
@@ -448,7 +437,7 @@ def test_14_autonomous_loop_supervisor_taskboard_compatibility(tmp_path: Path):
 
 
 # 15. AskAgent records tool mistakes and injects learned prevention rules
-def test_15_ask_agent_records_tool_mistake_and_injects_prevention_rule(tmp_path: Path):
+def test_15_ask_agent_records_tool_mistake_and_injects_prevention_rule(tmp_path: Path, verified_repair):
     from mana_agent.llm.messages import SystemMessage
     from mana_agent.context_cost import ContextCostGovernor
     from mana_agent.multi_agent.runtime.ask_agent import AskAgent
@@ -537,15 +526,13 @@ def test_15_ask_agent_records_tool_mistake_and_injects_prevention_rule(tmp_path:
     assert failed_mem.category == LearningCategory.TOOL
     assert "unknown tool" in failed_mem.error.lower()
 
-    # Add a verified correction / prevention rule
-    gm.record_correction(
-        failed_mem.id,
-        correction="list_files",
-        prevention_rule="Do not call unknown_tool; use list_files instead.",
-    )
-    gm.verify_learning(failed_mem.id, success=True, evidence="list_files works")
+    gm.record_correction(failed_mem.id, correction="list_files",
+                         prevention_rule="Do not call unknown_tool; use list_files instead.")
+    assert gm.verify_learning(failed_mem.id, success=True, evidence="list_files works") is None
+    build, _ = verified_repair
+    gm.record_verified_repair(build(tmp_path, str(tmp_path), scenario="unknown_tool"))
 
-    # Turn 2: AskAgent is asked a similar question; verified prevention rule MUST be injected in SystemMessage
+    # Only the source-bound repair is projected on the following turn.
     captured_messages.clear()
     agent.llm = FakeLLM(
         [
@@ -559,8 +546,9 @@ def test_15_ask_agent_records_tool_mistake_and_injects_prevention_rule(tmp_path:
     sys_msgs = [m for m in first_messages if isinstance(m, SystemMessage)]
     assert len(sys_msgs) >= 1
     system_text = str(sys_msgs[0].content)
-    assert "Past Learnings & Prevention Rules" in system_text
-    assert "Do not call unknown_tool; use list_files instead." in system_text
+    assert "Verified past observations" in system_text
+    assert "source_0.py" in system_text
+    assert "Do not call unknown_tool; use list_files instead." not in system_text
 
 
 # 16. Subtask failure in AutonomousExecutionController records to GlobalMemory and updates TaskBoard
@@ -633,3 +621,15 @@ def test_16_controller_subtask_failure_records_to_global_memory_and_taskboard(tm
     tb_task = taskboard.get_task("subtask_fail_task")
     assert len(tb_task.learning_references) >= 1
 
+
+
+def test_concurrent_receipt_delivery_and_rollback(global_memory, tmp_path, verified_repair):
+    build, _ = verified_repair
+    observation = build(tmp_path, "test_repo", scenario="same attempt")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+        results = list(executor.map(global_memory.record_verified_repair, [observation] * 8))
+    assert {row.success_count for row in results} == {1}
+    assert len(global_memory.get_learning_history(results[0].id)) == 1
+    assert global_memory.rollback(results[0].id).status == LearningStatus.QUARANTINED
+    assert global_memory.record_verified_repair(observation).status == LearningStatus.QUARANTINED
+    assert not global_memory.retrieve_relevant("same attempt", project_id="test_repo", workspace_root=tmp_path)

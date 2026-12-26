@@ -550,13 +550,33 @@ class ModeWorkflow:
             if waiting_for_action:
                 self.inbox._resume_terminal_if_needed(self.inbox.repository.get(waiting_for_action.inbox_item_id))
                 return self._describe_adaptive_action_wait(task_id, state)
-        self._adaptive_checks(state, root, write=write, child_id=child.task_id)
+        learning_receipts = self._adaptive_checks(state, root, write=write, child_id=child.task_id)
         if write and state.get("runtime_capability_change"):
             if outcome.wiring is None:
                 raise RuntimeError("The coding result did not identify runtime reachability evidence.")
             state["runtime_wiring"] = outcome.wiring.model_dump(mode="json")
             self._require_runtime_evidence(task_id, state, None)
-        return self._complete(task_id, state, outcome.summary)
+        result = self._complete(task_id, state, outcome.summary)
+        if write and learning_receipts and state.get("phase") == Phase.COMPLETED.value:
+            self._observe_verified_repairs(child.task_id, root, state, learning_receipts)
+        return result
+
+    def _observe_verified_repairs(self, child_id, root, state, receipts):
+        memory = getattr(self.gateway._autonomous_controller, "global_memory", None)
+        if memory is None:
+            return
+        try:
+            from mana_agent.memory.freshness import WorkspaceFreshness
+            from mana_agent.memory.learning.receipts import verified_repairs
+
+            repairs = verified_repairs(
+                task_id=child_id, project_id=str(self.gateway.root.resolve()), snapshot=WorkspaceFreshness(root),
+                receipts=receipts, changed=state.get("adaptive_file_versions") or {},
+            )
+            for repair in repairs:
+                memory.record_verified_repair(repair)
+        except (OSError, ValueError, RuntimeError, TypeError, AttributeError, sqlite3.Error) as exc:
+            logger.debug("Verified-repair observation could not be stored: %s", type(exc).__name__)
 
     def _finish_adaptive_child(self, task_id, child_id, state, root, write, result):
         from mana_agent.coding.adaptive import RealtimeCodingResult
@@ -1043,6 +1063,15 @@ class ModeWorkflow:
                              "or give a concrete repeat_reason for an environmental change or flaky check.",
                     "diagnostics": previous["diagnostics"][:2],
                     **({"output_artifact_ref": previous["output_artifact_ref"]} if previous.get("output_artifact_ref") else {})}
+        learning_scope = None
+        if getattr(command, "purpose", "acceptance") == "baseline" or any(
+            row.get("purpose") == "baseline" and row.get("passed") is False for row in comparable
+        ):
+            from mana_agent.memory.freshness import WorkspaceFreshness
+
+            learning_scope = WorkspaceFreshness(root)
+            learning_revision = learning_scope.revision
+            learning_dependencies = learning_scope.dependencies()
         run = run_checkout_verification if isinstance(command, AdaptiveVerificationCommand) else run_isolated_verification
         outcome = asyncio.run(run(root, command, task_id=child_id, **({"approval_id": approval_id} if approval_id else {})))
         operation.validate_live()
@@ -1075,6 +1104,12 @@ class ModeWorkflow:
                 "operation_id": operation.request.operation_id, "attempt_id": activity.attempt_id,
                 "source_versions": versions, "input_versions": input_versions,
                 "output": safe_text(outcome["output"], protected=activity.protected_text)}
+            if learning_scope is not None:
+                current_learning = WorkspaceFreshness(root)
+                if (learning_revision and learning_revision == current_learning.revision
+                        and learning_dependencies == current_learning.dependencies()):
+                    receipt["learning_revision"] = learning_revision
+                    receipt["learning_dependencies"] = learning_dependencies
             if comparison := compare_check(receipt, comparable):
                 receipt["comparison"] = comparison
             receipt["verification_progress_digest"] = canonical_digest([
@@ -1198,8 +1233,10 @@ class ModeWorkflow:
         current = observed_sources | {path: self._file_digest(root, path) for path in inputs - versions.keys()}
         assessment = verification_assessment(receipts, recommendation, source_versions=current)
         state["verification_assessment"] = assessment
-        if assessment["sufficient"] or not enforce:
-            return
+        if assessment["sufficient"]:
+            return receipts if enforce and child_id is not None else None
+        if not enforce:
+            return None
         if (state.get("runtime_capability_change") and not recommendation.get("mandatory_tests")
                 and any(qualifies_for_completion(row) for row in receipts)
                 and not any(qualifies_for_completion(row, require_runtime=True) for row in receipts)):

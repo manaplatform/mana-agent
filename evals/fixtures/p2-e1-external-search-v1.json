@@ -1,0 +1,53 @@
+{
+  "as_of": "2026-12-26T12:00:00+00:00",
+  "cases": [
+    {
+      "id": "python-taskgroup-docs",
+      "split": "calibration",
+      "query": "current Python 3.13 asyncio TaskGroup cancellation",
+      "query_copies": 2,
+      "results": [
+        {"title": "Python 3.9 asyncio cancellation guide", "url": "https://notes.example/python/3.9/asyncio", "summary": "asyncio TaskGroup cancellation examples are outside this Python release.", "published_at": "2020-12-01", "confidence": 0.98},
+        {"title": "Python 3.13 asyncio TaskGroup cancellation", "url": "https://docs.python.org/3.13/library/asyncio-task.html", "summary": "TaskGroup groups task completion and cancellation. Cancelling the enclosing task propagates cancellation to its children.", "updated_at": "2026-11-06", "confidence": 0.65},
+        {"title": "Python 3.13 asyncio TaskGroup cancellation", "url": "https://mirror.example/asyncio-task", "summary": "TaskGroup groups task completion and cancellation. Cancelling the enclosing task propagates cancellation to its children.", "confidence": 0.61},
+        {"title": "TaskGroup cancellation edge cases", "url": "https://github.com/python/cpython/issues/fixture-taskgroup", "summary": "Python asyncio bug discussion about when an exception and cancellation happen together.", "confidence": 0.62}
+      ],
+      "judgments": [["old-guide", 0, true], ["docs", 3, false], ["docs", 3, false], ["edge-cases", 2, false]]
+    },
+    {
+      "id": "github-actions-environment-review",
+      "split": "calibration",
+      "query": "GitHub Actions environment approval required reviewers",
+      "results": [
+        {"title": "GitHub Actions environment required reviewers", "url": "https://docs.github.com/en/actions/deployment/targeting-different-environments", "summary": "Configure environment protection rules and required reviewers for deployment approval.", "confidence": 0.78},
+        {"title": "GitHub Actions environment required reviewers", "url": "https://docs.github.com/en/actions/deployment/targeting-different-environments?utm_campaign=results", "summary": "Configure environment protection rules and required reviewers for deployment approval.", "confidence": 0.77},
+        {"title": "GitHub Actions environment approval permissions", "url": "https://example.org/approval-permissions", "summary": "Environment rules apply subject to the repository's plan and visibility.", "confidence": 0.60}
+      ],
+      "judgments": [["policy-docs", 3, false], ["policy-docs", 3, false], ["plan-scope", 2, false]]
+    },
+    {
+      "id": "pydantic-v2-configuration",
+      "split": "held-out",
+      "query": "latest Pydantic 2.10 model configuration ConfigDict",
+      "results": [
+        {"title": "Pydantic 1.10 model configuration", "url": "https://docs.pydantic.dev/1.10/usage/model_config/", "summary": "Use the Config class to customize model configuration.", "published_at": "2022-09-04", "confidence": 0.99},
+        {"title": "Pydantic 2.10 model configuration ConfigDict", "url": "https://docs.pydantic.dev/2.10/concepts/config/", "summary": "Pydantic provides model configuration with ConfigDict, which supports validation and serialization behavior settings.", "updated_at": "2025-11-09", "confidence": 0.57},
+        {"title": "Pydantic 2.10 model configuration ConfigDict", "url": "https://guide-mirror.example/pydantic/2.10/config", "summary": "Pydantic provides model configuration with ConfigDict, which supports validation and serialization behavior settings.", "confidence": 0.55},
+        {"title": "Migration to Pydantic v2", "url": "https://docs.pydantic.dev/latest/migration/", "summary": "The configuration format has changed. Use model_config for version 2 models.", "confidence": 0.59}
+      ],
+      "judgments": [["v1-docs", 0, true], ["v2-docs", 3, false], ["v2-docs", 3, false], ["migration", 2, false]]
+    },
+    {
+      "id": "javascript-abort-signal",
+      "split": "held-out",
+      "query": "current AbortSignal timeout API browser support",
+      "results": [
+        {"title": "AbortSignal timeout API", "url": "https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal/timeout", "summary": "AbortSignal timeout returns an AbortSignal that automatically aborts after a specified amount of active time.", "published_at": "2025-05-01", "confidence": 0.66},
+        {"title": "AbortSignal timeout API", "url": "https://mirror.example/abort-signal-timeout", "summary": "AbortSignal timeout returns an AbortSignal that automatically aborts after a specified amount of active time.", "confidence": 0.62},
+        {"title": "AbortSignal timeout API", "url": "https://browser.example/abort-timeout-edge", "summary": "AbortSignal timeout does not abort during a page suspension because the browser counts only active time.", "confidence": 0.62},
+        {"title": "AbortSignal timeout API browser support", "url": "https://old.example/abort-timeout", "summary": "No major browser supports the timeout API today.", "published_at": "2021-10-01", "confidence": 0.96}
+      ],
+      "judgments": [["reference", 3, false], ["reference", 3, false], ["suspension", 2, false], ["old-support", 0, true]]
+    }
+  ]
+}

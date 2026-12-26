@@ -4077,12 +4077,14 @@ class ExecutionSupervisor:
             pass
         if hasattr(self.store, "ensure_result_index"):
             self.store.ensure_result_index()
-        incomplete_tasks = self.store.list_tasks(incomplete_only=True)
-        review_required_tasks = [
-            task
-            for task in self.store.list_tasks()
-            if task.state is ExecutionState.RECOVERY_REVIEW_REQUIRED
-        ]
+        tasks = self.store.list_tasks()
+        incomplete_tasks = [task for task in tasks if task.state not in TERMINAL_STATES]
+        review_required_tasks = [task for task in tasks if task.state is ExecutionState.RECOVERY_REVIEW_REQUIRED]
+        make_checkpoint_snapshot = getattr(self.store, "recovery_checkpoints", None)
+        recent_checkpoint = (
+            make_checkpoint_snapshot({task.task_id for task in incomplete_tasks})
+            if incomplete_tasks and callable(make_checkpoint_snapshot) else None
+        )
         for initial in [*incomplete_tasks, *review_required_tasks]:
             summary.scanned += 1
             task = self.store.get_task(initial.task_id)
@@ -4094,15 +4096,24 @@ class ExecutionSupervisor:
                 if intervention is not None and intervention not in summary.intervention_records:
                     summary.intervention_records.append(intervention)
                 continue
-            checkpoints = self.store.checkpoints_for_task(task.task_id)
-            if checkpoints:
-                latest = checkpoints[-1]
+            if task.state in TERMINAL_STATES:
+                continue
+            if recent_checkpoint is not None:
+                latest, checkpoint_count = recent_checkpoint(task.task_id)
+            else:
+                checkpoints = self.store.checkpoints_for_task(task.task_id)
+                latest, checkpoint_count = (checkpoints[-1] if checkpoints else None), len(checkpoints)
+            if latest is not None:
                 if latest.attempt_id == task.attempt_id and latest.checkpoint_id != task.checkpoint_id:
                     def relink_checkpoint(current: TaskRecord) -> None:
                         current.checkpoint_id = latest.checkpoint_id
-                        current.checkpoint_count = max(current.checkpoint_count, len(checkpoints))
+                        current.checkpoint_count = max(current.checkpoint_count, checkpoint_count)
                         current.updated_at = now
-                    task, _ = self.store.update_task(task.task_id, relink_checkpoint)
+                    repaired = self._apply_escrow_update(task, relink_checkpoint)
+                    if repaired is None:
+                        summary.unchanged.append(task.task_id)
+                        continue
+                    task = repaired
                     self._emit(
                         "checkpoint_recovered",
                         task,

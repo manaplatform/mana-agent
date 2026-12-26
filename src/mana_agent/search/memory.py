@@ -66,6 +66,7 @@ class SearchMemoryStore:
         source_type: SearchTarget,
         min_confidence: float = 0.7,
         limit: int = 5,
+        exact_only: bool = False,
     ) -> list[SearchMemoryRecord]:
         normalized = normalize_search_query(query)
         now = datetime.now(timezone.utc)
@@ -83,7 +84,7 @@ class SearchMemoryStore:
             fuzzy_query = normalized and (
                 normalized in record.normalized_query or record.normalized_query in normalized
             )
-            if same_query or fuzzy_query:
+            if same_query or fuzzy_query and not exact_only:
                 out.append(record)
                 if len(out) >= limit:
                     break
@@ -136,6 +137,8 @@ class SearchMemoryStore:
                 fetched_at=result.fetched_at or utc_iso(),
                 expires_at=expires_at,
                 tags=[],
+                published_at=result.published_at,
+                updated_at=result.updated_at,
             )
             rows.append(record)
         if not rows:

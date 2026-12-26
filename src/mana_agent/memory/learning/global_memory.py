@@ -8,6 +8,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from mana_agent.evals.ids import stable_hash
+from mana_agent.memory.freshness import WorkspaceFreshness, age_days, score, terms
 from mana_agent.memory.learning.engine import MemoryLearningEngine
 from mana_agent.memory.learning.models import (
     LearningCategory,
@@ -17,7 +19,7 @@ from mana_agent.memory.learning.models import (
     LearningStatus,
     utc_now,
 )
-from mana_agent.memory.learning.store import LearningMemoryStore, default_learning_db_path
+from mana_agent.memory.learning.store import LearningMemoryStore
 
 logger = logging.getLogger(__name__)
 
@@ -94,45 +96,32 @@ class GlobalMemory:
 
             # Check if this failure was already recorded
             existing = self.store.find_by_signature(sig, project_id=proj_id) if sig else []
-            if not existing:
-                existing = self.store.find_by_action_exact(clean_action, project_id=proj_id, category=cat)
-
+            existing = [item for item in existing if (
+                item.scope == scp and item.project_id == proj_id and item.environment_fingerprint == env_fp
+                and item.status == LearningStatus.CANDIDATE
+            )]
+            observation = stable_hash([execution_id, cat.value, clean_action, sig, clean_error])
             if existing:
-                # Merge duplicate failure
-                memory = existing[0]
-                prev_conf = memory.confidence
-                memory.failure_count += 1
-                memory.error = clean_error
-                if clean_context and clean_context not in memory.context:
-                    memory.context = f"{memory.context}\n{clean_context}".strip()
-                if evidence_references:
-                    for ref in evidence_references:
-                        if ref not in memory.evidence_references:
-                            memory.evidence_references.append(ref)
-                memory.updated_at = utc_now()
-                # If typo analysis found a definite correction, enrich existing if missing
-                if not memory.correction and analysis.get("correction"):
-                    memory.correction = analysis.get("correction")
-                    memory.root_cause = analysis.get("root_cause")
-                    memory.prevention_rule = analysis.get("prevention_rule")
-                saved = self.store.save(memory)
-
-                self.store.record_history(
-                    LearningHistoryEntry(
-                        id=uuid.uuid4().hex,
-                        memory_id=saved.id,
-                        action="failure_reoccurred",
-                        execution_id=execution_id,
-                        evidence=clean_error[:200],
-                        previous_confidence=prev_conf,
-                        new_confidence=saved.confidence,
-                        details={"failure_count": saved.failure_count},
+                def observe(memory: LearningMemory) -> LearningHistoryEntry | None:
+                    if memory.status != LearningStatus.CANDIDATE:
+                        return None
+                    seen = list(memory.provenance.get("failure_observations", ()))
+                    if observation in seen:
+                        return None
+                    memory.provenance["failure_observations"] = [*seen[-63:], observation]
+                    memory.failure_count += 1
+                    memory.evidence_references = list(dict.fromkeys([*memory.evidence_references, *(evidence_references or ())]))[-64:]
+                    return LearningHistoryEntry(
+                        id=uuid.uuid4().hex, memory_id=memory.id, action="failure_reoccurred",
+                        execution_id=execution_id, evidence=clean_error[:200],
+                        previous_confidence=memory.confidence, new_confidence=memory.confidence,
+                        details={"failure_count": memory.failure_count},
                     )
-                )
-                return saved
+
+                return self.store.mutate(existing[0].id, observe)
 
             # Create new learning record
-            mem_id = uuid.uuid4().hex
+            mem_id = stable_hash([scp.value, proj_id, env_fp, cat.value, sig or observation])
             has_correction = bool(analysis.get("correction"))
             initial_status = LearningStatus.CANDIDATE
             initial_confidence = 0.8 if (has_correction and not analysis.get("is_hypothesis")) else 0.5
@@ -155,23 +144,22 @@ class GlobalMemory:
                 project_id=proj_id,
                 environment_fingerprint=env_fp,
                 is_hypothesis=analysis.get("is_hypothesis", False),
+                provenance={"failure_observations": [observation]},
                 metadata=dict(metadata or {}),
             )
-            saved = self.store.save(memory)
-
-            self.store.record_history(
+            return self.store.create_observation(
+                memory,
                 LearningHistoryEntry(
                     id=uuid.uuid4().hex,
-                    memory_id=saved.id,
+                    memory_id=memory.id,
                     action="created",
                     execution_id=execution_id,
                     evidence=clean_error[:200],
                     previous_confidence=0.0,
-                    new_confidence=saved.confidence,
-                    details={"is_hypothesis": saved.is_hypothesis, "has_correction": has_correction},
-                )
+                    new_confidence=memory.confidence,
+                    details={"is_hypothesis": memory.is_hypothesis, "has_correction": has_correction},
+                ),
             )
-            return saved
 
         except Exception as exc:
             logger.warning("GlobalMemory.record_failure failed safely: %s", exc)
@@ -187,44 +175,33 @@ class GlobalMemory:
         evidence: str = "",
         execution_id: str = "",
     ) -> LearningMemory | None:
-        """Add or update the verified correction and prevention rule for an existing learning record."""
-        try:
-            memory = self.store.get(memory_id)
-            if not memory:
-                return None
-
-            clean_corr = redact_secrets(correction).strip()
-            clean_rc = redact_secrets(root_cause or "").strip() or memory.root_cause
-            clean_rule = redact_secrets(prevention_rule or "").strip()
-            if not clean_rule:
-                clean_rule = f"Use '{clean_corr}' instead of '{memory.attempted_action}'."
-
-            prev_conf = memory.confidence
-            memory.correction = clean_corr
-            memory.root_cause = clean_rc
-            memory.prevention_rule = clean_rule
-            memory.confidence = min(1.0, memory.confidence + 0.2)
-            memory.updated_at = utc_now()
-            if memory.is_hypothesis:
-                memory.is_hypothesis = False
-
-            saved = self.store.save(memory)
-            self.store.record_history(
-                LearningHistoryEntry(
-                    id=uuid.uuid4().hex,
-                    memory_id=saved.id,
-                    action="correction_added",
-                    execution_id=execution_id,
-                    evidence=redact_secrets(evidence)[:200],
-                    previous_confidence=prev_conf,
-                    new_confidence=saved.confidence,
-                    details={"correction": clean_corr, "rule": clean_rule},
-                )
-            )
-            return saved
-        except Exception as exc:
-            logger.warning("GlobalMemory.record_correction failed safely: %s", exc)
+        """Capture a proposed correction. An observation cannot promote it."""
+        clean_corr = redact_secrets(correction).strip()
+        if not clean_corr:
             return None
+
+        def propose(memory: LearningMemory) -> LearningHistoryEntry | None:
+            if memory.status in {LearningStatus.QUARANTINED, LearningStatus.SUPERSEDED, LearningStatus.DISPUTED}:
+                return None
+            clean_rule = redact_secrets(prevention_rule or "").strip() or (
+                f"Consider '{clean_corr}' when diagnosing '{memory.attempted_action}'."
+            )
+            if (memory.correction, memory.prevention_rule) == (clean_corr, clean_rule):
+                return None
+            memory.correction = clean_corr
+            memory.prevention_rule = clean_rule
+            memory.root_cause = redact_secrets(root_cause or "").strip() or memory.root_cause
+            memory.status = LearningStatus.CANDIDATE
+            memory.is_hypothesis = True
+            memory.provenance.pop("verification_receipt", None)
+            return LearningHistoryEntry(
+                id=uuid.uuid4().hex, memory_id=memory.id, action="correction_proposed",
+                execution_id=execution_id, evidence=redact_secrets(evidence)[:200],
+                previous_confidence=memory.confidence, new_confidence=memory.confidence,
+                details={"proposed_correction": clean_corr[:500], "proposed_rule": clean_rule[:500]},
+            )
+
+        return self.store.mutate(memory_id, propose)
 
     def verify_learning(
         self,
@@ -234,57 +211,56 @@ class GlobalMemory:
         evidence: str = "",
         execution_id: str = "",
     ) -> LearningMemory | None:
-        """Reinforce or dispute a learning rule based on verified outcome evidence."""
-        try:
-            memory = self.store.get(memory_id)
-            if not memory:
-                return None
-
-            prev_conf = memory.confidence
-            now = utc_now()
-            memory.last_applied_at = now
-            memory.updated_at = now
-
-            if success:
-                memory.success_count += 1
-                memory.confidence = min(1.0, memory.confidence + 0.2)
-                if memory.status == LearningStatus.CANDIDATE:
-                    memory.status = LearningStatus.VERIFIED
-                action_name = "verified"
-
-                # Check for promotion from PROJECT to GLOBAL
-                if self.engine.evaluate_promotion(memory):
-                    memory.scope = LearningScope.GLOBAL
-                    action_name = "promoted_to_global"
-                    logger.info("Promoted learning memory %s to GLOBAL scope", memory.id)
-            else:
-                memory.failure_count += 1
-                memory.confidence = max(0.0, memory.confidence - 0.25)
-                if memory.confidence < 0.35:
-                    memory.status = LearningStatus.DISPUTED
-                action_name = "disputed"
-
-            saved = self.store.save(memory)
-            self.store.record_history(
-                LearningHistoryEntry(
-                    id=uuid.uuid4().hex,
-                    memory_id=saved.id,
-                    action=action_name,
-                    execution_id=execution_id,
-                    evidence=redact_secrets(evidence)[:200],
-                    previous_confidence=prev_conf,
-                    new_confidence=saved.confidence,
-                    details={
-                        "success": success,
-                        "status": saved.status.value,
-                        "scope": saved.scope.value,
-                    },
-                )
-            )
-            return saved
-        except Exception as exc:
-            logger.warning("GlobalMemory.verify_learning failed safely: %s", exc)
+        """Compatibility boundary for legacy observations, with no positive authority."""
+        if success:
             return None
+        return self.invalidate(memory_id, reason=evidence or "A learning observation was disputed")
+
+    def record_verified_repair(self, repair: Any) -> LearningMemory | None:
+        """Publish a source-bound repair assembled by the host completion gate."""
+        from mana_agent.memory.learning.receipts import VerifiedRepair
+
+        if not isinstance(repair, VerifiedRepair):
+            raise TypeError("Learning requires a host verification observation")
+        origin = stable_hash([repair.project_id, repair.binding, repair.check_identity, repair.failed_tests])
+        memory = LearningMemory(
+            id=origin, category=LearningCategory.EXECUTION, scope=LearningScope.PROJECT,
+            context="Verified repository repair", attempted_action=repair.check,
+            failure_signature=stable_hash([repair.project_id, repair.binding["workspace"],
+                                           repair.binding["revision"], repair.check_identity, repair.failed_tests]),
+            error="Failed verification: " + ", ".join(repair.failed_tests),
+            correction="Repair changed " + ", ".join(repair.changed_paths),
+            prevention_rule="For a matching failure, inspect " + ", ".join(repair.changed_paths)
+                            + " and compare current evidence with the recorded verification check.",
+            project_id=repair.project_id, source_execution_id=repair.task_id, confidence=0.0,
+            dependency_versions=repair.binding["dependencies"],
+            evidence_references=[repair.baseline_id, repair.receipt_id],
+        )
+
+        def publish(current: LearningMemory) -> LearningHistoryEntry:
+            previous = current.confidence
+            # An operator's quarantine or withdrawal must survive a replay or a
+            # second successful check for the same revision and repair.
+            if current.status in {LearningStatus.CANDIDATE, LearningStatus.VERIFIED}:
+                current.correction = memory.correction
+                current.prevention_rule = memory.prevention_rule
+                current.root_cause = None
+                self.engine.verify_project_repair(current)
+                current.last_applied_at = utc_now()
+                current.evidence_references = list(dict.fromkeys([
+                    *current.evidence_references, repair.baseline_id, repair.receipt_id,
+                ]))[-64:]
+                current.provenance["verification_receipt"] = repair.receipt_id
+            return LearningHistoryEntry(
+                id=uuid.uuid4().hex, memory_id=current.id, action="receipt_observed",
+                execution_id=repair.task_id, evidence=repair.receipt_id,
+                previous_confidence=previous, new_confidence=current.confidence,
+                details={"baseline_receipt": repair.baseline_id, "status": current.status.value},
+            )
+
+        return self.store.record_receipt(
+            memory, repair.receipt_id, repair.binding, publish, changed_paths=repair.changed_paths,
+        )
 
     def retrieve_relevant(
         self,
@@ -294,49 +270,42 @@ class GlobalMemory:
         scope: LearningScope | str | None = None,
         project_id: str | None = None,
         environment_fingerprint: str | None = None,
+        workspace_root: Path | str | None = None,
         limit: int = 5,
     ) -> list[LearningMemory]:
-        """Retrieve applicable previous learnings before executing an action."""
+        """Rank current receipt-backed observations inside the selected checkout."""
+        if workspace_root is None or project_id is None or limit <= 0:
+            return []
         try:
-            clean_query = redact_secrets(action_or_query).strip()
-            if not clean_query:
+            query = redact_secrets(action_or_query).strip()
+            query_terms = terms(query)
+            if not query_terms:
                 return []
-
-            proj_id = project_id or self.default_project_id
-            env_fp = environment_fingerprint or self.default_environment_fingerprint
-
-            results: list[LearningMemory] = []
-            seen_ids: set[str] = set()
-
-            # 1. Exact action match
-            exact_matches = self.store.find_by_action_exact(
-                clean_query,
-                project_id=proj_id,
-                category=category,
-            )
-            for m in exact_matches:
-                if m.is_applicable(proj_id, env_fp) and m.id not in seen_ids:
-                    results.append(m)
-                    seen_ids.add(m.id)
-
-            # 2. Tokenized search
-            search_results = self.store.search(
-                clean_query,
-                category=category,
-                scope=scope,
-                project_id=proj_id,
-                environment_fingerprint=env_fp,
-                active_only=True,
-                limit=limit * 2,
-            )
-            for m in search_results:
-                if m.is_applicable(proj_id, env_fp) and m.id not in seen_ids:
-                    results.append(m)
-                    seen_ids.add(m.id)
-
-            return results[: max(1, limit)]
+            workspace = WorkspaceFreshness(Path(workspace_root))
+            rows = self.store.search(query, category=category, scope=scope, project_id=project_id,
+                                     environment_fingerprint=environment_fingerprint,
+                                     status=LearningStatus.VERIFIED, active_only=False, limit=min(60, limit * 6))
+            ranked = []
+            now = utc_now()
+            for row in rows:
+                if row.project_id != project_id or row.scope != LearningScope.PROJECT or not row.is_active():
+                    continue
+                binding = self.store.receipt_binding(row.id, row.provenance.get("verification_receipt", ""))
+                if (not binding or binding.get("workspace") != str(workspace.root)
+                        or binding.get("revision") != workspace.revision
+                        or not workspace.matches(binding["sources"])
+                        or not workspace.matches(binding["dependencies"])):
+                    continue
+                text = " ".join(filter(None, (row.attempted_action, row.error, row.correction, row.prevention_rule)))
+                similarity = len(query_terms & terms(text)) / len(query_terms)
+                if similarity:
+                    ranked.append((score(similarity=similarity, scope_fit=1.0, evidence_quality=row.confidence,
+                                         age_days=age_days(now, row.last_applied_at or row.updated_at),
+                                         verified_reuse=row.success_count, byte_cost=len(text.encode())), row))
+            ranked.sort(key=lambda pair: (-pair[0], pair[1].id))
+            return [row for _, row in ranked[:limit]]
         except Exception as exc:
-            logger.warning("GlobalMemory.retrieve_relevant failed safely: %s", exc)
+            logger.debug("GlobalMemory retrieval failed safely: %s", type(exc).__name__)
             return []
 
     def search(
@@ -363,30 +332,25 @@ class GlobalMemory:
 
     def invalidate(self, memory_id: str, reason: str = "") -> LearningMemory | None:
         """Mark a memory record as disputed/invalidated."""
-        try:
-            memory = self.store.get(memory_id)
-            if not memory:
-                return None
-            prev_conf = memory.confidence
-            memory.status = LearningStatus.DISPUTED
+        return self._withdraw(memory_id, LearningStatus.DISPUTED, "invalidated", reason)
+
+    def quarantine(self, memory_id: str, reason: str = "") -> LearningMemory | None:
+        return self._withdraw(memory_id, LearningStatus.QUARANTINED, "quarantined", reason)
+
+    def rollback(self, memory_id: str, reason: str = "") -> LearningMemory | None:
+        return self._withdraw(memory_id, LearningStatus.QUARANTINED, "promotion_rolled_back", reason)
+
+    def _withdraw(self, memory_id, status, action, reason) -> LearningMemory | None:
+        def withdraw(memory: LearningMemory) -> LearningHistoryEntry:
+            previous = memory.confidence
+            memory.status = status
             memory.confidence = 0.0
-            memory.updated_at = utc_now()
-            saved = self.store.save(memory)
-            self.store.record_history(
-                LearningHistoryEntry(
-                    id=uuid.uuid4().hex,
-                    memory_id=saved.id,
-                    action="invalidated",
-                    evidence=redact_secrets(reason),
-                    previous_confidence=prev_conf,
-                    new_confidence=0.0,
-                    details={"reason": reason},
-                )
+            return LearningHistoryEntry(
+                id=uuid.uuid4().hex, memory_id=memory.id, action=action, evidence=redact_secrets(reason),
+                previous_confidence=previous, new_confidence=0.0,
             )
-            return saved
-        except Exception as exc:
-            logger.warning("GlobalMemory.invalidate failed safely: %s", exc)
-            return None
+
+        return self.store.mutate(memory_id, withdraw)
 
     def supersede(
         self,
@@ -395,38 +359,7 @@ class GlobalMemory:
         reason: str = "",
     ) -> tuple[LearningMemory | None, LearningMemory | None]:
         """Replace an obsolete memory rule with a superseding rule."""
-        try:
-            old_mem = self.store.get(old_memory_id)
-            new_mem = self.store.get(new_memory_id)
-            if not old_mem or not new_mem:
-                return (old_mem, new_mem)
-
-            now = utc_now()
-            old_mem.status = LearningStatus.SUPERSEDED
-            old_mem.superseded_by = new_memory_id
-            old_mem.updated_at = now
-
-            new_mem.replaces_memory_id = old_memory_id
-            new_mem.updated_at = now
-
-            saved_old = self.store.save(old_mem)
-            saved_new = self.store.save(new_mem)
-
-            self.store.record_history(
-                LearningHistoryEntry(
-                    id=uuid.uuid4().hex,
-                    memory_id=saved_old.id,
-                    action="superseded",
-                    evidence=redact_secrets(reason),
-                    previous_confidence=old_mem.confidence,
-                    new_confidence=old_mem.confidence,
-                    details={"superseded_by": new_memory_id, "reason": reason},
-                )
-            )
-            return (saved_old, saved_new)
-        except Exception as exc:
-            logger.warning("GlobalMemory.supersede failed safely: %s", exc)
-            return (None, None)
+        return self.store.supersede(old_memory_id, new_memory_id, redact_secrets(reason))
 
     def get_learning_history(self, memory_id: str) -> list[dict[str, Any]]:
         try:
@@ -436,18 +369,20 @@ class GlobalMemory:
             return []
 
     def format_retrieved_rules(self, memories: list[LearningMemory]) -> str:
-        """Format retrieved learning memories into concise markdown instructions for agents."""
+        """Project scoped, verified historical evidence as advisory context."""
         if not memories:
             return ""
-        lines = ["## Past Learnings & Prevention Rules (Avoid Repeating Past Mistakes):"]
+        lines = ["## Verified past observations (context only, verify applicability before use)"]
         for m in memories:
+            if m.status != LearningStatus.VERIFIED or not m.provenance.get("verification_receipt"):
+                continue
             if m.prevention_rule:
                 lines.append(f"- **[Rule - {m.category.value}]**: {m.prevention_rule} (Confidence: {m.confidence:.1f})")
             elif m.correction:
                 lines.append(f"- **[Mistake Avoidance]**: When attempting '{m.attempted_action}', use '{m.correction}' instead.")
             elif m.error:
                 lines.append(f"- **[Past Failure]**: Avoid '{m.attempted_action}' - failed with: {m.error[:120]}")
-        return "\n".join(lines)
+        return "\n".join(lines) if len(lines) > 1 else ""
 
 
 # Global singleton cache
@@ -464,16 +399,12 @@ def get_global_memory(
     global _GLOBAL_MEMORY_INSTANCE
     if _GLOBAL_MEMORY_INSTANCE is None or db_path is not None:
         store = LearningMemoryStore(db_path=db_path)
-        _GLOBAL_MEMORY_INSTANCE = GlobalMemory(
-            store=store,
-            default_project_id=project_id,
-            default_environment_fingerprint=environment_fingerprint,
-        )
-    if project_id and not _GLOBAL_MEMORY_INSTANCE.default_project_id:
-        _GLOBAL_MEMORY_INSTANCE.default_project_id = project_id
-    if environment_fingerprint and not _GLOBAL_MEMORY_INSTANCE.default_environment_fingerprint:
-        _GLOBAL_MEMORY_INSTANCE.default_environment_fingerprint = environment_fingerprint
-    return _GLOBAL_MEMORY_INSTANCE
+        _GLOBAL_MEMORY_INSTANCE = GlobalMemory(store=store)
+    shared = _GLOBAL_MEMORY_INSTANCE
+    if project_id is None and environment_fingerprint is None:
+        return shared
+    return GlobalMemory(store=shared.store, engine=shared.engine, default_project_id=project_id,
+                        default_environment_fingerprint=environment_fingerprint)
 
 
 def reset_global_memory() -> None:

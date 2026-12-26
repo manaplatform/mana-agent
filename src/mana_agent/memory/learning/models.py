@@ -35,6 +35,7 @@ class LearningStatus(str, Enum):
     CANDIDATE = "CANDIDATE"
     VERIFIED = "VERIFIED"
     DISPUTED = "DISPUTED"
+    QUARANTINED = "QUARANTINED"
     SUPERSEDED = "SUPERSEDED"
 
 
@@ -71,7 +72,7 @@ class LearningMemory:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def is_active(self) -> bool:
-        if self.status in {LearningStatus.SUPERSEDED, LearningStatus.DISPUTED}:
+        if self.status in {LearningStatus.SUPERSEDED, LearningStatus.DISPUTED, LearningStatus.QUARANTINED}:
             return False
         if self.expires_at and self.expires_at <= utc_now():
             return False

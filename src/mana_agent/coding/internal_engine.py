@@ -853,7 +853,7 @@ class InternalCodingEngine(CodingEngine):
             try:
                 learnings = self.global_memory.retrieve_relevant(
                     action_or_query=task.goal or task.relevant_context or str(task.allowed_files),
-                    limit=5,
+                    project_id=str(workspace.repository_path), workspace_root=workspace.worktree_path, limit=5,
                 )
                 if learnings:
                     rules_text = self.global_memory.format_retrieved_rules(learnings)

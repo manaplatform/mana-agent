@@ -42,9 +42,6 @@ from mana_agent.multi_agent.core.types import AgentRole
 from mana_agent.multi_agent.runtime.model_levels import resolve_model_for_role
 from mana_agent.multi_agent.runtime.tools_executor import build_tools_executor_with_fallback
 from mana_agent.multi_agent.routing.agent_decision import AgentDecision, AgentDecisionEngine
-from mana_agent.search.config import SearchConfig
-from mana_agent.search.models import SearchDecision, SearchQuery
-from mana_agent.search.router import SearchRouter
 from mana_agent.cli.chat_ui import (
     ChatUIState,
     default_ui_mode,
@@ -296,86 +293,9 @@ def _explicit_mcp_server_request(*, ask_service: Any, question: str) -> str | No
 
 
 def _run_web_research_answer(*, ask_service, question: str, root: Path, decision: AgentDecision) -> tuple[str, list[dict[str, str]], list[dict[str, Any]]]:
-    config = SearchConfig.from_env()
-    router = SearchRouter(root=str(root), llm=_agent_decision_llm(ask_service), config=config)
-    queries: list[SearchQuery] = []
-    web_query = str((decision.tool_inputs.get("web_search") or {}).get("query") or "").strip()
-    if "web_search" in decision.selected_tools:
-        queries.append(SearchQuery(query=web_query or question, target="web"))
-    github_input = decision.tool_inputs.get("github_search") or {}
-    github_query = str(github_input.get("query") or web_query or question).strip()
-    if "github_search" in decision.selected_tools:
-        queries.append(
-            SearchQuery(
-                query=github_query,
-                target="github",
-                github_kind=str(github_input.get("github_kind") or "repositories"),  # type: ignore[arg-type]
-                repo=str(github_input.get("repo") or "").strip() or None,
-            )
-        )
-    if not queries:
-        queries.append(SearchQuery(query=question, target="web"))
-    targets = list(dict.fromkeys(query.target for query in queries))
-    forced_decision = SearchDecision(
-        needs_search=True,
-        targets=targets,  # type: ignore[arg-type]
-        reason=decision.reasoning_summary,
-        confidence=decision.confidence,
-        queries=queries,
-        reuse_memory_first=True,
-        max_results=config.max_results,
-        mode="both" if set(targets) == {"web", "github"} else targets[0],  # type: ignore[arg-type]
-    )
-    result = router.run(
-        user_query=question,
-        repo_context=f"Repository root: {root}",
-        task_id=None,
-        decision_override=forced_decision,
-    )
-    context = result.context_block(
-        max_results=config.max_injected_results,
-        max_words=config.max_summary_words,
-    )
-    if not context:
-        warning_text = "; ".join(result.warnings)
-        return (
-            (
-                "No external search results were available for that request."
-                + (f"\n\nSearch warnings: {warning_text}" if warning_text else "")
-            ),
-            [],
-            [
-                {
-                    "tool_name": "+".join(decision.selected_tools) or "external_search",
-                    "status": "ok",
-                    "args_summary": "; ".join(query.query for query in queries),
-                    "result_summary": "0 result(s)",
-                }
-            ],
-        )
-    qna_chain = getattr(ask_service, "qna_chain", None)
-    if qna_chain is not None and hasattr(qna_chain, "run"):
-        answer = qna_chain.run(question=question, context=context)
-    else:
-        answer = context
-    sources: list[dict[str, str]] = []
-    for item in [*result.results, *result.memory_hits]:
-        title = str(getattr(item, "title", "") or "").strip()
-        url = str(getattr(item, "url", "") or "").strip()
-        if url:
-            sources.append({"title": title, "url": url})
-    trace = [
-        {
-            "tool_name": "web_search",
-            "status": "ok",
-            "args_summary": "; ".join(query.query for query in queries),
-            "result_summary": (
-                f"{len(result.results)} result(s), {len(result.memory_hits)} memory hit(s)"
-                + (f", warnings={len(result.warnings)}" if result.warnings else "")
-            ),
-        }
-    ]
-    return str(answer or "").strip(), sources, trace
+    from mana_agent.gateway.turn_engine import run_web_research_answer
+
+    return run_web_research_answer(ask_service=ask_service, question=question, root=root, decision=decision)
 
 
 def _should_use_coding_agent_turn(

@@ -87,6 +87,35 @@ def test_cross_user_and_sibling_private_capsules_are_not_returned(service: Capsu
     assert service.query_capsules(CapsuleReadRequest(sibling, context(sibling), allowed_scopes=scopes)) == []
 
 
+def test_revision_sensitive_capsules_follow_source_and_dependency_changes(service: CapsuleService):
+    from mana_agent.memory.freshness import WorkspaceFreshness
+
+    actor = principal(capabilities=("memory.capsule.write.private", "memory.capsule.read.private"))
+    (service.root / "handler.py").write_text("answer = 1", encoding="utf-8")
+    (service.root / "requirements.txt").write_text("fixture==1", encoding="utf-8")
+    snapshot = WorkspaceFreshness(service.root)
+    technical = service.create_capsule(
+        principal=actor, context=context(actor), scope=CapsuleScope.PRIVATE,
+        title="Handler behavior", summary="The handler returns a fixed answer.",
+        content={"revision_sensitive": True, "source_versions": {"handler.py": snapshot.digest("handler.py")},
+                 "dependency_versions": {"requirements.txt": snapshot.digest("requirements.txt")}},
+        origin_type="runtime_observation", origin_id="verification-1", trust_state=TrustState.TOOL_VERIFIED,
+    )
+    preference = service.create_capsule(
+        principal=actor, context=context(actor), scope=CapsuleScope.PRIVATE,
+        title="Handler report preference", summary="Keep handler reports concise.", content={},
+        origin_type="user_preference", origin_id="message-1", trust_state=TrustState.USER_PROVIDED,
+    )
+    service.repository.put(replace(preference, updated_at=utc_now() - timedelta(days=365)))
+    request = CapsuleReadRequest(actor, context(actor), query="handler", allowed_scopes=frozenset({CapsuleScope.PRIVATE}))
+    assert {row.capsule_id for row in service.query_capsules(request)} == {technical.capsule_id, preference.capsule_id}
+    (service.root / "requirements.txt").write_text("fixture==2", encoding="utf-8")
+    assert [row.capsule_id for row in service.query_capsules(request)] == [preference.capsule_id]
+    (service.root / "requirements.txt").write_text("fixture==1", encoding="utf-8")
+    (service.root / "handler.py").write_text("answer = 2", encoding="utf-8")
+    assert [row.capsule_id for row in service.query_capsules(request)] == [preference.capsule_id]
+
+
 def test_namespace_is_derived_from_trusted_context(service: CapsuleService) -> None:
     actor = principal(capabilities=("memory.capsule.write.private",))
     capsule = create_private(service, actor)

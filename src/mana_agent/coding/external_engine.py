@@ -102,7 +102,7 @@ class ExternalCodingEngine(CodingEngine):
             try:
                 learnings = self.global_memory.retrieve_relevant(
                     action_or_query=task.user_request or task.objective,
-                    limit=5,
+                    project_id=str(workspace.repository_path), workspace_root=workspace.worktree_path, limit=5,
                 )
                 if learnings:
                     rules_header = self.global_memory.format_retrieved_rules(learnings)

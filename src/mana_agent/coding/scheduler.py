@@ -111,6 +111,12 @@ def _paths_overlap(left: set[str], right: set[str]) -> bool:
                for a in left for b in right)
 
 
+def repository_scopes_overlap(left: list[str], right: list[str]) -> bool:
+    """Use the same conservative resource aliases as host tool scheduling."""
+    return _paths_overlap({_scope_key(path) for path in left} or {"."},
+                          {_scope_key(path) for path in right} or {"."})
+
+
 def _command_tokens(arguments: dict[str, Any]) -> list[str] | str | None:
     if sum(key in arguments for key in ("argv", "command", "cmd", "script", "commands", "action")) != 1:
         return None

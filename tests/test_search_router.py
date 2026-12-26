@@ -200,3 +200,17 @@ def test_router_decision_override_runs_selected_external_tools(tmp_path) -> None
     assert web.calls == 1
     assert github.calls == 1
     assert {item.source_type for item in result.results} == {"web", "github"}
+
+
+def test_router_rejects_protected_qualifiers_and_deduplicates_before_egress(tmp_path):
+    web, github = _WebProvider(), _GitHubProvider()
+    router = SearchRouter(root=str(tmp_path), config=_config(), providers=SearchProviders(web=web, github=github))
+    duplicate = SearchQuery("latest docs", "web")
+    restricted = SearchQuery("API documentation", "github", exclude_paths=[str(tmp_path / "secret")])
+    selection = SearchDecision(True, ["web", "github"], "Selected sources", 0.9,
+                               [duplicate, restricted, duplicate], max_results=4, mode="both")
+    result = router.run(user_query="latest docs", decision_override=selection, use_memory=False)
+    assert web.calls == 1
+    assert github.calls == 0
+    assert result.decision.queries == [duplicate]
+    assert str(tmp_path) not in " ".join(result.warnings)

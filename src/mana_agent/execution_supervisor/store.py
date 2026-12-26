@@ -230,13 +230,15 @@ class LocalExecutionStore:
         self._lock_handle = None
         self._result_files_lock = threading.Lock()
         self._result_files: dict[str, _ResultFile] = {}
+        self._coverage_cache: tuple[tuple, str] | None = None
         self.last_index_lookup: EscrowIndexLookup | None = None
         self.index_repair_seconds: float = 0.0
         self.result_records_inspected: int = 0
-        if self._result_file_ids():
-            self.ensure_result_index()
-        elif not self._meta_path().is_file():
-            self._write_index_meta_unlocked(empty_coverage_meta(result_count=0))
+        with self.locked():
+            if self._meta_path().is_file() or self._json_count(self.root / "results"):
+                self._ensure_result_index_unlocked()
+            else:
+                self._write_index_meta_unlocked(empty_coverage_meta(result_count=0))
 
     @contextmanager
     def locked(self) -> Iterator[None]:
@@ -513,6 +515,39 @@ class LocalExecutionStore:
                 rows.append(item)
         return sorted(rows, key=lambda item: (item.created_at, item.checkpoint_id))
 
+    @staticmethod
+    def _directory_stamp(path: Path) -> tuple | None:
+        try:
+            stamp = path.stat()
+        except OSError:
+            return None
+        return stamp.st_dev, stamp.st_ino, stamp.st_mtime_ns, stamp.st_ctime_ns, stamp.st_size
+
+    def recovery_checkpoints(self, task_ids: set[str]) -> Callable[[str], tuple[CheckpointRecord | None, int]]:
+        """Scan checkpoint history once per stable recovery snapshot."""
+        directory = self.root / "checkpoints"
+        snapshot: dict[str, tuple[CheckpointRecord, int]] = {}
+        generation = None
+
+        def latest(task_id: str) -> tuple[CheckpointRecord | None, int]:
+            nonlocal generation, snapshot
+            with self.locked():
+                observed = self._directory_stamp(directory)
+                if generation is None or observed != generation:
+                    rows: dict[str, tuple[CheckpointRecord, int]] = {}
+                    for path in directory.glob("*.json"):
+                        item = self.get_checkpoint(path.stem)
+                        if item is None or item.task_id not in task_ids:
+                            continue
+                        previous, count = rows.get(item.task_id, (item, 0))
+                        newest = max(previous, item, key=lambda row: (row.created_at, row.checkpoint_id))
+                        rows[item.task_id] = newest, count + 1
+                    snapshot = rows
+                    generation = observed if self._directory_stamp(directory) == observed else None
+                return snapshot.get(task_id, (None, 0))
+
+        return latest
+
     def save_result(self, result: EscrowResult) -> None:
         with self.locked():
             result_path = self.root / "results" / f"{result.result_id}.json"
@@ -752,11 +787,11 @@ class LocalExecutionStore:
     def _read_index_meta_unlocked(self) -> dict:
         path = self._meta_path()
         if not path.is_file():
-            return empty_coverage_meta(result_count=len(self._result_file_ids()))
+            return empty_coverage_meta(result_count=self._json_count(self.root / "results"))
         try:
             payload = load_json(path)
         except EscrowIndexError:
-            meta = empty_coverage_meta(result_count=len(self._result_file_ids()))
+            meta = empty_coverage_meta(result_count=self._json_count(self.root / "results"))
             meta["coverage"] = "corrupt"
             meta["repair_reason"] = "results_index_meta_corrupt"
             return meta
@@ -770,35 +805,50 @@ class LocalExecutionStore:
         return payload
 
     def _write_index_meta_unlocked(self, meta: dict) -> None:
+        self._coverage_cache = None
         meta = dict(meta)
         meta["updated_at"] = utc_now_iso()
         self._atomic_write(self._meta_path(), meta)
 
-    def _coverage_status_unlocked(self) -> str:
-        meta = self._read_index_meta_unlocked()
-        result_ids = self._result_file_ids()
+    @staticmethod
+    def _json_count(directory: Path) -> int:
+        try:
+            with os.scandir(directory) as entries:
+                return sum(os.path.normcase(entry.name).endswith(".json") for entry in entries)
+        except FileNotFoundError:
+            return 0
+
+    def _coverage_status_unlocked(self, *, fresh: bool = False, meta: dict | None = None) -> str:
+        paths = (self._meta_path(), self.root / "results", *(self.root / name for name in INDEX_DIRECTORIES))
+        signature = tuple(self._directory_stamp(path) for path in paths)
+        if not fresh and self._coverage_cache is not None and self._coverage_cache[0] == signature:
+            return self._coverage_cache[1]
+        if meta is None:
+            meta = self._read_index_meta_unlocked()
         if meta.get("coverage") == "corrupt":
             return "corrupt"
         if meta.get("coverage") != "complete":
             return "incomplete"
-        if int(meta.get("result_count") or 0) != len(result_ids):
+        result_count = self._json_count(self.root / "results")
+        if int(meta.get("result_count") or 0) != result_count:
             return "incomplete"
-        if int(meta.get("indexed_count") or 0) != len(result_ids):
+        if int(meta.get("indexed_count") or 0) != result_count:
             return "incomplete"
         expected_counts = meta.get("index_counts") or {}
         if expected_counts:
             for directory, expected in expected_counts.items():
-                actual = len(list((self.root / directory).glob("*.json"))) if (self.root / directory).is_dir() else 0
-                if int(expected) != actual:
+                if directory not in INDEX_DIRECTORIES or int(expected) != self._json_count(self.root / directory):
                     return "incomplete"
+        if None not in signature and tuple(self._directory_stamp(path) for path in paths) == signature:
+            self._coverage_cache = signature, "complete"
         return "complete"
 
     def _ensure_result_index_unlocked(self) -> dict:
         meta = self._read_index_meta_unlocked()
-        result_ids = self._result_file_ids()
-        coverage = self._coverage_status_unlocked()
+        coverage = self._coverage_status_unlocked(fresh=True, meta=meta)
         if coverage == "complete":
             return meta
+        result_ids = self._result_file_ids()
         meta["coverage"] = "migrating" if coverage != "corrupt" else "corrupt"
         meta["result_count"] = len(result_ids)
         meta["repair_reason"] = meta.get("repair_reason") or (
@@ -976,10 +1026,13 @@ class LocalExecutionStore:
             raise EscrowIndexError(str(exc), code=exc.code) from exc
 
         def resolve() -> EscrowIndexLookup:
-            coverage = self._coverage_status_unlocked()
+            path = index_path(self.root, directory, identity)
+            # A negative answer needs fresh inventory coverage, including on
+            # filesystems with coarse directory timestamps.
+            coverage = self._coverage_status_unlocked(fresh=not path.is_file())
             if coverage != "complete":
                 self._ensure_result_index_unlocked()
-                coverage = self._coverage_status_unlocked()
+                coverage = self._coverage_status_unlocked(fresh=True)
             if coverage != "complete":
                 return lookup_payload(
                     status=EscrowIndexStatus.INCOMPLETE_COVERAGE
@@ -991,7 +1044,6 @@ class LocalExecutionStore:
                     error_code="RESULT_INDEX_INCOMPLETE",
                     error_message="escrow index coverage is incomplete; absence is not confirmed",
                 )
-            path = index_path(self.root, directory, identity)
             if not path.is_file():
                 return lookup_payload(
                     status=EscrowIndexStatus.CONFIRMED_ABSENCE,

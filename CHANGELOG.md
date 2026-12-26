@@ -4,6 +4,16 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
+### P2 learning and runtime
+
+- 2026-12-26 — Rank model-selected external search results and validate
+  queries before dispatch. Filter scoped memory by current sources and
+  dependencies. Learn from matched and independently verified repairs.
+  Reuse equivalent investigations, serialize conflicting work, and reduce
+  redundant supervisor recovery and result-index reads.
+  Keep P2-E0 offline acceptance separate from empirical qualification.
+  Use the [P2 reproduction commands](docs/evals/p2-runtime.md#offline-validation).
+
 ### Desktop
 
 - 2026-12-25 — Retry transient Windows model-cache replacements and serialize

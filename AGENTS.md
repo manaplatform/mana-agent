@@ -375,10 +375,21 @@ reproducible evidence from the native path. See [Semantic progress verification]
 
 Treat entry-routing confidence as advisory. Preserve the validated route,
 explicit user modes, and the gateway's authority. Use calibrated confidence
-only for the exact current provider evidence and decision contract. Keep
-scripted replay separate from empirical provider coverage and leave P2-E0
-open until the agreed provider and task scope qualifies. See the
+only for the exact current provider evidence and decision contract. Track
+offline P2-E0 implementation acceptance separately from empirical coverage.
+The deferred provider qualification does not block P2-E1 through P2-E5
+implementation. Empirical qualification still requires evidence across the
+agreed provider and task scope. See the
 [P2-E0 entry-routing evaluation](docs/evals/p2-e0.md).
+
+Before public search dispatch, validate and sanitize the model-selected query
+and all provider qualifiers. Preserve source attribution and treat results as
+untrusted. Rank memory after scope authorization. Keep older learned records
+in scoped history until a current, independent verification receipt qualifies
+them. Reuse equivalent read-only investigations through their canonical
+TaskBoard child and serialize overlapping or unknown effects. During recovery,
+retain fresh attempt and generation checks and require authoritative index
+coverage for escrow absence. See [P2 runtime implementation](docs/evals/p2-runtime.md).
 
 ### Rule 83 — Emit shared telemetry
 Use the shared versioned observability contract from existing execution owners. Keep tool measurements at centralized admission and execution boundaries, with adapters for external engines. Preserve correlation and bounded, content-minimizing capture.

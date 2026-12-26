@@ -105,6 +105,8 @@ class SearchMemoryRecord:
     tags: list[str] = field(default_factory=list)
     used_in_answer: bool = False
     negative: bool = False
+    published_at: str | None = None
+    updated_at: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

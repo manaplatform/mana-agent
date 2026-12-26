@@ -24,6 +24,7 @@ def test_web_research_executes_only_the_model_selected_compact_query(monkeypatch
         def run(self, **kwargs):  # noqa: ANN003
             captured["decision"] = kwargs["decision_override"]
             return SimpleNamespace(
+                decision=kwargs["decision_override"],
                 context_block=lambda **_kwargs: "External Search Context: result",
                 results=[],
                 memory_hits=[],

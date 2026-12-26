@@ -22,7 +22,7 @@ TRANSIENT_PATTERNS = [
     re.compile(r"\b(502|503|504)\s+(Bad Gateway|Service Unavailable|Gateway Timeout)\b", re.IGNORECASE),
     re.compile(r"\b(connection\s+reset|connection\s+refused|network\s+unreachable|temporary\s+failure)\b", re.IGNORECASE),
     re.compile(r"\b(rate\s+limit|too\s+many\s+requests|429)\b", re.IGNORECASE),
-    re.compile(r"\b(operation\s+cancelled|task\s+was\s+cancelled|user_cancelled)\b", re.IGNORECASE),
+    re.compile(r"\b(?:(?:operation|task|request)\s+(?:was\s+)?cancell?ed|user_cancell?ed)\b", re.IGNORECASE),
     re.compile(r"\b(ETIMEDOUT|ECONNRESET|ECONNREFUSED)\b", re.IGNORECASE),
 ]
 
@@ -52,6 +52,14 @@ class MemoryLearningEngine:
 
     def __init__(self, promotion_threshold: int = 3) -> None:
         self.promotion_threshold = promotion_threshold
+
+    def verify_project_repair(self, memory: LearningMemory) -> None:
+        """Credit an independently verified repair after the store claims its receipt."""
+        if memory.status in {LearningStatus.CANDIDATE, LearningStatus.VERIFIED}:
+            memory.status = LearningStatus.VERIFIED
+            memory.is_hypothesis = False
+            memory.success_count += 1
+            memory.confidence = min(1.0, 0.7 + 0.1 * memory.success_count)
 
     def is_transient_error(self, error: str) -> bool:
         """Identify transient failures (outages, network disconnects, rate limits, user cancellation)."""

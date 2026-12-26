@@ -8879,10 +8879,12 @@ class AgentChatGateway:
             MultiTaskChildResult,
             MultiTaskError,
             MultiTaskOrchestrator,
+            MultiTaskPlan,
         )
 
         board = self._lane_coordinator.taskboard
         normalized_request = " ".join(text.split())
+        saved_plan = None
         if not reuse_root_task_id:
             for execution in self._lane_coordinator.executions:
                 if execution.parent_task_id or execution.session_id != context.session_id:
@@ -8919,6 +8921,7 @@ class AgentChatGateway:
                 )
         if reuse_root_task_id:
             root_task = board.get_task(reuse_root_task_id)
+            saved_plan = root_task.routing_evidence.get("compound_plan")
             if root_task.status in {
                 TaskStatus.FAILED,
                 TaskStatus.BLOCKED,
@@ -8932,7 +8935,7 @@ class AgentChatGateway:
                 root_task.task_id,
                 entry_route="multi_task",
                 owning_lane="research",
-                routing_evidence=decision.to_dict(),
+                routing_evidence=dict(decision.to_dict(), **({"compound_plan": saved_plan} if saved_plan else {})),
                 aggregate_progress=root_task.aggregate_progress or "0/? completed",
             )
         else:
@@ -8973,17 +8976,24 @@ class AgentChatGateway:
             ),
         )
         try:
-            plan = orchestrator.decompose(
-                user_prompt=text,
-                context={
-                    "entry_route": decision.to_dict(),
-                    "conversation": context.to_dict(),
-                    "routes": self._entry_route_registry.snapshot(),
-                    "workspace_id": board.store.workspace_id,
-                    "repository_id": board.store.repository_id,
-                },
-            )
-        except MultiTaskError as exc:
+            if saved_plan is not None and recovery_action in {"resume_checkpoint", "retry_task"}:
+                plan = MultiTaskPlan.model_validate(saved_plan)
+            else:
+                plan = orchestrator.decompose(
+                    user_prompt=text,
+                    context={
+                        "entry_route": decision.to_dict(),
+                        "conversation": context.to_dict(),
+                        "routes": self._entry_route_registry.snapshot(),
+                        "workspace_id": board.store.workspace_id,
+                        "repository_id": board.store.repository_id,
+                    },
+                )
+            if saved_plan is None:
+                board.update_orchestration(root_task.task_id, routing_evidence={
+                    **decision.to_dict(), "compound_plan": plan.model_dump(mode="json"),
+                })
+        except (MultiTaskError, ValueError) as exc:
             board.update_status(root_task.task_id, TaskStatus.FAILED, reason=str(exc))
             return ChatTurnResult(
                 answer=str(exc),
@@ -9129,7 +9139,10 @@ class AgentChatGateway:
 
         def execute_child(item: Any, child_task_id: str) -> MultiTaskChildResult:
             selected_task = board.get_task(child_task_id)
-            if selected_task.task_kind in {"investigation", "understanding"}:
+            if (item.task_kind != selected_task.task_kind or item.investigation_scope != selected_task.investigation_scope):
+                return MultiTaskChildResult(item.local_id, child_task_id, selected_task.title, selected_task.entry_route,
+                                            "blocked", blocker="The child effect or scope changed after scheduling")
+            if item.task_kind in {"investigation", "understanding"}:
                 completed = self.mode_workflow.execute_investigation_task(child_task_id)
                 return MultiTaskChildResult(item.local_id, child_task_id, completed.title, completed.entry_route,
                     "completed" if completed.status == TaskStatus.DONE else "blocked", result=completed.result_summary,
@@ -9274,14 +9287,35 @@ class AgentChatGateway:
                     blocker=str(exc),
                 )
 
+        supervisor = self._lane_coordinator.execution_supervisor
+
+        def root_cancelled() -> bool:
+            return (root_reservation.execution.state == LaneTaskState.CANCELLED
+                    or supervisor.cancellation_requested(root_reservation.execution.task_id))
+
+        def cancel_investigation(child_id: str) -> bool:
+            child = supervisor.store.get_task_or_none(child_id)
+            if child is not None and child.attempt_id and child.parent_task_id == root_task.task_id:
+                from mana_agent.execution_supervisor.errors import StaleLeaseError
+
+                try:
+                    supervisor.cancel_attempt(child_id, attempt_id=child.attempt_id, reason="Compound request was cancelled")
+                    return True
+                except StaleLeaseError:
+                    return False
+            return False
+
         results = orchestrator.execute(
             root_task_id=root_task.task_id,
             plan=plan,
             execute_child=execute_child,
-            is_cancelled=lambda: (
-                root_reservation.execution.state == LaneTaskState.CANCELLED
-            ),
+            is_cancelled=root_cancelled,
+            cancel_investigation=cancel_investigation,
         )
+        if recovery_action == "replan":
+            board.update_orchestration(root_task.task_id, routing_evidence={
+                **decision.to_dict(), "compound_plan": plan.model_dump(mode="json"),
+            })
         child_payloads = [asdict(item) for item in results]
         for child_result in results:
             supervised_child = (
@@ -9306,7 +9340,7 @@ class AgentChatGateway:
         ]
         finished_root_state: str = ""
         finished_root_error: str = ""
-        if root_reservation.execution.state == LaneTaskState.CANCELLED:
+        if root_cancelled():
             overall = "cancelled"
             finished_root_state = LaneTaskState.CANCELLED.value
         elif statuses <= {"completed", "skipped"}:
