@@ -73,7 +73,10 @@ jobs:
         run: |
           python scripts/benchmark_adaptive_context.py --split calibration --require-clean --output "$RUNNER_TEMP/p1-e2/calibration"
           python scripts/benchmark_adaptive_context.py --split held-out --require-clean --output "$RUNNER_TEMP/p1-e2/held-out"
-          python -m pytest -q tests/context_cost/test_adaptive_selection.py +            tests/gateway/test_debug_plan_mode_contract.py +            -k 'adaptive_selection or honors_host_accounting_denial or verifies_after_advisory_usage or checkout_identity' +            --junitxml="$RUNNER_TEMP/p1-e2/runtime.xml"
+          python -m pytest -q tests/context_cost/test_adaptive_selection.py \
+            tests/gateway/test_debug_plan_mode_contract.py \
+            -k 'adaptive_selection or honors_host_accounting_denial or verifies_after_advisory_usage or checkout_identity' \
+            --junitxml="$RUNNER_TEMP/p1-e2/runtime.xml"
 
       - name: Calibrate and evaluate verification intelligence
         run: |
