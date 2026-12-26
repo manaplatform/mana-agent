@@ -274,33 +274,69 @@ def test_investigation_recovery_checks_saved_assignment_at_dispatch(board, monke
 def test_executor_adopts_new_tasks_without_an_investigation_barrier(board, complete_supervised_task):
     from threading import Event
     from mana_agent.multi_agent.runtime.multi_task_orchestrator import MultiTaskChildResult, MultiTaskItem, MultiTaskOrchestrator, MultiTaskPlan
-    root = board.create_task(title="Goal", user_request="Implement while investigating an independent question")
+    root = board.create_task(title="Goal", user_request="Investigate independent repository components")
     requirement = EvidenceRequirement(requirement_id="independent", objective="Inspect independent behavior",
         acceptance_criteria=("Cite independent evidence",))
-    plan = MultiTaskPlan(goal=root.user_request, reason="Independent work", final_acceptance_criteria=["Implement"], tasks=[
-        MultiTaskItem(local_id="code", title="Code", request="Implement", acceptance_criteria=["Change implemented"], reason="Ready"),
+    plan = MultiTaskPlan(goal=root.user_request, reason="Independent work", final_acceptance_criteria=["Cite current sources"], tasks=[
+        MultiTaskItem(local_id="discover", title="Discover", request="Inspect the entry path", task_kind="understanding",
+            investigation_scope=["entry"], evidence_requirements=[requirement],
+            acceptance_criteria=["Cite the entry path"], reason="Ready"),
         MultiTaskItem(local_id="inspect", title="Inspect", request="Independent question", task_kind="investigation",
             investigation_scope=["src"], evidence_requirements=[requirement.model_dump(mode="json")],
             acceptance_criteria=["Cite independent evidence"], reason="Independent")])
     investigation_started, late_finished = Event(), Event()
+    late_task_ids = []
     executor = MultiTaskOrchestrator(llm=None, taskboard=board, maximum_concurrency=2)
+
     def execute(item, task_id):
         if item.local_id == "inspect":
             investigation_started.set()
-            assert late_finished.wait(3), "New ready work should execute while this investigation is active"
+            assert late_finished.wait(5), "An independent ready investigation should run while this one is active"
             board.update_status(task_id, TaskStatus.BLOCKED, reason="Independent evidence remains unavailable")
             return MultiTaskChildResult(item.local_id, task_id, item.title, "repository", "blocked")
-        if item.local_id == "code":
-            assert investigation_started.wait(3)
-            board.create_child_task(root.task_id, title="Late ready work", user_request="Verify implementation",
-                decomposition_local_id="late", acceptance_criteria=["Return observable result"])
+        if item.local_id == "discover":
+            assert investigation_started.wait(5)
+            late = ensure_investigation(board, parent_task_id=root.task_id, objective="Read deployment docs",
+                scope=["docs"], requirements=[requirement], owner_agent_id="coding", decision_id="selected")
+            late_task_ids.append(late.task_id)
         complete_supervised_task(board, task_id)
-        if item.local_id == "late":
+        if task_id in late_task_ids:
+            assert item.task_kind == "investigation"
+            assert item.investigation_scope == ["docs"]
             late_finished.set()
         return MultiTaskChildResult(item.local_id, task_id, item.title, "repository", "completed")
+
     results = {result.local_id: result for result in executor.execute(root_task_id=root.task_id, plan=plan, execute_child=execute)}
-    assert results["code"].status == results["late"].status == "completed"
+    assert results["discover"].status == results[late_task_ids[0]].status == "completed"
     assert results["inspect"].status == "blocked"
+
+
+def test_executor_adopts_child_created_by_the_last_active_worker(board, complete_supervised_task):
+    from mana_agent.multi_agent.runtime.multi_task_orchestrator import (
+        MultiTaskChildResult, MultiTaskItem, MultiTaskOrchestrator, MultiTaskPlan,
+    )
+
+    root = board.create_task(title="Goal", user_request="Implement, then verify")
+    plan = MultiTaskPlan(goal=root.user_request, reason="Ordered work", final_acceptance_criteria=["Verified"], tasks=[
+        MultiTaskItem(local_id=key, title=key, request=key, acceptance_criteria=["Verified"], reason="Selected",
+                      depends_on=dependencies)
+        for key, dependencies in [("first", []), ("second", ["first"])]
+    ])
+    executed = []
+
+    def execute(item, task_id):
+        executed.append(item.local_id)
+        if item.local_id == "second":
+            board.create_child_task(root.task_id, title="Follow-up", user_request="Confirm the outcome",
+                                    decomposition_local_id="late", acceptance_criteria=["Verified"], depends_on=[task_id])
+        complete_supervised_task(board, task_id)
+        return MultiTaskChildResult(item.local_id, task_id, item.title, "repository", "completed")
+
+    results = MultiTaskOrchestrator(llm=None, taskboard=board, maximum_concurrency=2).execute(
+        root_task_id=root.task_id, plan=plan, execute_child=execute,
+    )
+    assert executed == ["first", "second", "late"]
+    assert [item.status for item in results] == ["completed"] * 3
 
 
 def test_executor_rejects_worker_completion_without_durable_verification(board):

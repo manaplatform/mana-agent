@@ -50,7 +50,7 @@ def taskboard_wakeup(root_task_id):
     from mana_agent.services.execution_event_hub import get_execution_event_hub
     wakeup = Event()
     def changed(event):
-        if event.get("root_task_id") == root_task_id or event.get("task_id") == root_task_id:
+        if root_task_id in (event.get("root_task_id"), event.get("parent_task_id"), event.get("task_id")):
             kind = event.get("type") or event.get("event_type")
             if kind in {"task.updated", "task.created", "task.cancelled"} or (event.get("metadata") or {}).get("evidence_id"):
                 wakeup.set()
@@ -259,7 +259,20 @@ class MultiTaskOrchestrator:
         return plan
 
     def create_children(self, *, root_task_id: str, plan: MultiTaskPlan) -> dict[str, str]:
+        with self.taskboard.transaction():
+            self.taskboard.refresh()
+            mapping = self._persist_children(root_task_id, plan)
+        record_current(
+            "multi_task.children_persisted",
+            {"root_task_id": root_task_id, "local_id_map": mapping,
+             "duplicate_investigations": len(mapping) - len(set(mapping.values()))},
+        )
+        return mapping
+
+    def _persist_children(self, root_task_id: str, plan: MultiTaskPlan) -> dict[str, str]:
         root = self.taskboard.get_task(root_task_id)
+        plan_payload = plan.model_dump(mode="json")
+        reusing_plan = root.routing_evidence.get("compound_plan") == plan_payload
         existing = dict(root.decomposition_id_map)
         for child in self.taskboard.list_tasks(parent_task_id=root_task_id):
             if child.decomposition_local_id:
@@ -280,14 +293,21 @@ class MultiTaskOrchestrator:
                 current = self.taskboard.get_task(existing_id)
                 if (current.parent_task_id != root_task_id or current.user_request != item.request
                         or current.acceptance_criteria != item.acceptance_criteria
-                        or current.depends_on != dependencies
+                        or (not reusing_plan and current.depends_on != dependencies)
                         or current.preferred_parallelism != item.preferred_parallelism):
                     raise MultiTaskError("Saved child identity conflicts with its admitted request or prerequisites")
                 if current.status == TaskStatus.NEW and current.task_kind == "general" and not current.evidence_requirements:
                     self._configure_child(existing_id, item)
-                elif (current.task_kind != item.task_kind or current.investigation_scope != item.investigation_scope
-                      or current.evidence_requirements != requirements):
-                    raise MultiTaskError("Saved child identity conflicts with its admitted effect or scope")
+                else:
+                    # A running investigation can bind fresh evidence to its
+                    # requirements. The requirement definitions stay fixed.
+                    current_requirements = [EvidenceRequirement.model_validate(row).model_dump(mode="json", exclude={"evidence"})
+                                            for row in current.evidence_requirements]
+                    planned_requirements = [entry.model_dump(mode="json", exclude={"evidence"})
+                                            for entry in item.evidence_requirements]
+                    if (current.task_kind != item.task_kind or current.investigation_scope != item.investigation_scope
+                            or current_requirements != planned_requirements):
+                        raise MultiTaskError("Saved child identity conflicts with its admitted effect or scope")
                 mapping[item.local_id] = existing_id
                 if item.task_kind in _EVIDENCE_TASK_KINDS:
                     equivalent.setdefault(key, existing_id)
@@ -317,14 +337,10 @@ class MultiTaskOrchestrator:
         root = self.taskboard.get_task(root_task_id)
         root.acceptance_criteria = list(plan.final_acceptance_criteria)
         root.plan = [plan.reason]
+        root.routing_evidence["compound_plan"] = plan_payload
         root.decomposition_id_map.update(mapping)
         root.child_task_ids = list(dict.fromkeys([*root.child_task_ids, *mapping.values()]))
         self.taskboard.save()
-        record_current(
-            "multi_task.children_persisted",
-            {"root_task_id": root_task_id, "local_id_map": mapping,
-             "duplicate_investigations": len(mapping) - len(set(mapping.values()))},
-        )
         return mapping
 
     def _configure_child(self, child_id: str, item: MultiTaskItem) -> None:
@@ -343,7 +359,7 @@ class MultiTaskOrchestrator:
         cancel_investigation: Callable[[str], bool] | None = None,
     ) -> list[MultiTaskChildResult]:
         mapping = self.create_children(root_task_id=root_task_id, plan=plan)
-        by_id = {item.local_id: item for item in plan.tasks
+        by_id = {item.local_id: item.model_copy(deep=True) for item in plan.tasks
                  if item.local_id == self.taskboard.get_task(mapping[item.local_id]).decomposition_local_id}
         mapping = {local_id: mapping[local_id] for local_id in by_id}
         results: dict[str, MultiTaskChildResult] = {}
@@ -359,24 +375,36 @@ class MultiTaskOrchestrator:
             TaskStatus.WAITING_FOR_TOOLS: "awaiting_approval",
         }
         with taskboard_wakeup(root_task_id) as wakeup, ThreadPoolExecutor(max_workers=self.maximum_concurrency, thread_name_prefix="mana-multi-task") as pool:
-            while pending or running:
+            while True:
                 wakeup.clear()
                 self.taskboard.refresh()
-                current_tasks = self.taskboard.list_tasks(root_task_id=root_task_id)
+                current_tasks = self.taskboard.list_tasks(parent_task_id=root_task_id)
                 reverse = {task_id: local_id for local_id, task_id in mapping.items()}
                 for task in current_tasks:
-                    if task.task_id == root_task_id or task.parent_task_id != root_task_id:
+                    if task.task_id in reverse:
                         continue
-                    local_id = reverse.get(task.task_id) or task.decomposition_local_id or task.task_id
-                    if local_id not in by_id:
-                        mapping[local_id] = task.task_id
-                        reverse[task.task_id] = local_id
+                    local_id = task.decomposition_local_id
+                    # TaskBoard evidence keys can exceed the model's local ID
+                    # limit. The durable child ID also disambiguates reused keys.
+                    if not local_id or len(local_id) > 64 or local_id in by_id:
+                        local_id = task.task_id
+                    if local_id in by_id:
+                        raise MultiTaskError("A TaskBoard child conflicts with an admitted execution identity")
+                    mapping[local_id] = task.task_id
+                    reverse[task.task_id] = local_id
+                    try:
                         by_id[local_id] = MultiTaskItem(local_id=local_id, title=task.title, request=task.user_request,
                             acceptance_criteria=task.acceptance_criteria, reason="Model-directed TaskBoard update",
                             task_kind=task.task_kind, investigation_scope=task.investigation_scope,
                             evidence_requirements=task.evidence_requirements,
                             preferred_parallelism=task.preferred_parallelism)
-                        pending.add(local_id)
+                    except ValueError as exc:
+                        raise MultiTaskError(f"TaskBoard child {task.task_id} needs a valid scope and acceptance contract") from exc
+                    pending.add(local_id)
+                # A settling child may have published a new ready sibling.
+                # Always refresh once more before concluding the graph is done.
+                if not pending and not running:
+                    break
                 for local_id in list(pending):
                     task = self.taskboard.get_task(mapping[local_id])
                     unknown = [dep for dep in task.depends_on if dep not in reverse]

@@ -8989,10 +8989,6 @@ class AgentChatGateway:
                         "repository_id": board.store.repository_id,
                     },
                 )
-            if saved_plan is None:
-                board.update_orchestration(root_task.task_id, routing_evidence={
-                    **decision.to_dict(), "compound_plan": plan.model_dump(mode="json"),
-                })
         except (MultiTaskError, ValueError) as exc:
             board.update_status(root_task.task_id, TaskStatus.FAILED, reason=str(exc))
             return ChatTurnResult(
@@ -9305,17 +9301,24 @@ class AgentChatGateway:
                     return False
             return False
 
-        results = orchestrator.execute(
-            root_task_id=root_task.task_id,
-            plan=plan,
-            execute_child=execute_child,
-            is_cancelled=root_cancelled,
-            cancel_investigation=cancel_investigation,
-        )
-        if recovery_action == "replan":
-            board.update_orchestration(root_task.task_id, routing_evidence={
-                **decision.to_dict(), "compound_plan": plan.model_dump(mode="json"),
-            })
+        try:
+            results = orchestrator.execute(
+                root_task_id=root_task.task_id,
+                plan=plan,
+                execute_child=execute_child,
+                is_cancelled=root_cancelled,
+                cancel_investigation=cancel_investigation,
+            )
+        except MultiTaskError as exc:
+            cancelled = root_cancelled()
+            if not cancelled:
+                self._lane_coordinator.mark_blocked(root_reservation.execution.task_id, reason=str(exc))
+            return ChatTurnResult(
+                answer=str(exc), error="multi_task_cancelled" if cancelled else "multi_task_graph_blocked",
+                mode="route-multi-task-error", decision=decision,
+                payload={"route": "multi_task", "root_task_id": root_task.task_id,
+                         "overall_status": "cancelled" if cancelled else "blocked"},
+            )
         child_payloads = [asdict(item) for item in results]
         for child_result in results:
             supervised_child = (

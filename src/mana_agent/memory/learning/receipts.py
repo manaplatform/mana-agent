@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from mana_agent.coding.verification_evidence import qualifies_for_completion
+from mana_agent.coding.verification_evidence import pytest_input_paths, qualifies_for_completion
 from mana_agent.evals.ids import stable_hash
 from mana_agent.memory.freshness import WorkspaceFreshness
 from mana_agent.utils.redaction import redact_secrets
@@ -73,7 +73,15 @@ def verified_repairs(
         tests = tuple(sorted(test for test in set(before["failed_tests"]) & set(receipt.get("verified_scope", ()))
                              if test in inputs and previous.get(test) == inputs[test] and test not in changed))
         bound = sources | inputs
-        if not repaired or not tests or len(bound) > 48 or not snapshot.matches(bound):
+        if not repaired or not tests or len(bound) > 48:
+            continue
+        # A changed pytest configuration, fixture module or verifier input can
+        # turn a failure into a pass independently of the source repair.
+        harness = pytest_input_paths(snapshot.root, receipt["argv"], receipt.get("cwd", "."), before["failed_tests"])
+        check_inputs = set(before.get("input_versions") or {}) | inputs.keys()
+        fixed_inputs = (check_inputs - set(repaired)) | harness
+        if (any(path in changed or path not in previous or previous[path] != bound.get(path) for path in fixed_inputs)
+                or not snapshot.matches(bound)):
             continue
         key = stable_hash([task_id, attempt, operation])
         argv = redact_secrets(" ".join(receipt["argv"])[:500])

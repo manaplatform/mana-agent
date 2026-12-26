@@ -848,6 +848,7 @@ class LocalExecutionStore:
         coverage = self._coverage_status_unlocked(fresh=True, meta=meta)
         if coverage == "complete":
             return meta
+        inventory_drift = meta.get("coverage") == "complete"
         result_ids = self._result_file_ids()
         meta["coverage"] = "migrating" if coverage != "corrupt" else "corrupt"
         meta["result_count"] = len(result_ids)
@@ -878,7 +879,8 @@ class LocalExecutionStore:
                 self._write_index_meta_unlocked(meta)
                 processed = 0
         # Finish remaining coverage, including a rebuild when counts drifted.
-        if coverage == "corrupt" or int(meta.get("indexed_count") or 0) != len(result_ids) or cursor != (result_ids[-1] if result_ids else ""):
+        if (inventory_drift or coverage == "corrupt" or int(meta.get("indexed_count") or 0) != len(result_ids)
+                or cursor != (result_ids[-1] if result_ids else "")):
             indexed = 0
             for result_id in result_ids:
                 item = self.get_result(result_id)
@@ -1029,7 +1031,11 @@ class LocalExecutionStore:
             path = index_path(self.root, directory, identity)
             # A negative answer needs fresh inventory coverage, including on
             # filesystems with coarse directory timestamps.
-            coverage = self._coverage_status_unlocked(fresh=not path.is_file())
+            indexed = path.is_file()
+            coverage = self._coverage_status_unlocked(fresh=not indexed)
+            if indexed and not path.is_file():
+                coverage = self._coverage_status_unlocked(fresh=True)
+                indexed = False
             if coverage != "complete":
                 self._ensure_result_index_unlocked()
                 coverage = self._coverage_status_unlocked(fresh=True)
@@ -1045,6 +1051,10 @@ class LocalExecutionStore:
                     error_message="escrow index coverage is incomplete; absence is not confirmed",
                 )
             if not path.is_file():
+                # Coverage may have been cached for a path that disappeared
+                # after the first stat. Confirm the negative with a fresh scan.
+                if indexed and self._coverage_status_unlocked(fresh=True) != "complete":
+                    raise EscrowIndexError("escrow coverage changed during lookup", code="RESULT_INDEX_INCOMPLETE")
                 return lookup_payload(
                     status=EscrowIndexStatus.CONFIRMED_ABSENCE,
                     identity=identity,
@@ -1054,6 +1064,8 @@ class LocalExecutionStore:
             try:
                 payload = load_json(path)
                 result_ids = result_ids_from_index(payload)
+                if not result_ids:
+                    raise EscrowIndexError("escrow index entry is empty", code="RESULT_INDEX_CORRUPT")
             except EscrowIndexError:
                 meta = self._read_index_meta_unlocked()
                 meta["coverage"] = "corrupt"
@@ -1061,12 +1073,15 @@ class LocalExecutionStore:
                 self._write_index_meta_unlocked(meta)
                 path.unlink(missing_ok=True)
                 self._ensure_result_index_unlocked()
+                coverage = self._coverage_status_unlocked(fresh=True)
+                if coverage != "complete":
+                    raise EscrowIndexError("escrow coverage is incomplete after repair", code="RESULT_INDEX_INCOMPLETE")
                 if not path.is_file():
                     return lookup_payload(
                         status=EscrowIndexStatus.CONFIRMED_ABSENCE,
                         identity=identity,
                         identity_kind=identity_kind,
-                        coverage=self._coverage_status_unlocked(),
+                        coverage=coverage,
                     )
                 payload = load_json(path)
                 result_ids = result_ids_from_index(payload)
@@ -1088,13 +1103,7 @@ class LocalExecutionStore:
                         error_message="indexed escrow result is missing",
                     )
             if not rows:
-                return lookup_payload(
-                    status=EscrowIndexStatus.CONFIRMED_ABSENCE,
-                    identity=identity,
-                    identity_kind=identity_kind,
-                    records_inspected=inspected,
-                    coverage=coverage,
-                )
+                raise EscrowIndexError("escrow index entry has no valid payloads", code="RESULT_INDEX_CORRUPT")
             stale = [
                 item for item in rows
                 if identity_kind == "task" and identity not in {item.task_id, item.execution_id}

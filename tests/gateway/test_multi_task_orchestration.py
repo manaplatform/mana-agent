@@ -406,6 +406,41 @@ def test_resume_materialization_does_not_duplicate_persisted_children(tmp_path: 
     assert len(board.get_task(root.task_id).child_task_ids) == 2
 
 
+def test_saved_plan_keeps_current_taskboard_dependencies_and_bound_evidence(tmp_path: Path) -> None:
+    board = TaskBoard(tmp_path)
+    root = _root(board)
+    plan = _plan(_investigation("inspect", "src/config.py"), _item("other"))
+    mapping = MultiTaskOrchestrator(llm=None, taskboard=board).create_children(root_task_id=root.task_id, plan=plan)
+    child = board.get_task(mapping["inspect"])
+    requirement = {**child.evidence_requirements[0], "evidence": [{"evidence_id": "observed", "revision": 1}]}
+    board.update_task(child.task_id, evidence_requirements=[requirement], depends_on=[mapping["other"]])
+
+    restored = TaskBoard(tmp_path)
+    saved_plan = MultiTaskPlan.model_validate(restored.get_task(root.task_id).routing_evidence["compound_plan"])
+    assert MultiTaskOrchestrator(llm=None, taskboard=restored).create_children(
+        root_task_id=root.task_id, plan=saved_plan,
+    ) == mapping
+    assert restored.get_task(child.task_id).depends_on == [mapping["other"]]
+    assert restored.get_task(child.task_id).evidence_requirements == [requirement]
+
+
+def test_conflicting_replan_cannot_replace_the_persisted_graph(tmp_path: Path) -> None:
+    board = TaskBoard(tmp_path)
+    root = _root(board)
+    plan = _plan(_item("a"), _item("b"))
+    orchestrator = MultiTaskOrchestrator(llm=None, taskboard=board)
+    mapping = orchestrator.create_children(root_task_id=root.task_id, plan=plan)
+    changed = _item("a").model_copy(update={"request": "An unrelated action"})
+    with pytest.raises(MultiTaskError, match="Saved child identity conflicts"):
+        orchestrator.create_children(root_task_id=root.task_id, plan=_plan(_item("new"), changed))
+
+    restored = TaskBoard(tmp_path)
+    current = restored.get_task(root.task_id)
+    assert current.routing_evidence["compound_plan"] == plan.model_dump(mode="json")
+    assert current.decomposition_id_map == mapping
+    assert {task.task_id for task in restored.list_tasks(parent_task_id=root.task_id)} == set(mapping.values())
+
+
 def test_taskboard_refresh_preserves_supervised_child_completion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, complete_supervised_task
 ) -> None:

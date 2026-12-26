@@ -384,10 +384,12 @@ agreed provider and task scope. See the
 
 Before public search dispatch, validate and sanitize the model-selected query
 and all provider qualifiers. Preserve source attribution and treat results as
-untrusted. Rank memory after scope authorization. Keep older learned records
+untrusted. Rank memory after scope authorization and require a canonical
+capsule for provider-backed capsule retrieval. Keep older learned records
 in scoped history until a current, independent verification receipt qualifies
 them. Reuse equivalent read-only investigations through their canonical
-TaskBoard child and serialize overlapping or unknown effects. During recovery,
+TaskBoard child and serialize overlapping or unknown effects. Adopt ready
+TaskBoard children before settling the compound graph. During recovery,
 retain fresh attempt and generation checks and require authoritative index
 coverage for escrow absence. See [P2 runtime implementation](docs/evals/p2-runtime.md).
 

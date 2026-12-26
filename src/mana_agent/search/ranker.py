@@ -54,7 +54,10 @@ def _published(result: SearchResult) -> datetime | None:
     return None
 
 
-def rank_results(results: list[SearchResult], *, query: str = "", as_of: datetime | None = None) -> list[SearchResult]:
+def rank_results(
+    results: list[SearchResult], *, query: str = "", as_of: datetime | None = None,
+    preserve_query_warnings: bool = False,
+) -> list[SearchResult]:
     now = as_of or datetime.now(timezone.utc)
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
@@ -71,11 +74,13 @@ def rank_results(results: list[SearchResult], *, query: str = "", as_of: datetim
         relevance = (len(terms & title) * 2 + len(terms & content)) / (3 * len(terms)) if terms else 0.0
         official = host in OFFICIAL_DOMAINS or host.endswith(".gov")
         version = _version(f"{result.title} {urlsplit(result.url).path}")
-        mismatch = bool(requested and version and requested[:len(version)] != version[:len(requested)])
+        prior = result.metadata.get("external_ranking", {}) if preserve_query_warnings else {}
+        mismatch = bool(prior.get("version_mismatch")
+                        or requested and version and requested[:len(version)] != version[:len(requested)])
         stamp = _published(result)
         days_old = max(0, (now - stamp).days) if stamp is not None else None
         freshness = 0.12 * 180 / (180 + days_old) if days_old is not None else 0.0
-        stale = bool(wants_current and days_old is not None and days_old > 730)
+        stale = bool(prior.get("possibly_outdated") or wants_current and days_old is not None and days_old > 730)
         confidence = min(1.0, max(0.0, result.confidence)) if math.isfinite(result.confidence) else 0.0
         original = result.source_type == "github" and result.metadata.get("fork") is False
         score = (0.55 * relevance + 0.16 * confidence + 0.17 * official + 0.06 * original

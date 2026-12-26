@@ -89,7 +89,12 @@ jobs:
         run: |
           python scripts/benchmark_external_search.py --split calibration --require-clean --output "$RUNNER_TEMP/p2/calibration"
           python scripts/benchmark_external_search.py --split held-out --require-clean --output "$RUNNER_TEMP/p2/held-out"
-          python -m pytest -q tests/test_search_decision.py tests/test_search_router.py +            tests/gateway/test_turn_engine_search.py tests/test_ask_agent.py +            tests/memory/test_scoped_capsules.py tests/test_global_learning_memory.py +            tests/gateway/test_multi_task_orchestration.py tests/execution_supervisor/test_escrow_index.py +            --junitxml="$RUNNER_TEMP/p2/runtime.xml"
+          python -m pytest -q tests/test_search_decision.py tests/test_search_router.py \
+            tests/gateway/test_turn_engine_search.py tests/test_ask_agent.py \
+            tests/memory/test_scoped_capsules.py tests/test_global_learning_memory.py \
+            tests/gateway/test_evidence_driven_orchestration.py tests/gateway/test_multi_task_orchestration.py \
+            tests/execution_supervisor/test_escrow_index.py \
+            --junitxml="$RUNNER_TEMP/p2/runtime.xml"
 
       - name: Calibrate and evaluate verification intelligence
         run: |

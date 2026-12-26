@@ -27,7 +27,7 @@ def terms(value: str) -> set[str]:
 
 
 def score(*, similarity: float, scope_fit: float, evidence_quality: float, age_days: float,
-          verified_reuse: int, byte_cost: int, stable: bool = False) -> float:
+          verified_reuse: int, byte_cost: int = 0, stable: bool = False) -> float:
     recency = 1.0 if stable else 2 ** (-max(0.0, age_days) / 90.0)
     return (0.55 * similarity + 0.16 * scope_fit + 0.14 * evidence_quality + 0.10 * recency
             + 0.05 * min(1.0, math.log1p(verified_reuse) / 3)

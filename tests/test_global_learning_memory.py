@@ -51,6 +51,7 @@ def global_memory(memory_db_path: Path) -> GlobalMemory:
 
 @pytest.fixture
 def verified_repair(monkeypatch):
+    from mana_agent.coding.verification_evidence import pytest_input_paths
     from mana_agent.memory.freshness import WorkspaceFreshness
     from mana_agent.memory.learning.receipts import verified_repairs
 
@@ -63,12 +64,13 @@ def verified_repair(monkeypatch):
         (root / source).write_text("after", encoding="utf-8")
         (root / test).write_text("unit test", encoding="utf-8")
         snapshot = WorkspaceFreshness(root)
-        input_versions = {test: snapshot.digest(test)}
+        argv = ["pytest", test, "-k", scenario]
+        input_versions = {path: snapshot.digest(path) for path in pytest_input_paths(root, argv, ".", [test])}
         common = {
             "attempt_id": "attempt", "workspace": str(root), "command_identity": f"command-{number}",
             "learning_dependencies": snapshot.dependencies(), "learning_revision": revision[0],
             "verification_available": True, "verification_progress_digest": "host-observed",
-            "argv": ["pytest", test, "-k", scenario], "input_versions": input_versions,
+            "argv": argv, "input_versions": input_versions,
         }
         baseline = {**common, "operation_id": f"failure-{number}", "purpose": "baseline", "expected": "pass",
                     "passed": False, "exit_code": 1, "source_versions": {source: "before"},
@@ -137,7 +139,9 @@ def test_2_corrected_command_verified_and_retrieved(global_memory: GlobalMemory,
     assert not global_memory.retrieve_relevant("bundle build", project_id="test_repo", workspace_root=tmp_path)
 
 
-@pytest.mark.parametrize("case", ["no-baseline", "unbound-baseline", "stale-receipt", "contradictory-rerun"])
+@pytest.mark.parametrize("case", [
+    "no-baseline", "unbound-baseline", "stale-receipt", "contradictory-rerun", "changed-test-harness",
+])
 def test_incomplete_or_contradicted_verification_cannot_promote(tmp_path, verified_repair, case):
     build, _ = verified_repair
 
@@ -148,6 +152,9 @@ def test_incomplete_or_contradicted_verification_cannot_promote(tmp_path, verifi
             return [{**baseline, "source_versions": {}}, current]
         if case == "stale-receipt":
             return [baseline, {**current, "outcome_classification": "stale"}]
+        if case == "changed-test-harness":
+            previous = {**baseline["input_versions"], "conftest.py": "different-fixture"}
+            return [{**baseline, "input_versions": previous}, current]
         return [baseline, current, {**current, "operation_id": "rerun", "passed": False, "exit_code": 1}]
 
     assert build(tmp_path, "test_repo", cases=cases) == []

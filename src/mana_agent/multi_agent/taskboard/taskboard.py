@@ -330,7 +330,9 @@ class TaskBoard:
             _append_unique(parent.depends_on, [task_id])
             _append_unique(parent.required_wiring_task_ids, [task_id])
         if decomposition_local_id:
-            parent.decomposition_id_map[decomposition_local_id] = task_id
+            # A late sibling can use the same local label without replacing
+            # the already admitted TaskBoard child or one of its aliases.
+            parent.decomposition_id_map.setdefault(decomposition_local_id, task_id)
         parent.updated_at = utc_now()
         if delegated_capsule_ids:
             if self.memory_service is None or parent_memory_principal is None:

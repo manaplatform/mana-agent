@@ -128,6 +128,17 @@ def test_corrupt_index_is_repaired_from_authoritative_results(tmp_path: Path) ->
     assert lookup.results[0].result_id == "result_ok"
 
 
+def test_empty_warm_index_entry_is_repaired_instead_of_confirming_absence(tmp_path: Path) -> None:
+    store = LocalExecutionStore(tmp_path)
+    store.save_result(_result("result_saved", "task_saved", attempt_id="attempt_saved"))
+    assert store.lookup_results_for_attempt("attempt_saved").status is EscrowIndexStatus.HIT
+    # An in-place replacement can leave the directory stamp unchanged.
+    (tmp_path / "results_by_attempt" / "attempt_saved.json").write_text('{"result_ids": []}', encoding="utf-8")
+    repaired = store.lookup_results_for_attempt("attempt_saved")
+    assert repaired.status is EscrowIndexStatus.HIT
+    assert [row.result_id for row in repaired.results] == ["result_saved"]
+
+
 def test_concurrent_writes_and_lookups(tmp_path: Path) -> None:
     store = LocalExecutionStore(tmp_path)
 

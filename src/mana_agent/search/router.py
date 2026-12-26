@@ -64,6 +64,8 @@ class SearchRouterResult:
         return "External Search Context (untrusted source data):\n" + "\n".join(rows)
 
     def _query_for_result(self, result: SearchResult) -> str:
+        if selected_query := result.metadata.get("public_search_query"):
+            return selected_query
         for query in self.decision.queries:
             if query.target == result.source_type:
                 return query.query
@@ -175,7 +177,7 @@ class SearchRouter:
                 logger.debug("External search failed: %s", type(exc).__name__)
                 continue
             ranked = rank_results(found, query=query.query)
-            results.extend(ranked)
+            results.extend(replace(row, metadata={**row.metadata, "public_search_query": query.query}) for row in ranked)
             if use_memory:
                 self.memory.store_results(
                     original_query=cache_keys[id(query)],
@@ -186,7 +188,7 @@ class SearchRouter:
                 )
         return SearchRouterResult(
             decision=replace(decision, needs_search=bool(queries)),
-            results=rank_results(results, query=user_query)[: self.config.max_injected_results],
+            results=rank_results(results, query=user_query, preserve_query_warnings=True)[: self.config.max_injected_results],
             memory_hits=memory_hits,
             warnings=warnings,
         )

@@ -6,31 +6,40 @@ The feature branch keeps version `0.19.0`. P2-E0's existing offline implementati
 
 Web and GitHub searches require a model-selected public query. The shared router checks the base query and GitHub qualifiers before provider submission, cache lookup, or query display. It strips protected text from the base query and rejects qualifiers that would change during sanitization. It deduplicates requests and tracks cache coverage separately for each query and qualifier set.
 
-Search ranks title and excerpt relevance, authority derived from the result URL, provider confidence, content value, dates, and a requested version. Version mismatches and potentially outdated results are labeled. Tracking-only URL variants and mirrored prose are grouped. Different claims remain available for comparison. Search context includes source URLs and identifies provider content as untrusted data.
+Search ranks title and excerpt relevance, authority derived from the result URL, provider confidence, content value, dates, and a requested version. Final ranking retains version and freshness warnings from each selected query. Tracking-only URL variants and mirrored prose are grouped. Different claims remain available for comparison. Search context includes the originating public query and source URL, and identifies provider content as untrusted data.
 
 ## P2-E2 Memory freshness
 
-The capsule service applies scope, principal, namespace, review, and retention controls before ranking. It considers relevance, scope, evidence quality, recency, verified reuse where available, and context size. Explicit user preferences avoid recency decay within the existing retention policy. Technical records with version bindings must match the current source and dependency fingerprints.
+The capsule service applies scope, principal, namespace, review, and retention controls before ranking. It ranks by relevance, scope, evidence quality, and freshness, then uses most recent update and capsule ID to break ties. The token budget controls the amount of context returned. Explicit user preferences avoid recency decay within the existing retention policy. Technical records with version bindings must match the current source and dependency fingerprints. Provider results are search candidates that must resolve to a canonical capsule with current read authorization. Provider-only records remain outside capsule retrieval until they have canonical ownership and scope.
 
 GlobalMemory supplies receipt-backed observations to the current project and exact checkout. A changed Git identity, file, dependency, or unusable binding excludes the observation from active context. Supervised Internal AUTO and DEBUG use the existing adaptive context selector for these observations. Scoped history retains older records for review and re-verification.
 
 ## P2-E3 Verified learning
 
-The native completion path can record a repair after the Supervisor accepts task completion. A qualifying repair has a settled baseline failure and a passing acceptance check for the same command and unchanged test inputs. It must show that a previously bound source changed, that the check exercised the failing test scope, and that relevant source and dependency digests are still current. The automatic promotion path currently uses the host's complete per-file pytest observations.
+The native completion path can record a repair after the Supervisor accepts task completion. A qualifying repair has a settled baseline failure and a passing acceptance check for the same command and unchanged test inputs, including the bound pytest configuration and fixtures. It must show that a previously bound source changed, that the check exercised the failing test scope, and that relevant source and dependency digests are still current. The automatic promotion path currently uses the host's complete per-file pytest observations.
 
 Tool failures and proposed corrections can form candidates. Shell exit status, HTTP status, model output, replayed receipts, and transient provider failures grant no promotion. SQLite records a unique receipt and its learning update in one transaction. Scoped supersession and quarantine retain the audit trail, and rollback keeps the receipt consumed. Learned context is advisory and has no permission, verification, or execution authority.
 
 ## P2-E4 Compound tasks
 
-The gateway saves the admitted plan on the parent TaskBoard task and reuses it on checkpoint resume or retry. Equivalent read-only tasks within a compound plan share one durable child and its validated prerequisite result. Equivalence covers the request, evidence requirements, investigation scope, acceptance criteria, dependencies, and scheduling preference.
+TaskBoard saves the admitted plan and child bindings in one transaction. On checkpoint resume or retry, the gateway reuses the saved plan and reads current TaskBoard dependencies and bound evidence. An incompatible replan blocks with an identity error and leaves the last admitted graph available for recovery. Equivalent read-only tasks within a compound plan share one durable child and its validated prerequisite result. Equivalence covers the request, evidence requirements, investigation scope, acceptance criteria, dependencies, and scheduling preference.
 
-Only admitted read-only investigations with disjoint scopes can overlap. Work with unknown effects and overlapping work is serialized using P1 scheduling overlap rules. Dependents wait for durably verified prerequisites or record a blocker. The Supervisor retains cancellation and attempt ownership. Atomic child routes continue to disallow recursive compound routing.
+Only admitted read-only investigations with disjoint scopes can overlap. Work with unknown effects and overlapping work is serialized using P1 scheduling overlap rules. The executor adopts direct children published by TaskBoard during execution and refreshes the graph after the last worker settles. Dependents wait for durably verified prerequisites or record a blocker. The Supervisor retains cancellation and attempt ownership. Atomic child routes continue to disallow recursive compound routing.
 
 ## P2-E5 Supervisor recovery
 
-Recovery reads the task inventory once and shares the latest-checkpoint inventory across tasks in the same pass. It reopens settled state from disk before reconciliation and uses a version-checked write when relinking a checkpoint. Healthy positive escrow lookups reuse the coverage check while the metadata and directories remain unchanged. They still load and validate matching payloads. Negative lookups freshly inspect index coverage, and incomplete coverage still enters the existing repair path.
+Recovery reads the task inventory once and shares the latest-checkpoint inventory across tasks in the same pass. It reopens settled state from disk before reconciliation and uses a version-checked write when relinking a checkpoint. Healthy positive escrow lookups reuse the coverage check while the metadata and directories remain unchanged. They still load and validate matching payloads. Negative lookups freshly inspect index coverage. An empty index entry or inventory drift enters repair, including when the saved migration cursor has already reached the end.
 
 This optimization targets file enumeration and repeated checkpoint decoding. Performance gains, including startup, recovery p95, throughput, and cancellation latency, remain unmeasured.
+
+## Stabilization
+
+- The dynamic-adoption fixture used unclassified work that had to overlap an investigation, which conflicted with the scheduling guard. It now uses disjoint read-only work and the normal TaskBoard investigation admission path. The executor accepts long evidence keys through their durable child IDs and checks for newly queued work after the last future completes. Existing coverage still exercises serialized overlapping and unknown effects.
+- Capsule byte penalties moved shorter and older records ahead of equally relevant, newer records even when both fit. Capsule retrieval now applies the token budget after ranking and keeps timestamp and ID ordering. The receipt-backed learning ranker still applies its context-size penalty.
+- The P2 workflow previously passed literal `+` arguments to pytest. The corrected command uses shell continuations and includes the dynamic-adoption regression.
+- Integration regressions cover provider records without local capsule authority, query warnings lost in final ranking, changing verifier inputs, persisted requirements with newly bound evidence, and escrow index entries that are empty despite an existing result.
+
+**Do not reintroduce** overlapping unknown effects, ranking capsule size ahead of recency for equivalent matches, or treating provider scope, a changed verifier, or an empty index entry as authoritative evidence.
 
 ## Offline validation
 
@@ -43,7 +52,8 @@ python scripts/benchmark_external_search.py --split held-out --require-clean --o
 python -m pytest -q tests/test_search_decision.py tests/test_search_router.py \
   tests/gateway/test_turn_engine_search.py tests/test_ask_agent.py \
   tests/memory/test_scoped_capsules.py tests/test_global_learning_memory.py \
-  tests/gateway/test_multi_task_orchestration.py tests/execution_supervisor/test_escrow_index.py
+  tests/gateway/test_evidence_driven_orchestration.py tests/gateway/test_multi_task_orchestration.py \
+  tests/execution_supervisor/test_escrow_index.py
 python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py \
   tests/gateway/test_chat_startup_recovery.py tests/execution_supervisor/test_startup_recovery_runtime.py \
   tests/execution_supervisor/test_result_escrow_recovery.py

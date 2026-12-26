@@ -6,6 +6,16 @@ All notable repository changes should be recorded here.
 
 ### P2 learning and runtime
 
+- 2026-12-26 — Adopt ready compound-task children during execution and after
+  the last worker settles. Preserve scoped concurrency and recover the admitted
+  plan with current TaskBoard dependencies. Restore newest-first ordering for
+  equivalent capsule matches within the token budget. Require canonical
+  capsule authority, preserve selected-query warnings, match verifier inputs
+  before learning, and repair empty or missing escrow indexes. Correct the
+  offline workflow command. Verify with
+  `python -m pytest -q tests/gateway/test_evidence_driven_orchestration.py tests/memory/test_scoped_capsules.py`.
+  See the [P2 stabilization notes and offline commands](docs/evals/p2-runtime.md#stabilization).
+
 - 2026-12-26 — Rank model-selected external search results and validate
   queries before dispatch. Filter scoped memory by current sources and
   dependencies. Learn from matched and independently verified repairs.
