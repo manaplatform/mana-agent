@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from functools import cache
 from threading import Event, Lock
 from typing import Annotated, Any, Callable, Literal, Mapping, Sequence, get_args
 
@@ -19,6 +20,8 @@ from mana_agent.context_cost.accounting import ModelContextLimitError
 from mana_agent.context_cost.models import ContextBudgetExceeded
 from mana_agent.evals.ids import stable_hash
 from mana_agent.evals.recorder import record_current
+from mana_agent.gateway.entry_confidence import CalibrationArtifact, CalibrationBinding
+from mana_agent.llm.types import DecisionResponseEvidence
 from mana_agent.media.models import MediaOperationDecision
 from mana_agent.server.models import ServerActionKind
 from mana_agent.batch.policy import TaskExecutionPolicy
@@ -146,6 +149,7 @@ class EntryRouteContext:
 @dataclass(frozen=True, slots=True)
 class EntryRoutingDecision:
     route: EntryRouteName
+    # Raw model-reported confidence. Older decisions retain this field as-is.
     confidence: float
     reason: str
     required_sources: tuple[RequiredSource, ...]
@@ -174,6 +178,9 @@ class EntryRoutingDecision:
     response_kind: Literal["task", "status", "clarification"] = "task"
     public_summary: str = ""
     context_request: dict[str, Any] = field(default_factory=dict)
+    calibrated_confidence: float | None = None
+    confidence_status: Literal["unassessed", "uncalibrated", "uncertain", "calibrated"] = "unassessed"
+    calibration_digest: str = ""
 
     def __post_init__(self) -> None:
         if isinstance(self.coding_workflow, dict):
@@ -866,6 +873,11 @@ def resolve_observed_message_ids(
 
 
 
+@cache
+def entry_routing_contract() -> str:
+    return stable_hash({"prompt": ENTRY_ROUTER_PROMPT, "schema": EntryRoutingOutput.model_json_schema()})
+
+
 class EntryRouter:
     """Obtain and validate the single entry decision for one gateway turn."""
 
@@ -876,11 +888,44 @@ class EntryRouter:
         registry: EntryRouteRegistry,
         compactor: Any | None = None,
         decisions_client: Any | None = None,
+        calibration: CalibrationArtifact | None = None,
     ) -> None:
         self.llm = llm
         self.registry = registry
         self.compactor = compactor
         self.decisions_client = decisions_client
+        self.calibration = calibration
+
+    def _assess_confidence(
+        self, decision: EntryRoutingDecision, evidence: DecisionResponseEvidence | None, started: float,
+    ) -> EntryRoutingDecision:
+        binding = (
+            CalibrationBinding.from_response(evidence, entry_routing_contract())
+            if evidence is not None and not decision.context_request else None
+        )
+        profile = self.calibration.lookup(binding) if self.calibration is not None and binding is not None else None
+        if profile is None:
+            assessed = replace(decision, confidence_status="uncalibrated")
+        else:
+            calibrated = profile.curve.predict(decision.confidence)
+            assessed = replace(
+                decision, calibrated_confidence=calibrated, calibration_digest=profile.evaluation_digest,
+                confidence_status="uncertain" if calibrated < profile.uncertainty_threshold else "calibrated",
+            )
+        record_current("entry_routing.confidence", {
+            "binding": binding.model_dump() if binding is not None else None,
+            "route": decision.route,
+            "required_sources": list(decision.required_sources),
+            "workflow_mode": decision.coding_workflow.mode if decision.coding_workflow else None,
+            "requested_effect": decision.coding_workflow.requested_effect if decision.coding_workflow else None,
+            "response_kind": decision.response_kind,
+            "raw_confidence": decision.confidence,
+            "calibrated_confidence": assessed.calibrated_confidence,
+            "confidence_status": assessed.confidence_status,
+            "calibration_digest": assessed.calibration_digest,
+            "decision_latency_seconds": time.perf_counter() - started,
+        })
+        return assessed
 
     def route(
         self,
@@ -1054,6 +1099,7 @@ class EntryRouter:
                         }
                         try:
                             validated_dec = self._validate(decisions_payload, context=context)
+                            validated_dec = self._assess_confidence(validated_dec, None, started)
                             record_current(
                                 "model.decision",
                                 {
@@ -1075,10 +1121,12 @@ class EntryRouter:
                 SystemMessage(content=ENTRY_ROUTER_PROMPT),
                 UserMessage(content=json.dumps(payload, ensure_ascii=False, sort_keys=True)),
             ]
+            accepted: list[DecisionResponseEvidence] = []
             response, decision_payload = _invoke_routing_model(
                 self.llm,
                 messages,
                 control=control,
+                on_decision_accepted=accepted.append,
             )
             decision_payload = _coerce_routing_output(response)
             try:
@@ -1117,6 +1165,9 @@ class EntryRouter:
                         and decision_payload.get("route") != "coding"):
                     raise EntryRoutingError("The coding workflow correction did not return a coding decision")
                 decision = self._validate(decision_payload, context=context)
+                # Its correction prompt is a different decision condition.
+                accepted.clear()
+            decision = self._assess_confidence(decision, accepted[-1] if accepted else None, started)
             record_current(
                 "model.decision",
                 {
@@ -1618,21 +1669,24 @@ def _routing_failure_reason(exc: BaseException) -> str:
 
 def _invoke_routing_model(
     llm: Any, messages: list[Any], *, control: EntryRoutingControl | None = None,
+    on_decision_accepted: Callable[[DecisionResponseEvidence], None] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     from copy import copy
     from mana_agent.llm.engine import NativeLLMEngine
     from mana_agent.llm.errors import InferenceCancelledError, InferenceTimeoutError
 
     if isinstance(llm, NativeLLMEngine):
+        # Keep the selected connection consistent until its response is observed.
+        llm = copy(llm)
         options = {}
         if control is not None:
             remaining = control.remaining()
             options = {"decision_timeout": remaining, "decision_cancel": control.cancelled}
-            llm = copy(llm)
             llm.timeout = min(llm.timeout, remaining)
         try:
             response = llm.decide_sync(
                 messages, EntryRoutingOutput, complex_schema=True, repair_decision=True,
+                on_decision_accepted=on_decision_accepted,
                 correction_hint=(
                     f"{_REQUIRED_SOURCES_CORRECTION} "
                     "For a coding route, explicitly set runtime_capability_change at the top level beside "

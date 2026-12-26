@@ -373,6 +373,13 @@ trace fixtures. Preserve sealed artifacts, explicit acceptance outcomes,
 baseline parity, and timing and memory measurements. Base activation on
 reproducible evidence from the native path. See [Semantic progress verification](docs/evals/p0-e1.md).
 
+Treat entry-routing confidence as advisory. Preserve the validated route,
+explicit user modes, and the gateway's authority. Use calibrated confidence
+only for the exact current provider evidence and decision contract. Keep
+scripted replay separate from empirical provider coverage and leave P2-E0
+open until the agreed provider and task scope qualifies. See the
+[P2-E0 entry-routing evaluation](docs/evals/p2-e0.md).
+
 ### Rule 83 — Emit shared telemetry
 Use the shared versioned observability contract from existing execution owners. Keep tool measurements at centralized admission and execution boundaries, with adapters for external engines. Preserve correlation and bounded, content-minimizing capture.
 

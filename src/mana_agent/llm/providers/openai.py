@@ -316,7 +316,7 @@ class OpenAIProvider:
                     raise InvalidResponseError(f"Unsupported Responses output item: {kind}")
             return ModelResponse(id=data.get("id", ""), provider=request.provider, model=request.model,
                 content=decode_structured("".join(content), request.response_schema) if not refusals else "", tool_calls=calls, usage=usage(data.get("usage")),
-                public_summaries=summaries, protocol_events=events, protocol_pending=not has_final_message and bool(events), configuration_observation={"reasoning_effort": (data.get("reasoning") or {}).get("effort")}, refusal="; ".join(refusals) or None,
+                public_summaries=summaries, protocol_events=events, protocol_pending=not has_final_message and bool(events), configuration_observation={"reasoning_effort": (data.get("reasoning") or {}).get("effort"), "served_model": data.get("model")}, refusal="; ".join(refusals) or None,
                 continuation=ContinuationState(provider=request.provider, model=request.model, endpoint=self.endpoint,
                     response_id=data.get("id"), mode="server" if request.parameters.get("store") is True else "stateless",
                     items=[] if request.parameters.get("store") is True else [*self.encode(request)["input"], *receipts], message_count=len(request.messages) + 1) if receipts else None)
@@ -341,7 +341,7 @@ class OpenAIProvider:
         return ModelResponse(id=data.get("id", ""), provider=request.provider, model=request.model,
             content=content, tool_calls=calls, usage=usage(data.get("usage")),
             finish_reason=finish_reason, refusal=message.get("refusal"),
-            configuration_observation={"reasoning_effort": data.get("reasoning_effort")})
+            configuration_observation={"reasoning_effort": data.get("reasoning_effort"), "served_model": data.get("model")})
 
     async def generate(self, request: InferenceRequest) -> ModelResponse:
         client = self._client()
@@ -369,6 +369,7 @@ class OpenAIProvider:
         response = None
         final_usage = None
         final_reason = None
+        served_models: set[str] = set()
         try:
             async for raw in stream:
                 data = plain(raw)
@@ -413,6 +414,9 @@ class OpenAIProvider:
                     elif kind in {"response.failed", "response.incomplete", "error"}:
                         raise InvalidResponseError(f"Provider stream failed: {kind}")
                 else:
+                    served = data.get("model")
+                    if isinstance(served, str) and served:
+                        served_models.add(served)
                     final_usage = data.get("usage") or final_usage
                     for choice in data.get("choices", []):
                         if choice.get("index", 0) != 0:
@@ -458,7 +462,8 @@ class OpenAIProvider:
                     exc.response_accepted = True
                     raise
                 response = ModelResponse(provider=request.provider, model=request.model, content="".join(texts),
-                    tool_calls=tool_calls, usage=response_usage, finish_reason=final_reason)
+                    tool_calls=tool_calls, usage=response_usage, finish_reason=final_reason,
+                    configuration_observation={"served_model": next(iter(served_models)) if len(served_models) == 1 else None})
                 if request.response_schema:
                     response.content = decode_structured(response.content, request.response_schema)
                 else:

@@ -201,7 +201,8 @@ class AnthropicProvider:
         return ModelResponse(id=data.get("id", ""), provider=request.provider, model=request.model, content=content,
             tool_calls=calls, usage=usage, finish_reason=stop_reason or "stop",
             continuation=continuation,
-            configuration_observation={"reasoning_effort": (data.get("output_config") or {}).get("effort")})
+            configuration_observation={"reasoning_effort": (data.get("output_config") or {}).get("effort"),
+                                       "served_model": data.get("model")})
 
     def _finish(self, raw: Any, request: InferenceRequest) -> ModelResponse:
         try:

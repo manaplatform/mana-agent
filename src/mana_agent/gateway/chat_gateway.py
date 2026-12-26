@@ -1360,10 +1360,15 @@ class AgentChatGateway:
         route_llm = getattr(
             getattr(self.get_ask_service(), "entry_router", None), "llm", None
         )
-        self._entry_router = entry_router or EntryRouter(
-            llm=route_llm or agent_decision_llm(self.get_ask_service()),
-            registry=self._entry_route_registry,
-        )
+        if entry_router is None:
+            from mana_agent.gateway.entry_confidence import CalibrationArtifact
+
+            entry_router = EntryRouter(
+                llm=route_llm or agent_decision_llm(self.get_ask_service()),
+                registry=self._entry_route_registry,
+                calibration=CalibrationArtifact.load(mana_home() / "entry-routing-calibration.json"),
+            )
+        self._entry_router = entry_router
         self._stack.context_cost_governor.set_task_budget_reconciler(
             self._recalculate_active_lane_budget
         )

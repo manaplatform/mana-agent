@@ -78,6 +78,13 @@ jobs:
             -k 'adaptive_selection or honors_host_accounting_denial or verifies_after_advisory_usage or checkout_identity' \
             --junitxml="$RUNNER_TEMP/p1-e2/runtime.xml"
 
+      - name: Replay entry-routing confidence contracts against P1-E2
+        run: |
+          python scripts/benchmark_entry_routing_confidence.py --require-clean --output "$RUNNER_TEMP/p2-e0"
+          python -m pytest -q tests/gateway/test_entry_confidence.py tests/evals/test_entry_routing_confidence.py \
+            tests/gateway/test_entry_routing.py tests/gateway/test_debug_plan_mode_contract.py \
+            --junitxml="$RUNNER_TEMP/p2-e0/runtime.xml"
+
       - name: Calibrate and evaluate verification intelligence
         run: |
           python scripts/benchmark_verification_intelligence.py --split calibration --require-clean --output "$RUNNER_TEMP/p1-e0/calibration"
@@ -170,6 +177,8 @@ jobs:
             ${{ runner.temp }}/p1-e1/**/*.xml
             ${{ runner.temp }}/p1-e2/**/*.json
             ${{ runner.temp }}/p1-e2/**/*.xml
+            ${{ runner.temp }}/p2-e0/**/*.json
+            ${{ runner.temp }}/p2-e0/**/*.xml
 
   live-representative:
     if: github.event_name == 'workflow_dispatch' && inputs.run_live && github.ref_name == github.event.repository.default_branch

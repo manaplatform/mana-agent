@@ -65,6 +65,15 @@ All notable repository changes should be recorded here.
 
 ### Entry routing
 
+- 2026-12-26 — P2-E0 adds advisory entry-routing calibration and uncertainty,
+  with exact response identity and uncalibrated handling for missing or stale
+  evidence. Record raw confidence separately, preserve the validated route
+  and explicit modes, and replay the P1-E2 predecessor offline. Verify with
+  `python -m pytest -q tests/gateway/test_entry_confidence.py tests/evals/test_entry_routing_confidence.py`
+  and `python scripts/benchmark_entry_routing_confidence.py --require-clean --output "$REPORT_DIR"`.
+  Provider qualification requires separately approved evidence across the
+  agreed scope. See the [P2-E0 evaluation runbook](docs/evals/p2-e0.md).
+
 - 2026-12-24 — Use the validated `record_decision` function for complex
   QwenCloud Token Plan Chat Completions decisions. Report the rejected schema
   path and constraint for native JSON responses without exposing model data.

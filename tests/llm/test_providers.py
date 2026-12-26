@@ -201,12 +201,13 @@ def test_incomplete_responses_are_not_success(status):
     with pytest.raises(InvalidResponseError):
         adapter.normalize({"status": status, "output": []}, request())
 
-def test_chat_stream_reassembles_arguments_and_reports_usage():
+@pytest.mark.parametrize(("second_model", "served_model"), [("served-version", "served-version"), ("other", None)])
+def test_chat_stream_reassembles_arguments_and_reports_usage(second_model, served_model):
     class Stream:
         def __aiter__(self):
             async def events():
-                yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call-1", "function": {"name": "echo", "arguments": '{"value":'}}]}}]}
-                yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": '"a"}'}}]}, "finish_reason": "tool_calls"}]}
+                yield {"model": "served-version", "choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call-1", "function": {"name": "echo", "arguments": '{"value":'}}]}}]}
+                yield {"model": second_model, "choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": '"a"}'}}]}, "finish_reason": "tool_calls"}]}
                 yield {"choices": [], "usage": {"prompt_tokens": 2, "completion_tokens": 3}}
             return events()
         async def close(self):
@@ -221,6 +222,7 @@ def test_chat_stream_reassembles_arguments_and_reports_usage():
     events = asyncio.run(collect())
     assert events[-1].response.tool_calls[0].args == {"value": "a"}
     assert events[-1].response.usage.total_tokens == 5
+    assert events[-1].response.configuration_observation["served_model"] == served_model
     assert stream.closed
 
 

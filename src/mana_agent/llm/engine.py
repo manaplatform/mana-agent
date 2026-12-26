@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 from mana_agent.llm.messages import messages_from_records, validate_conversation
 from mana_agent.llm.registry import resolve_profile
 from mana_agent.llm.tools import tool_specification
-from mana_agent.llm.types import InferenceRequest, ModelResponse, StreamEvent, ContinuationState
+from mana_agent.llm.types import ContinuationState, DecisionResponseEvidence, InferenceRequest, ModelResponse, StreamEvent
 
 
 def _conversation_fingerprint(messages: list) -> str:
@@ -408,6 +408,7 @@ class NativeLLMEngine:
         except InvalidResponseError as exc:
             exc.provider_usage, exc.response_accepted = response.usage.model_dump(), True
             raise
+        response._decision_configuration = request.configuration_fingerprint
         if reservation:
             self.context_cost_governor.record_model_call(reservation, usage=response.usage.model_dump(),
                 provider=request.provider, model=request.model, task_id=request.task_id,
@@ -613,7 +614,8 @@ class NativeLLMEngine:
         self, messages: Any, schema: type[BaseModel] | dict[str, Any], *,
         repair_decision: bool = False, validation_context: dict[str, Any] | None = None,
         complex_schema: bool = False, correction_hint: str | Callable[[ValueError], str] = "",
-        on_decision_rejected: Callable[[int, Exception, bool], None] | None = None, **options: Any,
+        on_decision_rejected: Callable[[int, Exception, bool], None] | None = None,
+        on_decision_accepted: Callable[[DecisionResponseEvidence], None] | None = None, **options: Any,
     ) -> BaseModel | dict[str, Any]:
         from mana_agent.llm.messages import UserMessage
         from mana_agent.multi_agent.tools.operation_policy import validate_arguments
@@ -695,14 +697,24 @@ class NativeLLMEngine:
                             elif lines[0].startswith("```"):
                                 content = "\n".join(lines[1:]).strip()
                     if isinstance(schema, dict):
-                        payload = json.loads(content)
-                        validate_arguments(payload, schema_dict)
-                        return payload
-                    # These strategies all return JSON. Strict Python validation
-                    # would reject JSON arrays that represent typed tuples.
-                    return schema.model_validate_json(content, strict=True, context=validation_context)
+                        decision = json.loads(content)
+                        validate_arguments(decision, schema_dict)
+                    else:
+                        # Strict Python validation would reject JSON arrays for typed tuples.
+                        decision = schema.model_validate_json(content, strict=True, context=validation_context)
                 except ValueError as exc:
                     failure = exc
+                else:
+                    if on_decision_accepted is not None:
+                        served_model = response.configuration_observation.get("served_model")
+                        on_decision_accepted(DecisionResponseEvidence(
+                            provider=model.provider, requested_model=model.model,
+                            served_model=served_model if isinstance(served_model, str) else "",
+                            transport=model.endpoint,
+                            strategy="native_schema" if native else "tool_call" if tool_based else "text_json",
+                            configuration=response._decision_configuration, repaired=attempt > 0,
+                        ))
+                    return decision
 
             final = attempt + 1 >= attempts
             if on_decision_rejected is not None:

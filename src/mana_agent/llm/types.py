@@ -1,8 +1,9 @@
 """Provider-independent inference and streaming contracts."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Literal
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 from mana_agent.llm.messages import AssistantMessage, Message, ToolCall
 
 
@@ -45,7 +46,21 @@ class InferenceRequest(BaseModel):
     configuration_fingerprint: str = ""
 
 
+@dataclass(frozen=True, slots=True)
+class DecisionResponseEvidence:
+    """Host-observed identity of the accepted response to a structured decision."""
+
+    provider: str
+    requested_model: str
+    served_model: str
+    transport: str
+    strategy: Literal["native_schema", "tool_call", "text_json"]
+    configuration: str
+    repaired: bool
+
+
 class ModelResponse(BaseModel):
+    _decision_configuration: str = PrivateAttr(default="")
     content: str | list[dict[str, Any]] = ""
     tool_calls: list[ToolCall] = Field(default_factory=list)
 
