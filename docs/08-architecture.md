@@ -150,6 +150,12 @@ lanes and the execution supervisor persist policy limits and estimate metadata
 without treating a lane cap as model capacity. See
 [Model-aware token accounting](model-token-accounting.md).
 
+Supervised realtime Internal AUTO and DEBUG apply adaptive selection before
+native inference constructs the provider request. The coding loop keeps Working
+Context and accepted history in its existing checkpoint. The governor records
+forecasts and usage. The Supervisor still owns leases, required verification,
+and result publication. See [Adaptive context evaluation](evals/p1-e2.md).
+
 ### Prompting and flow context
 
 - **`src/mana_agent/agent/flow.py`** builds an `AgentFlow` (goal + phase + verification

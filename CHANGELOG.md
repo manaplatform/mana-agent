@@ -16,6 +16,14 @@ All notable repository changes should be recorded here.
 
 ### Adaptive coding
 
+- 2026-12-26 — Prioritize revision-bound context within supervised realtime
+  Internal AUTO and DEBUG. Preserve accepted messages, exact approvals and
+  verification. Keep estimated context and cost advisory and enforce authorized
+  spending limits. Compare candidate and pinned-predecessor native requests in
+  the credential-free workflow. Verify with
+  `python -m pytest -q tests/context_cost/test_adaptive_selection.py` and the
+  [P1-E2 evaluation commands](docs/evals/p1-e2.md#reproduce).
+
 - 2026-12-25 — Stabilize P1-E1 approval recovery, verification, and local
   scheduling. Require a fresh claim after durable human waits and current
   ToolRunner receipts for required verification. Repair failed dependency

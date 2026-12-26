@@ -193,6 +193,9 @@ class Settings(BaseSettings):
     mana_context_compact_ratio: float = Field(
         default=0.80, ge=0.0, le=1.0, alias="MANA_CONTEXT_COMPACT_RATIO"
     )
+    mana_context_utility_weights: dict[str, float] = Field(
+        default_factory=dict, alias="MANA_CONTEXT_UTILITY_WEIGHTS"
+    )
     mana_context_max_utilization: float = Field(
         default=0.85, ge=0.0, le=1.0, alias="MANA_CONTEXT_MAX_UTILIZATION"
     )
@@ -906,6 +909,9 @@ class Settings(BaseSettings):
     def validate_semantics(self) -> Settings:
         if self.mana_memory_mode == "external" and not self.mana_memory_provider:
             raise ValueError("External memory mode requires a memory provider to be configured.")
+        if self.mana_context_utility_weights:
+            from mana_agent.context_cost.selection import utility_weights
+            utility_weights(self.mana_context_utility_weights)
         return self
 
     def model_post_init(self, __context: object) -> None:

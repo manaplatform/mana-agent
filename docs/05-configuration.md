@@ -123,6 +123,14 @@ creating a second task-cost budget. Redacted analytics rotate under
 lossless permitted tool results live under
 `~/.mana/context-cache/tool-results/`; both honor `MANA_HOME`.
 
+In supervised realtime Internal AUTO and DEBUG, warning and compaction ratios
+guide context selection and reporting. Crossing a ratio or an estimated budget
+does not halt authorized work. Explicit limits remain binding.
+`MANA_CONTEXT_UTILITY_WEIGHTS` optionally sets a JSON object of weights for
+`relevance`, `provenance`, `freshness`, `dependency`, `diagnostic`, `novelty`,
+`blocker`, `verification`, or `token_cost`. Values must be finite and between
+0 and 100. An empty object or an unset value uses the built-in weights.
+
 ## Teach Mode
 
 The optional `[teach]` table controls semantic event sources, user-data storage,

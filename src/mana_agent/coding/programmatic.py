@@ -550,8 +550,20 @@ class ToolExecutionDispatcher:
         elif name == "context_read_artifact":
             from mana_agent.coding.working_context import CodingContextSelection, retrieve_coding_context
             from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
+            from mana_agent.evals.recorder import record_current
 
-            return retrieve_coding_context(current_operation(), CodingContextSelection.model_validate(args))
+            operation = current_operation()
+            outcome = "failed"
+            try:
+                result = retrieve_coding_context(operation, CodingContextSelection.model_validate(args))
+                outcome = "retrieved" if result.get("ok") else "unavailable"
+                return result
+            finally:
+                activity = operation.authority.activity
+                record_current("context.artifact.retrieval", {
+                    "task_id": operation.request.task_id, "attempt_id": activity.attempt_id if activity else "",
+                    "operation_id": operation.request.operation_id, "outcome": outcome,
+                })
 
         elif name == "read_skill":
             from mana_agent.skills.manager import read_skill

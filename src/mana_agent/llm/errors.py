@@ -16,6 +16,13 @@ class InferenceError(RuntimeError):
 class CapabilityError(InferenceError):
     pass
 
+
+class ProviderContextDeficit(CapabilityError):
+    """A provider rejected the request containing only mandatory context."""
+
+    def __init__(self) -> None:
+        super().__init__("context_limit_deficit: Mandatory context cannot fit the selected provider's capacity.")
+
 class InvalidResponseError(InferenceError):
     def __init__(self, message: str, *, public_detail: str = "", reason_code: str = ""):
         super().__init__(message)
@@ -134,6 +141,8 @@ def classify_sdk_http_failure(
             code = error.get("code")
             if isinstance(code, str) and code in _REQUEST_VALIDATION_CODES:
                 details.append(f"Provider code {code}.")
+                if code == "context_length_exceeded":
+                    failure = replace(failure, error_code=code)
             parameter = protocol_field(
                 error.get("param"), r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+|\[[0-9]+\])*",
             )

@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "predecessor": "5a51462068c3b1ddcd6d1ec8e71ef376984ebacd",
+  "calibration_variants": {
+    "relevance_first": {"relevance": 9, "token_cost": 0.5},
+    "cost_first": {"relevance": 0.5, "token_cost": 9}
+  },
+  "labels": {
+    "critical": ["CURRENT-SCOPE", "EXACT-CHECK-RECEIPT", "CURRENT-READ"],
+    "relevant": ["RELATED-READ", "CURRENT-READ"]
+  },
+  "cases": [
+    {"id": "cal-repeated-source", "split": "calibration", "endpoint": "chat_completions", "repeats": 13, "window": 20500, "redundant": true, "repair": true},
+    {"id": "cal-responses-history", "split": "calibration", "endpoint": "responses", "repeats": 13, "window": 19600, "historical": 56, "redundant": true},
+    {"id": "cal-retained-diagnostic", "split": "calibration", "endpoint": "chat_completions", "repeats": 3, "window": 16000, "diagnostic": true},
+    {"id": "cal-provider-overflow", "split": "calibration", "endpoint": "chat_completions", "repeats": 0, "window": 16000, "overflow": true},
+    {"id": "cal-protected-approval", "split": "calibration", "endpoint": "anthropic_messages", "repeats": 12, "window": 18500, "approval": true, "redundant": true},
+    {"id": "held-interdependent-reads", "split": "held-out", "endpoint": "chat_completions", "repeats": 15, "window": 21200, "redundant": true},
+    {"id": "held-contradictory-read", "split": "held-out", "endpoint": "responses", "repeats": 14, "window": 20100, "stale": true, "redundant": true},
+    {"id": "held-failed-check", "split": "held-out", "endpoint": "anthropic_messages", "repeats": 13, "window": 20600, "diagnostic": true, "redundant": true, "repair": true},
+    {"id": "held-reconciled-continuation", "split": "held-out", "endpoint": "responses", "repeats": 11, "window": 18500, "continuation": "stateless"},
+    {"id": "held-server-continuation", "split": "held-out", "endpoint": "responses", "repeats": 11, "window": 18500, "continuation": "server"},
+    {"id": "held-approval-and-overflow", "split": "held-out", "endpoint": "chat_completions", "repeats": 0, "window": 16200, "approval": true, "overflow": true}
+  ]
+}

@@ -2053,26 +2053,22 @@ class ExecutionSupervisor:
             ancestors.append(ancestor)
             parent_id = ancestor.parent_task_id
         overrun_scopes: list[dict[str, Any]] = []
+        advisory_overruns = []
         if current.token_budget is not None and projected_tokens > current.token_budget:
-            overrun_scopes.append({"scope": "task", "task_id": current.task_id, "kind": "tokens", "limit": current.token_budget, "actual": projected_tokens})
+            target = advisory_overruns if current.advisory_token_forecast else overrun_scopes
+            target.append({"scope": "task", "task_id": current.task_id, "kind": "tokens", "limit": current.token_budget, "actual": projected_tokens})
         if current.monetary_budget is not None and projected_cost > current.monetary_budget:
             overrun_scopes.append({"scope": "task", "task_id": current.task_id, "kind": "cost", "limit": current.monetary_budget, "actual": projected_cost})
         for ancestor in ancestors:
             ancestor_tokens = ancestor.token_usage + max(0, token_usage)
             ancestor_cost = ancestor.actual_cost + max(0.0, float(actual_cost or 0.0))
-            if (
-                ancestor.token_budget is not None
-                and ancestor_tokens > ancestor.token_budget
-            ) or (
-                ancestor.monetary_budget is not None
-                and ancestor_cost > ancestor.monetary_budget
-            ):
-                overrun_scopes.append({
-                    "scope": "ancestor", "task_id": ancestor.task_id,
-                    "kind": "tokens" if ancestor.token_budget is not None and ancestor_tokens > ancestor.token_budget else "cost",
-                    "limit": ancestor.token_budget if ancestor.token_budget is not None and ancestor_tokens > ancestor.token_budget else ancestor.monetary_budget,
-                    "actual": ancestor_tokens if ancestor.token_budget is not None and ancestor_tokens > ancestor.token_budget else ancestor_cost,
-                })
+            if ancestor.token_budget is not None and ancestor_tokens > ancestor.token_budget:
+                target = advisory_overruns if ancestor.advisory_token_forecast else overrun_scopes
+                target.append({"scope": "ancestor", "task_id": ancestor.task_id, "kind": "tokens",
+                               "limit": ancestor.token_budget, "actual": ancestor_tokens})
+            if ancestor.monetary_budget is not None and ancestor_cost > ancestor.monetary_budget:
+                overrun_scopes.append({"scope": "ancestor", "task_id": ancestor.task_id, "kind": "cost",
+                                       "limit": ancestor.monetary_budget, "actual": ancestor_cost})
 
         def escrow(task: TaskRecord) -> EscrowResult:
             self._validate_lease(task, attempt_id=attempt_id, lease_token=lease_token)
@@ -2137,6 +2133,8 @@ class ExecutionSupervisor:
                     ).hexdigest(),
                     "status": "pending_model_decision",
                 }
+            elif advisory_overruns:
+                task.budget_overrun = {"status": "advisory", "overruns": advisory_overruns}
             task.state = target_state
             task.updated_at = self.clock()
             return result
@@ -2196,6 +2194,7 @@ class ExecutionSupervisor:
         estimated_cost: float | None,
         reason: str,
         evidence: dict[str, Any],
+        advisory_token_forecast: bool = False,
     ) -> TaskRecord:
         """Persist a policy-validated reservation revision before more work runs."""
         requested = max(0, int(token_budget))
@@ -2206,7 +2205,7 @@ class ExecutionSupervisor:
                 ExecutionState.WAITING, ExecutionState.RETRY_SCHEDULED, ExecutionState.REPLANNING,
             }:
                 raise BudgetExceededError("task cannot revise its budget from the current state")
-            if requested < task.token_usage:
+            if requested < task.token_usage and not advisory_token_forecast:
                 raise BudgetExceededError("revised token budget is below recorded usage")
             next_cost = max(task.estimated_cost, float(estimated_cost or 0.0))
             if task.monetary_budget is not None and (
@@ -2215,6 +2214,8 @@ class ExecutionSupervisor:
                 raise BudgetExceededError("revised estimated cost exceeds the immutable monetary budget")
             previous = task.token_budget
             previous_cost = task.estimated_cost
+            if advisory_token_forecast:
+                task.advisory_token_forecast = True
             if previous is not None and requested <= previous and next_cost <= previous_cost:
                 return
             task.token_budget = max(previous or 0, requested) or None

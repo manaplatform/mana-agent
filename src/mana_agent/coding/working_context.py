@@ -227,6 +227,11 @@ def retrieve_coding_context(operation, selection: CodingContextSelection) -> dic
 def working_context_summary(progress, execution_state) -> str:
     """Project source and check identities from existing state into the next tool schema."""
     fields = []
+    if execution_state.executed_operations:
+        recent = [str(operation.get("tool", "")) for operation in execution_state.executed_operations[-3:]
+                  if operation.get("ok")]
+        if recent:
+            fields.append(f"Recent completed operations: {', '.join(recent)}.")
     if progress.relevant_paths:
         files = ", ".join(path[:100] for path in progress.relevant_paths[-4:])
         fields.append(f"Observed relevant paths: {files}.")
@@ -252,5 +257,5 @@ def working_context_summary(progress, execution_state) -> str:
         if isinstance(pending, dict) and pending.get("recommendation"):
             fields.append(str(pending["recommendation"])[:240])
     if progress.recovering:
-        fields.append("A bounded recovery window is active.")
+        fields.append("A bounded recovery window is active. Use a current diagnostic or a different authorized action.")
     return " ".join(fields)

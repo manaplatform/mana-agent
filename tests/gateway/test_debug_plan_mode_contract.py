@@ -968,7 +968,7 @@ def test_realtime_coding_continues_past_usage_estimates(mode_gateway, monkeypatc
     assert [row.task_id for row in workflow.board.list_tasks(parent_task_id=task_id)] == [child.task_id]
 
 
-@pytest.mark.parametrize("limit", ["spending", "provider_context"])
+@pytest.mark.parametrize("limit", ["spending", "task_spending", "provider_context"])
 def test_realtime_coding_honors_host_accounting_denial(mode_gateway, monkeypatch, limit):
     from decimal import Decimal
 
@@ -983,26 +983,37 @@ def test_realtime_coding_honors_host_accounting_denial(mode_gateway, monkeypatch
     gateway, workflow = mode_gateway
     gateway._entry_router.llm = Decisions()
     gateway._autonomous_controller.config = AutonomousExecutionConfig(max_tool_calls=1, max_model_turns=1)
-    governor = ContextCostGovernor(session_id="session", mode="enforce", settings=Settings(
+    governor = ContextCostGovernor(session_id="session", mode="observe", settings=Settings(
         mana_context_cost_log_enabled=False, mana_routing_session_cost_budget=0.000001 if limit == "spending" else None,
+        mana_routing_task_cost_budget=0.000001 if limit == "task_spending" else None,
     ))
     provider, model = "openrouter", "fixture-model"
+    window = 256 if limit == "provider_context" else 65536
     governor.register_model_profiles([ModelTokenProfile(
-        identity=ModelIdentity(provider, model), context_window=65536 if limit == "spending" else 256,
+        identity=ModelIdentity(provider, model), context_window=window,
         max_output_tokens=128, input_price_per_million=Decimal("1"), output_price_per_million=Decimal("1"),
         source="fixture", confidence="high",
     )])
 
+    calls = []
+
+    class Rejected(Exception):
+        status_code = 400
+        body = {"error": {"code": "context_length_exceeded"}}
+
     class Adapter:
         async def generate(self, request):
-            pytest.fail("A denied reservation must stop before provider dispatch")
+            calls.append(request)
+            if limit != "provider_context":
+                pytest.fail("An authorized spending cap must stop before provider dispatch")
+            raise Rejected
 
     client = NativeLLMEngine(provider=provider, model=model, api_key="fixture", base_url="https://example.invalid",
         endpoint="chat_completions", adapter=Adapter(), parameters={"max_output_tokens": 64})
     client.context_cost_governor = governor
     profile = ModelProfile(provider=provider, model_id=model, facts={
         key: observation(value, source="provider", confidence=1) for key, value in {
-            "tool_calling": True, "input_text": True, "output_text": True, "context_window": 65536,
+            "tool_calling": True, "input_text": True, "output_text": True, "context_window": window,
             "max_output_tokens": 128,
         }.items()
     })
@@ -1013,10 +1024,132 @@ def test_realtime_coding_honors_host_accounting_denial(mode_gateway, monkeypatch
     result = workflow.start("session", "Fix app.py", mode="debug", repair=True, workflow=workflow_choice(mode="debug"))
 
     assert result.status == "error" and result.data["phase"] == "blocked"
-    reason = "monetary_budget_exhausted" if limit == "spending" else "context_limit_deficit"
+    reason = "context_limit_deficit" if limit == "provider_context" else "monetary_budget_exhausted"
     assert reason in result.message
+    assert len(calls) == (1 if limit == "provider_context" else 0)
     assert (gateway.root / "app.py").read_text() == "before\n"
     assert workflow.board.get_task(result.data["task_id"]).mode_workflow.get("tool_operations", 0) == 0
+
+
+def test_realtime_native_verifies_after_advisory_usage(mode_gateway, monkeypatch):
+    from decimal import Decimal
+
+    from mana_agent.coding.facade import UnifiedCodingAgentFacade
+    from mana_agent.coding.internal_engine import InternalCodingEngine
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+    from mana_agent.coding.verification_evidence import pytest_observation
+    from mana_agent.config.settings import Settings
+    from mana_agent.context_cost.governor import ContextCostGovernor
+    from mana_agent.context_cost.profiles import ModelIdentity, ModelTokenProfile
+    from mana_agent.llm.capabilities import ModelProfile, observation
+    from mana_agent.llm.engine import NativeLLMEngine
+    from mana_agent.llm.types import Usage
+
+    gateway, workflow = mode_gateway
+    gateway._entry_router.llm = Decisions()
+    (gateway.root / "test_app.py").write_text(
+        "from pathlib import Path\n\ndef test_result():\n"
+        "    assert Path('app.py').read_text() == 'fixed\\n'\n",
+    )
+    provider, model = "openrouter", "fixture-model"
+    governor = ContextCostGovernor(session_id="session", mode="enforce", settings=Settings(
+        mana_routing_task_token_budget=1, mana_context_cost_log_enabled=False,
+    ))
+    governor.register_model_profiles([ModelTokenProfile(
+        identity=ModelIdentity(provider, model), context_window=65536, max_output_tokens=128,
+        input_price_per_million=Decimal("0"), output_price_per_million=Decimal("0"), source="fixture",
+    )])
+    forecast_reasons = []
+
+    def forecast(value):
+        forecast_reasons.append(value.advisory_tokens)
+        workflow.lane.recalculate_budget(
+            value.task_id, forecast_input_tokens=value.forecast_input_tokens,
+            forecast_output_tokens=value.forecast_output_tokens, forecast_cost=value.forecast_cost,
+            accounting_reservation_id=value.accounting_reservation_id, advisory_tokens=value.advisory_tokens,
+        )
+
+    def finish(task_id, **kwargs):
+        usage = governor.task_usage(task_id)
+        workflow.lane.synchronize_usage(task_id, consumed_input_tokens=usage["consumed_input_tokens"],
+                                       consumed_output_tokens=usage["consumed_output_tokens"], actual_cost=0)
+        return workflow.lane.finish(task_id, **kwargs)
+
+    governor.set_task_budget_reconciler(forecast)
+    gateway._finish_lane = finish
+    checks = []
+
+    async def check(root, command, *, task_id):
+        assert (root / "app.py").read_text() == "fixed\n"
+        output = "test_app.py::test_result PASSED [100%]\n================ 1 passed in 0.01s ================\n"
+        checks.append(task_id)
+        return {"passed": True, "exit_code": 0, "output": output,
+                "test_execution": pytest_observation(command.argv, command.cwd, output, truncated=False)}
+
+    monkeypatch.setattr("mana_agent.gateway.mode_workflow.run_checkout_verification", check)
+    selections = iter([
+        ("read", "read_file", {"path": "app.py"}),
+        ("test", "read_file", {"path": "test_app.py"}),
+        ("edit", "write_file", {"path": "app.py", "content": "fixed\n"}),
+        ("check", ISOLATED_CHECK_TOOL, {"argv": [sys.executable, "-m", "pytest", "-v", "test_app.py"]}),
+        ("result", CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Verified the edit."}),
+    ])
+
+    class Adapter:
+        async def generate(self, request):
+            identity, name, args = next(selections)
+            usage = Usage(input_tokens=60000, output_tokens=10, total_tokens=60010) if identity == "result" else Usage(
+                input_tokens=100, output_tokens=10, total_tokens=110,
+            )
+            return ModelResponse(tool_calls=[{"id": identity, "name": name, "args": args}], usage=usage)
+
+    engine = NativeLLMEngine(provider=provider, model=model, api_key="fixture", base_url="https://fixture.invalid",
+                             endpoint="chat_completions", adapter=Adapter(), parameters={"max_output_tokens": 64})
+    engine.context_cost_governor = governor
+    profile = ModelProfile(provider=provider, model_id=model, facts={
+        key: observation(value, source="provider", confidence=1) for key, value in {
+            "tool_calling": True, "input_text": True, "output_text": True, "context_window": 65536,
+            "max_output_tokens": 128,
+        }.items()
+    })
+    monkeypatch.setattr(engine, "profile", lambda *_args, **_kwargs: profile)
+    gateway._coding_agent = UnifiedCodingAgentFacade(repo_root=gateway.root, default_mode="internal",
+        internal_engine=InternalCodingEngine(model=model, provider=provider, llm_client=engine,
+                                            programmatic_tool_calling_enabled=False))
+    outcome = workflow.start("session", "Fix app.py and verify it with test_app.py", mode="debug", repair=True,
+                             workflow=workflow_choice(mode="debug"))
+
+    assert outcome.status == "success", outcome.message
+    child, = workflow.board.list_tasks(parent_task_id=outcome.data["task_id"])
+    record = workflow.lane.execution_supervisor.get_task(child.task_id)
+    assert checks == [child.task_id]
+    assert forecast_reasons == [True] * 5
+    assert record.budget_overrun["status"] == "advisory"
+    assert record.token_usage > record.token_budget
+    assert workflow.lane.execution_supervisor.get_verified_execution_result(child.task_id).is_verified
+
+
+def test_checkout_identity_change_marks_observations_historical_with_unchanged_content(mode_gateway):
+    from hashlib import sha256
+
+    from mana_agent.coding.models import ISOLATED_CHECK_TOOL
+
+    gateway, workflow = mode_gateway
+    digest = sha256((gateway.root / "app.py").read_bytes()).hexdigest()
+    state = {"adaptive_source_versions": {"app.py": digest}}
+    resume = {"native_continuation": {"response_id": "original"}, "native_messages": [
+        {"role": "tool", "content": json.dumps({
+            "ok": True, "source_evidence": {"source_kind": "file", "path": "app.py", "sha256": digest},
+            "content": "before\n",
+        })},
+    ], "verification_results": [{"tool": ISOLATED_CHECK_TOOL, "result": {"passed": True}}]}
+    refreshed = workflow._reconcile_adaptive_context(gateway.root, state, resume, {}, poll=True, checkout_changed=True)
+    observation = json.loads(refreshed["native_messages"][0]["content"])
+    assert observation["source_evidence"]["sha256"] == digest
+    assert observation["stale"] and observation["freshness"] == "historical"
+    assert "content" not in observation
+    assert refreshed["native_continuation"] is None
+    assert refreshed["verification_results"] == []
 
 
 @pytest.mark.parametrize("repairs_until_success", [4, None], ids=["success", "repeat"])

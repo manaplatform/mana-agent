@@ -9,15 +9,18 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Callable
 from threading import Event
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from pydantic import BaseModel, ValidationError
 from mana_agent.config.model_catalog import is_qwen_token_plan
 from mana_agent.llm.capabilities import ModelProfile
 from mana_agent.observability.events import emit
 from mana_agent.llm.errors import (
-    CapabilityError, InvalidResponseError, InferenceCancelledError, InferenceTimeoutError, ProviderRequestError,
+    CapabilityError, InvalidResponseError, InferenceCancelledError, InferenceTimeoutError, ProviderContextDeficit,
+    ProviderRequestError,
     StructuredOutputError, classify_sdk_http_failure, describe_decision_validation,
 )
+if TYPE_CHECKING:
+    from mana_agent.context_cost.selection import RealtimeCodingContext
 from mana_agent.llm.messages import messages_from_records, validate_conversation
 from mana_agent.llm.registry import resolve_profile
 from mana_agent.llm.tools import tool_specification
@@ -103,7 +106,8 @@ class NativeLLMEngine:
                 "query_revision": hashlib.sha256(json.dumps(self.query, sort_keys=True).encode()).hexdigest()},
             credential_revision=hashlib.sha256(self.api_key.encode()).hexdigest())
 
-    def _request(self, messages: Any, *, schema: Any = None, continuation: Any = None, **options: Any) -> InferenceRequest:
+    def _request(self, messages: Any, *, schema: Any = None, continuation: Any = None,
+                 realtime_context: RealtimeCodingContext | None = None, **options: Any) -> InferenceRequest:
         options.pop("config", None)
         options.pop("callbacks", None)
         output_fields = ("max_tokens", "max_output_tokens", "max_completion_tokens")
@@ -224,11 +228,58 @@ class NativeLLMEngine:
         if continuation is not None and continuation.mode == "stateless":
             serialized = [*continuation.items, *serialized[continuation.message_count:]]
         response_schema = schema.model_json_schema() if isinstance(schema, type) and issubclass(schema, BaseModel) else schema
-        tokens = estimate_value_tokens(serialized) + estimate_value_tokens(self.tools)
+        fixed_tokens = estimate_value_tokens(self.tools)
         if response_schema:
-            tokens += estimate_value_tokens(response_schema)
+            fixed_tokens += estimate_value_tokens(response_schema)
+        tokens = estimate_value_tokens(serialized) + fixed_tokens
         input_limit = profile.value("max_input_tokens")
-        if profile.context_window is not None and type(profile.context_window) is int and profile.context_window > 0:
+        if realtime_context is not None:
+            from mana_agent.context_cost.selection import select_context, utility_weights
+
+            window = profile.context_window
+            if type(window) is not int or window <= 0:
+                raise CapabilityError("The context limit must be an explicitly configured positive integer")
+            if output >= window and native:
+                raise ProviderContextDeficit()
+            settings = getattr(self.context_cost_governor, "settings", None)
+            prefix = continuation.message_count if continuation else 0
+            realtime_context.prior_call_ids = realtime_context.settled_call_ids | {
+                call.id for message in native for call in message.tool_calls
+            }
+            # Stateful transports still consume capacity for their accepted prefix.
+            if continuation is not None and continuation.mode == "stateless":
+                fixed_tokens += estimate_value_tokens(continuation.items)
+                accepted_ids = {id(message) for message in native[:prefix]}
+            else:
+                accepted_ids = set()
+            margin = float(getattr(settings, "mana_context_estimation_safety_margin_ratio", 0.05))
+            trigger = float(getattr(settings, "mana_context_compact_ratio", 0.80))
+            target = min(window - output, input_limit if type(input_limit) is int else window)
+            budget = max(0, min(target - int(window * margin), int(window * trigger) - output))
+            previous = realtime_context.selected
+            estimates = {}
+
+            def count(message):
+                key = id(message)
+                if key in accepted_ids:
+                    return 0
+                if key not in estimates:
+                    estimates[key] = (message, estimate_value_tokens(message.model_dump(mode="json")))
+                return estimates[key][1]
+
+            selection = select_context(
+                native, context=realtime_context, prefix=prefix, budget=budget, fixed_tokens=fixed_tokens,
+                count=count,
+                weights=utility_weights(getattr(settings, "mana_context_utility_weights", {})),
+                estimated_before=tokens,
+            )
+            if realtime_context.mandatory_only and previous is not None and selection.messages == previous.messages:
+                raise ProviderContextDeficit()
+            realtime_context.selected = selection
+            if selection.messages is not native:
+                native = selection.messages
+                validate_conversation(native)
+        elif profile.context_window is not None and type(profile.context_window) is int and profile.context_window > 0:
             if tokens + output > profile.context_window or (type(input_limit) is int and tokens > input_limit):
                 raise CapabilityError("Request exceeds the selected model context budget; compact context before inference")
         elif type(input_limit) is int and tokens > input_limit:
@@ -257,14 +308,20 @@ class NativeLLMEngine:
             options["volatile_continuations"] = self._volatile_continuations
         return adapter(**options)
 
-    def _reserve(self, request: InferenceRequest) -> str:
+    def _reserve(self, request: InferenceRequest, *, realtime_context: RealtimeCodingContext | None = None) -> str:
         governor = self.context_cost_governor
         if governor is None or not governor.enabled:
             return ""
         from mana_agent.context_cost.models import ContextSegment
         from mana_agent.context_cost.estimator import estimate_value_tokens
         segments = []
-        for index, message in enumerate(request.messages):
+        message_start = 0
+        if realtime_context is not None and request.continuation and request.continuation.mode == "stateless":
+            message_start = request.continuation.message_count
+            items = request.continuation.items
+            segments.append(ContextSegment(kind="history", content=items, token_estimate=estimate_value_tokens(items),
+                                           protected=True, source_id="accepted-provider-items"))
+        for index, message in enumerate(request.messages[message_start:], message_start):
             kind = {"system": "system", "developer": "system", "user": "user", "tool": "tool_result"}.get(
                 message.role, "history",
             )
@@ -277,10 +334,29 @@ class NativeLLMEngine:
                 token_estimate=estimate_value_tokens(request.response_schema), protected=True, source_id="response-schema"))
         identity, _ = governor.before_model_call(segments, provider=request.provider, model=request.model,
             task_id=request.task_id, observation_boundary="native_inference",
+            realtime_coding=realtime_context is not None,
             expected_output_tokens=next((int(request.parameters[k]) for k in ("max_output_tokens", "max_tokens", "max_completion_tokens") if request.parameters.get(k)), None))
         return identity
 
-    def _complete(self, request: InferenceRequest, response: ModelResponse, reservation: str, started: float) -> None:
+    @staticmethod
+    def _report_context(request: InferenceRequest, context: RealtimeCodingContext | None) -> None:
+        if context is None or (selection := context.selected) is None:
+            return
+        metadata = {
+            "estimated_input_before": selection.before, "estimated_input_after": selection.after,
+            "selection_target_tokens": selection.capacity, "protected_groups": selection.protected,
+            "retained_optional_groups": selection.retained_optional, "selection_reasons": selection.reasons,
+            "selection_duration_ms": selection.latency_ms, "artifacts_written": selection.artifact_writes,
+            "source_cache_hits": selection.source_cache_hits,
+            "task_id": request.task_id, "attempt_id": request.attempt_id,
+        }
+        from mana_agent.evals.recorder import record_current
+        record_current("context.selection", {"request_id": request.request_id, **metadata})
+        _emit_inference_activity("context.selection", title="Coding context selected", status="success",
+                                 operation_id=request.request_id, metadata=metadata)
+
+    def _complete(self, request: InferenceRequest, response: ModelResponse, reservation: str, started: float,
+                  *, realtime_context: RealtimeCodingContext | None = None) -> None:
         if response.refusal:
             detail = "Selected provider refused the request"
             error = InvalidResponseError(detail, public_detail=detail)
@@ -298,6 +374,8 @@ class NativeLLMEngine:
                 raise InvalidResponseError("Empty inference output is not completion evidence",
                                            public_detail="The provider returned an empty response.", reason_code="empty_response")
             seen = {call.id for message in request.messages for call in message.tool_calls}
+            if realtime_context is not None:
+                seen.update(realtime_context.prior_call_ids)
             for call in response.tool_calls:
                 if call.id in seen:
                     detail = "The provider reused a tool call ID."
@@ -365,8 +443,8 @@ class NativeLLMEngine:
 
     def _failed(
         self, request: InferenceRequest, reservation: str, exc: BaseException, started: float,
-        *, decision_correction_available: bool = False,
-    ) -> ProviderRequestError | None:
+        *, decision_correction_available: bool = False, realtime_context: RealtimeCodingContext | None = None,
+    ) -> ProviderRequestError | ProviderContextDeficit | None:
         if reservation:
             if getattr(exc, "response_accepted", False):
                 self.context_cost_governor.record_model_call(reservation, usage=getattr(exc, "provider_usage", None),
@@ -382,6 +460,7 @@ class NativeLLMEngine:
             )
             request_error = ProviderRequestError(failure.safe_message, provider=request.provider,
                 status_code=status_code, failure=failure)
+            request_error.response_accepted = bool(getattr(exc, "response_accepted", False))
         error = request_error or exc
         metadata = {"provider": request.provider, "model": request.model, "transport": self.endpoint,
                     "error_type": type(error).__name__,
@@ -409,6 +488,11 @@ class NativeLLMEngine:
             metadata["reason_code"] = error.failure.error_code
         _emit_inference_activity("model.failed", title=title, status=status,
             operation_id=request.request_id, duration_ms=metadata["duration_ms"], metadata=metadata, summary=summary)
+        if (realtime_context is not None and realtime_context.mandatory_only
+                and isinstance(error, ProviderRequestError) and error.failure is not None
+                and error.failure.error_code == "context_length_exceeded"
+                and not getattr(error, "response_accepted", False)):
+            return ProviderContextDeficit()
         return request_error
 
     async def _refresh_metadata(
@@ -462,13 +546,14 @@ class NativeLLMEngine:
 
     async def generate(
         self, messages: Any, *, schema: Any = None, continuation: Any = None,
-        _decision_correction_available: bool = False, **options: Any,
+        _decision_correction_available: bool = False, realtime_context: RealtimeCodingContext | None = None,
+        **options: Any,
     ) -> ModelResponse:
         if options.get("stream", self.parameters.get("stream", False)):
             result = None
             async for event in self.stream(
                 messages, schema=schema, continuation=continuation,
-                _decision_correction_available=_decision_correction_available, **options,
+                _decision_correction_available=_decision_correction_available, realtime_context=realtime_context, **options,
             ):
                 if event.type == "completed":
                     result = event.response
@@ -476,8 +561,9 @@ class NativeLLMEngine:
                 raise InvalidResponseError("Stream did not return a completed response")
             return result
         await self._refresh_metadata()
-        request = self._request(messages, schema=schema, continuation=continuation, **options)
-        reservation, started = self._reserve(request), time.perf_counter()
+        request = self._request(messages, schema=schema, continuation=continuation, realtime_context=realtime_context, **options)
+        self._report_context(request, realtime_context)
+        reservation, started = self._reserve(request, realtime_context=realtime_context), time.perf_counter()
         _emit_inference_activity("model.started", title="Waiting for model", status="running", operation_id=request.request_id,
                       metadata={"provider": request.provider, "model": request.model, "timeout_seconds": self.timeout})
         try:
@@ -485,7 +571,7 @@ class NativeLLMEngine:
                 adapter = self._adapter()
                 try:
                     response = await asyncio.wait_for(adapter.generate(request), timeout=self.timeout)
-                    self._complete(request, response, reservation, started)
+                    self._complete(request, response, reservation, started, realtime_context=realtime_context)
                     return response
                 except Exception as exc:
                     # Only a connection failure before provider acceptance is safe to retry.
@@ -500,7 +586,8 @@ class NativeLLMEngine:
                         await adapter.close()
         except BaseException as exc:
             request_error = self._failed(request, reservation, exc, started,
-                                         decision_correction_available=_decision_correction_available)
+                                         decision_correction_available=_decision_correction_available,
+                                         realtime_context=realtime_context)
             if request_error is not None:
                 raise request_error from None
             if isinstance(exc, asyncio.TimeoutError):
@@ -676,15 +763,18 @@ class NativeLLMEngine:
             return pool.submit(context.run, lambda: asyncio.run(run_decision())).result()
 
     async def stream(
-        self, messages: Any, *, _decision_correction_available: bool = False, **options: Any,
+        self, messages: Any, *, _decision_correction_available: bool = False,
+        realtime_context: RealtimeCodingContext | None = None, **options: Any,
     ) -> AsyncIterator[StreamEvent]:
         await self._refresh_metadata()
-        request = self._request(messages, **options)
+        request = self._request(messages, realtime_context=realtime_context, **options)
         self.profile(request.parameters).require("streaming", *(["tool_call_streaming"] if request.tools else []))
-        reservation, started = self._reserve(request), time.perf_counter()
+        self._report_context(request, realtime_context)
+        reservation, started = self._reserve(request, realtime_context=realtime_context), time.perf_counter()
         adapter = None
         events = None
         completed = False
+        received_event = False
         deadline = time.monotonic() + self.timeout
         _emit_inference_activity("model.started", title="Waiting for model stream", status="running",
             operation_id=request.request_id, metadata={"provider": self.provider, "model": self.model,
@@ -699,6 +789,7 @@ class NativeLLMEngine:
                     break
                 if completed:
                     raise InvalidResponseError("Provider emitted data after the terminal stream event")
+                received_event = True
                 if event.type in {"text.delta", "tool.arguments.delta"}:
                     _emit_inference_activity("model.stream", title="Receiving model response", status="running",
                         summary="Receiving text" if event.type == "text.delta" else "Receiving tool arguments",
@@ -708,15 +799,18 @@ class NativeLLMEngine:
                 if event.type == "completed":
                     if event.response is None:
                         raise InvalidResponseError("Completed stream has no response")
-                    self._complete(request, event.response, reservation, started)
+                    self._complete(request, event.response, reservation, started, realtime_context=realtime_context)
                     reservation = ""
                     completed = True
                 yield event
             if not completed:
                 raise InvalidResponseError("Interrupted stream; reconcile checkpoint before continuing")
         except BaseException as exc:
+            if received_event:
+                exc.response_accepted = True
             request_error = self._failed(request, reservation, exc, started,
-                                         decision_correction_available=_decision_correction_available)
+                                         decision_correction_available=_decision_correction_available,
+                                         realtime_context=realtime_context)
             if request_error is not None:
                 raise request_error from None
             if isinstance(exc, asyncio.TimeoutError):

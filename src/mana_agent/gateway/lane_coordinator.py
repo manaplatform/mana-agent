@@ -1579,6 +1579,7 @@ class LaneCoordinator:
         forecast_cost: float | None,
         accounting_reservation_id: str = "",
         reason: str = "provider-call forecast",
+        advisory_tokens: bool = False,
     ) -> LaneExecution:
         """Atomically grow a reservation only when every immutable cap admits it.
 
@@ -1608,7 +1609,7 @@ class LaneCoordinator:
                 raise LaneBudgetError("recalculated budget exceeds the global token limit")
 
             delta_total = next_total - budget.reserved_tokens
-            if delta_total > 0 and budget.turn_budget_tokens > 0:
+            if not advisory_tokens and delta_total > 0 and budget.turn_budget_tokens > 0:
                 if budget.turn_consumed_tokens + budget.turn_reserved_tokens + delta_total > budget.turn_budget_tokens:
                     raise LaneBudgetError("recalculated budget exceeds the turn token limit")
 
@@ -1627,7 +1628,7 @@ class LaneCoordinator:
                         child_estimated_cost=forecast_cost,
                         reason="parent envelope for child recalculation",
                     )
-            if next_total <= budget.reserved_tokens and next_cost <= budget.estimated_cost:
+            if not advisory_tokens and next_total <= budget.reserved_tokens and next_cost <= budget.estimated_cost:
                 return execution
             previous_total = budget.reserved_tokens
             try:
@@ -1636,6 +1637,7 @@ class LaneCoordinator:
                     token_budget=next_total,
                     estimated_cost=(next_cost if forecast_cost is not None else None),
                     reason=reason,
+                    advisory_token_forecast=advisory_tokens,
                     evidence={
                         "forecast_input_tokens": max(0, int(forecast_input_tokens)),
                         "forecast_output_tokens": max(0, int(forecast_output_tokens)),
@@ -1643,6 +1645,16 @@ class LaneCoordinator:
                         "accounting_reservation_id": accounting_reservation_id,
                     },
                 )
+                if advisory_tokens and execution.parent_task_id in self._executions:
+                    parent = self._executions[execution.parent_task_id]
+                    if parent.workflow_coordinator and parent.owning_lane is LaneId.CODING:
+                        record = self.execution_supervisor.get_task(parent.task_id)
+                        if not record.advisory_token_forecast:
+                            self.execution_supervisor.revise_budget(
+                                parent.task_id, token_budget=record.token_budget or 0,
+                                estimated_cost=record.estimated_cost if record.estimated_cost_known else None,
+                                reason=reason, evidence={"child_task_id": task_id}, advisory_token_forecast=True,
+                            )
             except BudgetExceededError as exc:
                 raise LaneBudgetError(str(exc)) from exc
             budget.reserved_input_tokens = next_input
@@ -2743,9 +2755,13 @@ class LaneCoordinator:
             self.emit("lane.permission_denied", task_id=task_id, lane_id=execution.owning_lane, tool_name=tool_name, reason="required read lock is not held")
             raise LaneCoordinatorError(f"Tool {tool_name} requires a gateway repository lock")
         lane_limit = self.contracts[execution.owning_lane].token_budget
+        forecast_exceeded = execution.budget.consumed_tokens >= execution.budget.reserved_tokens
+        if forecast_exceeded:
+            record = self.execution_supervisor.store.get_task_or_none(task_id)
+            forecast_exceeded = record is None or not record.advisory_token_forecast
         if (
             (lane_limit is not None and execution.budget.consumed_tokens >= lane_limit)
-            or execution.budget.consumed_tokens >= execution.budget.reserved_tokens
+            or forecast_exceeded
         ):
             self.emit("lane.budget_exhausted", task_id=task_id, lane_id=execution.owning_lane)
             raise LaneBudgetError("task token budget is exhausted")

@@ -104,6 +104,12 @@ Do not finish a task simply because one tool returned, one sub-agent completed, 
 ### Rule 26 — Enforce bounded budgets
 Supervised realtime Internal AUTO and DEBUG use turn and tool-call counts as usage estimates. Record the counts without restricting tool selection, dispatch, or verification when an estimate is reached. Apply the existing configured limits in staged, Batch, and general autonomous workflows. Enforce authorized token and spending limits, provider capacity, execution deadlines, approvals, and required verification in every workflow.
 
+In those realtime Internal assignments, context utilization, cumulative estimates and
+provisional reservation forecasts are advisory. Keep actual and estimated usage
+separate through accounting and result publication. Keep explicitly authorized
+caps binding. A context deficit requires provider capacity evidence after safe
+selection, rather than an overage against a ratio, safety margin, or forecast.
+
 ### Rule 27 — Account for budget renewals
 Where a workflow enforces an allowance, use its existing accounting-backed renewal policy, including remaining entitlement, progress, per-renewal increments, renewal count, and any necessary approval. Log the reason and resulting allocation on the same task. Realtime Internal AUTO and DEBUG reconcile provider-call forecasts through the existing accounting reservation path and require no renewal for a turn or tool-call estimate.
 
@@ -121,6 +127,12 @@ lifecycle observations.
 Keep evidence gathering demand-driven within the existing loop. The model
 chooses tools and capabilities during recovery. Preserve validated results,
 current grants, and reconciliation boundaries across replanning and resume.
+
+Rank only eligible context. Preserve provider-accepted messages and correlated
+tool groups, active approvals, current requirements, and required verification
+receipts. Keep original permitted content in existing scoped artifacts when
+projecting an excerpt. Use the existing recovery path for source or checkout
+drift. Context pressure cannot grant authority or restart a provider continuation.
 
 ### Rule 29 — Verify before declaring completion
 Require evidence specific to the user goal: implemented diff, returned API payload, created document, confirmed external state, or other check appropriate to the task. Preserve distinctions among `attempted`, `executed`, `observed`, `verified`, and `unverified`; never promote one to another through prose alone.

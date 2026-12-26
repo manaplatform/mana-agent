@@ -639,12 +639,14 @@ class InternalCodingEngine(CodingEngine):
         skills = render_stable_skills_index(repo_root=workspace.worktree_path)
         return "\n\n".join((self.system_instruction, rules, skills))
 
-    async def _await_model_turn(self, task_id, turn, model, messages, continuation, cancel_ev):
+    async def _await_model_turn(self, task_id, turn, model, messages, continuation, cancel_ev, *, realtime_context=None):
         """Track the provider await for cancellation and publish one model lifecycle."""
         from mana_agent.llm.engine import NativeLLMEngine
         from mana_agent.services.activity_context import current_activity_context, emit_activity
 
         async def invoke():
+            if realtime_context is not None and isinstance(model, NativeLLMEngine):
+                return await model.generate(messages, continuation=continuation, realtime_context=realtime_context)
             if hasattr(model, "generate"):
                 return await model.generate(messages, continuation=continuation)
             if hasattr(model, "generate_sync"):
@@ -719,7 +721,9 @@ class InternalCodingEngine(CodingEngine):
 
         from mana_agent.chat.activity import safe_text
         from mana_agent.llm.engine import NativeLLMEngine
-        from mana_agent.llm.errors import InvalidResponseError, StructuredOutputError, describe_decision_validation
+        from mana_agent.llm.errors import (
+            InvalidResponseError, ProviderRequestError, StructuredOutputError, describe_decision_validation,
+        )
         from mana_agent.llm.messages import AssistantMessage, SystemMessage, ToolResultMessage, UserMessage, messages_from_records
         from mana_agent.repository_evidence.handoff import (
             INVESTIGATION_REPORT_INSTRUCTION, INVESTIGATION_REPORT_TOOL, MISSING_EVIDENCE_INSTRUCTION,
@@ -754,6 +758,12 @@ class InternalCodingEngine(CodingEngine):
         adaptive_mode = task.context.get("adaptive_mode")
         adaptive_write = bool(adaptive_mode and task.requires_repository_write)
         usage_estimates_only = bool(adaptive_mode) and not session.enforce_tool_limit
+        realtime_projection = usage_estimates_only and isinstance(llm, NativeLLMEngine)
+        historical_context = task.context.get("coding_historical_context")
+        memory_context = None
+        if realtime_projection:
+            from mana_agent.context_cost.selection import HISTORICAL_CONTEXT, RETRIEVED_MEMORY, RealtimeCodingContext
+
         session.dispatcher.require_exact_patch = adaptive_write
         session.dispatcher.compact_results = bool(adaptive_mode)
         activity = current_activity_context()
@@ -834,6 +844,8 @@ class InternalCodingEngine(CodingEngine):
             context_parts.append(f"Verification Commands: {json.dumps(task.verification_commands, ensure_ascii=False)}")
         if task.relevant_context and not task.context.get("conversation_context_in_request"):
             context_parts.append(f"Context: {task.relevant_context}")
+        if historical_context and not realtime_projection:
+            context_parts.append("Earlier conversation for reference:\n" + json.dumps(historical_context, ensure_ascii=False))
         context_parts.append(f"Repository Root: {workspace.repository_path}")
         context_parts.append(f"Workspace Directory: {workspace.worktree_path}")
 
@@ -845,7 +857,10 @@ class InternalCodingEngine(CodingEngine):
                 )
                 if learnings:
                     rules_text = self.global_memory.format_retrieved_rules(learnings)
-                    context_parts.append(rules_text)
+                    if realtime_projection:
+                        memory_context = rules_text
+                    else:
+                        context_parts.append(rules_text)
             except Exception as gm_exc:
                 logger.debug("InternalCodingEngine memory retrieval failed safely: %s", gm_exc)
 
@@ -895,6 +910,13 @@ class InternalCodingEngine(CodingEngine):
             SystemMessage(content=self._workspace_instruction(workspace)),
             UserMessage(content=user_content),
         ]
+        if historical_context and realtime_projection:
+            messages.append(UserMessage(
+                "Earlier conversation for reference:\n" + json.dumps(historical_context, ensure_ascii=False),
+                message_id=HISTORICAL_CONTEXT,
+            ))
+        if memory_context:
+            messages.append(UserMessage(memory_context, message_id=RETRIEVED_MEMORY))
         logger.info(
             "Starting internal model tool loop for task %s (model=%s, provider=%s)",
             task.task_id,
@@ -1320,6 +1342,30 @@ class InternalCodingEngine(CodingEngine):
                     "prevents a safe patch, return the typed missing_evidence response for that fact. "
                     "No further tools are available in this proposal."
                 ))
+            realtime_context = None
+            if realtime_projection:
+                governor = model_with_tools.context_cost_governor
+                runner = session.dispatcher.runner
+                if governor is not None and activity and activity.conversation_id and activity.repository_id:
+                    from mana_agent.context_cost.compression import normalize_permitted_result
+
+                    def retain_context(value):
+                        with activity.publication():
+                            return governor.artifacts.put(
+                                normalize_permitted_result(value), session_id=activity.conversation_id,
+                                repository_id=activity.repository_id, workspace_id=runner.workspace_id,
+                                content_type="execution/result",
+                            ).artifact_id
+                else:
+                    retain_context = None
+                realtime_context = RealtimeCodingContext(
+                    focus=progress_goal, relevant_paths=frozenset(progress_targets | set(progress.relevant_paths)),
+                    diagnostic_paths=frozenset(progress.diagnostic_paths), source_tools=REPOSITORY_EVIDENCE_TOOLS
+                    - {"context_read_artifact", INVESTIGATE, "repository_evidence_integrate"},
+                    settled_call_ids=frozenset(operation["call_id"] for operation in session.state.executed_operations
+                                               if operation.get("call_id")),
+                    retain=retain_context,
+                )
             if callable(getattr(self, "charge_model", None)):
                 self.charge_model()
             started = time.monotonic()
@@ -1329,12 +1375,19 @@ class InternalCodingEngine(CodingEngine):
                     try:
                         response = await self._await_model_turn(
                             task.task_id, turn, model_with_tools, messages, continuation, cancel_ev,
+                            realtime_context=realtime_context,
                         )
                     except Exception as exc:
                         if (not adaptive_mode or (not usage_estimates_only and max_turns - turn < 3)
                                 or cancel_ev.is_set()):
                             raise
-                        if isinstance(exc, ContextBudgetExceeded):
+                        if (realtime_context is not None and isinstance(exc, ProviderRequestError)
+                                and exc.failure is not None and exc.failure.error_code == "context_length_exceeded"
+                                and not getattr(exc, "response_accepted", False)):
+                            # The provider rejected the request before execution. Keep its accepted
+                            # prefix and try the same call with only mandatory groups.
+                            realtime_context.mandatory_only = True
+                        elif isinstance(exc, ContextBudgetExceeded) and realtime_context is None:
                             snapshot = exc.decision.snapshot
                             if (exc.decision.reason != "context_hard_limit"
                                     or snapshot.utilization_ratio < snapshot.budget.hard_limit_ratio):
@@ -1356,7 +1409,10 @@ class InternalCodingEngine(CodingEngine):
                         session.state.native_model_requests += 1
                         response = await self._await_model_turn(
                             task.task_id, turn, model_with_tools, messages, continuation, cancel_ev,
+                            realtime_context=realtime_context,
                         )
+                    if realtime_context is not None and realtime_context.selected is not None:
+                        messages = realtime_context.selected.messages
                 finally:
                     session.state.native_model_wait_ms += round((time.monotonic() - started) * 1000)
             except InvalidResponseError as exc:

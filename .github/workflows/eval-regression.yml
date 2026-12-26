@@ -69,6 +69,12 @@ jobs:
             -k "resumes_after_a_model_wait_failure or destructive_patch_resumes_the_exact_action or realtime_coding_continues_past_usage_estimates" \
             --junitxml="$RUNNER_TEMP/p1-e1/runtime-recovery.xml"
 
+      - name: Calibrate and evaluate adaptive context selection
+        run: |
+          python scripts/benchmark_adaptive_context.py --split calibration --require-clean --output "$RUNNER_TEMP/p1-e2/calibration"
+          python scripts/benchmark_adaptive_context.py --split held-out --require-clean --output "$RUNNER_TEMP/p1-e2/held-out"
+          python -m pytest -q tests/context_cost/test_adaptive_selection.py +            tests/gateway/test_debug_plan_mode_contract.py +            -k 'adaptive_selection or honors_host_accounting_denial or verifies_after_advisory_usage or checkout_identity' +            --junitxml="$RUNNER_TEMP/p1-e2/runtime.xml"
+
       - name: Calibrate and evaluate verification intelligence
         run: |
           python scripts/benchmark_verification_intelligence.py --split calibration --require-clean --output "$RUNNER_TEMP/p1-e0/calibration"
@@ -159,6 +165,8 @@ jobs:
             ${{ runner.temp }}/p1-e1/**/*.jsonl
             ${{ runner.temp }}/p1-e1/**/*.md
             ${{ runner.temp }}/p1-e1/**/*.xml
+            ${{ runner.temp }}/p1-e2/**/*.json
+            ${{ runner.temp }}/p1-e2/**/*.xml
 
   live-representative:
     if: github.event_name == 'workflow_dispatch' && inputs.run_live && github.ref_name == github.event.repository.default_branch

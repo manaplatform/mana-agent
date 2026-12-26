@@ -579,7 +579,8 @@ class ModeWorkflow:
         self._adaptive_checks(state, root, write=write, child_id=child_id)
         state["adaptive_outcome"] = redact_secrets(outcome.model_dump(mode="json"))
         self._persist(task_id, state)
-        finished = self.lane.finish(child_id,
+        finish = getattr(self.gateway, "_finish_lane", self.lane.finish)
+        finished = finish(child_id,
             changed_files=[str(root / path) for path in state["files_changed"]],
             reconciled_file_versions=state.get("adaptive_file_versions", {}),
             verification_state={"goal_satisfied": True, "verification": state.get("verification", [])})
@@ -689,9 +690,13 @@ class ModeWorkflow:
 
         receipt_versions = self._adaptive_mutations(child_id, root=root)
         source_stamps = lru_cache(maxsize=128)(self._adaptive_source_stamps)
+        git_checkout = (root / ".git").exists()
+        checkout_identity = self._checkout_identity(root) if git_checkout else ""
+        last_checkout_probe = time.monotonic()
+        last_command_count = len(state.get("adaptive_continuation", {}).get("commands_run", ()))
 
         def synchronize(context, *, poll=False, starting=False):
-            nonlocal receipt_versions
+            nonlocal receipt_versions, checkout_identity, last_command_count, last_checkout_probe
             activity = current_activity_context()
             with activity.publication():
                 parent = self._check_live(task_id)
@@ -704,8 +709,23 @@ class ModeWorkflow:
                     raise PermissionError("Coding received new guidance while an action awaited approval. Review the pending action before resuming.")
                 if not (poll or starting):
                     receipt_versions = self._adaptive_mutations(child_id, root=root)
+                command_count = len(context.get("commands_run", ()))
+                now = time.monotonic()
+                if git_checkout and not starting and (
+                    command_count > last_command_count or poll and now - last_checkout_probe >= 1
+                ):
+                    # A checkout command can change source identity without changing file bytes.
+                    checkout_identity = self._checkout_identity(root)
+                    last_checkout_probe = now
+                last_command_count = command_count
+                prior_checkout = state.get("adaptive_checkout_identity")
+                checkout_changed = bool(prior_checkout and prior_checkout != checkout_identity)
+                if checkout_changed and context.get("native_action_wait"):
+                    raise PermissionError("The checkout changed while an exact action waited for approval.")
+                state["adaptive_checkout_identity"] = checkout_identity
                 refreshed = self._reconcile_adaptive_context(
                     root, state, context, receipt_versions, poll=poll, source_stamps=source_stamps,
+                    checkout_changed=checkout_changed,
                 )
                 accepted = set(state.get("adaptive_steering_ids") or ())
                 new_guidance = [item for item in guidance if item["request_id"] not in accepted]
@@ -779,8 +799,8 @@ class ModeWorkflow:
                 runtime_capability_change=state.get("runtime_capability_change", False),
                 coding_requirements=state["coding_decision"]["verification_requirements"],
                 relevant_context=json.dumps({"routing": state["coding_decision"], "user_answers": state["constraints"],
-                    "conversation": state.get("conversation_context", []),
                     "revision_request": state.get("revision_request", "")}, ensure_ascii=False),
+                coding_historical_context=state.get("conversation_context", []),
                 coding_resume_context=resume,
                 coding_continuation_id=f"{child_id}:{state['decision_count']}",
                 execution_runtime={"taskboard": self.board, "execution_supervisor": self.lane.execution_supervisor,
@@ -854,17 +874,20 @@ class ModeWorkflow:
         self._publish_result(task_id, result)
 
     def _reconcile_adaptive_context(self, root: Path, state: dict, resume: dict,
-                                    receipts: dict[str, str], *, poll: bool, source_stamps=None) -> dict:
+                                    receipts: dict[str, str], *, poll: bool, source_stamps=None,
+                                    checkout_changed: bool = False) -> dict:
         # A settled tool receipt identifies an edit. The checkout supplies the inputs for the next check.
         read_paths = set(state.get("adaptive_read_drift_paths", ()))
         observed = {path: self._file_digest(root, path) for path in receipts.keys() | read_paths}
-        messages, stale_reads = self._refresh_adaptive_history(root, resume, observed, source_stamps=source_stamps)
+        messages, stale_reads = self._refresh_adaptive_history(
+            root, resume, observed, source_stamps=source_stamps, checkout_changed=checkout_changed,
+        )
         read_paths.update(path for path in stale_reads if path not in receipts and observed[path] != "unavailable")
         versions = {path: observed[path] for path in sorted(receipts.keys() | read_paths)}
         owned = {path: digest for path, digest in receipts.items() if versions[path] == digest}
         previous_owned = state.get("adaptive_file_versions", {})
         previous = state.get("adaptive_source_versions", previous_owned)
-        if not stale_reads and previous == versions and previous_owned == owned:
+        if not checkout_changed and not stale_reads and previous == versions and previous_owned == owned:
             return resume
 
         changed = sorted(
@@ -873,6 +896,9 @@ class ModeWorkflow:
         )
         state.update(adaptive_file_versions=owned, adaptive_source_versions=versions,
                      adaptive_read_drift_paths=sorted(read_paths), files_changed=sorted(owned))
+        if checkout_changed:
+            messages.append({"role": "user", "content": "The checkout identity changed. Use current source "
+                             "observations and rerun required verification on the current checkout."})
         if changed:
             protected = current_activity_context().protected_text
             paths = safe_text(", ".join(changed[:8]), limit=400, protected=protected)
@@ -884,11 +910,11 @@ class ModeWorkflow:
         return {**resume, "changed_files": sorted(owned), "adaptive_source_changes": bool(versions),
                 "native_progress_drift": sorted(set(resume.get("native_progress_drift", ())) | set(changed) | set(stale_reads)),
                 "native_messages": messages,
-                "native_continuation": None if stale_reads or changed else resume.get("native_continuation"),
+                "native_continuation": None if checkout_changed or stale_reads or changed else resume.get("native_continuation"),
                 "native_seen_evidence": [] if stale_reads else resume.get("native_seen_evidence", []),
                 "verification_results": [row for row in resume.get("verification_results", [])
                                          if row.get("tool") != ISOLATED_CHECK_TOOL
-                                         or self._receipt_still_current(row.get("result") or {}, versions)]}
+                                         or not checkout_changed and self._receipt_still_current(row.get("result") or {}, versions)]}
 
     @staticmethod
     def _adaptive_source_rows(result: dict):
@@ -913,7 +939,7 @@ class ModeWorkflow:
         return tuple(dict.fromkeys((source["path"], source["sha256"]) for _, source in cls._adaptive_source_rows(result)))
 
     def _refresh_adaptive_history(self, root: Path, resume: dict, versions: dict[str, str], *,
-                                  source_stamps=None) -> tuple[list[dict], set[str]]:
+                                  source_stamps=None, checkout_changed: bool = False) -> tuple[list[dict], set[str]]:
         stamps_for = source_stamps or self._adaptive_source_stamps
         messages = []
         stale = set()
@@ -929,20 +955,20 @@ class ModeWorkflow:
                         versions[path] = self._file_digest(root, path)
                     except ValueError:
                         versions[path] = "unavailable"
-                if versions[path] != revision:
+                if checkout_changed or versions[path] != revision:
                     changed.add(path)
             if not changed:
                 messages.append(message)
                 continue
             result = json.loads(content)
             for row, source in self._adaptive_source_rows(result):
-                if versions[source["path"]] != source["sha256"]:
+                if checkout_changed or versions[source["path"]] != source["sha256"]:
                     for key in ("content", "signature", "hover", "preview", "source_preview", "symbol"):
                         row.pop(key, None)
                     source.pop("excerpt", None)
-                    row.update(ok=False, stale=True, error="The file changed since this observation. Refresh only if needed.")
-                    if "freshness" in row:
-                        row["freshness"] = "historical"
+                    reason = "The checkout changed" if checkout_changed else "The file changed"
+                    row.update(ok=False, stale=True, freshness="historical",
+                               error=f"{reason} since this observation. Refresh only if needed.")
             stale.update(changed)
             messages.append({**message, "content": json.dumps(result, ensure_ascii=False)})
         return messages, stale

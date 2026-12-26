@@ -306,6 +306,7 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
             context={"batch_resume": kwargs.get("batch_resume") or {},
                      "coding_resume_context": kwargs.get("coding_resume_context") or {},
                      "coding_research_context": kwargs.get("coding_research_context") or {},
+                     "coding_historical_context": kwargs.get("coding_historical_context"),
                      "mode_patch_proposal": bool(kwargs.get("coding_mode_proposal")),
                      "adaptive_mode": kwargs.get("adaptive_mode"),
                      "runtime_capability_change": bool(kwargs.get("runtime_capability_change")),

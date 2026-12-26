@@ -8556,6 +8556,8 @@ class AgentChatGateway:
             LaneTaskState.HANDOFF, LaneTaskState.VERIFYING,
         }:
             return
+        if forecast.advisory_tokens:
+            self._synchronize_lane_usage(task_id)
         # Multi-task children often need more tokens at first real model call than
         # the provisional reservation. Expand the parent envelope first so the
         # lane coordinator's parent-remaining check does not abort a live child
@@ -8592,6 +8594,7 @@ class AgentChatGateway:
                         forecast_cost=forecast.forecast_cost,
                         accounting_reservation_id=forecast.accounting_reservation_id,
                         reason=forecast.reason,
+                        advisory_tokens=forecast.advisory_tokens,
                     )
                 return
         self._lane_coordinator.recalculate_budget(
@@ -8601,6 +8604,7 @@ class AgentChatGateway:
             forecast_cost=forecast.forecast_cost,
             accounting_reservation_id=forecast.accounting_reservation_id,
             reason=forecast.reason,
+            advisory_tokens=forecast.advisory_tokens,
         )
 
     def _synchronize_lane_usage(self, task_id: str) -> dict[str, int | float]:
