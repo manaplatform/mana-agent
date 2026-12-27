@@ -280,6 +280,9 @@ class Settings(BaseSettings):
     mana_routing_language_preferences: dict[str, Any] | str = Field(
         default_factory=dict, alias="MANA_ROUTING_LANGUAGE_PREFERENCES"
     )
+    mana_routing_learning: dict[str, Any] | str = Field(
+        default_factory=dict, alias="MANA_ROUTING_LEARNING"
+    )
     mana_routing_evidence_retention_days: int = Field(
         default=90, alias="MANA_ROUTING_EVIDENCE_RETENTION_DAYS"
     )

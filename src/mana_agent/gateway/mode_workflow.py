@@ -603,7 +603,8 @@ class ModeWorkflow:
         finished = finish(child_id,
             changed_files=[str(root / path) for path in state["files_changed"]],
             reconciled_file_versions=state.get("adaptive_file_versions", {}),
-            verification_state={"goal_satisfied": True, "verification": state.get("verification", [])})
+            verification_state={"goal_satisfied": True, "verification": state.get("verification", []),
+                                "routing_verification": state.get("routing_verification", {})})
         if finished.state != LaneTaskState.COMPLETED:
             raise RuntimeError(finished.error or "Supervisor verification is incomplete.")
         return outcome
@@ -1233,6 +1234,21 @@ class ModeWorkflow:
         current = observed_sources | {path: self._file_digest(root, path) for path in inputs - versions.keys()}
         assessment = verification_assessment(receipts, recommendation, source_versions=current)
         state["verification_assessment"] = assessment
+        if enforce:
+            state.pop("routing_verification", None)
+            if assessment["outcome_classification"] == "verified":
+                qualifying = [
+                    row for row in receipts if row.get("operation_id") and row.get("attempt_id")
+                    and qualifies_for_completion(row)
+                    and all(current.get(path) == version for versions in (
+                        row.get("source_versions") or {}, row.get("input_versions") or {},
+                    ) for path, version in versions.items())
+                ]
+                if qualifying:
+                    state["routing_verification"] = {
+                        "receipt_ids": [row["operation_id"] for row in qualifying],
+                        "quality": "runtime" if recommendation.get("requires_runtime") else "scoped",
+                    }
         if assessment["sufficient"]:
             return receipts if enforce and child_id is not None else None
         if not enforce:
@@ -3241,6 +3257,7 @@ class ModeWorkflow:
                          reconciled_file_versions=state.get("adaptive_file_versions") if state.get("adaptive_coding") else None,
                          verification_state={"goal_satisfied": True, "answer": message,
                                              "verification": state.get("verification", []),
+                                             "routing_verification": state.get("routing_verification", {}),
                                              "repository_observations": report,
                                              "integration": state.get("integration", {})})
         if finished.state != LaneTaskState.COMPLETED:

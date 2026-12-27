@@ -285,6 +285,7 @@ def build_chat_stack(
         profiles=pinned_profiles,
         event_sink=cfg.event_sink,
         refresh_metadata_on_init=not cfg.interactive_tui,
+        preserve_explicit_models=bool(cfg.pin_models or cfg.model or cfg.coding_model),
     )
     if cfg.interactive_tui:
         mark_startup("repository_metadata_ready")
@@ -297,6 +298,7 @@ def build_chat_stack(
     )
     context_cost_governor.register_model_profiles(routing_authority.router.profiles)
     routing_authority.context_cost_governor = context_cost_governor
+    context_cost_governor.routing_call_observer = routing_authority.call_observations.record
 
     routing_repository = routing_authority.repository
     cli_coding_agent_cls = _public_symbol("CodingAgent", None)

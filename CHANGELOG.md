@@ -4,6 +4,16 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
+### P3 intelligent model routing
+
+- 2026-12-27 — Add private routing telemetry, versioned dataset export,
+  quality-gated rewards, offline LinUCB and contextual Thompson policies,
+  shadow recommendations, controlled canary and active routing, and durable
+  rollback. Learned routing defaults to disabled. P3 qualification remains
+  pending. Verify the offline contracts with
+  `python -m pytest -q tests/test_routing_learning.py tests/test_model_routing.py tests/test_spirit_routing.py tests/gateway/test_routing_authority.py`.
+  See the [P3 implementation and qualification notes](docs/evals/p3-routing.md).
+
 ### P2 learning and runtime
 
 - 2026-12-27 — Preserve TaskBoard references when refreshing the same

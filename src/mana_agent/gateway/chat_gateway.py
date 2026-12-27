@@ -1342,6 +1342,9 @@ class AgentChatGateway:
             session_token_budget=self.config.lane_session_token_budget,
             global_token_budget=self.config.lane_global_token_budget,
         )
+        if isinstance(self.routing_authority, GatewayRoutingAuthority):
+            self._lane_coordinator.execution_supervisor.routing_observer = self.routing_authority.observe_execution
+            self._lane_coordinator.routing_denial_observer = self._observe_routing_denial
         self.fleet_config = FleetConfig.from_settings(self.settings)
         self.fleet_store = FleetStore(self.fleet_config.root)
         self.fleet_registry = FleetRegistry(self.fleet_store, self.fleet_config)
@@ -6913,6 +6916,8 @@ class AgentChatGateway:
                         workspace_id=str(self._stack.workspace_id or ""),
                         repository_id=str(self._stack.repository_id or ""),
                         execution_lane=entry_decision.route,
+                        workflow_mode=entry_decision.coding_workflow.mode if entry_decision.coding_workflow else "",
+                        transport_mode=entry_decision.execution_policy.mode,
                         expected_output_type="repository_patch"
                         if entry_decision.route == "coding"
                         else "artifact"
@@ -8537,6 +8542,14 @@ class AgentChatGateway:
         )
         return result
 
+    def _observe_routing_denial(self, task_id: str, attempt_id: str) -> None:
+        try:
+            task = self._lane_coordinator.execution_supervisor.store.get_task_or_none(task_id)
+            if task is not None and task.attempt_id == attempt_id:
+                self.routing_authority.observe_authorization_denial(task)
+        except Exception:
+            logger.warning("Routing authorization evidence could not be recorded")
+
     def _finish_lane(self, task_id: str, **kwargs: Any) -> Any:
         """Finish a lane with the provider usage accrued under its execution identity."""
         try:
@@ -9509,6 +9522,15 @@ class AgentChatGateway:
             RoutingRequest(
                 role=execution_role,
                 task_description=item.request,
+                explicit_model=bool(options.get("model") or options.get("_selected_model")),
+                allow_learned_selection=(
+                    isinstance(self.routing_authority, GatewayRoutingAuthority)
+                    and self.routing_authority.rollout.config.mode in {"canary", "active"}
+                    and availability.available and decision.route in {"repository", "search"}
+                    and not decision.execution_policy.required
+                    and not decision.reuse_active_route and not decision.related_task_id
+                    and self._lane_coordinator.execution_supervisor.store.get_task_or_none(child_task_id) is None
+                ),
                 task_type="coding"
                 if decision.route == "coding"
                 else "artifact"
@@ -9533,6 +9555,8 @@ class AgentChatGateway:
                 workspace_id=self._lane_coordinator.taskboard.store.workspace_id,
                 repository_id=self._lane_coordinator.taskboard.store.repository_id,
                 execution_lane=decision.route,
+                workflow_mode=decision.coding_workflow.mode if decision.coding_workflow else "",
+                transport_mode=decision.execution_policy.mode,
                 expected_output_type="repository_patch"
                 if decision.route == "coding"
                 else "artifact"
@@ -9543,6 +9567,18 @@ class AgentChatGateway:
                 ),
             )
         )
+        if execution_decision.learned_policy_version:
+            from copy import copy
+
+            # This child's new assignment must not rebind another child or the
+            # conversation's shared inference clients.
+            ask_service = copy(ask_service)
+            ask_service.ask_agent = copy(ask_service.ask_agent)
+            ask_service.qna_chain = copy(ask_service.qna_chain)
+            self._apply_selected_model(
+                ask_service.qna_chain, execution_decision.selected_model,
+                execution_decision.provider, execution_decision.model_configuration,
+            )
         self._apply_selected_model(
             getattr(ask_service, "ask_agent", None), execution_decision.selected_model, execution_decision.provider, execution_decision.model_configuration
         )
@@ -9678,6 +9714,10 @@ class AgentChatGateway:
             child_options = dict(options)
             child_options["_lane_task_id"] = reservation.execution.task_id
             child_options["_isolated_child_prompt"] = True
+            if execution_decision.learned_policy_version:
+                child_options["_selected_model"] = execution_decision.selected_model
+                child_options["_selected_provider"] = execution_decision.provider
+                child_options["_routing_decision_id"] = execution_decision.decision_id
             if self._lane_coordinator.can_checkpoint(reservation.execution.task_id):
                 self._lane_coordinator.checkpoint(
                     reservation.execution.task_id,

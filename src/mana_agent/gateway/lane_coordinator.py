@@ -326,6 +326,7 @@ class LaneCoordinator:
         else:
             self.contracts = configured_lane_contracts(contracts)  # type: ignore[arg-type]
         self.event_sink = event_sink
+        self.routing_denial_observer: Callable[[str, str], None] | None = None
         self.global_worker_limit = max(1, int(global_worker_limit))
         self.provider_limits = {str(key): max(1, int(value)) for key, value in (provider_limits or {}).items()}
         self.session_token_budget = session_token_budget
@@ -2741,6 +2742,8 @@ class LaneCoordinator:
                 task_capabilities=tuple(execution.capabilities),
             )
         except PermissionError as exc:
+            if self.routing_denial_observer is not None:
+                self.routing_denial_observer(task_id, execution.supervisor_attempt_id)
             self.emit("lane.permission_denied", task_id=task_id, lane_id=execution.owning_lane, tool_name=tool_name, reason=str(exc))
             raise
         held_modes = {lease.mode for lease in self._locks.values() if lease.task_id == task_id}

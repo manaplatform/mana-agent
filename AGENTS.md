@@ -639,6 +639,23 @@ and the [migration inventory](docs/native-llm-engine-migration.md). Verification
 remains user-owned under Rule 40; adding tests or CI entries does not establish
 compatibility or authorize paid requests.
 
+## Contextual model routing
+
+Keep contextual routing inside `ModelRouter` and `GatewayRoutingAuthority`.
+Use the native provider registry and current eligibility, context and spending
+checks. Keep explicit model selections, model-directed workflow authority,
+and supervised task assignments binding. Shadow recommendations cannot
+dispatch inference, and live policy use requires versioned evidence and
+explicit operator activation.
+
+Record only allowlisted routing metadata and bind outcomes to durable
+task, attempt, result and verification receipts. Keep observations,
+synthetic fixtures and unobserved alternatives distinct. Reward verified
+correctness and safety before efficiency. Keep rollout rollback durable
+and apply it to new routing decisions without replaying or reassigning work.
+Document implementation and empirical qualification separately. See
+[P3 intelligent model routing](docs/evals/p3-routing.md).
+
 ## Dynamic model capability discovery & AutoRouter contract — 2026-11-15
 
 Model capability evidence follows a strict 4-state lifecycle: `SUPPORTED`,

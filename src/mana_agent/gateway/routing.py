@@ -11,12 +11,14 @@ from dataclasses import asdict, replace
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-import threading
+import logging
+import sqlite3
 import uuid
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 if TYPE_CHECKING:
     from mana_agent.gateway.entry_routing import EntryRoutingControl
+    from mana_agent.execution_supervisor.models import AttemptRecord, EscrowResult, TaskRecord, VerificationReport
 
 from mana_agent.config.model_capabilities import resolve_model_capability
 from mana_agent.config.settings import Settings, mana_home
@@ -33,19 +35,25 @@ from mana_agent.model_routing.models import (
     RoutingOutcome,
     RoutingPolicy,
     RoutingRequest,
-    sanitize_configuration,
 )
 from mana_agent.model_routing.profiles import configured_profiles, profiles_from_legacy_configuration
 from mana_agent.model_routing.repository import RepositoryMetadataInspector
 from mana_agent.model_routing.router import ModelRouter
+from mana_agent.model_routing.rollout import RolloutConfig, RoutingRollout
+from mana_agent.model_routing.telemetry import (
+    BASELINE, MODEL_DIRECTED, DecisionEvidence, RejectedCandidate, RolloutAudit, RoutingContext,
+    fingerprint, known_failure, labels, rejection_codes, safe_id, safe_label,
+)
 from mana_agent.spirit.routing import (
     RoutedSpiritBinding,
     attach_spirit_accounting,
     bind_after_route,
     resolve_base_self,
 )
-from mana_agent.spirit.registry import default_spirit_ref
 from mana_agent.spirit.schema import SpiritRef
+
+
+logger = logging.getLogger(__name__)
 
 
 class GatewayRoutingError(RoutingFailure):
@@ -64,6 +72,7 @@ class GatewayRoutingAuthority:
         event_sink: Callable[..., Any] | None = None,
         decision_path: Path | None = None,
         refresh_metadata_on_init: bool = True,
+        preserve_explicit_models: bool = False,
     ) -> None:
         self.root = Path(root).expanduser().resolve()
         self.settings = settings or Settings()
@@ -81,18 +90,31 @@ class GatewayRoutingAuthority:
                 "No model profiles are configured for gateway routing. No fallback model was selected."
             )
         self.policy = self._policy()
+        self.decision_path = decision_path or (mana_home() / "routing" / "telemetry.sqlite3")
+        if self.decision_path.suffix == ".jsonl":
+            self.decision_path = self.decision_path.with_suffix(".sqlite3")
         self.history = JsonlRoutingHistory(
             mana_home() / "routing" / "outcomes.jsonl",
-            retention_days=self.policy.evidence_retention_days,
+            retention_days=self.policy.evidence_retention_days, journal_path=self.decision_path,
         )
+        raw_rollout = getattr(self.settings, "mana_routing_learning", {}) or {}
+        try:
+            rollout = RolloutConfig.model_validate_json(raw_rollout) if isinstance(raw_rollout, str) else RolloutConfig.model_validate(raw_rollout)
+        except ValueError:
+            logger.warning("Invalid contextual routing settings. Using existing routing authority.")
+            rollout = RolloutConfig()
+        self.rollout = RoutingRollout(rollout)
+        self._baseline_version = fingerprint(asdict(self.policy))
+        self._preserve_explicit_models = preserve_explicit_models
+        from mana_agent.model_routing.outcomes import CallObservations
+
+        self.call_observations = CallObservations()
         self.router = ModelRouter(candidates, history=self.history, policy=self.policy)
         self.metadata_discovery.bind_routing_models([(profile.provider, profile.model_id) for profile in candidates])
         self.router.metadata_discovery = self.metadata_discovery
         self.router.settings = self.settings
         self.repository = RepositoryMetadataInspector().inspect(self.root)
         self.event_sink = event_sink
-        self.decision_path = decision_path or (mana_home() / "routing" / "decisions.jsonl")
-        self._write_lock = threading.Lock()
         self.context_cost_governor: Any | None = None
         self._spirit_by_task: dict[str, SpiritRef] = {}
         self._bindings: dict[str, RoutedSpiritBinding] = {}
@@ -155,6 +177,7 @@ class GatewayRoutingAuthority:
                 request_id=invocation_id,
                 repository=request.repository if request.repository.fingerprint else self.repository,
                 budgets=budgets,
+                explicit_model=request.explicit_model or self._preserve_explicit_models,
             ),
             base_self,
         )
@@ -182,15 +205,21 @@ class GatewayRoutingAuthority:
                     raise GatewayRoutingError(
                         f"Routing child budget allocation failed: {exc}. No candidate or subagent was started."
                     ) from exc
+            decision = self._persist(enriched, router, decision, spirit=base_self.ref())
             binding = bind_after_route(base_self, decision)
             self._bindings[decision.decision_id] = binding
-            self._persist(enriched, decision, spirit=base_self.ref())
         except RoutingFailure as exc:
+            if not isinstance(exc, GatewayRoutingError):
+                try:
+                    failed = self._evidence(enriched, router, failure=exc, spirit=base_self.ref())
+                    self.history.journal.record_decision(failed, failed)
+                except (OSError, sqlite3.Error, ValueError):
+                    logger.warning("Could not persist rejected routing decision")
             self._emit(
                 "routing.failed",
                 request_id=invocation_id,
                 task_id=enriched.task_id,
-                error=str(exc),
+                error="routing_failed",
                 **spirit_diag,
             )
             raise
@@ -255,7 +284,7 @@ class GatewayRoutingAuthority:
             verification_passed=False if verification_failed else None,
             accepted=False,
             retry_count=1,
-            failure_kind=str(failure_kind or "provider_error"),
+            failure_kind=known_failure(failure_kind or "provider_error"),
             decision_id=previous_decision.decision_id,
             request_id=previous_decision.request_id,
             task_id=previous_decision.task_id or request.task_id,
@@ -265,7 +294,7 @@ class GatewayRoutingAuthority:
             "routing.retry_requested",
             task_id=request.task_id,
             previous_decision_id=previous_decision.decision_id,
-            failure_kind=failure_kind,
+            failure_kind=known_failure(failure_kind or "provider_error"),
         )
         return self.route(replace(
             request,
@@ -285,14 +314,30 @@ class GatewayRoutingAuthority:
         return None
 
     def history_rows(self, *, limit: int = 50) -> list[dict[str, Any]]:
-        if not self.decision_path.exists():
-            return []
         try:
-            lines = self.decision_path.read_text(encoding="utf-8").splitlines()
-            rows = [json.loads(line) for line in lines[-max(1, limit):] if line.strip()]
-        except (OSError, json.JSONDecodeError):
+            rows = self.history.journal.recent(max(1, min(limit, 1000)))
+        except (OSError, sqlite3.Error, ValueError):
             return []
-        return [row for row in rows if isinstance(row, dict)]
+        return [{
+            "schema_version": row.schema_version,
+            "created_at": row.created_at.isoformat(),
+            "request": {
+                **row.context.model_dump(mode="json"),
+                "request_id": row.request_id, "task_id": row.task_id, "session_id": row.session_id,
+            },
+            "decision": {
+                "decision_id": row.decision_id, "task_id": row.task_id,
+                "provider": row.provider, "selected_model": row.selected_model,
+                "routing_mode": row.execution_mode, "confidence": row.confidence,
+                "eligible_candidates": row.eligible, "rejected_candidates": [
+                    candidate.model_dump(mode="json") for candidate in row.rejected
+                ],
+                "fallback_of_decision_id": row.fallback_of_decision_id, "failure": row.failure,
+            },
+            "policy_version": row.policy_version, "propensity": row.propensity,
+            "spirit": {"id": row.spirit_id, "version": row.spirit_version},
+            "rollout": row.rollout.model_dump(mode="json"),
+        } for row in rows]
 
     def health(self) -> dict[str, Any]:
         return {
@@ -301,43 +346,113 @@ class GatewayRoutingAuthority:
             "metadata_errors": list(getattr(self, "_metadata_errors", [])),
             "evidence_store_healthy": self.history.healthy(),
             "decision_store_healthy": self.decision_path.parent.is_dir() or not self.decision_path.exists(),
+            "learning_mode": self.rollout.config.mode,
             "simple_default": self.policy.simple_routing_default,
             "multi_agent_enabled": self.policy.multi_agent_enabled,
             "parallel_execution_enabled": self.policy.parallel_execution_enabled,
         }
 
-    def _persist(
-        self,
-        request: RoutingRequest,
-        decision: RoutingDecision,
-        *,
-        spirit: SpiritRef | None = None,
-    ) -> None:
-        request_payload = asdict(request)
-        request_payload["estimation_components"] = {
-            str(key): "[accounted-without-content]"
-            for key in request.estimation_components
-        }
-        payload = {
-            "schema_version": 1,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "request": sanitize_configuration(request_payload),
-            "decision": sanitize_configuration(asdict(decision)),
-            "spirit": (
-                {"id": spirit.id, "version": spirit.version}
-                if spirit is not None
-                else default_spirit_ref().model_dump()
+    def _evidence(
+        self, request: RoutingRequest, router: ModelRouter, decision: RoutingDecision | None = None,
+        *, spirit: SpiritRef, failure: RoutingFailure | None = None,
+    ) -> DecisionEvidence:
+        baseline_policy = MODEL_DIRECTED if router.decision_model is not None else BASELINE
+        eligible = decision.eligible_candidates if decision else getattr(failure, "eligible_candidates", ())
+        rejected = decision.rejected_candidates if decision else failure.rejected if failure else ()
+        provider = (safe_label(decision.provider) or None) if decision else None
+        model = (safe_label(decision.selected_model) or None) if decision else None
+        selected_key = f"{provider}/{model}" if provider and model else None
+        group = request.session_id or request.parent_task_id or request.task_id or request.request_id
+        return DecisionEvidence(
+            created_at=datetime.now(timezone.utc),
+            decision_id=safe_id(decision.decision_id) if decision else f"rejected_{uuid.uuid4().hex}",
+            request_id=safe_id(request.request_id), task_id=safe_id(request.task_id),
+            session_id=safe_id(request.session_id), group_id=fingerprint(group),
+            spirit_id=safe_label(spirit.id), spirit_version=spirit.version,
+            context=RoutingContext.from_request(request, retry=bool(decision and decision.fallback_of_decision_id)),
+            policy_version=f"{baseline_policy}:{self._baseline_version}",
+            baseline_policy=baseline_policy, baseline_revision=self._baseline_version, baseline_model=selected_key,
+            eligible=labels(eligible), rejected=tuple(
+                RejectedCandidate(model=safe_id(item.model), reasons=rejection_codes(item.reasons))
+                for item in rejected if item.model not in eligible
             ),
-        }
-        self.decision_path.parent.mkdir(parents=True, exist_ok=True)
+            provider=provider, selected_model=model, execution_mode=decision.routing_mode.value if decision else "",
+            confidence=decision.confidence if decision else None,
+            estimated_input_tokens=decision.estimated_input_tokens if decision else None,
+            estimated_output_tokens=decision.estimated_output_tokens if decision else None,
+            context_window=(decision.model_context_window or None) if decision else None,
+            propensity=1.0 if decision and baseline_policy == BASELINE else None,
+            propensity_design="deterministic" if decision and baseline_policy == BASELINE else "none",
+            fallback_of_decision_id=safe_id(decision.fallback_of_decision_id) if decision else "",
+            previous_failure=known_failure(decision.fallback_reason) if decision and decision.fallback_reason else "",
+            failure="no_eligible_candidate" if failure and rejected and not eligible else "routing_failed" if failure else "",
+        )
+
+    def _persist(
+        self, request: RoutingRequest, router: ModelRouter, decision: RoutingDecision, *, spirit: SpiritRef,
+    ) -> RoutingDecision:
+        baseline = self._evidence(request, router, decision, spirit=spirit)
+        row = baseline
+        selected = decision
+        rollback_reason = ""
+        # Bootstrap assignments have no task execution to qualify or guard.
+        if self.rollout.config.mode != "disabled" and not request.assignment_only and baseline.baseline_model:
+            can_apply = (
+                request.allow_learned_selection and not request.explicit_model
+                and request.risk is RiskLevel.LOW and decision.routing_mode.value == "single"
+                and not decision.fallback_of_decision_id
+                and not any(profile.key == baseline.baseline_model and profile.source_level == "pinned"
+                            for profile in router.profiles)
+            )
+            choice = self.rollout.choose(baseline, can_apply=can_apply, reserved_verifier=decision.verifier_model)
+            row = baseline.model_copy(update={
+                "rollout": choice.audit, "propensity": choice.propensity,
+                "propensity_design": choice.propensity_design, "assignment_group": choice.assignment_group,
+            })
+            if choice.audit.applied:
+                replacement = router.learned_assignment(request, decision, choice.selected)
+                if replacement is None:
+                    row = baseline.model_copy(update={"rollout": choice.audit.model_copy(update={
+                        "reason": "admission_changed", "applied": False,
+                    })})
+                    rollback_reason = "invalid_routing_decision"
+                else:
+                    selected = replace(replacement, learned_policy_version=choice.audit.policy_version)
+                    row = row.model_copy(update={
+                        "decision_id": selected.decision_id, "provider": selected.provider,
+                        "selected_model": selected.selected_model, "confidence": selected.confidence,
+                        "estimated_input_tokens": selected.estimated_input_tokens,
+                        "estimated_output_tokens": selected.estimated_output_tokens,
+                        "context_window": selected.model_context_window or None,
+                        "policy_version": choice.audit.policy_version,
+                    })
+            elif choice.rollback_reason and choice.audit.activation:
+                rollback_reason = choice.rollback_reason
+        rolled_back = baseline.model_copy(update={"rollout": RolloutAudit(
+            mode=row.rollout.mode, reason="rolled_back", activation=row.rollout.activation,
+            policy_version=row.rollout.policy_version,
+        )})
         try:
-            encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
-            with self._write_lock, self.decision_path.open("a", encoding="utf-8") as handle:
-                handle.write(encoded + "\n")
-        except OSError as exc:
-            raise GatewayRoutingError(
-                f"Routing decision could not be persisted: {exc}. No model action was executed."
-            ) from exc
+            persisted = self.history.journal.record_decision(row, rolled_back, rollback_reason=rollback_reason)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            raise GatewayRoutingError("Routing decision could not be persisted. No model action was executed.") from exc
+        return selected if persisted.decision_id == selected.decision_id else decision
+
+    def observe_execution(
+        self, task: TaskRecord, result: EscrowResult, verification_id: str | None,
+        report: VerificationReport | None, attempt: AttemptRecord | None,
+    ) -> None:
+        from mana_agent.model_routing.outcomes import observe_execution
+
+        observe_execution(self.history.journal, self.rollout, self.call_observations,
+                          task, result, verification_id, report, attempt)
+
+    def observe_authorization_denial(self, task: TaskRecord) -> None:
+        if not task.routing_decision_id:
+            return
+        row = self.history.journal.get_decision(safe_id(task.routing_decision_id))
+        if row and row.rollout.applied and task.assigned_model in (row.selected_key, row.selected_model):
+            self.history.journal.rollback(row, "security_or_authorization_violation")
 
     def _refresh_configured_metadata(self) -> None:
         from concurrent.futures import ThreadPoolExecutor

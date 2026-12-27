@@ -355,12 +355,28 @@ class NativeLLMEngine:
         _emit_inference_activity("context.selection", title="Coding context selected", status="success",
                                  operation_id=request.request_id, metadata=metadata)
 
+    def _observe_routing_call(
+        self, request: InferenceRequest, usage: dict[str, Any] | None, *, retries: int,
+        provider_failed: bool = False, invalid: bool = False,
+    ) -> None:
+        observer = getattr(self.context_cost_governor, "routing_call_observer", None)
+        if not callable(observer) or not request.task_id or not request.attempt_id:
+            return
+        from mana_agent.model_routing.outcomes import CallObservation
+
+        usage = usage or {}
+        observer(request.task_id, request.attempt_id, request.request_id, CallObservation(
+            provider=request.provider, model=request.model, input_tokens=usage.get("input_tokens"),
+            output_tokens=usage.get("output_tokens"), cost=usage.get("billed_cost_usd"),
+            retries=retries, provider_failures=retries + int(provider_failed), invalid_decisions=int(invalid),
+        ))
+
     def _complete(self, request: InferenceRequest, response: ModelResponse, reservation: str, started: float,
-                  *, realtime_context: RealtimeCodingContext | None = None) -> None:
+                  *, realtime_context: RealtimeCodingContext | None = None, retries: int = 0) -> None:
         if response.refusal:
             detail = "Selected provider refused the request"
             error = InvalidResponseError(detail, public_detail=detail)
-            error.provider_usage, error.response_accepted = response.usage.model_dump(), True
+            error.provider_usage, error.response_accepted = response.usage.model_dump(exclude_unset=True), True
             raise error
         try:
             from mana_agent.multi_agent.tools.operation_policy import validate_arguments
@@ -406,8 +422,9 @@ class NativeLLMEngine:
                     raise error from None
                 seen.add(call.id)
         except InvalidResponseError as exc:
-            exc.provider_usage, exc.response_accepted = response.usage.model_dump(), True
+            exc.provider_usage, exc.response_accepted = response.usage.model_dump(exclude_unset=True), True
             raise
+        self._observe_routing_call(request, response.usage.model_dump(exclude_unset=True), retries=retries)
         response._decision_configuration = request.configuration_fingerprint
         if reservation:
             self.context_cost_governor.record_model_call(reservation, usage=response.usage.model_dump(),
@@ -445,6 +462,7 @@ class NativeLLMEngine:
     def _failed(
         self, request: InferenceRequest, reservation: str, exc: BaseException, started: float,
         *, decision_correction_available: bool = False, realtime_context: RealtimeCodingContext | None = None,
+        retries: int = 0,
     ) -> ProviderRequestError | ProviderContextDeficit | None:
         if reservation:
             if getattr(exc, "response_accepted", False):
@@ -463,6 +481,16 @@ class NativeLLMEngine:
                 status_code=status_code, failure=failure)
             request_error.response_accepted = bool(getattr(exc, "response_accepted", False))
         error = request_error or exc
+        if not isinstance(error, (asyncio.CancelledError, GeneratorExit)):
+            import httpx
+
+            self._observe_routing_call(
+                request, getattr(error, "provider_usage", None) or getattr(exc, "provider_usage", None),
+                retries=retries,
+                provider_failed=isinstance(error, (ProviderRequestError, asyncio.TimeoutError, httpx.TransportError))
+                or isinstance(error.__cause__, httpx.TransportError),
+                invalid=isinstance(error, InvalidResponseError) and bool(getattr(error, "response_accepted", False)),
+            )
         metadata = {"provider": request.provider, "model": request.model, "transport": self.endpoint,
                     "error_type": type(error).__name__,
                     "duration_ms": int((time.perf_counter() - started) * 1000)}
@@ -567,12 +595,13 @@ class NativeLLMEngine:
         reservation, started = self._reserve(request, realtime_context=realtime_context), time.perf_counter()
         _emit_inference_activity("model.started", title="Waiting for model", status="running", operation_id=request.request_id,
                       metadata={"provider": request.provider, "model": request.model, "timeout_seconds": self.timeout})
+        attempt = 0
         try:
             for attempt in range(self.max_attempts):
                 adapter = self._adapter()
                 try:
                     response = await asyncio.wait_for(adapter.generate(request), timeout=self.timeout)
-                    self._complete(request, response, reservation, started, realtime_context=realtime_context)
+                    self._complete(request, response, reservation, started, realtime_context=realtime_context, retries=attempt)
                     return response
                 except Exception as exc:
                     # Only a connection failure before provider acceptance is safe to retry.
@@ -588,7 +617,7 @@ class NativeLLMEngine:
         except BaseException as exc:
             request_error = self._failed(request, reservation, exc, started,
                                          decision_correction_available=_decision_correction_available,
-                                         realtime_context=realtime_context)
+                                         realtime_context=realtime_context, retries=attempt)
             if request_error is not None:
                 raise request_error from None
             if isinstance(exc, asyncio.TimeoutError):

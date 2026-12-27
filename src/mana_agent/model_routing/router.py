@@ -337,6 +337,9 @@ class ModelRouter:
                 "Choose an independent verifier from verifier_candidates for single_with_verification and parallel modes. "
                 "When the schema includes verifier, use null for single mode. Use only fields in the response schema and the offered IDs."
             )
+        def rejected_choice(message: str) -> RoutingFailure:
+            return RoutingFailure(message, rejected=tuple(rejected), eligible_candidates=tuple(candidates))
+
         model = self.decision_model
         from mana_agent.llm.messages import SystemMessage, UserMessage
         offered = []
@@ -384,17 +387,17 @@ class ModelRouter:
                 detail = str(redact_secrets(str(exc)))[:300]
             else:
                 detail = f"inference failed ({type(exc).__name__})"
-            raise RoutingFailure(f"Main model selection failed for role {request.role}. Reason: {detail.rstrip('.')}. The router selected no fallback.") from exc
+            raise rejected_choice(f"Main model selection failed for role {request.role}. Reason: {detail.rstrip('.')}. The router selected no fallback.") from exc
         if choice.candidate not in candidates or choice.confidence < self.policy.minimum_confidence:
-            raise RoutingFailure("Main model selected an unoffered candidate or insufficient confidence")
+            raise rejected_choice("Main model selected an unoffered candidate or insufficient confidence")
         mode = choice.mode if isinstance(choice, ExecutionModeDecision) else RoutingMode.SINGLE
         if mode not in permitted_modes:
-            raise RoutingFailure("Main model selected an execution mode outside the admitted authority")
+            raise rejected_choice("Main model selected an execution mode outside the admitted authority")
         profile, resource = candidates[choice.candidate]
         verifier_id = choice.verifier if isinstance(choice, VerificationModeDecision) else None
         verifier = verifiers.get(verifier_id) if verifier_id is not None else None
         if verifier_id is not None and (verifier is None or verifier.key == profile.key or not verifier.can_verify):
-            raise RoutingFailure("Selected verifier is unavailable, not independent, or incapable")
+            raise rejected_choice("Selected verifier is unavailable, not independent, or incapable")
         competition = mode in {RoutingMode.PARALLEL_CANDIDATES, RoutingMode.MULTI_AGENT_WITH_PARALLEL_CANDIDATES}
         multi_agent = mode in {RoutingMode.MULTI_AGENT, RoutingMode.MULTI_AGENT_WITH_PARALLEL_CANDIDATES}
         competition_ids = tuple(choice.competition_candidates) if isinstance(choice, ModelSelectionDecision) else ()
@@ -402,13 +405,13 @@ class ModelRouter:
                 and 2 <= len(set(competition_ids)) == len(competition_ids) <= self.policy.maximum_candidate_count
                 and all(key in candidates for key in competition_ids)
                 and choice.candidate in competition_ids and verifier.key not in competition_ids):
-            raise RoutingFailure("Selected competition exceeds candidate, verifier, isolation or parallel authority")
+            raise rejected_choice("Selected competition exceeds candidate, verifier, isolation or parallel authority")
         if not competition and competition_ids:
-            raise RoutingFailure("Competition candidates were supplied for a non-competition mode")
+            raise rejected_choice("Competition candidates were supplied for a non-competition mode")
         if mode == RoutingMode.SINGLE_WITH_VERIFICATION and verifier is None:
-            raise RoutingFailure("Selected verification mode requires an independent verifier")
+            raise rejected_choice("Selected verification mode requires an independent verifier")
         if mode == RoutingMode.SINGLE and verifier is not None:
-            raise RoutingFailure("A verifier requires an explicit verification execution mode")
+            raise rejected_choice("A verifier requires an explicit verification execution mode")
         selected_profiles = [candidates[key][0] for key in competition_ids] if competition else [profile]
         request_id = request.request_id or self._stable_id("request", request)
         decision_id = self._stable_id("decision", {"request_id": request_id, "selected": profile.key, "mode": mode.value})
@@ -432,7 +435,8 @@ class ModelRouter:
                 "maximum_concurrency": min(request.maximum_concurrency, self.policy.maximum_concurrency),
                 "maximum_task_tree_depth": self.policy.maximum_task_tree_depth}, deadline_seconds=self.policy.task_timeout_seconds,
             orchestration_reasons=(choice.reason,), resource_score=resource,
-            fallback_of_decision_id=fallback_of_decision_id, fallback_reason=fallback_reason)
+            fallback_of_decision_id=fallback_of_decision_id, fallback_reason=fallback_reason,
+            eligible_candidates=tuple(candidates))
 
     def _route_deterministic(self, request: RoutingRequest, *, fallback_of_decision_id: str = "", fallback_reason: str = "") -> RoutingDecision:
         scored: list[_Scored] = []
@@ -586,6 +590,43 @@ class ModelRouter:
             resource_score=winner.resource,
             fallback_of_decision_id=fallback_of_decision_id,
             fallback_reason=fallback_reason,
+            eligible_candidates=tuple(item.profile.key for item in scored),
+        )
+
+    def learned_assignment(
+        self, request: RoutingRequest, baseline: RoutingDecision, selected: str,
+    ) -> RoutingDecision | None:
+        """Apply a ranked candidate through the same provider and budget gates."""
+        if (
+            not request.allow_learned_selection or request.explicit_model
+            or self.decision_model is not None or request.assignment_only
+            or request.risk is not RiskLevel.LOW or baseline.routing_mode is not RoutingMode.SINGLE
+            or selected == baseline.verifier_model or baseline.fallback_of_decision_id
+            or selected not in baseline.eligible_candidates
+        ):
+            return None
+        profile = next((item for item in self.profiles if item.key == selected), None)
+        if profile is None or profile.source_level == "pinned":
+            return None
+        resource = self._resource_score(profile, request)
+        if self._reject(profile, request, resource):
+            return None
+        candidate = self._score(profile, request, resource)
+        if candidate.confidence < self.policy.minimum_confidence:
+            return None
+        return replace(
+            baseline, selected_model=profile.model_id, provider=profile.provider,
+            model_configuration=sanitize_configuration(profile.configuration),
+            routing_score=round(candidate.score, 6), confidence=round(candidate.confidence, 6),
+            estimated_input_tokens=candidate.estimated_input, estimated_output_tokens=candidate.estimated_output,
+            estimated_cost=candidate.estimated_cost, estimate_confidence=candidate.estimate_confidence,
+            estimate_components=dict(candidate.estimate_components), estimate_assumptions=candidate.estimate_assumptions,
+            model_context_window=profile.context_window, model_max_output_tokens=profile.max_output_tokens,
+            expected_latency_class=profile.latency_class, selection_reasons=("qualified contextual policy",),
+            rejected_candidates=tuple(item for item in baseline.rejected_candidates if item.model not in baseline.eligible_candidates),
+            resource_score=resource, decision_id=self._stable_id("decision", {
+                "request_id": baseline.request_id, "selected": selected, "mode": baseline.routing_mode.value,
+            }),
         )
 
     @staticmethod

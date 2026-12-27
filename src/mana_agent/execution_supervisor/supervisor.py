@@ -283,6 +283,9 @@ class ExecutionSupervisor:
         self.verifier = verifier or ArtifactVerifier()
         self.retry_policy = RetryPolicy(self.config)
         self.event_sink = event_sink
+        self.routing_observer: Callable[
+            [TaskRecord, EscrowResult, str | None, VerificationReport | None, AttemptRecord | None], None
+        ] | None = None
         self.clock = clock
         self.recovery_review_publisher = recovery_review_publisher or DefaultRecoveryReviewPublisher()
         if hasattr(self.recovery_review_publisher, "_supervisor"):
@@ -878,6 +881,8 @@ class ExecutionSupervisor:
                 if target in {ExecutionState.FAILED, ExecutionState.RECOVERY_REVIEW_REQUIRED}:
                     attempt.failure_reason = reason
                 self.store.save_attempt(attempt)
+            if self.routing_observer is not None and task.routing_decision_id and task.result_id:
+                self._observe_routing_result(task)
         self._emit(event_name, task, previous_state=prior.value if prior else "", reason=reason or recovery_reason)
         if target in {ExecutionState.FAILED, ExecutionState.BUDGET_EXHAUSTED} and self.global_memory is not None:
             try:
@@ -943,6 +948,8 @@ class ExecutionSupervisor:
                     curr.result_id = existing_result.result_id
                     curr.updated_at = self.clock()
                 self._apply_escrow_update(task, link_existing)
+            if state in TERMINAL_STATES and existing_result.verified_at is None:
+                self._observe_routing_result(task, existing_result)
             return existing_result
 
         result_kind = (
@@ -1030,7 +1037,27 @@ class ExecutionSupervisor:
 
             self._apply_escrow_update(task, link_res)
         self._emit("result_stored", task, result_id=result.result_id, status=status.value)
+        if state in TERMINAL_STATES:
+            self._observe_routing_result(task, result)
         return result
+
+    def _observe_routing_result(
+        self, task: TaskRecord, result: EscrowResult | None = None, verification_id: str | None = None,
+        report: VerificationReport | None = None,
+    ) -> None:
+        if self.routing_observer is None or not task.routing_decision_id:
+            return
+        try:
+            current = self.store.get_task(task.task_id)
+            if result is None:
+                result = self.store.get_result(current.result_id)
+                if result is None or result.verified_at is not None:
+                    return
+            attempt = self.store.get_attempt(result.attempt_id) if result.attempt_id else None
+            self.routing_observer(current, result, verification_id, report, attempt)
+        except Exception:
+            # Telemetry cannot change a settled task or repeat an operation.
+            logger.warning("Routing outcome telemetry could not be recorded")
 
     def persist_provider_metadata(
         self,
@@ -2430,10 +2457,12 @@ class ExecutionSupervisor:
             {
                 "task_id": task_id,
                 "attempt_id": result.attempt_id,
+                "verification_id": verification_id,
                 "artefacts": [item.model_dump(mode="json") for item in report.artifacts],
                 "verification": report.model_dump(mode="json"),
             },
         )
+        self._observe_routing_result(task, result, verification_id, report)
         if report.status == VerificationStatus.PASSED and task.state is ExecutionState.COMPLETED:
             record_check("verification_passed")
             for artifact in report.artifacts:
