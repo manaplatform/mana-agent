@@ -37,6 +37,8 @@ def _emit_inference_activity(event_type: str, **fields: Any) -> None:
     context = current_activity_context()
     if context is not None and context.execution_lane == "coding":
         fields["backend"] = "internal"
+        if event_type == "model.started":
+            fields["title"] = "Waiting for coding model"
     metrics = fields.pop("telemetry", {})
     if event_type in {"model.started", "model.completed", "model.failed"}:
         emit(event_type, **fields, **metrics)
@@ -353,7 +355,7 @@ class NativeLLMEngine:
         from mana_agent.evals.recorder import record_current
         record_current("context.selection", {"request_id": request.request_id, **metadata})
         _emit_inference_activity("context.selection", title="Coding context selected", status="success",
-                                 operation_id=request.request_id, metadata=metadata)
+                                 operation_id=f"{request.request_id}:context", metadata=metadata)
 
     def _observe_routing_call(
         self, request: InferenceRequest, usage: dict[str, Any] | None, *, retries: int,
@@ -372,7 +374,8 @@ class NativeLLMEngine:
         ))
 
     def _complete(self, request: InferenceRequest, response: ModelResponse, reservation: str, started: float,
-                  *, realtime_context: RealtimeCodingContext | None = None, retries: int = 0) -> None:
+                  *, realtime_context: RealtimeCodingContext | None = None, retries: int = 0,
+                  first_response_ms: int | None = None) -> None:
         if response.refusal:
             detail = "Selected provider refused the request"
             error = InvalidResponseError(detail, public_detail=detail)
@@ -451,7 +454,8 @@ class NativeLLMEngine:
                       },
                       duration_ms=int((time.perf_counter() - started) * 1000),
                       metadata={"provider": request.provider, "model": request.model,
-                                "duration_ms": int((time.perf_counter() - started) * 1000)})
+                                "duration_ms": int((time.perf_counter() - started) * 1000),
+                                "first_response_ms": first_response_ms})
         if response.public_summaries and self.profile().supports("public_reasoning_summaries"):
             for index, summary in enumerate(response.public_summaries):
                 _emit_inference_activity("agent.summary", title="Reasoning summary", summary=summary, status="success",
@@ -589,12 +593,17 @@ class NativeLLMEngine:
             if result is None:
                 raise InvalidResponseError("Stream did not return a completed response")
             return result
+        preparing = time.perf_counter()
         await self._refresh_metadata()
+        metadata_ms = round((time.perf_counter() - preparing) * 1000)
+        preparing = time.perf_counter()
         request = self._request(messages, schema=schema, continuation=continuation, realtime_context=realtime_context, **options)
         self._report_context(request, realtime_context)
         reservation, started = self._reserve(request, realtime_context=realtime_context), time.perf_counter()
         _emit_inference_activity("model.started", title="Waiting for model", status="running", operation_id=request.request_id,
-                      metadata={"provider": request.provider, "model": request.model, "timeout_seconds": self.timeout})
+                      metadata={"provider": request.provider, "model": request.model, "timeout_seconds": self.timeout,
+                                "capability_prepare_ms": metadata_ms,
+                                "context_preparation_ms": round((started - preparing) * 1000)})
         attempt = 0
         try:
             for attempt in range(self.max_attempts):
@@ -807,7 +816,10 @@ class NativeLLMEngine:
         self, messages: Any, *, _decision_correction_available: bool = False,
         realtime_context: RealtimeCodingContext | None = None, **options: Any,
     ) -> AsyncIterator[StreamEvent]:
+        preparing = time.perf_counter()
         await self._refresh_metadata()
+        metadata_ms = round((time.perf_counter() - preparing) * 1000)
+        preparing = time.perf_counter()
         request = self._request(messages, realtime_context=realtime_context, **options)
         self.profile(request.parameters).require("streaming", *(["tool_call_streaming"] if request.tools else []))
         self._report_context(request, realtime_context)
@@ -816,10 +828,12 @@ class NativeLLMEngine:
         events = None
         completed = False
         received_event = False
+        first_response_ms = None
         deadline = time.monotonic() + self.timeout
         _emit_inference_activity("model.started", title="Waiting for model stream", status="running",
             operation_id=request.request_id, metadata={"provider": self.provider, "model": self.model,
-                                                        "timeout_seconds": self.timeout})
+                                                        "timeout_seconds": self.timeout, "capability_prepare_ms": metadata_ms,
+                                                        "context_preparation_ms": round((started - preparing) * 1000)})
         try:
             adapter = self._adapter()
             events = adapter.stream(request).__aiter__()
@@ -830,6 +844,8 @@ class NativeLLMEngine:
                     break
                 if completed:
                     raise InvalidResponseError("Provider emitted data after the terminal stream event")
+                if not received_event:
+                    first_response_ms = round((time.perf_counter() - started) * 1000)
                 received_event = True
                 if event.type in {"text.delta", "tool.arguments.delta"}:
                     _emit_inference_activity("model.stream", title="Receiving model response", status="running",
@@ -840,7 +856,8 @@ class NativeLLMEngine:
                 if event.type == "completed":
                     if event.response is None:
                         raise InvalidResponseError("Completed stream has no response")
-                    self._complete(request, event.response, reservation, started, realtime_context=realtime_context)
+                    self._complete(request, event.response, reservation, started, realtime_context=realtime_context,
+                                   first_response_ms=first_response_ms)
                     reservation = ""
                     completed = True
                 yield event

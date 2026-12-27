@@ -35,9 +35,51 @@ axes:
 2. **Decision + orchestration** (flow + work queue + tool managers/workers)
 3. **Artifacts + presentation** (generated files, reports, HTML/console UI)
 
-The most recent architecture centers the *live* coding-work execution loop:
-the planner produces a sequence of gated tool jobs, and a queue runner executes
-them while a sniffer steers follow-up reads/edits/verification.
+Realtime Internal AUTO and DEBUG use one supervised coding assignment. Its
+model can move between discovery, edits, diagnostics and verification after
+each settled tool group. Explicit PLAN and staged policies use their existing
+approval workflow.
+
+### Demand-driven Internal Coding
+
+The gateway records the validated coding model assignment and the native
+worker uses it across the assignment and authorized resumes. The native engine
+reuses the offered tool binding while capabilities and offered schemas are
+unchanged. Current job observations flow through tool results and the existing
+context selector. Provider-accepted messages and the corresponding call IDs
+remain part of the continuation.
+
+For an unknown target, the model can run scoped text, symbol or hybrid search.
+For a known target, it can read the exact range, edit from sufficient current
+context, or run a diagnostic immediately. There is no required evidence count,
+repository index or investigation phase. Safe diagnostics and verification
+failures can lead back to a patch within the same assignment.
+
+ToolRunner checks the scope and records a fresh receipt even if a read can
+reuse retained lines. Reuse is scoped to one assignment and its resumes.
+The source snapshot is still checked by digest. Clipped content, a changed
+revision or missing coverage needs a fresh read. Exact structured searches
+over explicit files can reuse current results after validating those files.
+Searches over directory or repository scopes still run when their membership
+cannot be attested. Existing Evidence Board access applies to prior tasks.
+
+The existing scheduler uses registered tool effects and explicit dependencies.
+For groups that may require approval, ready reads with independent known
+scopes can finish before suspension. Potentially mutating, overlapping and
+unknown operations stay ordered. The supervisor checkpoints the read results
+and pauses at the exact action. A dependent check waits for a settled
+successful edit and required verification continues to bind to the latest
+source revision.
+Realtime groups rely on existing operation deadlines and supervisor
+cancellation. The group adds no separate investigation timer.
+
+The existing Activity surfaces report model wait, repository operations,
+edits and checks with correlated timing. Measure receipt-to-first-action and
+receipt-to-first-edit separately. Compare paired, suitable localized workloads
+against the pinned predecessor with identical acceptance criteria. Performance
+targets are 60% fewer unnecessary model calls, 70% fewer redundant reads and
+50% lower time to the first meaningful action. These targets remain
+unmeasured until a separately authorized evaluation runs.
 
 ## Major Components
 

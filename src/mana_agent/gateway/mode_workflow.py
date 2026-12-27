@@ -272,6 +272,7 @@ class ModeWorkflow:
         related_task_id: str = "",
         model: str = "",
         provider: str = "",
+        model_configuration: dict | None = None,
     ) -> CommandResult:
         activity = current_activity_context()
         protected = (activity.protected_text if activity and activity.conversation_id == session_id
@@ -357,6 +358,10 @@ class ModeWorkflow:
             if (not policy.required and getattr(configured, "active_engine_mode", "") == "internal"
                     and getattr(configured, "supports_adaptive_repository_loop", False) is True):
                 state["adaptive_coding"] = True
+                if model and provider and model_configuration is not None:
+                    state["adaptive_model_assignment"] = {
+                        "model": model, "provider": provider, "model_configuration": redact_secrets(model_configuration),
+                    }
         self._persist(task_id, state)
         if workflow and state["repair"] and not policy.required:
             coding = self.gateway._coding_agent
@@ -813,6 +818,8 @@ class ModeWorkflow:
         caps = set(self.lane.inspect_task(child_id).capabilities)
         allowed = frozenset(name for name, required in registered_lane_capabilities().items()
                             if (required <= caps and name != "verify_project") or name == "context_read_artifact")
+        assignment = state.get("adaptive_model_assignment") or {}
+        model_options = {key: assignment[key] for key in ("model", "provider", "model_configuration") if key in assignment}
         worker = configured.for_assignment(root=root, task_id=child_id)
         try:
             return worker.generate(state["goal"], gateway_task_id=child_id, adaptive_mode=state["mode"],
@@ -824,7 +831,7 @@ class ModeWorkflow:
                 coding_historical_context=state.get("conversation_context", []),
                 coding_resume_context=resume,
                 coding_continuation_id=f"{child_id}:{state['decision_count']}",
-                execution_runtime={"taskboard": self.board, "execution_supervisor": self.lane.execution_supervisor,
+                execution_runtime={**model_options, "taskboard": self.board, "execution_supervisor": self.lane.execution_supervisor,
                     "execution_registry": current_activity_context().execution_registry, "tool_authorize": authorize,
                     "allowed_tools": allowed, "registered_tools": {ISOLATED_CHECK_TOOL: verify},
                     "charge_model": lambda: record_usage("decision_count", config.max_model_turns, "model turns"),

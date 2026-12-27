@@ -198,6 +198,7 @@ class ToolExecutionDispatcher:
         self._structural_lock = threading.Lock()
         self._search_generation = 0
         self._completed_searches: dict[tuple, str] = {}
+        self._current_search_results: dict[str, tuple[tuple, dict[str, Any]]] = {}
         self._search_lock = threading.Lock()
         self.runner = None
         self.tool_contracts: dict[str, ToolContract] = {}
@@ -324,6 +325,7 @@ class ToolExecutionDispatcher:
         with self._search_lock:
             self._search_generation += 1
             self._completed_searches.clear()
+            self._current_search_results.clear()
 
     def can_use_language_server(self) -> bool:
         return bool(self.language_servers and self.workspace.sandbox == "workspaceWrite"
@@ -335,13 +337,16 @@ class ToolExecutionDispatcher:
 
     def reset_repository_context(self) -> None:
         self.invalidate_searches()
+        if self.read_cache is not None:
+            self.read_cache.clear()
         self.close()
         if self._structural_cache is not None:
             self._structural_cache.clear()
 
     def scheduling_revision(self, tool_name: str, arguments: dict[str, Any]) -> str:
         if (tool_name != "read_file" or tool_name in self.extra_tools
-                or not self.runner or not self.runner.authority.activity):
+                or not self.runner or not self.runner.authority.activity
+                or getattr(self, "count_admitted_tools", False)):
             return ""
         from mana_agent.tools.repository import selected_file_versions
 
@@ -349,6 +354,27 @@ class ToolExecutionDispatcher:
         return operation_fingerprint(tool_name, {
             "versions": versions, "source_output_bytes": self.source_output_bytes,
         }) if versions else ""
+
+    def dispatch_selected(self, node, **cache) -> dict[str, Any]:
+        caller = node.caller if isinstance(node.caller, dict) else {}
+        mode = "programmatic" if caller.get("caller_id") or caller.get("call_id") else "direct"
+        token = _invocation_mode.set(mode)
+        try:
+            return self.dispatch(node.tool_name, node.arguments, call_id=node.call_id, **cache)
+        finally:
+            _invocation_mode.reset(token)
+
+    def _exact_search_sources(self, key: tuple) -> tuple:
+        """A directory's matching files do not attest to the rest of its search scope."""
+        from mana_agent.repository_evidence.observations import source_digest
+
+        paths = key[1] if key[0] == "repo_search" else None
+        if not paths or len(paths) > 16:
+            return ()
+        try:
+            return tuple((path, source_digest(self.repo_root, path)) for path in paths)
+        except (OSError, ValueError):
+            return ()
 
     def dispatch(self, tool_name: str, arguments: dict[str, Any], *, call_id: str = "",
                  _cached_result: dict[str, Any] | None = None, _cached_source_revision: str = "",
@@ -430,6 +456,25 @@ class ToolExecutionDispatcher:
 
                 semantic_key = ("semantic", action_identity(name, selected_arguments))
                 with self._read_locks.setdefault(semantic_key, threading.Lock()):
+                    if count_admitted:
+                        versions = self._exact_search_sources(search_key)
+                        identity = operation_fingerprint(name, selected_arguments)
+                        with self._search_lock:
+                            generation = self._search_generation
+                            prior = self._current_search_results.get(identity)
+                            if versions and prior and versions == prior[0]:
+                                return {**prior[1], "cache_hit": True, "reused": True}
+                        result = execute_once(selected_arguments)
+                        if (versions and result.get("ok") and not result.get("truncated")
+                                and result.get("search_status") in {"matches", "no_matches"}
+                                and versions == self._exact_search_sources(search_key)):
+                            with self._search_lock:
+                                if generation == self._search_generation:
+                                    self._current_search_results.pop(identity, None)
+                                    self._current_search_results[identity] = (versions, result)
+                                    if len(self._current_search_results) > 64:
+                                        del self._current_search_results[next(iter(self._current_search_results))]
+                        return result
                     with self._search_lock:
                         generation = self._search_generation
                         previous = self._completed_searches.get(semantic_key) or self._completed_searches.get(search_key)
@@ -452,6 +497,8 @@ class ToolExecutionDispatcher:
                                     self._completed_searches[semantic_key] = status
                     return result
             if self.read_cache is None:
+                return execute_once(selected_arguments)
+            if count_admitted and name in {"read_file", "repo_batch_read", "batch_read_files"}:
                 return execute_once(selected_arguments)
             if name == "read_file":
                 paths = [selected_arguments.get("path")]
@@ -486,6 +533,13 @@ class ToolExecutionDispatcher:
             if policy.effect == "mutation" or result.mutations:
                 self.invalidate_searches()
                 self.utility_observations.reset(mutated=True)
+            if self.read_cache is not None and result.mutations:
+                if any(mutation.status == "unknown" for mutation in result.mutations):
+                    self.read_cache.clear()
+                else:
+                    self.read_cache.invalidate_paths({
+                        path for mutation in result.mutations for path in (mutation.path, mutation.old_path) if path
+                    })
             if self._structural_cache is not None and result.mutations:
                 if any(mutation.status == "unknown" for mutation in result.mutations):
                     self._structural_cache.clear()
@@ -495,6 +549,11 @@ class ToolExecutionDispatcher:
                     })
             compact = getattr(self, "compact_results", False)
             observation = model_result(result, self.runner.authority, compact=compact)
+            if (count_admitted and self.read_cache is not None
+                    and name in {"read_file", "repo_batch_read", "batch_read_files"}):
+                for row in result.result.get("files", [result.result]):
+                    if isinstance(row, dict):
+                        self.read_cache.remember_source(row)
             if (compact and name == "repo_search" and str(arguments.get("query", "")).isidentifier()
                     and not arguments.get("regex") and len(observation.get("matches") or ()) > 1
                     and self.is_tool_allowed("find_symbols")):
@@ -517,6 +576,13 @@ class ToolExecutionDispatcher:
     def execute_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """Execute a tool locally and return a JSON-serializable dict (alias for dispatch)."""
         return self.dispatch(tool_name, arguments)
+
+    def _read_source(self, path: str, *, start_line=None, end_line=None, max_chars=None) -> dict:
+        from mana_agent.repository_evidence.observations import read_source
+
+        cache = self.read_cache if getattr(self, "count_admitted_tools", False) else None
+        return read_source(self.repo_root, path, start_line=start_line, end_line=end_line,
+                           max_chars=max_chars, retained=cache.source_ranges(path) if cache is not None else ())
 
     def _execute_builtin_tool(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         from mana_agent.multi_agent.agents.tool_runner_agent import assert_tool_runner
@@ -543,9 +609,8 @@ class ToolExecutionDispatcher:
                 return {"ok": False, "error_code": "SANDBOX_VIOLATION", "error": "File is outside the assigned workspace."}
             if not target.is_file():
                 return {"ok": False, "error_code": "file_not_found", "error": f"File not found: {rel_path}"}
-            from mana_agent.repository_evidence.observations import read_source
-            return read_source(self.repo_root, rel_path, start_line=args.get("start_line"),
-                               end_line=args.get("end_line"), max_chars=self.source_output_bytes)
+            return self._read_source(rel_path, start_line=args.get("start_line"),
+                                     end_line=args.get("end_line"), max_chars=self.source_output_bytes)
 
         elif name == "context_read_artifact":
             from mana_agent.coding.working_context import CodingContextSelection, retrieve_coding_context
@@ -647,7 +712,6 @@ class ToolExecutionDispatcher:
             return execute_repository_discovery(self.repo_root, name, args)
 
         elif name in {"repo_batch_read", "batch_read_files"}:
-            from mana_agent.repository_evidence.observations import read_source
             room = min(self.source_output_bytes, int(args.get("max_bytes") or self.source_output_bytes))
             cap = min(room, int(args.get("max_bytes_per_file") or room))
             rows = []
@@ -667,8 +731,7 @@ class ToolExecutionDispatcher:
                     continue
                 seen.add(identity)
                 try:
-                    row = read_source(self.repo_root, path, start_line=start,
-                                      end_line=end, max_chars=min(room, cap))
+                    row = self._read_source(path, start_line=start, end_line=end, max_chars=min(room, cap))
                 except (OSError, ValueError) as exc:
                     row = {"ok": False, "path": path, "error": str(exc)}
                 rows.append(row)

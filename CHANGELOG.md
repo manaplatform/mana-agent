@@ -4,6 +4,25 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
+### Core and standalone TUI 0.20.0
+
+- 2026-12-27 — Refactor supervised realtime Internal AUTO and DEBUG. Keep
+  repository investigation optional, reuse the validated model assignment
+  and stable tool definitions, and schedule model-selected groups by their
+  dependency and effect scopes. Ready independent reads can settle before
+  an exact action approval pauses the assignment. Resume with the settled
+  read receipts and wait for successful edits before dependent verification.
+- 2026-12-27 — Reuse current source ranges and exact-file searches under
+  ToolRunner admission. Read missing source coverage and invalidate reuse on
+  source drift. Show model wait, repository work and focused checks in Coding
+  Activity, with correlated startup, routing, preparation and execution
+  timing. Performance gains on matched workloads remain unmeasured.
+- 2026-12-27 — Synchronize Core and standalone TUI manifests, the current
+  release runbook and candidate evaluation version labels. User-owned checks
+  are `venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/coding/test_tool_runner_execution.py tests/test_parallel_tool_scheduler.py tests/test_package_version.py`
+  and `venv/bin/python -m pytest -q tests/coding/test_hybrid_retrieval.py tests/context_cost/test_adaptive_selection.py tests/test_tui_live_tools_scroll.py`.
+  See [Demand-driven Internal Coding](docs/08-architecture.md#demand-driven-internal-coding).
+
 ### P3 intelligent model routing
 
 - 2026-12-27 — Add private routing telemetry, versioned dataset export,

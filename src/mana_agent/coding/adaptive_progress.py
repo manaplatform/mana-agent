@@ -542,7 +542,7 @@ class AdaptiveProgress:
             source = row.get("source_evidence") or {}
             path, version = _path(source.get("path")), source.get("sha256")
             if (not path or not isinstance(version, str) or not version or len(version) > 64
-                    or row.get("stale") or row.get("ok") is False
+                    or row.get("stale") or row.get("reused") or row.get("ok") is False
                     or hybrid and row.get("freshness") != "current"):
                 continue
             structural = name in {"find_symbols", "call_graph", "navigate_symbol", "repository_map"} or (

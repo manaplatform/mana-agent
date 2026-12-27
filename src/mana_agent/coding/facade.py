@@ -257,7 +257,8 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
         runtime = {**(kwargs.get("execution_runtime") or {}), **(kwargs.get("batch_runtime") or {})}
         engine.extra_tools.update(runtime.get("registered_tools", {}))
         for name in ("execution_registry", "tool_authorize", "execution_supervisor", "taskboard", "batch_manager", "batch_authorize",
-                     "batch_authority", "batch_autonomous_config", "model", "provider", "charge_model", "charge_tool",
+                     "batch_authority", "batch_autonomous_config", "model", "provider", "model_configuration",
+                     "charge_model", "charge_tool",
                      "save_native_continuation", "validate_adaptive_completion", "allowed_tools",
                      "adaptive_usage_estimates_only", "resume_coding_action"):
             if name in runtime:
@@ -267,8 +268,14 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
         if "max_no_progress_cycles" in runtime:
             engine.max_no_progress_cycles = runtime["max_no_progress_cycles"]
         from mana_agent.llm.engine import NativeLLMEngine
-        if isinstance(engine.llm_client, NativeLLMEngine) and (engine.llm_client.provider, engine.llm_client.model) != (engine.provider, engine.model):
+        routed_assignment = "model_configuration" in runtime
+        switched_provider = engine.provider != template.provider
+        if isinstance(engine.llm_client, NativeLLMEngine) and (
+            (engine.llm_client.provider, engine.llm_client.model) != (engine.provider, engine.model)
+            or engine.model_configuration != template.model_configuration
+        ):
             engine.llm_client = None
+        if switched_provider:
             engine.api_key = None
             engine.base_url = None
         evidence_tools = []
@@ -324,9 +331,9 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
 
         if not engine.model and self.codex_settings.model:
             engine.model = self.codex_settings.model
-        if not engine.api_key and getattr(self.codex_settings, "api_key", None):
+        if not routed_assignment and not engine.api_key and getattr(self.codex_settings, "api_key", None):
             engine.api_key = self.codex_settings.api_key
-        if not engine.base_url and getattr(self.codex_settings, "base_url", None):
+        if not routed_assignment and not engine.base_url and getattr(self.codex_settings, "base_url", None):
             engine.base_url = self.codex_settings.base_url
         if not engine.provider and getattr(self.codex_settings, "provider", None):
             engine.provider = self.codex_settings.provider

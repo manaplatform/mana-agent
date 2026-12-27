@@ -28,6 +28,7 @@ import uuid
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from time import perf_counter
 from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 
@@ -1154,6 +1155,7 @@ class AgentChatGateway:
         entry_router: EntryRouter | None = None,
         entry_route_registry: EntryRouteRegistry | None = None,
     ) -> None:
+        starting = perf_counter()
         self.root = Path(root).expanduser().resolve()
         from mana_agent.human_inbox import default_human_inbox_service
         from mana_agent.human_inbox.notifications import ChatHistoryNotificationAdapter
@@ -1450,6 +1452,7 @@ class AgentChatGateway:
             self.human_inbox_service.reconcile()
         except Exception:
             logger.exception("chat gateway human inbox reconciliation failed")
+        self._startup_duration_ms = round((perf_counter() - starting) * 1000)
 
     # ------------------------------------------------------------------
     # Typed media gateway operations
@@ -6162,15 +6165,18 @@ class AgentChatGateway:
                         "turn_id": turn_id,
                         "user_message_id": user_message_id,
                         "conversation_id": conversation_id,
+                        "gateway_startup_ms": getattr(self, "_startup_duration_ms", None),
                     },
                 )
             ask_service = self.get_ask_service()
+            recovery_started = perf_counter()
             all_rec_candidates = self._recovery_candidates(
                 lane_id=None,
                 session_id=session_id,
                 workspace_id=self._lane_coordinator.taskboard.store.workspace_id,
                 repository_id=self._lane_coordinator.taskboard.store.repository_id,
             )
+            recovery_lookup_ms = round((perf_counter() - recovery_started) * 1000)
             session_rec_candidates = [
                 item
                 for item in all_rec_candidates
@@ -6329,6 +6335,7 @@ class AgentChatGateway:
                         "turn_id": turn_id,
                         "session_id": session_id,
                         "history_injected": bool(prior_messages),
+                        "recovery_lookup_ms": recovery_lookup_ms,
                     },
                 )
             conversation_context = recent_conversation_context(
@@ -6396,6 +6403,7 @@ class AgentChatGateway:
             if ask_service is not None and getattr(ask_service, "ask_agent", None) is not None:
                 if hasattr(ask_service.ask_agent, "set_context_retrieval_tools"):
                     ask_service.ask_agent.set_context_retrieval_tools(context_retrieval_tools)
+            routing_started_at = perf_counter()
             if callable(sink):
                 sink(
                     "routing_started",
@@ -6542,6 +6550,7 @@ class AgentChatGateway:
                             "route": entry_decision.route,
                             "status": "success",
                             "detail": entry_decision.route,
+                            "duration_ms": round((perf_counter() - routing_started_at) * 1000),
                         },
                     )
                 record_current(
@@ -7894,6 +7903,7 @@ class AgentChatGateway:
                             policy = policy.model_copy(update={"decision_id": execution_decision.decision_id})
                         options["_selected_model"] = execution_decision.selected_model
                         options["_selected_provider"] = execution_decision.provider
+                        options["_selected_model_configuration"] = execution_decision.model_configuration
                         options["execution_policy"] = policy.model_dump(mode="json")
                         state["execution_policy"] = options["execution_policy"]
                         def save_execution_policy(current):
@@ -9714,9 +9724,11 @@ class AgentChatGateway:
             child_options = dict(options)
             child_options["_lane_task_id"] = reservation.execution.task_id
             child_options["_isolated_child_prompt"] = True
-            if execution_decision.learned_policy_version:
+            if execution_decision.learned_policy_version or (
+                    decision.route == "coding" and getattr(self._coding_agent, "active_engine_mode", "") == "internal"):
                 child_options["_selected_model"] = execution_decision.selected_model
                 child_options["_selected_provider"] = execution_decision.provider
+                child_options["_selected_model_configuration"] = execution_decision.model_configuration
                 child_options["_routing_decision_id"] = execution_decision.decision_id
             if self._lane_coordinator.can_checkpoint(reservation.execution.task_id):
                 self._lane_coordinator.checkpoint(
@@ -10501,6 +10513,7 @@ class AgentChatGateway:
             execution_policy=policy.model_dump(mode="json"),
             reviewer_id=context.authenticated_user_id,
             model=str(options.get("_selected_model") or ""), provider=str(options.get("_selected_provider") or ""),
+            model_configuration=options.get("_selected_model_configuration"),
             llm=agent_decision_llm(ask_service),
         )
         result = self._mode_turn_result(rendered)

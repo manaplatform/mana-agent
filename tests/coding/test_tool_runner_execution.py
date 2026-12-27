@@ -171,6 +171,42 @@ def supervised_tools(tmp_path, monkeypatch):
     return root, supervisor, parent, start_task(parent.task_id)
 
 
+def test_admitted_realtime_reads_reuse_current_overlap_and_reject_changed_source(supervised_tools):
+    root, _, _, child = supervised_tools
+    source = root / "app.py"
+    source.write_text("one\ntwo\nthree\nfour\n")
+    with activity_scope(child):
+        dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=root, task_id=child.task_id)
+        dispatcher.count_admitted_tools = True
+        first = dispatcher.dispatch("read_file", {"path": "app.py", "start_line": 1, "end_line": 2}, call_id="first")
+        second = dispatcher.dispatch("read_file", {"path": "app.py", "start_line": 2, "end_line": 3}, call_id="overlap")
+        cached = dispatcher.dispatch("read_file", {"path": "app.py", "start_line": 2, "end_line": 2}, call_id="covered")
+        source.write_text("one\nTWO\nthree\nfour\n")
+        current = dispatcher.dispatch("read_file", {"path": "app.py", "start_line": 2, "end_line": 3}, call_id="changed")
+    assert first["content"] == "one\ntwo\n"
+    assert second["content"] == "two\nthree\n" and second["reused_source_lines"] == second["new_source_lines"] == 1
+    assert cached["content"] == "two\n" and cached["reused"] and cached["new_source_lines"] == 0
+    assert cached["execution"]["operation_id"] == "covered"
+    assert current["content"] == "TWO\nthree\n" and not current.get("reused_source_lines")
+    assert current["sha256"] != first["sha256"]
+
+
+def test_exact_file_search_reuse_checks_current_scope_bytes(supervised_tools):
+    root, _, _, child = supervised_tools
+    source = root / "app.py"
+    query = {"query": "target", "paths": ["app.py"]}
+    with activity_scope(child):
+        dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=root, task_id=child.task_id)
+        dispatcher.count_admitted_tools = True
+        absent = dispatcher.dispatch("repo_search", query, call_id="absent")
+        repeated = dispatcher.dispatch("repo_search", query, call_id="reused-absence")
+        source.write_text("target\n")
+        present = dispatcher.dispatch("repo_search", query, call_id="present")
+    assert absent["search_status"] == repeated["search_status"] == "no_matches"
+    assert repeated["reused"] and repeated["execution"]["operation_id"] == "reused-absence"
+    assert present["search_status"] == "matches" and not present.get("reused")
+
+
 @pytest.mark.parametrize(("tool", "arguments", "error_code"), [
     pytest.param("run_command", {"argv": ["python", "-V"], "cmd": "python -V"},
                  "TOOL_EXECUTION_ERROR", id="mixed-command-forms"),

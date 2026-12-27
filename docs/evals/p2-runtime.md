@@ -1,6 +1,6 @@
 # P2 learning and runtime optimization
 
-The feature branch keeps version `0.19.0`. P2-E0's existing offline implementation is accepted. The OpenAI Luna pilot and empirical coverage across the agreed provider scope are deferred. [P2-E0 entry-routing evaluation](p2-e0.md)
+The P2 feature branch used Core version `0.19.0`. P2-E0's existing offline implementation is accepted. The OpenAI Luna pilot and empirical coverage across the agreed provider scope are deferred. [P2-E0 entry-routing evaluation](p2-e0.md)
 
 ## P2-E1 External search
 

@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from mana_agent.coding.adaptive_progress import AdaptiveProgress, CHECKPOINT_BYTES, PROGRESS_THRESHOLD, SCORING_POLICY
 from mana_agent.coding.models import ISOLATED_CHECK_TOOL
+from mana_agent._version import get_version
 from mana_agent.evals.environment import capture_environment
 from mana_agent.evals.ids import stable_hash
 from mana_agent.evals.kpis import build_report, compare_trials, load_trial, record_stop_assessment, write_kpi_report
@@ -260,7 +261,7 @@ def seal(output, case, result, *, dataset, build, dirty, policy_digest, env):
         kind="eval-lab", run_id=identity, experiment_id=dataset.fingerprint, task_id=case["id"],
         variant_id="receipt-replay", trial=1,
         inputs=EvaluationInputs(dataset=dataset, engine="scripted", mode="native-receipt-replay",
-            runtime=RuntimeIdentity(mana_version="0.19.0", mana_commit=build, mana_dirty=dirty,
+            runtime=RuntimeIdentity(mana_version=get_version(), mana_commit=build, mana_dirty=dirty,
                 repository_commit=BASELINE, workspace_dirty=False, workspace_fingerprint=dataset.fingerprint,
                 os=env.operating_system, architecture=env.architecture, python=env.python_version,
                 git=env.git_version, packages=tuple(env.packages), lockfiles=env.lockfile_hashes),

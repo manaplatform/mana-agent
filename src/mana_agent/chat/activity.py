@@ -91,7 +91,9 @@ _PUBLIC_METADATA = frozenset(_IDENTITY_FIELDS) | frozenset({
     "provenance", "streaming", "mutation", "diff", "added_lines", "removed_lines", "diff_scope",
     "child_operation_ids",
     "observability_degraded", "preview_truncated", "mutations",
-    "decision_validation",
+    "decision_validation", "gateway_startup_ms", "recovery_lookup_ms", "selection_duration_ms",
+    "context_preparation_ms", "capability_prepare_ms", "first_response_ms", "request_id",
+    "reused_source_lines", "new_source_lines", "source_cache_hits", "evidence_id", "evidence_revision", "model_requests",
 })
 _FORBIDDEN = frozenset({
     "payload", "raw", "raw_payload", "instructions", "system_prompt", "developer_prompt", "prompt",

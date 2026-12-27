@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from mana_agent.evals.environment import capture_environment
+from mana_agent._version import get_version
 from mana_agent.evals.ids import stable_hash
 from mana_agent.evals.kpis import write_kpi_report
 from mana_agent.evals.manifest import (
@@ -311,7 +312,7 @@ def seal(output, case, variant, result, *, dataset, environment, build, dirty, c
         kind="eval-lab", run_id=identity, experiment_id=dataset.fingerprint, task_id=case["id"],
         variant_id=variant, trial=1, validity="valid" if build and dirty is False and not case.get("edits") else "unverified",
         inputs=EvaluationInputs(dataset=dataset, engine="scripted", mode="hybrid-retrieval",
-            runtime=RuntimeIdentity(mana_version="0.19.0", mana_commit=build, mana_dirty=dirty, repository_commit=commit,
+            runtime=RuntimeIdentity(mana_version=get_version(), mana_commit=build, mana_dirty=dirty, repository_commit=commit,
                 workspace_dirty=bool(case.get("edits")), workspace_fingerprint=stable_hash([files, case.get("decoys", 0), case.get("edits", [])]),
                 os=environment.operating_system, architecture=environment.architecture,
                 python=environment.python_version, git=environment.git_version, packages=tuple(environment.packages),

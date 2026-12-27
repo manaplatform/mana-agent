@@ -22,6 +22,8 @@ _START_LABELS = {
     "batch_read_files": "Reading selected files",
 }
 _READS = {"read_file", "read_symbol"}
+_EDITS = {"write_file", "create_file", "edit_file", "multi_edit_file", "delete_file", "apply_patch",
+          "apply_patch_batch", "batch_apply_patches", "batch_write_files", "batch_move_files", "batch_delete_files"}
 _BATCH_READS = {"repo_batch_read", "batch_read_files"}
 _BATCH_SEARCHES = {"repo_batch_search", "batch_search_files", "batch_list_files"}
 _OUTCOMES = {
@@ -52,9 +54,13 @@ def evidence_activity_summary(
 ) -> str:
     """Describe a selected operation using redacted fields and observed facts."""
     action = _START_LABELS.get(tool)
+    path = _public_path(arguments.get("path") or arguments.get("file_path"))
+    if tool in _EDITS:
+        action = f"Editing {path}" if path else "Applying source changes"
+    elif tool == "verify_coding_change":
+        action = "Running focused checks"
     if not action:
         return ""
-    path = _public_path(arguments.get("path") or arguments.get("file_path"))
     query = arguments.get("query")
     if (tool == "repo_search" and not arguments.get("regex") and isinstance(query, str)
             and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", query)):
@@ -71,6 +77,8 @@ def evidence_activity_summary(
     search_status = result.get("search_status")
     if search_status == "repeated_search":
         return f"{action} · equivalent search already ran"
+    if search_status in {"matches", "no_matches"} and result.get("reused"):
+        return f"{action} · reused current results"
     if search_status == "output_limited":
         return f"{action} · output limit reached before a complete result"
     limited = bool(result.get("truncated"))
@@ -83,6 +91,8 @@ def evidence_activity_summary(
             label += f", line {start}" if start == end else f", lines {start}–{end}"
         elif result.get("total_lines") == 0:
             label += " (empty file)"
+        if not cached and result.get("reused_source_lines"):
+            label += f" ({result['reused_source_lines']} lines reused)"
     elif tool in _BATCH_READS and isinstance(result.get("files"), list):
         rows = _rows(result, "files")
         read = sum(isinstance(row, dict) and row.get("ok") is True for row in rows)

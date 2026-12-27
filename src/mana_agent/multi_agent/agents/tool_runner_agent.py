@@ -364,12 +364,25 @@ class RunningOperation:
             metadata = {**self.public, **details, "parent_execution_id": self.request.parent_execution_id,
                 "tool_identity": self.request.tool_identity, "registration_revision": self.request.registration_revision,
                 "decision_id": self.request.decision_id, "invocation_mode": self.request.invocation_mode,
+                "started_at": self.started_at.isoformat(),
                 "workspace_id": self.runner.workspace_id,
                 "execution_level": 3, "agent_role": "tool_worker", "operation_attempt_id": self.request.operation_attempt_id,
                 "operation_sequence": self.sequence, "tool_call_id": self.request.tool_call_id,
                 "trace_complete": self.trace_complete, "retained_bytes": self.retained_bytes,
                 "omitted_bytes": self.omitted_bytes}
             if evidence_result is not None and event_type in {"tool.completed", "tool.failed"}:
+                counts = evidence_result.get("files", [evidence_result])
+                if isinstance(counts, list):
+                    for key in ("reused_source_lines", "new_source_lines"):
+                        values = [row[key] for row in counts if isinstance(row, dict) and type(row.get(key)) is int]
+                        if values:
+                            metadata[key] = sum(values)
+                    if self.request.tool_name in {"read_file", "batch_read_files", "repo_batch_read"}:
+                        metadata["new_source_lines"] = sum(
+                            row.get("new_source_lines", row["end_line"] - row["start_line"] + 1)
+                            for row in counts if isinstance(row, dict) and row.get("ok")
+                            and type(row.get("start_line")) is int and type(row.get("end_line")) is int
+                        )
                 try:
                     from mana_agent.coding.adaptive_progress import action_identity
                     from mana_agent.human_inbox.models import canonical_digest

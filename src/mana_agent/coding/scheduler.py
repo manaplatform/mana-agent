@@ -30,14 +30,15 @@ import json
 import logging
 import ntpath
 import posixpath
-import threading
-from collections import deque
-from contextvars import ContextVar
 import re
+import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -648,12 +649,14 @@ class OperationReadCache:
         self.workspace_id = workspace_id
         self.task_id = task_id
         self._cache: dict[str, tuple[float, dict[str, Any], set[str]]] = {}
+        self._lock = threading.RLock()
 
     def bind(self, *, workspace_id: str = "", task_id: str = "") -> None:
-        if workspace_id != self.workspace_id or task_id != self.task_id:
-            self.clear()
-        self.workspace_id = workspace_id
-        self.task_id = task_id
+        with self._lock:
+            if workspace_id != self.workspace_id or task_id != self.task_id:
+                self._cache.clear()
+            self.workspace_id = workspace_id
+            self.task_id = task_id
 
     def _make_key(self, tool_name: str, args: dict[str, Any]) -> str:
         try:
@@ -663,24 +666,49 @@ class OperationReadCache:
         return f"{self.workspace_id}:{self.task_id}:{tool_name}:{serialized}"
 
     def get(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any] | None:
-        key = self._make_key(tool_name, args)
-        entry = self._cache.get(key)
-        if not entry:
-            return None
-        t_stamp, result, _ = entry
-        if time.time() - t_stamp > self.ttl_seconds:
-            self._cache.pop(key, None)
-            return None
-        return dict(result)
+        with self._lock:
+            key = self._make_key(tool_name, args)
+            entry = self._cache.get(key)
+            if not entry:
+                return None
+            t_stamp, result, _ = entry
+            if time.time() - t_stamp > self.ttl_seconds:
+                self._cache.pop(key, None)
+                return None
+            return dict(result)
 
     def put(self, tool_name: str, args: dict[str, Any], result: dict[str, Any], touched_paths: set[str]) -> None:
         if not result.get("ok"):
             return
-        key = self._make_key(tool_name, args)
-        self._cache[key] = (time.time(), dict(result), set(touched_paths))
-        while len(self._cache) > self.max_entries:
-            oldest = min(self._cache, key=lambda item: self._cache[item][0])
-            self._cache.pop(oldest, None)
+        with self._lock:
+            key = self._make_key(tool_name, args)
+            self._cache[key] = (time.time(), dict(result), set(touched_paths))
+            while len(self._cache) > self.max_entries:
+                oldest = min(self._cache, key=lambda item: self._cache[item][0])
+                self._cache.pop(oldest, None)
+
+    def remember_source(self, row: dict[str, Any]) -> None:
+        stamp = row.get("source_evidence")
+        if (not row.get("ok") or row.get("truncated") or row.get("model_context_truncated")
+                or row.get("stale") or not isinstance(stamp, dict)):
+            return
+        path, digest = stamp.get("path"), stamp.get("sha256")
+        first, last = stamp.get("start_line"), stamp.get("end_line")
+        content = row.get("content")
+        if (not isinstance(path, str) or not path or not isinstance(digest, str) or len(digest) != 64
+                or type(first) is not int or type(last) is not int or not 0 < first <= last
+                or not isinstance(content, str) or len(content.splitlines()) != last - first + 1):
+            return
+        self.put("source_range", {"path": path, "sha256": digest, "first": first, "last": last},
+                 {"ok": True, "path": path, "sha256": digest, "start_line": first, "end_line": last,
+                  "content": content}, {path})
+
+    def source_ranges(self, path: str) -> tuple[dict[str, Any], ...]:
+        now = time.time()
+        with self._lock:
+            prefix = f"{self.workspace_id}:{self.task_id}:source_range:"
+            return tuple(row for key, (stamp, row, paths) in self._cache.items()
+                         if key.startswith(prefix) and path in paths and now - stamp <= self.ttl_seconds)
 
     def invalidate_paths(self, modified_paths: set[str]) -> int:
         """Invalidate any cached reads overlapping with modified paths."""
@@ -688,15 +716,16 @@ class OperationReadCache:
             return 0
         norm_modified = {_scope_key(p) for p in modified_paths if p}
         evicted = 0
-        for k in list(self._cache.keys()):
-            _, _, paths = self._cache[k]
-            if _paths_overlap(paths or {"."}, norm_modified):
-                self._cache.pop(k, None)
-                evicted += 1
+        with self._lock:
+            for k, (_, _, paths) in list(self._cache.items()):
+                if _paths_overlap(paths or {"."}, norm_modified):
+                    self._cache.pop(k, None)
+                    evicted += 1
         return evicted
 
     def clear(self) -> None:
-        self._cache.clear()
+        with self._lock:
+            self._cache.clear()
 
 
 def _select_ready(ready: list[str], graph: DependencyGraph, policy: str, ready_at: dict[str, float],
@@ -753,15 +782,19 @@ class ParallelToolExecutor:
         *,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
         cancel_ev: asyncio.Event | None = None,
-        timeout_seconds: float = 120.0,
+        timeout_seconds: float | None = 120.0,
         ledger: SchedulingLedger | None = None,
         fingerprints: dict[str, str] | None = None,
         source_revision: Callable[[ToolOperationNode], str] | None = None,
         utility: dict[str, float] | None = None,
         ready_policy: str | None = None,
+        awaiting_approval: Callable[[dict[str, Any]], bool] | None = None,
+        concurrency_limit: int | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Execute all nodes in the DependencyGraph according to dependency order and concurrency bounds."""
         policy = ready_policy if ready_policy in READY_POLICIES else self.ready_policy
+        concurrency = min(self.max_concurrency, max(1, concurrency_limit)) if concurrency_limit is not None else self.max_concurrency
+        approval_wait = False
         completed_nodes: set[str] = {cid for cid, node in graph.nodes.items() if node.status == "completed"}
         failed_nodes: set[str] = set()
         unresolved = {
@@ -773,7 +806,7 @@ class ParallelToolExecutor:
 
         total_nodes = len(graph.nodes)
         started = time.monotonic()
-        deadline = started + timeout_seconds
+        deadline = started + timeout_seconds if timeout_seconds is not None else None
         running_tasks: dict[asyncio.Task, str] = {}
         active_concurrency = 0
         peak_concurrency = 0
@@ -784,7 +817,7 @@ class ParallelToolExecutor:
                 "group.started",
                 {
                     "total_operations": total_nodes,
-                    "max_concurrency": self.max_concurrency,
+                    "max_concurrency": concurrency,
                     "ready_policy": policy,
                     "dependency_count": len(graph.edges),
                     "reused_count": 0,
@@ -796,7 +829,7 @@ class ParallelToolExecutor:
             )
 
         async def _run_single_node(node: ToolOperationNode) -> None:
-            nonlocal active_concurrency, peak_concurrency
+            nonlocal active_concurrency, peak_concurrency, approval_wait
             if node.status == "completed" and node.reused:
                 completed_nodes.add(node.call_id)
                 return
@@ -819,7 +852,7 @@ class ParallelToolExecutor:
                     )
                 return
 
-            if (cancel_ev is not None and cancel_ev.is_set()) or time.monotonic() >= deadline:
+            if (cancel_ev is not None and cancel_ev.is_set()) or deadline is not None and time.monotonic() >= deadline:
                 node.status = "cancelled"
                 node.result = {"ok": False, "error_code": "CANCELLED", "executed": 0}
                 return
@@ -844,6 +877,10 @@ class ParallelToolExecutor:
 
             t0 = time.perf_counter()
             try:
+                selected_dispatch = getattr(dispatcher, "dispatch_selected", None)
+                dispatch = partial(selected_dispatch, node) if callable(selected_dispatch) else partial(
+                    dispatcher.dispatch, node.tool_name, node.arguments, call_id=node.call_id,
+                )
                 result: dict[str, Any]
                 is_cached = False
                 identity = (fingerprints or {}).get(node.call_id, "")
@@ -858,14 +895,13 @@ class ParallelToolExecutor:
 
                 if retained is not None:
                     result = await settled_thread(
-                        dispatcher.dispatch, node.tool_name, node.arguments, call_id=node.call_id,
+                        dispatch,
                         _cached_result=retained, _cached_source_revision=revision,
                     )
-                    node.reused = result.get("cache_hit") is True
                 elif is_cached:
-                    result = await settled_thread(dispatcher.dispatch, node.tool_name, node.arguments, call_id=node.call_id, _cached_result=result)
+                    result = await settled_thread(dispatch, _cached_result=result)
                 else:
-                    result = await settled_thread(dispatcher.dispatch, node.tool_name, node.arguments, call_id=node.call_id)
+                    result = await settled_thread(dispatch)
 
                     if node.kind != OperationKind.READ and not node.read_only_effect:
                         modified = node.target_paths | set(result.get("files_changed") or result.get("changed_files") or [])
@@ -878,6 +914,14 @@ class ParallelToolExecutor:
 
                 node.duration_ms = int((time.perf_counter() - t0) * 1000)
                 node.result = result
+                node.reused = result.get("cache_hit") is True
+                if awaiting_approval is not None and awaiting_approval(result):
+                    approval_wait = True
+                    node.status = "waiting_approval"
+                    if on_event is not None:
+                        on_event("tool.waiting", {"call_id": node.call_id, "tool_name": node.tool_name,
+                                                  "duration_ms": node.duration_ms, "result": result})
+                    return
 
                 is_ok = result.get("ok") is True and not result.get("permission_required")
                 if node.tool_name in {"approval_request", "request_user_approval", "wait_for_approval"}:
@@ -952,16 +996,33 @@ class ParallelToolExecutor:
             while ready_queue or running_tasks:
                 if cancel_ev is not None and cancel_ev.is_set():
                     break
-                if time.monotonic() >= deadline:
+                if deadline is not None and time.monotonic() >= deadline:
                     stop_reason = "TOOL_GROUP_TIMEOUT"
                     break
-                while ready_queue and len(running_tasks) < self.max_concurrency:
-                    ready_cid = _select_ready(ready_queue, graph, policy, ready_at, utility)
+                while ready_queue and len(running_tasks) < concurrency:
+                    candidates = ready_queue
+                    if awaiting_approval is not None:
+                        # Only registered reads with a known scope can pass an approval boundary.
+                        readers = [cid for cid in ready_queue if graph.nodes[cid].kind == OperationKind.READ
+                                   and graph.nodes[cid].scope_complete]
+                        if any(graph.nodes[cid].kind != OperationKind.READ or not graph.nodes[cid].scope_complete
+                               for cid in running_tasks.values()):
+                            break
+                        if running_tasks or approval_wait:
+                            candidates = readers
+                        else:
+                            first = min(ready_queue, key=lambda cid: graph.nodes[cid].index)
+                            candidates = readers if first in readers else [first]
+                    if not candidates:
+                        break
+                    ready_cid = _select_ready(candidates, graph, policy, ready_at, utility)
                     ready_queue.remove(ready_cid)
                     running_tasks[asyncio.create_task(_run_single_node(graph.nodes[ready_cid]))] = ready_cid
+                if not running_tasks:
+                    break
                 waiting = set(running_tasks) | ({cancel_wait} if cancel_wait is not None else set())
                 done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED,
-                                             timeout=max(0, deadline - time.monotonic()))
+                                             timeout=None if deadline is None else max(0, deadline - time.monotonic()))
                 if cancel_wait in done:
                     break
                 if not done:
@@ -970,6 +1031,8 @@ class ParallelToolExecutor:
                 for finished in sorted(done, key=lambda task: graph.nodes[running_tasks[task]].index):
                     await finished
                     node = graph.nodes[running_tasks.pop(finished)]
+                    if node.status == "waiting_approval":
+                        continue
                     if node.status == "failed" and node.dependents:
                         repair = graph.repair(failed=node.call_id, success_only=True)
                         if on_event is not None and len(repair["affected"]) > 1:
@@ -988,6 +1051,11 @@ class ParallelToolExecutor:
                                  return_exceptions=True)
             for node in graph.nodes.values():
                 if node.result is None or node.status == "cancelled":
+                    if approval_wait and node.status == "pending":
+                        node.status = "deferred"
+                        node.result = {"ok": False, "executed": 0, "error_code": "WAITING_FOR_APPROVAL",
+                                       "error": "This call was not dispatched while an action awaits approval."}
+                        continue
                     uncertain = node.status == "cancelled" and node.duration_ms > 0 and node.kind != OperationKind.READ
                     node.status = "cancelled"
                     node.result = {"ok": False, "error_code": stop_reason,

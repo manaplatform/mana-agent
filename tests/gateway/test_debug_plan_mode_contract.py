@@ -4299,6 +4299,7 @@ def test_adaptive_coding_resumes_exact_action_or_receives_denial(mode_gateway, m
     gateway, workflow = mode_gateway
     gateway._entry_router.llm = Decisions()
     app = gateway.root / "app.py"
+    (gateway.root / "notes.txt").write_text("independent source\n")
     subprocess.run(["git", "init", "--quiet"], cwd=gateway.root, check=True)
     subprocess.run(["git", "add", "app.py"], cwd=gateway.root, check=True)
     subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
@@ -4315,10 +4316,14 @@ def test_adaptive_coding_resumes_exact_action_or_receives_denial(mode_gateway, m
                 patch = "*** Begin Patch\n*** Delete File: app.py\n*** End Patch"
                 return SimpleNamespace(tool_calls=[
                     {"id": "delete", "name": "apply_patch", "args": {"patch": patch}},
+                    {"id": "same-source", "name": "read_file", "args": {"path": "app.py"}},
+                    {"id": "independent", "name": "read_file", "args": {"path": "notes.txt"}},
                     {"id": "too-early", "name": ISOLATED_CHECK_TOOL, "args": {"argv": ["python", "check.py"]}},
                 ])
             receipts = {message.tool_call_id: json.loads(message.content) for message in messages if message.role == "tool"}
             assert receipts["too-early"]["executed"] == 0
+            assert receipts["same-source"]["executed"] == 0
+            assert receipts["independent"]["content"] == "independent source\n"
             if self.turns == 2:
                 if outcome in {"deny", "expire"}:
                     assert receipts["delete"]["error_code"] == ("approval_denied" if outcome == "deny" else "approval_expired")
@@ -4354,6 +4359,9 @@ def test_adaptive_coding_resumes_exact_action_or_receives_denial(mode_gateway, m
     parent_id, inbox_id = first.data["task_id"], first.data["inbox_id"]
     item = workflow.inbox.repository.get(inbox_id)
     assert model.turns == 1 and app.read_text() == "before\n" and not completions
+    saved = workflow.board.get_task(parent_id).mode_workflow["adaptive_continuation"]
+    assert [row["call_id"] for row in saved["executed_operations"]].count("independent") == 1
+    assert "same-source" not in {row["call_id"] for row in saved["executed_operations"]}
     assert workflow.lane.execution_supervisor.get_task(item.task_id).state is ExecutionState.WAITING
     if outcome == "stale":
         app.write_text("user edit\n")

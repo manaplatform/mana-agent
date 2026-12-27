@@ -37,4 +37,4 @@ Changing mode or percentage with the same activation ID and artifact digest pres
 
 ## Pending qualification
 
-The P3 implementation phase leaves the tests, offline replay, provider coverage, qualification, and any live rollout pending. A later qualification should establish representative verified observations, known failure and usage coverage, supported counterfactual estimates, matching control cohorts, and rollback evidence. Where correctness evidence is sparse, keep the candidate in shadow and report the gap. Version `0.19.0` remains the Core version.
+The P3 implementation phase leaves the tests, offline replay, provider coverage, qualification, and any live rollout pending. A later qualification should establish representative verified observations, known failure and usage coverage, supported counterfactual estimates, matching control cohorts, and rollback evidence. Where correctness evidence is sparse, keep the candidate in shadow and report the gap. The P3 implementation used Core version `0.19.0`.

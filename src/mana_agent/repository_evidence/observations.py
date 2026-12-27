@@ -88,8 +88,10 @@ def source_digest(root: Path, path: str) -> str:
     return sha256(_source_bytes(root, path)).hexdigest()
 
 
-def read_source(root: Path, path: str, *, start_line=None, end_line=None, max_chars=None) -> dict:
+def read_source(root: Path, path: str, *, start_line=None, end_line=None, max_chars=None,
+                retained: tuple[dict, ...] = ()) -> dict:
     data = _source_bytes(root, path)
+    digest = sha256(data).hexdigest()
     text = data.decode("utf-8", errors="replace")
     lines = text.splitlines(keepends=True)
     start = max(1, int(start_line or 1))
@@ -101,8 +103,22 @@ def read_source(root: Path, path: str, *, start_line=None, end_line=None, max_ch
                 "error": f"Requested start line {start} is beyond the end of this file."}
     requested_end = end
     selected_lines = []
+    covered = {}
+    for row in retained:
+        if row["sha256"] != digest:
+            continue
+        first, last = max(start, row["start_line"]), min(end, row["end_line"])
+        if first > last:
+            continue
+        retained_lines = row["content"].splitlines(keepends=True)
+        for number in range(first, last + 1):
+            line = retained_lines[number - row["start_line"]]
+            # A persisted result can have been redacted or compacted after the receipt.
+            if line == lines[number - 1]:
+                covered[number] = line
     remaining = max_chars
-    for line in lines[start - 1:end]:
+    for number in range(start, end + 1):
+        line = covered.get(number, lines[number - 1])
         size = len(line.encode("utf-8"))
         if remaining is not None:
             if size > remaining:
@@ -113,7 +129,7 @@ def read_source(root: Path, path: str, *, start_line=None, end_line=None, max_ch
     end = start + len(selected_lines) - 1
     content_truncated = end < requested_end
     complete = start == 1 and end == len(lines)
-    source = EvidenceSource(path=path, sha256=sha256(data).hexdigest(),
+    source = EvidenceSource(path=path, sha256=digest,
                             start_line=start if end >= start else None,
                             end_line=end if end >= start else None, excerpt=content[:12000])
     result = {"ok": True, "path": path, "content": content, "start_line": start,
@@ -121,6 +137,12 @@ def read_source(root: Path, path: str, *, start_line=None, end_line=None, max_ch
               "file_size_bytes": len(data), "bytes_read": len(content.encode("utf-8")),
               "complete": complete, "partial": not complete, "truncated": content_truncated,
               "source_evidence": source.model_dump(mode="json")}
+    reused_lines = sum(number <= end for number in covered)
+    if reused_lines:
+        result["reused_source_lines"] = reused_lines
+        result["new_source_lines"] = len(selected_lines) - reused_lines
+        if reused_lines == len(selected_lines):
+            result.update(reused=True, cache_hit=True)
     if content_truncated:
         result.update(content_truncated=True, next_start_line=end + 1)
         if not selected_lines:

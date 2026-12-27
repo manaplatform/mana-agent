@@ -127,6 +127,11 @@ lifecycle observations.
 Keep evidence gathering demand-driven within the existing loop. The model
 chooses tools and capabilities during recovery. Preserve validated results,
 current grants, and reconciliation boundaries across replanning and resume.
+Reuse complete, current source ranges automatically within the same native
+assignment and its authorized resumes. Check source revision and ToolRunner
+scope on every reuse. Earlier assignments remain accessible through the
+existing authorized Evidence Board lookup. Reused lines never count as new
+semantic progress.
 
 Rank only eligible context. Preserve provider-accepted messages and correlated
 tool groups, active approvals, current requirements, and required verification
@@ -540,6 +545,11 @@ independence.
 Parallel execution must honor workspace confinement, ToolRunner locks, lane
 capacity, and shared verification resources. Do not raise default concurrency
 to improve synthetic benchmarks.
+Before the realtime native assignment pauses for an exact action approval,
+settle already selected, ready reads with an independent known scope under
+the current lease. Preserve the pending action, correlated read receipts
+and dependencies. Resume through a fresh lease and the existing approval
+contract.
 
 ### Rule 126 — Preserve valid completed work during local DAG repair
 Local repair may adjust only the affected subgraph. Keep completed operations

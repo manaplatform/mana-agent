@@ -127,12 +127,17 @@ function ActivityPanel({ title, events, approve }: {
   if (!events.length) return null
   return <section className="activity-group" aria-label={title}>
     <h3><ActivityIcon size={16} />{title}</h3>
-    {events.slice(-35).map((event) => {
+    {visibleOperationRows(events).slice(-35).map((event) => {
       const pending = approvalKind(event)
       const detail = event.summary || event.message
+      const seconds = Math.floor((event.duration_ms ?? 0) / 1000)
       const repeatsTitle = event.metadata?.provenance === 'native_tool_runner' && detail === event.title
       return <details key={event.event_id}>
-        <summary><span>{event.title || event.type}</span><small data-tone={statusTone(event.status)}>{event.status ?? ''}</small></summary>
+        <summary><span>{event.title || event.type}</span>
+          <small data-tone={statusTone(event.status)}>
+            {event.status ?? ''}{seconds >= 1 ? ` · ${seconds}s` : ''}
+          </small>
+        </summary>
         {detail && !repeatsTitle ? <p>{detail}</p> : null}
         {pending && <div className="approval-actions">
           <Button onClick={() => approve(event, false)}>Deny</Button>
@@ -520,9 +525,35 @@ function describeRun(event?: Activity) {
   if (!event) return 'Submitting'
   if (event.type === 'model.started' && event.status === 'running') {
     const model = event.metadata?.model
+    if (event.title === 'Waiting for coding model') return event.title
     return typeof model === 'string' && model ? `Waiting for ${model}` : 'Waiting for the model'
   }
   return event.title ?? 'Working'
+}
+
+function isRunActivity(row: Activity) {
+  if (row.metadata?.provenance === 'native_tool_runner' && row.type.startsWith('tool.')) return true
+  return row.type.startsWith('model.') && row.type !== 'model.stream'
+    || /^(agent.routing|coding.progress|approval\.|file.edit|verification\.|test\.|turn\.|task.waiting|tool\.(?:started|completed|failed)|command\.started)/.test(row.type)
+      && row.title !== 'Repository evidence saved'
+}
+
+function visibleOperationRows(events: Activity[]) {
+  const rows = new Map<string, Activity>()
+  for (const event of events) {
+    const isTool = event.metadata?.provenance === 'native_tool_runner'
+      && /^tool\.(requested|started|completed|failed|cancelled|interrupted|waiting)$/.test(event.type)
+    const isModel = /^model\.(started|completed|failed|metadata)$/.test(event.type)
+    const key = event.operation_id && (isTool || isModel)
+      ? `${event.attempt_id ?? ''}:${event.operation_attempt_id ?? ''}:${event.operation_id}`
+      : event.event_id
+    const previous = rows.get(key)
+    rows.set(key, previous ? {
+      ...previous, ...event, event_id: previous.event_id,
+      started_at: previous.started_at ?? event.started_at, metadata: { ...previous.metadata, ...event.metadata },
+    } : event)
+  }
+  return [...rows.values()]
 }
 
 function updateActivity(state: Activity[], rows: Activity[]) {
@@ -702,7 +733,7 @@ function App() {
   }, [hasActiveRuns])
 
   const updateRunPhase = useCallback((target: SessionScope, row: Activity) => {
-    if (row.type === 'agent.session_title' || row.type === 'activity.omitted') return
+    if (!isRunActivity(row)) return
     const active = runRef.current.get(chatKey(target))
     if (!active || (row.turn_id !== active.scope.turn && row.execution_id !== active.scope.turn)) return
     setRunPhases((all) => {
@@ -965,6 +996,7 @@ function App() {
         const cancel = cancelState[run.scope.turn]
         const phase = runPhases[run.scope.turn]
         const modelProvider = phase?.type.startsWith('model.') && phase.metadata?.provider
+        const phaseStarted = Date.parse(String(phase?.metadata?.started_at ?? phase?.started_at ?? ''))
         const title = projectId === run.scope.project
           ? sessions.find((item) => item.session_id === run.scope.session)?.title ?? run.session.title
           : run.session.title
@@ -974,7 +1006,7 @@ function App() {
             <span>{title}</span>
             <span>{describeRun(phase)}</span>
             {typeof modelProvider === 'string' && <small>{modelProvider}</small>}
-            <time>{Math.max(0, Math.floor((now - run.started) / 1000))}s</time>
+            <time>{Math.max(0, Math.floor((now - (phaseStarted || run.started)) / 1000))}s</time>
           </span>
           {cancel?.error && <span role="alert">{cancel.error}</span>}
           <div>

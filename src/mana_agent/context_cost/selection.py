@@ -96,7 +96,7 @@ def _read_observations(messages: list[Message]) -> tuple[dict, ...]:
 def _observation_digest(row: dict) -> str:
     facts = {key: value for key, value in row.items() if key not in {
         "execution", "duration_ms", "retained_detail_identity", "repository_evidence_refs", "cache_hit",
-        "artifact_ref", "operation_id",
+        "artifact_ref", "operation_id", "working_context", "reused", "reused_source_lines", "new_source_lines",
     }}
     return sha256(json.dumps(facts, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 

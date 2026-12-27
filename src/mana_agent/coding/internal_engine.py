@@ -33,6 +33,10 @@ class ActionApprovalPending(Exception):
         self.inbox_item_id = inbox_item_id
 
 
+def _awaiting_action_approval(result: dict[str, Any]) -> bool:
+    return bool(result.get("permission_required") or result.get("status") in {"awaiting_approval", "waiting_approval"})
+
+
 def _check_action_approval(output_str: str) -> None:
     if not output_str or not isinstance(output_str, str):
         return
@@ -46,9 +50,7 @@ def _check_action_approval(output_str: str) -> None:
         data = json.loads(output_str)
     except Exception:
         return
-    if isinstance(data, dict) and (
-        data.get("permission_required") or data.get("status") in {"awaiting_approval", "waiting_approval"}
-    ):
+    if isinstance(data, dict) and _awaiting_action_approval(data):
         raise ActionApprovalPending(
             action_id=str(data.get("action_id") or ""),
             inbox_item_id=str(data.get("inbox_item_id") or ""),
@@ -112,7 +114,7 @@ def _evidence_result_fingerprint(result: Any) -> str | None:
                 "execution", "repository_evidence_refs", "repository_evidence_warning", "reused", "evidence",
                 "backend", "duration_ms", "returncode", "summary", "unavailable_executables",
                 "index", "query", "glob", "regex", "pattern", "artifact_ref", "files_parsed", "cache_hits", "backends",
-                "navigation_hint",
+                "navigation_hint", "working_context", "reused_source_lines", "new_source_lines",
             }}
         if isinstance(value, list):
             return [stable(item) for item in value]
@@ -799,6 +801,15 @@ class InternalCodingEngine(CodingEngine):
         if adaptive_mode:
             for entry in tool_defs:
                 function = entry["function"]
+                if usage_estimates_only and function["name"] not in {CODING_RESULT_TOOL, INVESTIGATE, INVESTIGATION_REPORT_TOOL}:
+                    schema = function["parameters"]
+                    function["parameters"] = {**schema, "properties": {
+                        **schema.get("properties", {}),
+                        "after": {"type": "array", "items": {"type": "string"}, "maxItems": 32,
+                                  "description": "Order this operation after the given call IDs in the same group."},
+                        "depends_on": {"type": "array", "items": {"type": "string"}, "maxItems": 32,
+                                       "description": "Run only after these call IDs in the same group succeed."},
+                    }}
                 function["parameters"] = compact_tool_schema(function["parameters"])
 
         use_programmatic = self._should_use_programmatic()
@@ -874,7 +885,8 @@ class InternalCodingEngine(CodingEngine):
             context_parts.append(
                 f"User mode: {adaptive_mode.upper()}. Start with the next useful authorized action. "
                 "Use repository evidence when it helps. You can read, search, edit, or run a diagnostic without "
-                "a plan or evidence handoff. A failed check is input to your next repair. "
+                "a plan or evidence handoff. Group independent scoped operations in one response when their inputs are known. "
+                "Reuse current findings and read only missing source. A failed check is input to your next repair. "
                 f"Use {ISOLATED_CHECK_TOOL} for focused verification. {action_instruction} "
                 "Clarify only when a material user decision is required."
             )
@@ -935,6 +947,20 @@ class InternalCodingEngine(CodingEngine):
         if saved_native.get("native_messages"):
             history = messages_from_records(saved_native["native_messages"])
             messages = history if history[0].role == "system" else [*messages, *history]
+            if usage_estimates_only and session.dispatcher.read_cache is not None:
+                restored_reads = {row["call_id"] for row in session.state.executed_operations
+                                  if row.get("call_id") and row.get("ok")
+                                  and row.get("tool") in {"read_file", "repo_batch_read", "batch_read_files"}}
+                for message in history:
+                    if isinstance(message, ToolResultMessage) and message.tool_call_id in restored_reads:
+                        try:
+                            payload = json.loads(message.content)
+                        except (TypeError, ValueError):
+                            continue
+                        if isinstance(payload, dict):
+                            for row in payload.get("files", [payload]):
+                                if isinstance(row, dict):
+                                    session.dispatcher.read_cache.remember_source(row)
             if investigation:
                 messages.append(UserMessage(INVESTIGATION_REPORT_INSTRUCTION))
             elif task.context.get("coding_continuation_id"):
@@ -998,6 +1024,9 @@ class InternalCodingEngine(CodingEngine):
         progress_goal = "\n".join((goal_context, *steering))
         progress_targets = set(task.allowed_files)
         history_records = {}
+        last_working_summary = ""
+        assignment_started = time.monotonic()
+        reported_milestones = set()
 
         def checkpoint(*, poll=False):
             nonlocal continuation, messages, source_changes, progress_goal, steering, history_records, no_progress_result_required
@@ -1139,7 +1168,9 @@ class InternalCodingEngine(CodingEngine):
             return observation, result
 
         def observe_results(indexed_calls):
+            nonlocal last_working_summary
             observations = []
+            last_result_index = None
             for index, call in indexed_calls:
                 message = messages[index]
                 try:
@@ -1148,9 +1179,24 @@ class InternalCodingEngine(CodingEngine):
                     continue
                 if not isinstance(result, dict):
                     continue
+                last_result_index = index
                 name, arguments = call["name"], call.get("args") or {}
                 observed, result = assess_result(name, arguments, result, message.tool_call_id)
                 observations.append(observed)
+                if usage_estimates_only and observed.meaningful:
+                    for milestone, reached in (
+                        ("first_useful_operation", True), ("first_source_edit", any(
+                            row.get("status") in {"applied", "partial"} for row in result.get("mutations") or ()
+                            if isinstance(row, dict))),
+                    ):
+                        if reached and milestone not in reported_milestones:
+                            reported_milestones.add(milestone)
+                            emit_activity("context.coding_milestone", title="Coding milestone", status="success",
+                                          operation_id=f"{task.task_id}:{milestone}", metadata={
+                                              "phase": milestone, "tool_name": name,
+                                              "duration_ms": round((time.monotonic() - assignment_started) * 1000),
+                                              "model_requests": session.state.native_model_requests,
+                                          })
                 if adaptive_mode and name in REPOSITORY_EVIDENCE_TOOLS:
                     fingerprint = _evidence_result_fingerprint(result)
                     if fingerprint and progress.already_displayed(fingerprint) and not observed.meaningful:
@@ -1171,6 +1217,17 @@ class InternalCodingEngine(CodingEngine):
                                                 "omitted_ranges": projected.get("omitted_ranges", [])})
                         serialized = candidate
                 messages[index] = message.model_copy(update={"content": serialized})
+            if realtime_projection and last_result_index is not None:
+                from mana_agent.coding.working_context import working_context_summary
+
+                context_summary = working_context_summary(progress, session.state)
+                if context_summary and context_summary != last_working_summary:
+                    last_working_summary = context_summary
+                    current = messages[last_result_index]
+                    payload = json.loads(current.content)
+                    messages[last_result_index] = current.model_copy(update={"content": json.dumps(
+                        {**payload, "working_context": context_summary}, ensure_ascii=False,
+                    )})
             if notice := record_progress(observations):
                 last = messages[-1]
                 if isinstance(last, ToolResultMessage) and isinstance(result := json.loads(last.content), dict):
@@ -1224,8 +1281,10 @@ class InternalCodingEngine(CodingEngine):
             if cancel_ev.is_set():
                 raise asyncio.CancelledError()
             if response.get("approval_id"):
+                arguments = {key: value for key, value in original.args.items()
+                             if key not in {"after", "depends_on", EVIDENCE_NEED}}
                 tool_result = await settled_thread(session.handle_function_call, {
-                    "call_id": call_id, "name": original.name, "arguments": original.args, "caller": original.caller,
+                    "call_id": call_id, "name": original.name, "arguments": arguments, "caller": original.caller,
                 }, approval_id=response["approval_id"])
                 output = tool_result["output"]
                 try:
@@ -1254,6 +1313,7 @@ class InternalCodingEngine(CodingEngine):
             action_wait = None
             checkpoint()
 
+        realtime_bindings = {}
         while usage_estimates_only or turn < max_turns:
             if cancel_ev.is_set():
                 raise asyncio.CancelledError()
@@ -1268,7 +1328,8 @@ class InternalCodingEngine(CodingEngine):
                     definitions = [entry for entry in definitions if entry["function"]["name"] == CODING_RESULT_TOOL]
                 if not adaptive_write:
                     offered_names = {entry["function"]["name"] for entry in definitions}
-                    model_with_tools = bind_tools(definitions)
+                    if not realtime_projection:
+                        model_with_tools = bind_tools(definitions)
             if adaptive_write:
                 if not usage_estimates_only:
                     tool_reserve = 2
@@ -1283,19 +1344,26 @@ class InternalCodingEngine(CodingEngine):
                             tool_reserve = 0
                     write_budget = AdaptiveWriteBudget(remaining, max_turns - turn, tool_reserve)
                     definitions = [entry for entry in definitions if write_budget.allows(entry["function"]["name"])]
-                from mana_agent.coding.working_context import working_context_summary
+                if not realtime_projection:
+                    from mana_agent.coding.working_context import working_context_summary
 
-                instruction = " ".join(part for part in
-                                       ((write_budget.instruction() if write_budget else ""),
-                                        working_context_summary(progress, session.state)) if part)
-                definitions = [
-                    {**entry, "function": {**entry["function"],
-                     "description": f"{entry['function']['description']} {instruction}"}}
-                    if entry["function"]["name"] == CODING_RESULT_TOOL else entry
-                    for entry in definitions
-                ]
+                    instruction = " ".join(part for part in
+                                           ((write_budget.instruction() if write_budget else ""),
+                                            working_context_summary(progress, session.state)) if part)
+                    definitions = [
+                        {**entry, "function": {**entry["function"],
+                         "description": f"{entry['function']['description']} {instruction}"}}
+                        if entry["function"]["name"] == CODING_RESULT_TOOL else entry
+                        for entry in definitions
+                    ]
                 offered_names = {entry["function"]["name"] for entry in definitions}
-                model_with_tools = bind_tools(definitions)
+                if not realtime_projection:
+                    model_with_tools = bind_tools(definitions)
+            if realtime_projection:
+                inventory = tuple(entry["function"]["name"] for entry in definitions)
+                if inventory not in realtime_bindings:
+                    realtime_bindings[inventory] = bind_tools(definitions)
+                model_with_tools = realtime_bindings[inventory]
 
             finish_proposal = patch_proposal and (
                 max_turns - turn == 1 or session.state.tool_calls_executed >= session.state.max_tool_calls
@@ -1685,7 +1753,9 @@ class InternalCodingEngine(CodingEngine):
                 session.dispatcher.runner.authority.policies[call["name"]].effect != "read_only"
                 for call in tool_calls if call["name"] in session.dispatcher.runner.authority.policies
             )
-            parallel = self.parallel_scheduling_enabled and len(tool_calls) > 1 and not may_request_approval
+            approval_group = usage_estimates_only and may_request_approval and len(tool_calls) > 1
+            parallel = len(tool_calls) > 1 and (approval_group or
+                                                self.parallel_scheduling_enabled and not may_request_approval)
             graph = None
             has_dependencies = any(
                 key in source for call in tool_calls
@@ -1728,8 +1798,8 @@ class InternalCodingEngine(CodingEngine):
                     task_id=task.task_id,
                     backend=self.name,
                     sequence=session._next_sequence(),
-                    title=f"Parallel tool group ({len(tool_calls)} operations)",
-                    summary=f"Executing {len(tool_calls)} operations in parallel",
+                    title=f"Tool group ({len(tool_calls)} operations)",
+                    summary="Running ready operations according to their dependencies",
                     visibility="progress",
                     semantic_kind="tool_execution",
                     payload={"count": len(tool_calls), "concurrency": self.max_concurrency},
@@ -1737,35 +1807,32 @@ class InternalCodingEngine(CodingEngine):
 
                 def _on_parallel_event(event_name: str, data: dict[str, Any]) -> None:
                     if event_name == "tool.started":
-                        cid = data["call_id"]
-                        tname = data["tool_name"]
-                        args = data.get("arguments", {})
                         session.state.tool_calls_executed += 1
-                    elif event_name == "tool.completed":
+                    elif event_name in {"tool.completed", "tool.waiting"}:
                         cid = data["call_id"]
                         tname = data["tool_name"]
                         arguments = graph.nodes[cid].arguments
                         dur = data.get("duration_ms", 0)
                         res = data.get("result", {})
-                        if tname in {"write_file", "create_file", "edit_file", "multi_edit_file", "delete_file"}:
-                            cp = str(arguments.get("path") or "")
-                            if cp and cp not in session.state.changed_files:
-                                session.state.changed_files.append(cp)
-                        elif tname in {"apply_patch", "apply_patch_batch", "batch_write_files", "batch_apply_patches", "batch_move_files"}:
-                            for p in res.get("touched_files") or res.get("changed_files") or res.get("files_changed") or []:
-                                if p not in session.state.changed_files:
-                                    session.state.changed_files.append(str(p))
-                        elif tname == "batch_delete_files":
-                            for p in res.get("deleted_files") or []:
-                                if p not in session.state.changed_files:
-                                    session.state.changed_files.append(str(p))
-                        elif tname in {"run_command", "run_script_once", "shell"}:
-                            cmd = str(arguments.get("command") or arguments.get("script") or "")
-                            if cmd:
-                                session.state.commands_run.append(cmd)
-                        elif tname.startswith("git_") or tname.startswith("git."):
-                            git_cmd = tname.replace("git_", "").replace("git.", "")
-                            session.state.commands_run.append(f"git {git_cmd}")
+                        if event_name == "tool.completed":
+                            touched = []
+                            if tname in {"write_file", "create_file", "edit_file", "multi_edit_file", "delete_file"}:
+                                touched = [arguments.get("path")]
+                            elif tname in {"apply_patch", "apply_patch_batch", "batch_write_files",
+                                           "batch_apply_patches", "batch_move_files"}:
+                                touched = res.get("touched_files") or res.get("changed_files") or res.get("files_changed") or []
+                            elif tname == "batch_delete_files":
+                                touched = res.get("deleted_files") or []
+                            elif tname in {"run_command", "run_script_once", "shell"}:
+                                command = arguments.get("command") or arguments.get("script")
+                                if command:
+                                    session.state.commands_run.append(str(command))
+                            elif tname.startswith(("git_", "git.")):
+                                git_cmd = tname.replace("git_", "").replace("git.", "")
+                                session.state.commands_run.append(f"git {git_cmd}")
+                            for path in touched:
+                                if path and str(path) not in session.state.changed_files:
+                                    session.state.changed_files.append(str(path))
 
                         out_prev = ""
                         if isinstance(res, dict):
@@ -1778,7 +1845,7 @@ class InternalCodingEngine(CodingEngine):
                             "call_id": cid,
                             "arguments": arguments,
                             "ok": bool(res.get("ok", True)) if isinstance(res, dict) else True,
-                            "status": "success",
+                            "status": "waiting_approval" if event_name == "tool.waiting" else "success",
                             "output_preview": out_prev,
                             "duration_ms": dur,
                         })
@@ -1831,11 +1898,14 @@ class InternalCodingEngine(CodingEngine):
                     session.dispatcher,
                     on_event=_on_parallel_event,
                     cancel_ev=cancel_ev,
+                    timeout_seconds=None if usage_estimates_only else 120.0,
                     ledger=scheduling_ledger,
                     fingerprints=fingerprints,
                     source_revision=lambda node: session.dispatcher.scheduling_revision(node.tool_name, node.arguments),
                     utility=utility_scores or None,
                     ready_policy=DEFAULT_READY_POLICY,
+                    awaiting_approval=_awaiting_action_approval if approval_group else None,
+                    concurrency_limit=None if self.parallel_scheduling_enabled else 1,
                 )
                 emit_telemetry(
                     "scheduling.graph",
@@ -1858,14 +1928,15 @@ class InternalCodingEngine(CodingEngine):
                     task_id=task.task_id,
                     backend=self.name,
                     sequence=session._next_sequence(),
-                    title=f"Parallel tool group finished ({len(tool_calls)} operations)",
-                    summary=f"Completed {len(tool_calls)} operations in parallel",
+                    title="Tool group settled",
+                    summary=f"Settled {sum(node.status in {'completed', 'failed'} for node in graph.nodes.values())} operations",
                     visibility="progress",
                     semantic_kind="tool_execution",
                     payload={"count": len(tool_calls)},
                 ))
 
-                # Append ToolResultMessages preserving original LLM call order
+                # The provider receives a result in original order even for calls that must wait.
+                pending_approval = None
                 for tc in tool_calls:
                     call_id = tc.get("id") or str(tc.get("call_id") or "")
                     res_entry = turn_results.get(call_id)
@@ -1878,7 +1949,8 @@ class InternalCodingEngine(CodingEngine):
                         session.state.verification_results = retain_unaffected_receipts(
                             session.state.verification_results, changed)
                         scheduling_ledger.invalidate_paths(changed)
-                    if node.tool_name in {"verify_project", ISOLATED_CHECK_TOOL, "run_command", "run_script_once", "shell"} and node.result:
+                    if (node.tool_name in {"verify_project", ISOLATED_CHECK_TOOL, "run_command", "run_script_once", "shell"}
+                            and node.result and node.status in {"completed", "failed"}):
                         session.state.verification_results.append({
                             "tool": node.tool_name, "arguments": node.arguments, "result": node.result,
                         })
@@ -1887,7 +1959,25 @@ class InternalCodingEngine(CodingEngine):
                     output_str = res_entry.get("output", "") if res_entry else json.dumps({"ok": False, "error": "Not executed"})
                     messages.append(ToolResultMessage(content=output_str, tool_call_id=call_id, caller=tc.get("caller")))
                     session.state.native_pending_calls = [identity for identity in session.state.native_pending_calls if identity != call_id]
-                    _check_action_approval(output_str)
+                    if node.status == "waiting_approval":
+                        pending_approval = node
+                    elif not approval_group:
+                        _check_action_approval(output_str)
+
+                if pending_approval is not None:
+                    try:
+                        _check_action_approval(turn_results[pending_approval.call_id]["output"])
+                    except ActionApprovalPending as pending:
+                        if pending.action_id and pending.inbox_item_id:
+                            action_wait = {"action_id": pending.action_id, "inbox_item_id": pending.inbox_item_id,
+                                           "call_id": pending_approval.call_id}
+                            settled = {tc["id"]: tc for tc in tool_calls
+                                       if graph.nodes[tc["id"]].status in {"completed", "failed"}}
+                            observe_results((index, settled[message.tool_call_id])
+                                            for index, message in enumerate(messages[result_start:], result_start)
+                                            if isinstance(message, ToolResultMessage) and message.tool_call_id in settled)
+                            checkpoint()
+                        raise
 
                 # Checkpoint with supervisor if present
                 if self.execution_supervisor is not None and hasattr(self.execution_supervisor, "record_action"):

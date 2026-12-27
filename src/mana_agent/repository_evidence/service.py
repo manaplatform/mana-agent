@@ -6,6 +6,7 @@ from contextlib import nullcontext
 from hashlib import sha256
 import json
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 import uuid
 
@@ -94,6 +95,7 @@ class RepositoryEvidenceBoard:
         return record
 
     def _persist(self, record: EvidenceRecord, *, task_id: str, role: str, deduplicate=False) -> EvidenceRecord:
+        started = perf_counter()
         clean = record.model_dump(mode="json")
         from mana_agent.services.activity_context import current_activity_context
         from mana_agent.chat.activity import safe_text
@@ -135,6 +137,7 @@ class RepositoryEvidenceBoard:
         from mana_agent.services.activity_context import emit_activity
         if activity is not None:
             emit_activity("coding.progress", title="Repository evidence saved", task_id=task_id,
+                status="success", duration_ms=round((perf_counter() - started) * 1000),
                 summary=f"{record.classification} · {record.category} · {record.freshness}",
                 metadata={"evidence_id": record.evidence_id, "evidence_revision": record.revision,
                           "validation": record.validation, "freshness": record.freshness})
