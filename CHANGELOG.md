@@ -6,6 +6,10 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-28 — Isolate investigation file-evidence stores per checkout in
+  engine tests, and give the realtime recovery search the `recovery_probe`
+  required after a cached inspection replan. User-owned check is
+  `python -m pytest -q tests/coding/test_investigation_engines.py tests/gateway/test_debug_plan_mode_contract.py -k 'investigation_uses_selected_engine or investigation_matches_multiline or realtime_recovery_keeps_working'`.
 - 2026-12-28 — Require distinct confirm and rule-out actions for further
   inspection after repeated realtime recovery with current exact source.
   Reuse the same continuation policy after approval resumes, and give

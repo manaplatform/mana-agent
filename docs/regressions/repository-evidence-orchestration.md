@@ -94,6 +94,24 @@ that hides `investigate_repository` after a known-file read.
 User-owned check:
 `venv/bin/python -m pytest -q tests/coding/test_investigation_engines.py tests/gateway/test_debug_plan_mode_contract.py -k 'investigation_uses_selected_engine or adaptive_coding_resumes_after_a_model_wait_failure or adaptive_coding_corrects_evidence_reference'`.
 
+## Investigation engine tests reused another checkout's file evidence
+
+The engine fixture stored file evidence under the session Mana home with
+repository id `repo`. The reuse case wrote `src/app.py` for one temporary
+checkout. Later cases used a new checkout with the same file bytes, so
+investigation treated the leftover record as current and skipped
+`validate_source`. Directory citations still issued a read, which is why
+only the later file-citation cases failed with `assert 0 == 1`.
+
+Each investigation engine test now points `MANA_HOME` at its own temporary
+directory before seeding or citing file evidence.
+
+**Do not reintroduce** a shared session Mana home for investigation engine
+fixtures that write file evidence under a constant repository id.
+
+User-owned check:
+`python -m pytest -q tests/coding/test_investigation_engines.py -k 'investigation_uses_selected_engine or investigation_matches_multiline'`.
+
 ## Symptoms and demonstrated mechanisms
 
 An editable install failed at CLI startup with `SyntaxError: keyword argument

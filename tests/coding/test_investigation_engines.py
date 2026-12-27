@@ -31,6 +31,7 @@ from mana_agent.multi_agent.core.types import RiskLevel, TaskBoardItem, TaskStat
     ("observed", "single_line_citation"),
 ])
 def test_investigation_uses_selected_engine_and_keeps_findings_as_inferences(tmp_path, monkeypatch, backend, classification, outcome_kind):
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "mana-home"))
     (tmp_path / "src").mkdir()
     (tmp_path / "src/app.py").write_bytes(b"value = 1\r\n")
     db = WorkspaceDatabase("engine-test", db_path=tmp_path / ".state.db")
@@ -223,6 +224,7 @@ def test_investigation_uses_selected_engine_and_keeps_findings_as_inferences(tmp
 @pytest.mark.parametrize("include_excerpt", [False, True])
 @pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
 def test_investigation_matches_multiline_code_citation(tmp_path, monkeypatch, include_excerpt, newline):
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "mana-home"))
     src_dir = tmp_path / "src"
     src_dir.mkdir()
     code = (

@@ -35,9 +35,15 @@ requiring a rejected read receive a dependency failure, and a search missing
 its scope receives its own correction in sequential and parallel execution.
 A scoped search and passing baseline leave recovery active, then the model
 uses a dependency read to make and verify an edit in the same checkout.
+The cached reread is continued inspection, so its replan requires a
+`recovery_probe` on that later search.
 Additional fixtures cover whitespace-only needs, authorization, ordering
 through a rejected call, probe validation and restoration, and provider
 correction for literal and batch search context outside the registered range.
+
+**Do not reintroduce** a recovery search fixture that omits `recovery_probe`
+after a cached inspection has already required distinct confirm and rule-out
+actions.
 
 ```sh
 python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/coding/test_scoped_evidence_tools.py tests/coding/test_adaptive_progress.py tests/test_parallel_tool_scheduler.py -k 'realtime_recovery_keeps_working or recovery_rejects_an_unfocused_inspection or recovery_probe or keeps_valid_actions_after_evidence_rejection or rejected_inspection_preserves_ordering'

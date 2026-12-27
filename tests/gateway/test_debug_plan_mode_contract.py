@@ -1319,7 +1319,8 @@ def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monk
         ("cached", "read_file", {**inspection[0][2], "evidence_need": "Confirm the first assignment before replacing it."}),
         ("after-cache", "read_file", inspection[-1][2]),
         ("focused-search", "repo_search", {"query": "expected", "paths": ["dependency.py"],
-                                           "evidence_need": "Find the dependency assignment before choosing the edit."}),
+                                           "evidence_need": "Find the dependency assignment before choosing the edit.",
+                                           "recovery_probe": probe}),
         ("baseline", ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"], "purpose": "baseline"}),
         ("after-baseline", "read_file", inspection[-1][2]),
         ("missing-probe", "read_file", {"path": "dependency.py", "evidence_need":
