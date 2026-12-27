@@ -16,13 +16,13 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from mana_agent.repository_evidence.models import relative_source
+from mana_agent.repository_evidence.observations import SourceSnapshot, source_revision, source_snapshot
 from mana_agent.workspaces.paths import mana_home, repository_id_for_path
 from mana_agent.workspaces.store import atomic_write_json
 
 EvidenceStatus = Literal["current", "stale"]
 ModifiedBy = Literal["agent", "external"] | None
 
-_MAX_SOURCE_BYTES = 2_000_000
 _MAX_SUMMARY = 240
 _MAX_SYMBOLS = 16
 _MAX_NOTES = 8
@@ -81,25 +81,24 @@ def assignment_state(repository_id: str, task_id: str) -> "AssignmentEvidence":
 
 
 class AssignmentEvidence:
-    """Paths touched or edited in one coding assignment."""
+    """Verified digests for the observed revisions in one coding assignment."""
 
     def __init__(self) -> None:
-        self.modified: set[str] = set()
-        self.touched: set[str] = set()
+        self._revisions: dict[tuple[Path, str], tuple[tuple[int, ...], str]] = {}
         self._lock = threading.Lock()
 
-    def mark_touched(self, path: str) -> None:
+    def digest(self, root: Path, path: str, revision: tuple[int, ...]) -> str | None:
         with self._lock:
-            self.touched.add(path)
+            settled = self._revisions.get((root, path))
+        return settled[1] if settled is not None and settled[0] == revision else None
 
-    def mark_modified(self, path: str) -> None:
+    def remember(self, snapshot: SourceSnapshot) -> None:
         with self._lock:
-            self.modified.add(path)
-            self.touched.add(path)
+            self._revisions[snapshot.checkout, snapshot.path] = (snapshot.revision, snapshot.digest)
 
-    def was_modified(self, path: str) -> bool:
+    def forget(self, root: Path, path: str) -> None:
         with self._lock:
-            return path in self.modified
+            self._revisions.pop((root, path), None)
 
 
 class EvidenceConflict(RuntimeError):
@@ -154,35 +153,29 @@ class FileEvidenceRecord(BaseModel):
 def source_digest(root: Path, path: str) -> str | None:
     """Return the current source hash, or None when it cannot be verified."""
     try:
-        relative = relative_source(path)
-        checkout = Path(root).resolve()
-        target = checkout / relative
-        if target.resolve() != target or not target.is_file() or target.is_symlink():
-            return None
-        if target.stat().st_size > _MAX_SOURCE_BYTES:
-            return None
-        digest = sha256()
-        with target.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(65536), b""):
-                digest.update(chunk)
-        return digest.hexdigest()
+        return source_snapshot(root, path).digest
     except (OSError, ValueError):
         return None
 
 
-def gather_stats(root: Path, path: str) -> dict[str, Any] | None:
+def gather_stats(root: Path, path: str, *, snapshot: SourceSnapshot | None = None) -> dict[str, Any] | None:
     """Lightweight hash, symbols, and summary. Missing or unreadable sources yield nothing."""
-    digest = source_digest(root, path)
-    if digest is None:
-        return None
-    target = Path(root).resolve() / relative_source(path)
     try:
-        text = target.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
+        observed = snapshot if snapshot is not None else source_snapshot(root, path)
+        from mana_agent.tools.structural_analysis import MAX_SOURCE_BYTES
+
+        if len(observed.data) > MAX_SOURCE_BYTES or b"\0" in observed.data:
+            return None
+        text = observed.data.decode("utf-8")
+    except (OSError, ValueError):
         return None
+    from mana_agent.chat.activity import safe_text
+    from mana_agent.services.activity_context import current_activity_context
+
     symbols = _extract_symbols(path, text)
-    summary = _extract_summary(text, symbols)
-    return {"path": relative_source(path), "sha256": digest, "symbols": symbols, "summary": summary}
+    protected = getattr(current_activity_context(), "protected_text", ())
+    summary = _extract_summary(safe_text(text, None, protected=protected), symbols)
+    return {"path": observed.path, "sha256": observed.digest, "symbols": symbols, "summary": summary}
 
 
 def _extract_symbols(path: str, text: str) -> list[str]:
@@ -324,19 +317,41 @@ class FileEvidenceStore:
         relative = relative_source(path)
         target = self._record_path(relative)
         with _file_lock(self._path_lock(relative), exclusive=False):
-            payload = self._read_json(target)
+            return self._read_record(target, relative)
+
+    def _read_record(self, target: Path, path: str) -> dict[str, Any] | None:
+        payload = self._read_json(target)
         if payload is None:
             return None
         try:
-            return self._validated(payload)
-        except (ValueError, KeyError):
+            record = self._validated(payload)
+            return record if record["path"] == path else None
+        except (ValueError, KeyError, TypeError):
             return None
+
+    def _publish(self, path: str, target: Path, record: dict[str, Any] | None) -> None:
+        """Publish both files while the caller holds the path lock."""
+        previous = self._read_json(target)
+        if record is None:
+            target.unlink(missing_ok=True)
+        else:
+            atomic_write_json(target, record, indent=None)
+        try:
+            self._write_index_entry(path, record)
+        except OSError:
+            if previous is None:
+                target.unlink(missing_ok=True)
+            else:
+                atomic_write_json(target, previous, indent=None)
+            raise
 
     def create(self, path: str, data: dict[str, Any]) -> dict[str, Any]:
         relative = relative_source(path)
-        digest = source_digest(self.root, relative)
-        if digest is None:
-            raise ValueError("Evidence cannot be created without a verified source hash")
+        try:
+            snapshot = source_snapshot(self.root, relative)
+        except (OSError, ValueError) as exc:
+            raise ValueError("Evidence cannot be created without a verified source hash") from exc
+        digest = snapshot.digest
         record = self._validated({
             "path": relative,
             "sha256": data.get("sha256") or digest,
@@ -354,8 +369,9 @@ class FileEvidenceStore:
         with _file_lock(self._path_lock(relative)):
             if target.exists():
                 raise FileExistsError(f"Evidence already exists for {relative}")
-            atomic_write_json(target, record, indent=None)
-        self._write_index_entry(relative, record)
+            if source_revision(self.root, relative) != snapshot.revision:
+                raise EvidenceConflict("Source changed before evidence publication")
+            self._publish(relative, target, record)
         return record
 
     def update(self, path: str, data: dict[str, Any], *, expected_sha256: str | None = None) -> dict[str, Any]:
@@ -376,23 +392,25 @@ class FileEvidenceStore:
             merged["path"] = relative
             merged["updated_at"] = utc_now()
             record = self._validated(merged)
-            live = source_digest(self.root, relative)
-            if record["status"] == "current" and (live is None or live != record["sha256"]):
-                raise ValueError("Current evidence requires a verified matching source hash")
-            atomic_write_json(target, record, indent=None)
-        self._write_index_entry(relative, record)
+            if record["status"] == "current":
+                try:
+                    snapshot = source_snapshot(self.root, relative)
+                except (OSError, ValueError) as exc:
+                    raise ValueError("Current evidence requires a verified matching source hash") from exc
+                if snapshot.digest != record["sha256"] or source_revision(self.root, relative) != snapshot.revision:
+                    raise ValueError("Current evidence requires a verified matching source hash")
+            self._publish(relative, target, record)
         return record
 
-    def delete(self, path: str) -> bool:
+    def delete(self, path: str, *, source_deleted: bool = False) -> bool:
         relative = relative_source(path)
         target = self._record_path(relative)
-        removed = False
         with _file_lock(self._path_lock(relative)):
-            if target.exists():
-                target.unlink()
-                removed = True
-        self._write_index_entry(relative, None)
-        return removed
+            if source_deleted and (self.root / relative).exists():
+                raise EvidenceConflict("Deleted source was recreated before evidence publication")
+            existed = target.exists()
+            self._publish(relative, target, None)
+            return existed
 
     def list(self) -> list[dict[str, Any]]:
         with _file_lock(self._index_lock(), exclusive=False):
@@ -432,68 +450,145 @@ class FileEvidenceStore:
         return self.update(path, {"status": "stale", "sha256": current["sha256"]})
 
 
-def ensure_evidence(store: FileEvidenceStore, path: str, *, assignment: AssignmentEvidence | None = None,
-                    modified_by: ModifiedBy = None, refresh: bool = False) -> dict[str, Any] | None:
-    """Gather once when evidence is missing or the source hash changed."""
+def evidence_needed(record: dict[str, Any] | None, digest: str) -> bool:
+    """Decide freshness for an already verified, readable source revision."""
+    return record is None or record.get("status") != "current" or record.get("sha256") != digest
+
+
+def ensure_evidence(
+    store: FileEvidenceStore,
+    path: str,
+    *,
+    assignment: AssignmentEvidence | None = None,
+    snapshot: SourceSnapshot | None = None,
+    modified_by: ModifiedBy = None,
+    expected_digest: str | None = None,
+    metrics: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Reuse a current record or publish evidence from one verified source snapshot."""
     relative = relative_source(path)
-    if assignment is not None:
-        assignment.mark_touched(relative)
-        if assignment.was_modified(relative) and not refresh:
-            return store.read(relative)
-    digest = source_digest(store.root, relative)
-    if digest is None:
+    try:
+        revision = source_revision(store.root, relative)
+        if snapshot is not None and not snapshot.matches(store.root, relative, revision):
+            raise EvidenceConflict("Source changed after the tool observed it")
+        digest = snapshot.digest if snapshot is not None else (
+            assignment.digest(store.root, relative, revision) if assignment is not None else None
+        )
+        if digest is None:
+            snapshot = source_snapshot(store.root, relative)
+            revision, digest = snapshot.revision, snapshot.digest
+    except (OSError, ValueError):
+        if metrics is not None:
+            metrics.update(evidence_needed=False, evidence_reason="source_unavailable")
         return None
+
+    if expected_digest is not None and digest != expected_digest:
+        raise EvidenceConflict("Source no longer matches the confirmed mutation or read")
+
     existing = store.read(relative)
-    if existing and existing["sha256"] == digest and existing["status"] == "current" and not refresh:
-        try:
-            return store.update(relative, {"last_read": utc_now()}, expected_sha256=existing["sha256"])
-        except EvidenceConflict:
-            return store.read(relative)
-    stats = gather_stats(store.root, relative)
-    if stats is None:
-        return None
-    payload = {
-        **stats,
-        "status": "current",
-        "last_read": utc_now(),
-        "last_modified_by": modified_by if modified_by is not None else (existing or {}).get("last_modified_by"),
-        "notes": list((existing or {}).get("notes") or []),
-        "updated_at": utc_now(),
-    }
-    if existing is None:
-        try:
-            return store.create(relative, payload)
-        except FileExistsError:
-            existing = store.read(relative)
-            if existing is None:
-                raise
-    return store.update(relative, payload, expected_sha256=existing["sha256"])
+    needs_refresh = evidence_needed(existing, digest) or (
+        modified_by is not None and existing is not None and existing["last_modified_by"] != modified_by
+    )
+    if metrics is not None:
+        if existing is None:
+            reason = "missing_or_invalid"
+        elif existing["sha256"] != digest:
+            reason = "revision_changed"
+        elif needs_refresh:
+            reason = "agent_mutation" if modified_by else "stale"
+        else:
+            reason = "current"
+        metrics.update(evidence_needed=needs_refresh, evidence_reason=reason)
+    if assignment is not None and snapshot is not None:
+        assignment.remember(snapshot)
+    if not needs_refresh:
+        if source_revision(store.root, relative) != revision:
+            raise EvidenceConflict("Source changed during evidence lookup")
+        if metrics is not None:
+            metrics["evidence_cache_hit"] = True
+        return existing
+
+    target = store._record_path(relative)
+    with _file_lock(store._path_lock(relative)):
+        existing = store._read_record(target, relative)
+        if source_revision(store.root, relative) != revision:
+            raise EvidenceConflict("Source changed before evidence refresh")
+        if not evidence_needed(existing, digest) and (
+            modified_by is None or existing["last_modified_by"] == modified_by
+        ):
+            if metrics is not None:
+                metrics["evidence_cache_hit"] = True
+            return existing
+        if snapshot is None:
+            snapshot = source_snapshot(store.root, relative)
+        if not snapshot.matches(store.root, relative, revision):
+            raise EvidenceConflict("Source changed during evidence refresh")
+        stats = gather_stats(store.root, relative, snapshot=snapshot)
+        if stats is None:
+            return None
+        previous = existing or {}
+        author = modified_by or previous.get("last_modified_by")
+        if modified_by is None and existing is not None and existing["sha256"] != digest:
+            author = "external"
+        record = store._validated({
+            **stats, "status": "current", "last_modified_by": author,
+            "notes": previous.get("notes") or [],
+        })
+        if source_revision(store.root, relative) != revision:
+            raise EvidenceConflict("Source changed before evidence publication")
+        store._publish(relative, target, record)
+        if metrics is not None:
+            metrics["evidence_refreshed"] = True
+        return record
 
 
-def record_agent_edit(store: FileEvidenceStore, path: str, *, assignment: AssignmentEvidence | None = None,
-                      deleted: bool = False) -> dict[str, Any] | None:
+def record_agent_edit(
+    store: FileEvidenceStore,
+    path: str,
+    *,
+    assignment: AssignmentEvidence | None = None,
+    deleted: bool = False,
+    snapshot: SourceSnapshot | None = None,
+    expected_digest: str | None = None,
+    metrics: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     relative = relative_source(path)
     if deleted:
-        store.delete(relative)
+        store.delete(relative, source_deleted=True)
         if assignment is not None:
-            assignment.mark_modified(relative)
+            assignment.forget(store.root, relative)
         return None
-    record = ensure_evidence(store, relative, assignment=assignment, modified_by="agent", refresh=True)
-    if assignment is not None:
-        assignment.mark_modified(relative)
-    return record
+    return ensure_evidence(
+        store, relative, assignment=assignment, modified_by="agent",
+        snapshot=snapshot, expected_digest=expected_digest, metrics=metrics,
+    )
 
 
-def current_summaries(store: FileEvidenceStore, paths: list[str] | None = None) -> str:
+def current_summaries(store: FileEvidenceStore, paths: list[str] | None = None, *, scope=(),
+                      assignment: AssignmentEvidence | None = None) -> str:
+    """Project only current, explicitly relevant and scoped source records."""
+    from mana_agent.coding.evidence_tools import scoped_paths
+
     rows = []
-    for entry in store.query(paths=paths) if paths else store.list():
-        if entry.get("status") != "current":
+    for path in dict.fromkeys(paths or ()):
+        try:
+            scoped_paths(store.root, (path,), authority=scope)
+            record = store.read(path)
+            if record is None or record["status"] != "current":
+                continue
+            revision = source_revision(store.root, path)
+            digest = assignment.digest(store.root, path, revision) if assignment is not None else None
+            if digest is None:
+                observed = source_snapshot(store.root, path)
+                digest = observed.digest
+                if assignment is not None:
+                    assignment.remember(observed)
+        except (OSError, ValueError):
             continue
-        record = store.read(entry["path"])
-        if record is None or record["status"] != "current":
+        if record["sha256"] != digest:
             continue
-        symbols = ", ".join(record.get("symbols") or [])
-        line = f"{record['path']}: {record.get('summary') or 'current'}"
+        symbols = ", ".join(record.get("symbols") or ())
+        line = f"{path}: {record.get('summary') or 'current'}"
         if symbols:
             line += f" [{symbols}]"
         rows.append(line)
@@ -503,16 +598,14 @@ def current_summaries(store: FileEvidenceStore, paths: list[str] | None = None) 
     return text[:_MAX_CONTEXT_CHARS]
 
 
-def investigation_needed(store: FileEvidenceStore, paths: list[str]) -> bool:
-    """Investigate only when a requested location is not a known current file."""
-    for path in paths:
-        try:
-            relative = relative_source(path)
-        except ValueError:
-            return True
-        target = store.root / relative
-        if not target.exists() or target.is_dir():
-            return True
-        # A known file is a known location. Gather or read it directly.
-        continue
-    return False
+def investigation_needed(gap: dict, requests: list[tuple[str, str, dict]]) -> bool:
+    """A selected search must expand a settled, unresolved targeted lookup."""
+    prior_paths = gap.get("paths") or ()
+    searches = [args for _, tool, args in requests if tool == "repo_search"]
+    return bool(prior_paths and searches and all(
+        args["query"] == gap.get("query") and any(
+            not any(path == prior or path.startswith(prior + "/") for prior in prior_paths)
+            for path in args["paths"]
+        )
+        for args in searches
+    ))

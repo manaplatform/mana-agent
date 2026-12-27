@@ -206,6 +206,8 @@ def model_result(result: ToolOperationResult, authority: ToolExecutionAuthority,
             return [bounded(item, depth + 1) for item in value[:100]]
         return value
     payload = _public_value(result.result, _protected_text(authority))
+    if compact:
+        payload.pop("file_evidence", None)
     if result.tool_name in SOURCE_OBSERVATION_TOOLS:
         payload = project_source_observations(payload)
     if compact and isinstance(payload.get("execution"), dict):
@@ -251,6 +253,7 @@ class RunningOperation:
         self.sequence = 0
         self.offsets: dict[str, int] = {}
         self.references: dict[str, list[dict[str, Any]]] = {}
+        self.source_snapshots = {}
         self.retained_bytes = 0
         self.omitted_bytes = 0
         self.trace_complete = True
@@ -726,19 +729,6 @@ class ToolRunnerAgent:
             operation.emit("tool.started")
             operation.check_active()
             execution_started = True
-            if request.tool_name in {"read_file", "read_symbol"} and (request.arguments or {}).get("path"):
-                try:
-                    from mana_agent.coding.file_evidence import (
-                        EvidenceConflict, assignment_state, ensure_evidence, store_for,
-                    )
-                    from mana_agent.workspaces.paths import repository_id_for_path
-
-                    repository_id = (context.repository_id if context is not None and context.repository_id
-                                     else repository_id_for_path(root))
-                    ensure_evidence(store_for(root, repository_id), request.arguments["path"],
-                                    assignment=assignment_state(repository_id, request.task_id))
-                except (OSError, ValueError, EvidenceConflict):
-                    pass
             raw = implementation(copy.deepcopy(request.arguments))
             if not observe_mutations:
                 operation.check_active()
@@ -901,17 +891,28 @@ class ToolRunnerAgent:
         if queue_store is not None and request.tool_name != "retrieve_repository_evidence":
             with context.publication() if context else nullcontext():
                 queue_store.finish_operation(operation_key, result)
-        if (self.authority.taskboard is not None and self.authority.record_taskboard_evidence
-                and context is not None and context.attempt_id
+        from mana_agent.repository_evidence.observations import FILE_EVIDENCE_READS
+
+        managed_evidence = self.authority.taskboard is not None and context is not None and context.attempt_id
+        coding_source = self.authority.actor_role == AgentRole.CODING and (
+            request.tool_name in FILE_EVIDENCE_READS or mutations
+        )
+        if (self.authority.record_taskboard_evidence and (managed_evidence or coding_source)
                 and (policy.repository or mutations or policy.effect == "command")):
             import sqlite3
-            from mana_agent.repository_evidence.observations import ingest_operation
+            from mana_agent.repository_evidence.observations import SourceSnapshot, ingest_operation
             from mana_agent.coding.file_evidence import EvidenceConflict as FileEvidenceConflict
             from mana_agent.repository_evidence.service import EvidenceConflict, StaleEvidenceSource
-            with context.publication():
+            with context.publication() if context else nullcontext():
                 try:
-                    ingest_operation(self.authority, result)
-                except (EvidenceConflict, FileEvidenceConflict, StaleEvidenceSource, ValueError, sqlite3.Error) as exc:
+                    for mutation in mutations:
+                        version = after.get(mutation.path)
+                        if version is not None and version.content is not None and version.revision:
+                            operation.source_snapshots[mutation.path] = SourceSnapshot(
+                                root, mutation.path, version.revision, version.content, version.sha256,
+                            )
+                    ingest_operation(self.authority, result, snapshots=operation.source_snapshots)
+                except (EvidenceConflict, FileEvidenceConflict, StaleEvidenceSource, OSError, ValueError, sqlite3.Error) as exc:
                     if isinstance(exc, StaleEvidenceSource) and request.tool_name == "retrieve_repository_evidence":
                         from mana_agent.tools.hybrid_retrieval import mark_stale
 
@@ -967,6 +968,7 @@ def _is_read_only_observation(tool_name: str, arguments: dict[str, Any]) -> bool
 class _FileVersion:
     sha256: str
     content: bytes | None
+    revision: tuple[int, ...] = ()
 
 
 class FileSnapshot(dict[str, _FileVersion | None]):
@@ -1081,6 +1083,12 @@ def _snapshot(root: Path, arguments: dict[str, Any], limit: int, *, source_candi
             hash_remaining -= size
         try:
             version = _file_version(target, size, capture_content=size <= content_remaining, check_active=check_active)
+            if version is not None:
+                from mana_agent.repository_evidence.observations import stat_revision
+
+                revision = stat_revision(info)
+                version = (replace(version, revision=revision)
+                           if stat_revision(target.stat()) == revision else None)
         except (InterruptedError, TimeoutError):
             raise
         except OSError:

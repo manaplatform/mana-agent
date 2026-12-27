@@ -67,6 +67,74 @@ def workflow_choice(*, mode="auto", effect="write"):
     )
 
 
+@pytest.mark.parametrize("mode", ["auto", "debug"])
+@pytest.mark.parametrize("hosted", [False, True], ids=["direct", "hosted"])
+def test_broad_investigation_reappears_for_a_new_dependency(mode_gateway, monkeypatch, mode, hosted):
+    from mana_agent.coding.facade import UnifiedCodingAgentFacade
+    from mana_agent.coding.internal_engine import InternalCodingEngine
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+
+    gateway, workflow = mode_gateway
+    gateway._entry_router.llm = Decisions()
+    monkeypatch.setenv("MANA_TOOL_UTILITY_MODE", "disabled")
+    (gateway.root / "dependency.py").write_text("SENTINEL = False\n")
+    selections = [
+        ("read_file", {"path": "app.py", "evidence_need": "Read the exact line to update."}),
+        ("write_file", {"path": "app.py", "content": "from dependency import SENTINEL\n"}),
+        ("repo_search", {"paths": ["app.py"], "query": "SENTINEL =", "evidence_need":
+                         "Locate the definition of SENTINEL for the dependency edit."}),
+        ("investigate_repository", {"objective": "Locate the SENTINEL definition", "paths": ["dependency.py"],
+                                    "requests": [{"tool": "repo_search", "paths": ["dependency.py"],
+                                                  "query": "SENTINEL ="}]}),
+        ("read_file", {"path": "dependency.py"}),
+        ("write_file", {"path": "dependency.py", "content": "SENTINEL = True\n"}),
+        (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
+        (CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Updated both files and checked the result."}),
+    ]
+    provider_calls = []
+
+    class Model:
+        def profile(self):
+            return SimpleNamespace(supports=lambda name: hosted and name == "programmatic_tool_calling")
+
+        def with_tools(self, tools):
+            self.offered = {entry.get("function", entry).get("name"): entry for entry in tools}
+            return self
+
+        async def generate(self, messages, *, continuation):
+            index = len(provider_calls)
+            name, args = selections[index]
+            assert name in self.offered
+            assert ("investigate_repository" in self.offered) is (index == 3)
+            assert not {"integrate_repository_evidence", "repository_evidence_query",
+                        "repository_evidence_get"} & self.offered.keys()
+            assert "read_file" in self.offered and "repo_search" in self.offered
+            if hosted and index == 3:
+                assert self.offered[name]["allowed_callers"] == ["direct"]
+                assert messages[-1].caller["caller_id"] == "test-program"
+            caller = ({"type": "program", "caller_id": "test-program"}
+                      if hosted and name in {"read_file", "repo_search"} else None)
+            provider_calls.append(name)
+            return ModelResponse(tool_calls=[{"id": f"dependency-{index}", "name": name, "args": args,
+                                              "caller": caller}])
+
+    async def verify(root, command, *, task_id):
+        assert (root / "app.py").read_text() == "from dependency import SENTINEL\n"
+        assert (root / "dependency.py").read_text() == "SENTINEL = True\n"
+        return {"passed": True, "exit_code": 0, "output": "checked"}
+
+    monkeypatch.setattr("mana_agent.gateway.mode_workflow.run_checkout_verification", verify)
+    gateway._coding_agent = UnifiedCodingAgentFacade(
+        repo_root=gateway.root, default_mode="internal",
+        internal_engine=InternalCodingEngine(llm_client=Model(), programmatic_tool_calling_enabled=hosted),
+    )
+    outcome = workflow.start("session", "Update app.py and its SENTINEL dependency", mode=mode, repair=True,
+                             workflow=workflow_choice(mode=mode))
+    assert outcome.status == "success", outcome.message
+    assert provider_calls == [name for name, _ in selections]
+    assert set(outcome.data["changed_files"]) == {"app.py", "dependency.py"}
+
+
 def test_adaptive_coding_recovers_from_missing_source_and_a_rejected_patch(mode_gateway, monkeypatch):
     from mana_agent.coding.facade import UnifiedCodingAgentFacade
     from mana_agent.coding.internal_engine import InternalCodingEngine
@@ -1377,7 +1445,7 @@ def test_adaptive_coding_resumes_after_a_model_wait_failure(mode_gateway, monkey
                 assert any("same assignment" in message.content for message in messages)
                 assert any('"stale": true' in message.content for message in messages)
                 assert "read_file" in self.offered
-                assert "investigate_repository" in self.offered
+                assert "investigate_repository" not in self.offered
                 results = {message.tool_call_id: json.loads(message.content) for message in messages
                            if message.role == "tool"}
                 assert results["missing"]["error_code"] == "file_not_found"
@@ -1398,7 +1466,8 @@ def test_adaptive_coding_resumes_after_a_model_wait_failure(mode_gateway, monkey
     initial_attempt = workflow.lane.execution_supervisor.get_task(child.task_id).attempt_id
     assert first.status == "error"
     assert first.data["changed_files"] == ["app.py"]
-    assert child.evidence_refs
+    receipts = ToolQueueStore(workflow.board.store.db).operation_receipts(child.task_id)
+    assert any(row["tool_name"] == "read_file" and row["output_references"].get("result") for row in receipts)
     if external_edit:
         (gateway.root / "app.py").write_text("external edit\n")
 

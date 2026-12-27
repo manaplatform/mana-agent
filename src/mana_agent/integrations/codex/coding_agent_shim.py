@@ -932,7 +932,7 @@ class CodexCodingAgentShim:
             )
             backend.evidence_tools = CodingEvidenceTools(runtime["taskboard"], task_id, workspace.worktree_path,
                 dispatch=reader.dispatch, remaining=runtime["evidence_remaining"], charge=runtime["evidence_charge"],
-                authorize=runtime.get("tool_authorize"))
+                authorize=runtime.get("tool_authorize"), workspace_id=lambda: reader.runner.workspace_id)
         self._active_backend = (task_id, backend)
 
         async def run() -> CodingTaskResult:

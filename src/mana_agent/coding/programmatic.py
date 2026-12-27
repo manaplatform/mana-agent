@@ -24,7 +24,7 @@ from itertools import islice
 from pathlib import Path as FilePath
 from typing import Any, Sequence
 
-from mana_agent.coding.evidence_tools import CodingEvidenceTools, INVESTIGATE
+from mana_agent.coding.evidence_tools import CodingEvidenceTools, INTEGRATE, INVESTIGATE
 from mana_agent.coding.live_events import publish_coding_event
 from mana_agent.coding.models import AgentEvent, ISOLATED_CHECK_TOOL, WorkspaceContext
 from mana_agent.multi_agent.tools.tool_result import PreExecutionRejection
@@ -225,6 +225,9 @@ class ToolExecutionDispatcher:
 
         registrations = {tool_key(item.name): item for item in builtin_tools().list(surface="coding")}
         if self.evidence_tools is not None:
+            if not self.evidence_tools.historical_tools:
+                for name in (INTEGRATE, "repository_evidence_get", "repository_evidence_query"):
+                    registrations.pop(name, None)
             for name in self.evidence_tools.definitions:
                 registrations[name] = self.evidence_tools.registration(name)
         for name, implementation in self.extra_tools.items():
@@ -406,11 +409,14 @@ class ToolExecutionDispatcher:
             if (_cached_result is not None and policy.effect == "read_only"
                     and (not _cached_source_revision
                          or _cached_source_revision == self.scheduling_revision(name, selected_arguments))):
-                from mana_agent.repository_evidence.observations import source_digest
+                from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
+                from mana_agent.repository_evidence.observations import source_snapshot
 
+                snapshot = None
                 try:
-                    current = (not _cached_source_revision
-                               or _cached_result.get("sha256") == source_digest(self.repo_root, selected_arguments["path"]))
+                    if _cached_source_revision:
+                        snapshot = source_snapshot(self.repo_root, selected_arguments["path"])
+                    current = snapshot is None or _cached_result.get("sha256") == snapshot.digest
                 except (OSError, ValueError):
                     current = False
                 if current:
@@ -418,6 +424,11 @@ class ToolExecutionDispatcher:
                     cached = {key: value for key, value in _cached_result.items() if key not in {
                         "execution", "mutations", "artifact_ref", "repository_evidence_refs", "retained_detail_identity",
                     }} | {"cache_hit": True}
+                    if snapshot is not None:
+                        operation = current_operation()
+                        if operation is not None:
+                            operation.source_snapshots[snapshot.path] = snapshot
+                        cached["source_revision"] = list(snapshot.revision)
                     if isinstance(cached.get("source_evidence"), dict) and isinstance(cached.get("content"), str):
                         cached["source_evidence"] = {**cached["source_evidence"], "excerpt": cached["content"][:12000]}
                     return cached
@@ -550,7 +561,7 @@ class ToolExecutionDispatcher:
             compact = getattr(self, "compact_results", False)
             observation = model_result(result, self.runner.authority, compact=compact)
             if (count_admitted and self.read_cache is not None
-                    and name in {"read_file", "repo_batch_read", "batch_read_files"}):
+                    and name in {"read_file", "read_symbol", "repo_batch_read", "batch_read_files"}):
                 for row in result.result.get("files", [result.result]):
                     if isinstance(row, dict):
                         self.read_cache.remember_source(row)
@@ -718,8 +729,16 @@ class ToolExecutionDispatcher:
                                        for path in selected):
                     return {"ok": False, "error_code": "TOOL_NOT_AUTHORIZED",
                             "error": "Select explicit source paths within the current assignment scope."}
-            return execute_repository_discovery(self.repo_root, name, args, structural_cache=self._structural_cache,
-                                                max_output_bytes=self.source_output_bytes)
+            result = execute_repository_discovery(self.repo_root, name, args, structural_cache=self._structural_cache,
+                                                  max_output_bytes=self.source_output_bytes)
+            if name == "read_symbol" and result.get("ok") and self.read_cache is not None:
+                from mana_agent.repository_evidence.observations import SOURCE_OUTPUT_BYTES
+
+                snapshot = operation.source_snapshots.get(result.get("path"))
+                if snapshot is not None and len(snapshot.data) <= SOURCE_OUTPUT_BYTES:
+                    self.read_cache.put("source_snapshot", {"path": snapshot.path},
+                                        {"ok": True, "snapshot": snapshot}, {snapshot.path})
+            return result
 
         elif name in {"list_files", "repo_search", "repo_batch_search", "batch_search_files", "batch_list_files"}:
             return execute_repository_discovery(self.repo_root, name, args)

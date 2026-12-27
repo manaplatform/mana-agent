@@ -266,6 +266,8 @@ class AdaptiveProgress:
     epoch: int = 0
     goal_version: str = ""
     ranges: dict[str, list[list[int]]] = field(default_factory=dict)
+    edit_sources: dict[str, list[int]] = field(default_factory=dict)
+    discovery_gap: dict = field(default_factory=dict)
     checks: dict[str, dict] = field(default_factory=dict)
     recent: list[dict] = field(default_factory=list)
     recovery_context: dict = field(default_factory=dict)
@@ -317,6 +319,7 @@ class AdaptiveProgress:
         self.relevant_paths = self.relevant_paths[-_RECENT_LIMIT:]
         self.diagnostic_paths = self.diagnostic_paths[-_RECENT_LIMIT:]
         self.ranges = {key: spans[-_RECENT_LIMIT:] for key, spans in list(self.ranges.items())[-_HISTORY_LIMIT:]}
+        self.edit_sources = dict(list(self.edit_sources.items())[-_RECENT_LIMIT:])
         self.checks = dict(list(self.checks.items())[-_RECENT_LIMIT:])
         self.recent = self.recent[-_RECENT_LIMIT:]
 
@@ -331,9 +334,78 @@ class AdaptiveProgress:
         if goal_changed:
             self.checks.clear()
             self.recovery_context.clear()
+            self.edit_sources.clear()
+        if affected or goal_changed:
+            self.discovery_gap.clear()
         self.displayed_evidence.clear()
         for path in affected:
             self.versions.pop(path, None)
+            self.edit_sources.pop(path, None)
+
+    def actionable_source(self, root) -> bool:
+        """Exact observed source remains usable only at the recorded checkout revision."""
+        from mana_agent.repository_evidence.observations import source_revision
+
+        for path, expected in tuple(self.edit_sources.items()):
+            try:
+                if tuple(expected) == source_revision(root, path):
+                    continue
+            except (OSError, ValueError, TypeError):
+                pass
+            del self.edit_sources[path]
+        return bool(self.edit_sources)
+
+    def _relevant_exact_source(self, row, anchors, need):
+        stamp = row.get("source_evidence") or {}
+        path = _path(stamp.get("path"))
+        revision = row.get("source_revision")
+        start, end, content = stamp.get("start_line"), stamp.get("end_line"), row.get("content")
+        if (not path or row.get("truncated") or not isinstance(revision, list) or len(revision) != 5
+                or not all(type(value) is int for value in revision)
+                or not (need or any(path == target or path.startswith(target + "/") for target in anchors))):
+            return None
+        if row.get("complete") and row.get("total_lines") == 0 and content == "":
+            return path, revision
+        if (type(start) is int and type(end) is int and end >= start
+                and isinstance(content, str) and len(content.splitlines()) == end - start + 1):
+            return path, revision
+        return None
+
+    def observe_source_context(self, name, args, result, *, targets, need=""):
+        """Track source coverage and a settled targeted search that left a concrete gap."""
+        from mana_agent.repository_evidence.observations import FILE_EVIDENCE_READS
+
+        if result.get("mutations"):
+            for row in _rows(result["mutations"]):
+                for path in (row.get("path"), row.get("old_path")):
+                    self.edit_sources.pop(path, None)
+            self.discovery_gap.clear()
+        if name == INVESTIGATE and result.get("ok") and any(
+            not row.get("reused") for row in _rows(result.get("observations"))
+        ):
+            self.discovery_gap.clear()
+        if name in {"repo_search", "find_symbols", "read_symbol"} and not (result.get("reused") or result.get("cache_hit")):
+            query = args.get("query") or args.get("symbol")
+            selected = sorted({_path(path) for path in extract_target_paths(name, args)} - {"", "."})
+            unresolved = (name == "repo_search" and result.get("ok") and result.get("search_status") == "no_matches"
+                          or result.get("analysis_status") == "complete" and (
+                              result.get("error_code") == "SYMBOL_NOT_FOUND"
+                              or name == "find_symbols" and result.get("ok") and result.get("symbols") == []
+                          ))
+            if ((need or not self.edit_sources) and query and selected and unresolved and not result.get("truncated")):
+                self.discovery_gap = {"query": query, "paths": selected, "dependency": bool(self.edit_sources)}
+            elif self.discovery_gap.get("query") == query and (result.get("matches") or result.get("symbols")):
+                self.discovery_gap.clear()
+        if name not in FILE_EVIDENCE_READS or result.get("model_context_truncated"):
+            return
+        anchors = {*targets, *self.relevant_paths, *self.diagnostic_paths} - {"", "."}
+        for row in source_rows(result):
+            if source := self._relevant_exact_source(row, anchors, need):
+                path, revision = source
+                self.edit_sources[path] = revision
+                if self.discovery_gap and (not self.discovery_gap.get("dependency")
+                                           or path in self.discovery_gap.get("paths", ())):
+                    self.discovery_gap.clear()
 
     def _clear_stall(self) -> None:
         self.cycles = self.recovery_cycles = 0
@@ -681,15 +753,28 @@ class AdaptiveProgress:
         return ProgressAssessment(ProgressKind.INSUFFICIENT_EVIDENCE, reason or "settled_outcome_unqualified",
                                   uncertainty=("goal_impact_unconfirmed",))
 
-    def assess(self, name: str, args: dict, result: dict, *, goal: str, targets: set[str]) -> ProgressAssessment:
+    def assess(self, name: str, args: dict, result: dict, *, goal: str, targets: set[str],
+               actionable_source: bool = False, evidence_need: bool = False) -> ProgressAssessment:
         self.last_action = name
         goal_version = canonical_digest(goal)
         if self.goal_version and self.goal_version != goal_version:
             self.invalidate(goal_changed=True)
         self.goal_version = goal_version
         targets = {_path(target) for target in targets} - {""}
+        selected = {_path(path) for path in extract_target_paths(name, args)} - {"", "."}
+        declared_sources = targets | set(self.diagnostic_paths) | set(self.relevant_paths)
+        focused_gap = evidence_need and bool(selected) and (
+            name == "repo_search" and search_selection_key(name, args) is not None
+            or bool(selected & declared_sources)
+        )
+        resolves_dependency = name == INVESTIGATE and bool(self.discovery_gap)
         reason, _ = recovery_feedback(name, result) or ("", "")
         observation = self._operation(name, args, result, goal=goal, targets=targets, reason=reason)
+        if (actionable_source and name in REPOSITORY_EVIDENCE_TOOLS
+                and observation.classification in {ProgressKind.INVESTIGATION_PROGRESS, ProgressKind.INSUFFICIENT_EVIDENCE}
+                and not (focused_gap or resolves_dependency or selected.intersection(self.diagnostic_paths))):
+            observation = _ineffective(ProgressKind.NO_NEW_INFORMATION, "source_ready_without_new_dependency",
+                                      evidence=observation.evidence)
         action = action_identity(name, args)
         paths = sorted(path for candidate in extract_target_paths(name, args) if (path := _path(candidate)))
         state = canonical_digest([self.epoch, [(path, self.versions.get(path, [])[-1:]) for path in paths]])

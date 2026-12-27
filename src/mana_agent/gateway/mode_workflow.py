@@ -119,17 +119,29 @@ def _investigation_context(evidence: list[dict]) -> list[dict]:
             and supported_observation(item["result"])]
 
 
-def _refresh_evidence_rows(rows: Iterable[dict], knowledge: RepositoryEvidenceBoard) -> None:
+def _refresh_evidence_rows(rows: Iterable[dict], knowledge: RepositoryEvidenceBoard | None, *, root: Path) -> None:
     from mana_agent.repository_evidence.models import EvidenceRef
+    from mana_agent.repository_evidence.observations import source_rows, source_stamps
+    from mana_agent.coding.file_evidence import source_digest
 
+    verified = {}
     for row in rows:
-        if not row.get("board_ref"):
-            continue
-        try:
-            record = knowledge.get(EvidenceRef.model_validate(row["board_ref"]))
-        except KeyError:
-            record = None
-        if record is None or not record.usable:
+        current = True
+        if row.get("board_ref") and knowledge is not None:
+            try:
+                current = knowledge.get(EvidenceRef.model_validate(row["board_ref"])).usable
+            except KeyError:
+                current = False
+        else:
+            for observation in source_rows(row.get("result") or {}):
+                for stamp in source_stamps(observation):
+                    path, digest = stamp.get("path"), stamp.get("sha256")
+                    if stamp.get("source_kind", "file") != "file" or not path or not digest:
+                        continue
+                    if path not in verified:
+                        verified[path] = source_digest(root, path)
+                    current = current and verified[path] == digest
+        if not current:
             # Keep the ID reserved so a later observation cannot inherit it.
             row.pop("board_ref")
             row["stale"] = True
@@ -1312,12 +1324,15 @@ class ModeWorkflow:
                     state[field] = selected
             self._charge_model(task_id, state)
         from mana_agent.repository_evidence.models import EvidenceQuery, EvidenceRef, EvidenceRequirement
-        knowledge = self.board.evidence_board(root=self._workspace_root(state))
+        root = self._workspace_root(state)
         root_task = self.board.get_task(task_id)
-        knowledge_context = knowledge.query(EvidenceQuery.model_validate(
-            state.get("evidence_query") or {"task_id": task_id}).model_copy(update={"include_stale": False}))
         evidence = state["evidence"]
-        _refresh_evidence_rows(evidence, knowledge)
+        needs_history = (state.get("evidence_query") or state.get("pending_repository_evidence")
+                         or root_task.evidence_refs or any(row.get("board_ref") for row in evidence))
+        knowledge = self.board.evidence_board(root=root) if needs_history else None
+        knowledge_context = {"records": []} if knowledge is None else knowledge.query(EvidenceQuery.model_validate(
+            state.get("evidence_query") or {"task_id": task_id}).model_copy(update={"include_stale": False}))
+        _refresh_evidence_rows(evidence, knowledge, root=root)
         known = {
             (row.get("board_ref") or {}).get("evidence_id", row["id"]): row for row in evidence
         }
@@ -1394,7 +1409,8 @@ class ModeWorkflow:
         gap = MissingEvidenceRequest.model_validate(pending) if pending else None
 
         def satisfies_requirement(refs: tuple[EvidenceRef, ...]) -> bool:
-            return gap is not None and knowledge.satisfies(gap.requirement.model_copy(update={"evidence": refs}))
+            return (gap is not None and knowledge is not None
+                    and knowledge.satisfies(gap.requirement.model_copy(update={"evidence": refs})))
 
         def resume_context() -> tuple[str, str, bool]:
             if gap is None:
@@ -1403,7 +1419,7 @@ class ModeWorkflow:
             if child.parent_task_id != task_id:
                 return "", "", False
             execution = self.lane.execution_supervisor.get_task(child.task_id)
-            ready = bool(child.evidence_requirements) and all(
+            ready = knowledge is not None and bool(child.evidence_requirements) and all(
                 knowledge.satisfies(EvidenceRequirement.model_validate(item)) for item in child.evidence_requirements
             )
             return child.task_id, execution.checkpoint_id, ready
@@ -1504,7 +1520,7 @@ class ModeWorkflow:
         cited_observations = getattr(decision, "cause_evidence", ()) or getattr(decision, "evidence_ids", ())
         if cited_observations:
             cited_ids = set(cited_observations)
-            _refresh_evidence_rows((row for row in evidence if row["id"] in cited_ids), knowledge)
+            _refresh_evidence_rows((row for row in evidence if row["id"] in cited_ids), knowledge, root=root)
             scope = investigation_scope(evidence)
             validate_observation_references(decision, scope)
         if decision.action == "resume_implementation":
@@ -1734,10 +1750,11 @@ class ModeWorkflow:
 
         requested_reads = {request.fingerprint for request in decision.requests}
         prior_evidence = {ref for request in decision.requests for ref in request.prior_evidence}
-        knowledge = self.board.evidence_board(root=service.repo_root)
+        selected_rows = [row for row in evidence if row["fingerprint"] in requested_reads or row["id"] in prior_evidence]
+        knowledge = (self.board.evidence_board(root=service.repo_root)
+                     if any(row.get("board_ref") for row in selected_rows) else None)
         _refresh_evidence_rows(
-            (row for row in evidence if row["fingerprint"] in requested_reads or row["id"] in prior_evidence),
-            knowledge,
+            selected_rows, knowledge, root=service.repo_root,
         )
         with self._repository_reader(task_id, service, record_inspections=True) as runner:
             schemas = runner.authority.schemas

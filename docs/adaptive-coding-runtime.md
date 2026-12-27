@@ -61,10 +61,17 @@ search. An executed, complete, goal-relevant empty search can narrow an
 investigation within its selected scope. Repeating the same negative search
 adds no evidence. Coding can report a concrete blocker if recovery runs out.
 
-The Evidence Board retains bounded observed match locations and provenance.
-When coding memory is enabled, the adaptive attempt mirrors supported search
-observations using their evidence references. Read or cite current source
-when verifying a finding.
+Scoped tool receipts retain bounded match locations and provenance. Read or
+cite current source when verifying a finding.
+
+In realtime AUTO and DEBUG write assignments, broad investigation becomes
+available after a focused lookup leaves a concrete unresolved location. Once
+the current range supports the next edit, keep using the relevant edit or
+focused tools. A new dependency can restore broad investigation on the next
+settled turn. Record the missing fact with the targeted lookup. A directory
+scope alone supplies no evidence of a gap. The same inventory rules apply
+with utility scoring disabled and when tools can be called from a hosted
+program. Explicit investigation and read-only PLAN use their existing paths.
 
 ### Progress, recovery, and resources
 
@@ -162,10 +169,17 @@ reads from budget-truncated ranges, returns the actual line boundaries and
 file hash, and provides the next line when needed. Files beyond the
 2,000,000-byte source-provenance limit require a narrower artifact or search.
 
-The Repository Evidence Board saves source-backed observations as tools return
-and checks their hashes before reuse. Duplicate observations reference existing
-results, and invalid references return a correction diagnostic. On recovery,
-the supervisor resumes the saved Coding assignment when action receipts reconcile.
+Native Coding maintains file summaries under
+`~/.mana/repository/<repo-id>/evidence/`. Evidence maintenance uses the
+authorized read or mutation snapshot. A matching verified revision returns
+the current record through a read-only lookup. A settled mutation refreshes
+its record, and a later external change invalidates that revision. Current
+summaries are filtered to relevant authorized files.
+
+Exact source is retained in ToolRunner artifacts. Reuse checks the task,
+session, repository, checkout, range, and live digest. Historical Evidence
+Board links remain readable. On recovery, the supervisor resumes the saved
+Coding assignment when action receipts reconcile.
 If a previously observed source file changes between tools or during a model
 request, Coding retains the completed operations, marks stale reads, and asks
 the model to select its next action from the current workspace. It discards a
@@ -179,6 +193,11 @@ Command outputs covered by the checkout's current Git ignore rules are omitted
 from this comparison. Tracked files and explicit file edits remain in scope.
 Coding Activity labels reads, searches, edits, diagnostics, checks, and review
 in one stream. See the [workspace drift regression](regressions/unified-adaptive-coding.md#workspace-changes-after-a-tool-receipt).
+
+Coding telemetry records evidence lookup and refresh time, file reuse, avoided
+reads, investigations, model requests before the first edit selection, and
+timing for the first edit selection and successful mutation. The existing
+model, tool, and verification events measure their own work.
 
 ### Part 1 verification and follow-on compatibility
 

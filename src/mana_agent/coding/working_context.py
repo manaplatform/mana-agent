@@ -100,6 +100,47 @@ def _slice_source(row, selection):
     }
 
 
+def read_retained_source(root, reference, selection, *, session_id, repository_id, workspace_id,
+                         allowed=(), store=None, check=lambda: None):
+    """Return a covered, current range from an authorized ToolRunner artifact."""
+    from mana_agent.coding.evidence_tools import within_scope
+    from mana_agent.context_cost.artifact_store import ArtifactAccessError, ContextArtifactStore
+    from mana_agent.repository_evidence.observations import source_digest
+
+    store = store if store is not None else ContextArtifactStore()
+    try:
+        raw, kind = store.verified_content(
+            reference, session_id=session_id, repository_id=repository_id, workspace_id=workspace_id,
+        )
+        if kind not in {"execution/result", "json"}:
+            return None
+        payload = json.loads(raw)
+    except (OSError, ValueError, ArtifactAccessError):
+        return None
+    if not isinstance(payload, dict) or has_unknown_evidence(payload):
+        return None
+    for row in source_rows(payload):
+        check()
+        stamp = row["source_evidence"]
+        path = stamp.get("path")
+        if (path != selection.path or not within_scope(path, allowed)
+                or selection.symbol and selection.symbol != stamp.get("symbol")
+                or selection.sha256 and selection.sha256 != stamp.get("sha256")):
+            continue
+        selected = _slice_source(row, selection)
+        if selected is None or selection.line_end and selected["end_line"] != selection.line_end:
+            continue
+        if selection.query and selection.query.casefold() not in selected["content"].casefold():
+            continue
+        try:
+            if selected["sha256"] != source_digest(root, path):
+                continue
+        except (OSError, ValueError):
+            continue
+        return {"ok": True, **selected, "reused": True, "freshness": "current", "artifact_ref": reference}
+    return None
+
+
 def retrieve_coding_context(operation, selection: CodingContextSelection) -> dict:
     from mana_agent.context_cost.artifact_store import ArtifactScopeError, ContextArtifactStore
     from mana_agent.context_cost.compression import engineering_projection
@@ -134,14 +175,35 @@ def retrieve_coding_context(operation, selection: CodingContextSelection) -> dic
                 or selected_task.primary_repository_id != active.primary_repository_id
                 or selection.task_id and selection.task_id != operation.request.task_id and not active.session_id):
             raise PermissionError("Retained evidence belongs to another conversation or repository")
-        board = taskboard.evidence_board(root=root, repository_id=active.primary_repository_id)
+        if selection.path and not selection.evidence_id and selection.revision is None and hasattr(taskboard, "store"):
+            from mana_agent.repository_evidence.observations import FILE_EVIDENCE_READS
+            from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+            receipts = ToolQueueStore(taskboard.store.db).operation_receipts(
+                selection.task_id or operation.request.task_id, limit=80,
+            )
+            for receipt in reversed(receipts):
+                tool = receipt.get("tool_name")
+                if (tool not in FILE_EVIDENCE_READS or receipt.get("status") not in {"success", "failed"}
+                        or selection.operation and selection.operation != tool):
+                    continue
+                for artifact in receipt.get("output_references", {}).get("result", ()):
+                    if reference := artifact.get("reference"):
+                        match = read_retained_source(root, reference, selection, store=store, check=operation.check_active,
+                                                     allowed=allowed, **artifact_scope)
+                        if match is not None:
+                            operation.validate_live()
+                            return match
+            reference = None
+        links = getattr(selected_task, "evidence_refs", ())
+        board = (taskboard.evidence_board(root=root, repository_id=active.primary_repository_id) if links else None)
         # A shared observation keeps its original provenance. The selected task
         # may have read the same bytes under a different session's artifact scope.
         reused = {}
-        if selection.path and not selection.evidence_id and selection.revision is None:
+        if board is not None and selection.path and not selection.evidence_id and selection.revision is None:
             reused = board.recent_reuse_artifacts(selection.task_id or operation.request.task_id)
         deep_queries = 0
-        for link in reversed(selected_task.evidence_refs[-80:]):
+        for link in reversed(links[-80:]):
             operation.check_active()
             ref = link if isinstance(link, EvidenceRef) else EvidenceRef.model_validate(link)
             if selection.evidence_id and ref.evidence_id != selection.evidence_id:
@@ -295,13 +357,6 @@ def working_context_summary(progress, execution_state, *, root=None) -> str:
         fields.append("A bounded recovery window is active. Use a current diagnostic or a different authorized action.")
     root = root or getattr(execution_state, "worktree_path", None) or getattr(progress, "root", None)
     if root:
-        try:
-            from mana_agent.coding.file_evidence import current_summaries, store_for
-
-            paths = [path for path in (progress.relevant_paths or ()) if path][-6:]
-            summary = current_summaries(store_for(Path(root)), paths or None)
-            if summary:
-                fields.append(summary)
-        except (OSError, ValueError):
-            pass
+        if getattr(progress, "edit_sources", {}):
+            fields.append("Use the inspected source for the next edit when it covers the intended change.")
     return " ".join(fields)

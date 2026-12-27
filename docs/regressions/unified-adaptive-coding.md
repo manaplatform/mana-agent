@@ -1,5 +1,33 @@
 # Unified adaptive coding
 
+## Revision-based file evidence
+
+At the file-evidence baseline, one read could maintain evidence before and
+after dispatch. Matching records rewrote their timestamps and index entries.
+A file marked as agent-modified could skip freshness validation, and a
+directory wrapper could submit redundant investigation work.
+
+The regression fixtures exercise one snapshot per source operation where the
+tool supplies it, read-only reuse of a matching record, one publication per
+changed path, and refresh after a later external edit. They also check
+concurrent record and index updates, artifact reuse without Evidence Board
+references, and omission of summaries whose source is stale or out of scope.
+The scripted AUTO and DEBUG cases check that a known target can proceed
+directly to an edit and that a scoped unresolved lookup can reopen
+investigation in direct and hosted tool modes with scoring disabled.
+
+Run from the checkout root.
+
+```sh
+python -m pytest -q tests/coding/test_file_evidence.py tests/coding/test_scoped_evidence_tools.py tests/coding/test_tool_runner_execution.py tests/coding/test_adaptive_progress.py
+python -m pytest -q tests/test_adaptive_coding_runtime.py tests/test_internal_coding_engine_workflow.py tests/test_programmatic_tool_calling.py tests/gateway/test_debug_plan_mode_contract.py tests/test_observability.py
+```
+
+Compare operation counts on equivalent tasks at the base and candidate
+revisions. A current record must have zero evidence extraction and record or
+index writes, and a confirmed mutation must refresh once. The scripted
+provider call count is separate from any live time-to-edit measurement.
+
 ## Interleaved source inspection and public progress
 
 An admitted native `git_log` call failed before reaching Git. The registered

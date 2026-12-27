@@ -243,6 +243,7 @@ class DecisionContext:
     last_progress: str = ""
     verification_incomplete: bool = False
     verification_risk: str = ""
+    actionable_source: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -343,6 +344,9 @@ def _information_gain(name: str, context: DecisionContext) -> Signal:
             return Signal("information_gain", 0.55, support=1)
         return Signal("information_gain", 0.7, support=0)
     if name in _WRITE_TOOLS:
+        if context.actionable_source is not None:
+            return Signal("information_gain", 0.85 if context.actionable_source else 0.3,
+                          support=int(context.actionable_source))
         sufficient = bool(context.relevant_paths) and context.last_check_passed is not False
         if context.last_check_passed is False and context.relevant_paths:
             return Signal("information_gain", 0.75, support=1)
@@ -367,6 +371,10 @@ def _task_progress(name: str, context: DecisionContext) -> Signal:
             return Signal("task_progress", 0.4, support=1)
         return Signal("task_progress", 0.45, support=0)
     if name in _WRITE_TOOLS:
+        if context.actionable_source is True:
+            return Signal("task_progress", 0.92, support=1)
+        if context.actionable_source is False:
+            return Signal("task_progress", 0.35, support=0, uncertainty="implementation_evidence_incomplete")
         if context.last_check_passed is False and context.relevant_paths:
             return Signal("task_progress", 0.8, support=1)
         if context.relevant_paths and context.last_check_passed is not False:
@@ -376,6 +384,8 @@ def _task_progress(name: str, context: DecisionContext) -> Signal:
             context.observations.last_tool if context.observations else ""):
         return Signal("task_progress", 0.2, support=1)
     if name in _SEARCH_TOOLS or name in _READ_TOOLS:
+        if context.actionable_source:
+            return Signal("task_progress", 0.25, support=1)
         return Signal("task_progress", 0.6, support=1)
     return Signal("task_progress", None, uncertainty="unknown_tool")
 

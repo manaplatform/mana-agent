@@ -75,17 +75,21 @@ class EvidenceListRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+def within_scope(path: str, authority) -> bool:
+    allowed = tuple(scope for scope in authority if scope != ".")
+    return not allowed or any(Path(path).is_relative_to(scope) for scope in allowed)
+
+
 def scoped_paths(root: Path, paths, *, authority=()) -> tuple[str, ...]:
     """Validate the full batch scope before any repository operation."""
     selected = tuple(sorted({relative_source(path) for path in paths}))
     if not selected or "." in selected:
         raise ValueError("Select specific repository files or directories for this investigation")
-    allowed = tuple(Path(path) for path in authority if path != ".")
     for path in selected:
         absolute = root / path
         if absolute.resolve() != absolute:
             raise PermissionError("Investigation targets must stay in the assigned checkout and cannot use symlinks")
-        if allowed and not any(Path(path).is_relative_to(scope) for scope in allowed):
+        if not within_scope(path, authority):
             raise PermissionError("Investigation target is outside its authorized paths")
     return selected
 
@@ -94,7 +98,7 @@ class CodingEvidenceTools:
     """Bound tools shared by native dispatch and Codex app-server dispatch."""
 
     definitions = {
-        INVESTIGATE: (InvestigationRequest, "Record a focused question and execute up to four selected repository reads or searches within literal paths. Call this tool on its own, and only when the location is unknown."),
+        INVESTIGATE: (InvestigationRequest, "Execute up to four scoped repository reads or searches for a location that focused discovery could not resolve. Call this tool on its own."),
         INTEGRATE: (EvidenceQuery, "Filter and rank current repository evidence within the selected paths or existing task. Returns observations and conflicts."),
         EVIDENCE_READ: (EvidencePathRequest, "Return the current file evidence record for a repository path, or null."),
         EVIDENCE_CREATE: (EvidenceWriteRequest, "Create a file evidence record if none exists. Requires a verified source hash."),
@@ -104,7 +108,8 @@ class CodingEvidenceTools:
         EVIDENCE_QUERY: (EvidenceQueryRequest, "Query the evidence index by paths or symbols without loading every evidence file."),
     }
 
-    def __init__(self, taskboard, task_id, root, *, dispatch, remaining, charge, authorize=None):
+    def __init__(self, taskboard, task_id, root, *, dispatch, remaining, charge, authorize=None, workspace_id=None,
+                 historical_tools=True):
         self.taskboard = taskboard
         self.task_id = task_id
         self.root = Path(root).resolve()
@@ -112,6 +117,11 @@ class CodingEvidenceTools:
         self.remaining = remaining
         self.charge = charge
         self.authorize = authorize
+        self.workspace_id = workspace_id
+        self.discovery_gap = None
+        self.historical_tools = historical_tools
+        if not historical_tools:
+            self.definitions = {name: definition for name, definition in self.definitions.items() if name != INTEGRATE}
         self.lock = threading.RLock()
 
     @classmethod
@@ -119,6 +129,9 @@ class CodingEvidenceTools:
         model, description = cls.definitions[name]
         effect = "mutation" if name in {EVIDENCE_CREATE, EVIDENCE_UPDATE, EVIDENCE_DELETE} else "read_only"
         capability = "repository_write" if effect == "mutation" else "repository_read"
+        if name == INVESTIGATE:
+            return ToolRegistration(name, description, "coding", "repository", capability, effect, model,
+                                    repository=True, lane_capabilities=(capability,), modes=frozenset({"direct"}))
         return ToolRegistration(name, description, "coding", "repository", capability,
                                 effect, model, repository=True, lane_capabilities=(capability,))
 
@@ -146,15 +159,18 @@ class CodingEvidenceTools:
                 if name in task.forbidden_tools or task.allowed_tools and name not in task.allowed_tools:
                     raise PermissionError("Evidence tool is outside the TaskBoard capability scope")
                 assigned = task.coding_assignment.get("allowed_scope") or ()
-                knowledge = self.taskboard.evidence_board(root=self.root, repository_id=task.primary_repository_id)
             if name in FILE_EVIDENCE_TOOLS:
                 payload = arguments if isinstance(arguments, dict) else {}
                 if name in {EVIDENCE_READ, EVIDENCE_CREATE, EVIDENCE_UPDATE, EVIDENCE_DELETE} and payload.get("path"):
                     scoped_paths(self.root, (payload["path"],), authority=assigned)
                 elif name == EVIDENCE_QUERY and payload.get("paths"):
                     scoped_paths(self.root, payload.get("paths"), authority=assigned)
-                return self._invoke_file_evidence(name, arguments, repository_id=task.primary_repository_id)
+                return self._invoke_file_evidence(name, arguments, repository_id=task.primary_repository_id,
+                                                  scope=assigned)
             if name == INTEGRATE:
+                if name not in self.definitions:
+                    raise PermissionError("Historical evidence integration is outside this coding assignment")
+                knowledge = self.taskboard.evidence_board(root=self.root, repository_id=task.primary_repository_id)
                 query = EvidenceQuery.model_validate(arguments)
                 paths = scoped_paths(self.root, query.paths, authority=assigned) if query.paths else ()
                 if query.task_id and query.task_id != self.task_id:
@@ -165,12 +181,6 @@ class CodingEvidenceTools:
                 raise ValueError("Unknown Coding evidence tool")
             request = InvestigationRequest.model_validate(arguments)
             paths = scoped_paths(self.root, request.paths, authority=assigned)
-            from mana_agent.coding.file_evidence import investigation_needed, store_for
-
-            store = store_for(self.root, task.primary_repository_id)
-            if not investigation_needed(store, list(paths)):
-                return {"ok": False, "error_code": "EVIDENCE_ALREADY_CURRENT",
-                        "error": "The requested files are known. Use evidence_read or read_file instead of investigate_repository."}
             selected = []
             for operation in request.requests:
                 if self.authorize is not None:
@@ -190,6 +200,13 @@ class CodingEvidenceTools:
                     raise ValueError("Select each read or search once per investigation request")
                 selected.append((key, operation.tool, args))
 
+            if self.discovery_gap is not None:
+                from mana_agent.coding.file_evidence import investigation_needed
+
+                gap = self.discovery_gap()
+                if not investigation_needed(gap, selected):
+                    return {"ok": False, "error_code": "INVESTIGATION_NOT_NEEDED",
+                            "error": "Use direct source tools or expand discovery for the unresolved dependency."}
             with activity.publication():
                 state = dict(self.taskboard.get_task(self.task_id).mode_workflow)
                 saved = state.get("coding_investigation") or {}
@@ -201,8 +218,23 @@ class CodingEvidenceTools:
             rows, pending = [], []
             for index, (key, tool, args) in enumerate(selected):
                 saved = receipts.get(key) or {}
+                if (tool == "read_file" and saved.get("artifact_ref") and saved.get("sha256")
+                        and type(saved.get("end_line")) is int and self.workspace_id is not None):
+                    from mana_agent.coding.working_context import CodingContextSelection, read_retained_source
+
+                    retained = read_retained_source(
+                        self.root, saved["artifact_ref"], CodingContextSelection(
+                            path=args["path"], sha256=saved["sha256"], line_start=args["start_line"],
+                            line_end=saved["end_line"], limit=16000,
+                        ), session_id=activity.conversation_id, repository_id=task.primary_repository_id,
+                        workspace_id=self.workspace_id(), allowed=paths,
+                    )
+                    if retained is not None:
+                        rows.append({"tool": tool, "index": index, "reused": True, "result": retained})
+                        continue
                 saved_ref, metadata = saved.get("ref"), saved.get("read")
                 if saved_ref and metadata:
+                    knowledge = self.taskboard.evidence_board(root=self.root, repository_id=task.primary_repository_id)
                     try:
                         record = knowledge.get(EvidenceRef.model_validate(saved_ref))
                     except KeyError:
@@ -216,6 +248,10 @@ class CodingEvidenceTools:
                         continue
                 pending.append((index, key, tool, args))
 
+            if (pending and self.discovery_gap is None and all(tool == "read_file" for _, _, tool, _ in pending)
+                    and all((self.root / args["path"]).is_file() for _, _, _, args in pending)):
+                return {"ok": False, "error_code": "EVIDENCE_ALREADY_CURRENT",
+                        "error": "The selected paths are known. Use read_file for the required range."}
             available = max(0, self.remaining()) if self.remaining is not None else None
             reused = len(rows)
             if available is not None and len(pending) > available:
@@ -227,14 +263,22 @@ class CodingEvidenceTools:
                 result = self.dispatch(tool, args, call_id=f"{call_id}:read:{index}")
                 refs = result.get("repository_evidence_refs") or []
                 rows.append({"tool": tool, "index": index, "evidence": refs, "result": result})
-                # A source-backed exact read can be reused across attempts. Search results may gain
-                # matches when other files change, so the whole search is never treated as current.
-                if (tool == "read_file" and result.get("ok") and refs and not result.get("truncated")
-                        and len(result.get("content", "")) <= 12_000 and not result.get("model_context_truncated")):
-                    receipts[key] = {"ref": refs[0], "read": {
-                        k: v for k, v in result.items() if k in {
-                            "ok", "path", "start_line", "end_line", "total_lines", "sha256", "complete", "partial", "truncated"
-                        }}}
+                receipt = None
+                if (tool == "read_file" and result.get("ok") and not result.get("truncated")
+                        and not result.get("model_context_truncated")):
+                    if (self.workspace_id and result.get("artifact_ref") and result.get("sha256")
+                            and (result.get("end_line") or 0) >= args["start_line"]):
+                        receipt = {"artifact_ref": result["artifact_ref"], "sha256": result["sha256"],
+                                   "end_line": result["end_line"]}
+                    elif refs and len(result.get("content", "")) <= 12_000:
+                        receipt = {"ref": refs[0], "read": {
+                            k: v for k, v in result.items() if k in {
+                                "ok", "path", "start_line", "end_line", "total_lines", "sha256",
+                                "complete", "partial", "truncated",
+                            }
+                        }}
+                if receipt:
+                    receipts[key] = receipt
                     with activity.publication():
                         state = dict(self.taskboard.get_task(self.task_id).mode_workflow)
                         self.taskboard.update_task(self.task_id, mode_workflow={**state, "coding_investigation": {
@@ -247,14 +291,18 @@ class CodingEvidenceTools:
                     "observations": sorted(rows, key=lambda row: row["index"]),
                     "gap": question["objective"] if any(not row["result"].get("ok") for row in rows) else ""}
 
-    def _invoke_file_evidence(self, name, arguments, *, repository_id):
-        from mana_agent.coding.file_evidence import EvidenceConflict, store_for
+    def _invoke_file_evidence(self, name, arguments, *, repository_id, scope=()):
+        from mana_agent.coding.file_evidence import EvidenceConflict, source_digest, store_for
 
         store = store_for(self.root, repository_id)
         try:
             if name == EVIDENCE_READ:
                 request = EvidencePathRequest.model_validate(arguments)
-                return {"ok": True, "evidence": store.read(request.path)}
+                record = store.read(request.path)
+                if (record is not None and record["status"] == "current"
+                        and source_digest(store.root, request.path) != record["sha256"]):
+                    record = {**record, "status": "stale"}
+                return {"ok": True, "evidence": record}
             if name == EVIDENCE_CREATE:
                 request = EvidenceWriteRequest.model_validate(arguments)
                 return {"ok": True, "evidence": store.create(request.path, request.data)}
@@ -270,9 +318,11 @@ class CodingEvidenceTools:
                 return {"ok": True, "deleted": store.delete(request.path)}
             if name == EVIDENCE_LIST:
                 EvidenceListRequest.model_validate(arguments or {})
-                return {"ok": True, "index": store.list()}
-            request = EvidenceQueryRequest.model_validate(arguments)
-            return {"ok": True, "index": store.query(paths=request.paths, symbols=request.symbols)}
+                records = store.list()
+            else:
+                request = EvidenceQueryRequest.model_validate(arguments)
+                records = store.query(paths=request.paths, symbols=request.symbols)
+            return {"ok": True, "index": [record for record in records if within_scope(record["path"], scope)]}
         except EvidenceConflict as exc:
             return {"ok": False, "error_code": "EVIDENCE_CONFLICT", "error": str(exc)}
         except FileExistsError as exc:

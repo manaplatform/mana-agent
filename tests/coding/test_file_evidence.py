@@ -7,8 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 from mana_agent.coding.file_evidence import (
-    AssignmentEvidence, EvidenceConflict, FileEvidenceStore, ensure_evidence, gather_stats,
-    investigation_needed, record_agent_edit, source_digest,
+    AssignmentEvidence, EvidenceConflict, FileEvidenceStore, current_summaries, ensure_evidence,
+    evidence_needed, gather_stats, investigation_needed, record_agent_edit, source_digest,
 )
 from mana_agent.multi_agent.tools.tool_result import FileMutationEvidence, ToolOperationResult
 from mana_agent.repository_evidence.observations import ingest_operation
@@ -42,17 +42,16 @@ def test_missing_or_unhashable_source_creates_no_file(store):
 def test_hash_match_skips_regather(store, monkeypatch):
     first = ensure_evidence(store, "app.py")
     assert first["status"] == "current"
-    calls = []
-    original = gather_stats
 
-    def wrapped(root, path):
-        calls.append(path)
-        return original(root, path)
+    def unexpected(*args, **kwargs):
+        pytest.fail("A current record must bypass extraction and evidence writes")
 
-    monkeypatch.setattr("mana_agent.coding.file_evidence.gather_stats", wrapped)
-    second = ensure_evidence(store, "app.py")
-    assert second["sha256"] == first["sha256"]
-    assert calls == []
+    monkeypatch.setattr("mana_agent.coding.file_evidence.gather_stats", unexpected)
+    monkeypatch.setattr("mana_agent.coding.file_evidence.atomic_write_json", unexpected)
+    assert evidence_needed(first, first["sha256"]) is False
+    assert evidence_needed(None, first["sha256"]) is True
+    for assignment in (AssignmentEvidence(), AssignmentEvidence(), None):
+        assert ensure_evidence(store, "app.py", assignment=assignment) == first
 
 
 def test_agent_edit_updates_current_record(store, monkeypatch):
@@ -63,18 +62,23 @@ def test_agent_edit_updates_current_record(store, monkeypatch):
     assert record["status"] == "current"
     assert record["last_modified_by"] == "agent"
     assert record["sha256"] == source_digest(store.root, "app.py")
-    assert assignment.was_modified("app.py")
     calls = []
     original = gather_stats
 
-    def wrapped(root, path):
+    def wrapped(root, path, **kwargs):
         calls.append(path)
-        return original(root, path)
+        return original(root, path, **kwargs)
 
     monkeypatch.setattr("mana_agent.coding.file_evidence.gather_stats", wrapped)
     again = ensure_evidence(store, "app.py", assignment=assignment)
     assert again["sha256"] == record["sha256"]
     assert calls == []
+    (store.root / "app.py").write_text("def handler():\n    return 3\n")
+    changed = ensure_evidence(store, "app.py", assignment=assignment)
+    assert changed["sha256"] != record["sha256"]
+    assert changed["last_modified_by"] == "external"
+    assert ensure_evidence(store, "app.py", assignment=assignment) == changed
+    assert calls == ["app.py"]
 
 
 def test_same_file_hash_conflict_fails(store):
@@ -95,10 +99,71 @@ def test_index_query_and_nested_path(store):
     assert (store.directory / "index.json").is_file()
 
 
-def test_investigation_is_rare_for_known_files(store):
+def test_investigation_requires_a_new_scope_for_an_unresolved_query():
+    read = ("read", "read_file", {"path": "src/app.py"})
+    search = ("search", "repo_search", {"paths": ["src"], "query": "handler"})
+    gap = {"paths": ["src/api"], "query": "handler"}
+    assert not investigation_needed({}, [search])
+    assert not investigation_needed(gap, [read])
+    assert not investigation_needed(gap, [("repeat", "repo_search", {"paths": ["src/api"], "query": "handler"})])
+    assert investigation_needed(gap, [search, read])
+
+
+def test_only_relevant_authorized_current_summaries(store):
     ensure_evidence(store, "app.py")
-    assert investigation_needed(store, ["app.py"]) is False
-    assert investigation_needed(store, ["src"]) is True
+    ensure_evidence(store, "src/cli_scan.c")
+    assert current_summaries(store) == ""
+    summary = current_summaries(store, ["app.py", "src/cli_scan.c"], scope=["src"])
+    assert "src/cli_scan.c" in summary and "app.py" not in summary
+    (store.root / "src/cli_scan.c").write_text("int changed(void) { return 0; }\n")
+    assert current_summaries(store, ["src/cli_scan.c"]) == ""
+
+
+def test_concurrent_same_path_refresh_publishes_once(store, monkeypatch):
+    from mana_agent.coding import file_evidence
+
+    created = ensure_evidence(store, "app.py")
+    (store.root / "app.py").write_text("def handler():\n    return 200\n")
+    new_digest = source_digest(store.root, "app.py")
+    writes = []
+    original = file_evidence.atomic_write_json
+
+    def count(target, record, **kwargs):
+        writes.append(target.name)
+        return original(target, record, **kwargs)
+
+    monkeypatch.setattr(file_evidence, "atomic_write_json", count)
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        results = list(pool.map(lambda _: ensure_evidence(store, "app.py"), range(16)))
+    assert new_digest != created["sha256"]
+    assert all(record["sha256"] == new_digest for record in results)
+    assert writes == ["app.py.json", "index.json"]
+
+
+def test_stale_observation_cannot_restore_deleted_evidence(store):
+    from mana_agent.repository_evidence.observations import source_snapshot
+
+    ensure_evidence(store, "app.py")
+    observed = source_snapshot(store.root, "app.py")
+    (store.root / "app.py").unlink()
+    record_agent_edit(store, "app.py", deleted=True)
+    assert ensure_evidence(store, "app.py", snapshot=observed) is None
+    assert store.read("app.py") is None
+    assert store.list() == []
+
+
+def test_index_failure_restores_previous_record(store, monkeypatch):
+    original = ensure_evidence(store, "app.py")
+    (store.root / "app.py").write_text("new content\n")
+
+    def fail(*args):
+        raise OSError("index write failed")
+
+    monkeypatch.setattr(store, "_write_index_entry", fail)
+    with pytest.raises(OSError, match="index write failed"):
+        ensure_evidence(store, "app.py")
+    assert store.read("app.py") == original
+    assert store.list()[0]["sha256"] == original["sha256"]
 
 
 def test_fifteen_concurrent_file_operations(store):
@@ -140,6 +205,67 @@ def test_fifteen_concurrent_file_operations(store):
     index = (store.directory / "index.json").read_text()
     assert "file_00.py" not in index
     assert "file_15.py" in index
+
+
+def test_mixed_concurrent_operations_leave_records_and_index_aligned(store):
+    paths = [f"mixed_{index:02d}.py" for index in range(16)]
+    for index, path in enumerate(paths):
+        (store.root / path).write_text(f"value = {index}\n")
+        if index % 4:
+            ensure_evidence(store, path)
+
+    def run(item):
+        index, path = item
+        if index % 4 == 0:
+            return ensure_evidence(store, path)
+        if index % 4 == 1:
+            record = store.read(path)
+            return store.update(path, {"notes": ["confirmed"]}, expected_sha256=record["sha256"])
+        if index % 4 == 2:
+            return store.read(path)
+        return store.delete(path)
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        results = list(pool.map(run, enumerate(paths)))
+    assert all(results)
+    indexed = {row["path"]: row["sha256"] for row in store.list()}
+    for index, path in enumerate(paths):
+        record = store.read(path)
+        if index % 4 == 3:
+            assert path not in indexed and record is None
+        else:
+            assert indexed[path] == record["sha256"] == source_digest(store.root, path)
+
+
+def test_batch_ingest_uses_the_observed_snapshots_once(store, monkeypatch):
+    from mana_agent.coding import file_evidence
+    from mana_agent.repository_evidence.observations import source_snapshot
+
+    snapshots = {path: source_snapshot(store.root, path) for path in ("app.py", "src/cli_scan.c")}
+    ensure_evidence(store, "app.py", snapshot=snapshots["app.py"])
+    authority = SimpleNamespace(activity=SimpleNamespace(attempt_id="attempt", repository_id="repo-test"),
+                                workspace=SimpleNamespace(worktree_path=store.root))
+    rows = [{"ok": True, "path": snapshot.path, "sha256": snapshot.digest} for snapshot in snapshots.values()]
+    extraction = []
+    original = gather_stats
+
+    def gather(root, path, *, snapshot):
+        extraction.append(path)
+        return original(root, path, snapshot=snapshot)
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail("Ingestion should reuse the authorized snapshot")
+
+    monkeypatch.setattr(file_evidence, "gather_stats", gather)
+    monkeypatch.setattr(file_evidence, "source_snapshot", unexpected_read)
+    result = SimpleNamespace(tool_name="batch_read_files", task_id="batch", operation_id="batch-read",
+                             mutations=[], status="success", result={"files": [*rows, rows[1]]})
+    ingest_operation(authority, result, snapshots=snapshots)
+    assert extraction == ["src/cli_scan.c"]
+    assert [record["path"] for record in result.result["file_evidence"]] == ["src/cli_scan.c"]
+    ingest_operation(authority, result, snapshots=snapshots)
+    assert extraction == ["src/cli_scan.c"]
+    assert result.result["file_evidence"] == []
 
 
 def test_ingest_records_file_evidence_and_writes_no_board_rows(store, tmp_path):

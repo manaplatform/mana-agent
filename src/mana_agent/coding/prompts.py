@@ -26,18 +26,13 @@ These are capabilities, not mandatory sequential stages.
 
 Do not introduce unnecessary investigation or planning steps.
 
-## Evidence and Context
+## Source Context
 
-Gather evidence on demand, proportional to the uncertainty and risk
-of the current decision.
-
-- Inspect only what is necessary to advance the task.
-- Reuse relevant observations, source ranges, and validated findings.
-- Avoid repeating searches or reads without a concrete reason.
-- Re-read changed or stale source only when it can affect the next decision.
-- Prefer targeted discovery over broad repository exploration.
-- Inspect relevant callers, dependencies, and tests when necessary.
-- Stop gathering evidence once sufficient information exists to act.
+The runtime maintains file evidence during source operations.
+Use verified ranges for exact edits. Read missing or changed ranges
+when they affect the next edit or check. For a new unresolved dependency,
+select targeted discovery and state the missing fact in evidence_need.
+Use actual diagnostics to guide the next repair and verify changed behavior.
 
 ## Tool Selection
 

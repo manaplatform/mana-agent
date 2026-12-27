@@ -6,10 +6,13 @@ from types import SimpleNamespace
 
 import pytest
 
+from mana_agent.coding.adaptive import validate_adaptive_group
 from mana_agent.coding.evidence_tools import (
     CodingEvidenceTools, EVIDENCE_CREATE, EVIDENCE_READ, EVIDENCE_UPDATE, INTEGRATE, INVESTIGATE,
 )
+from mana_agent.context_cost.artifact_store import ContextArtifactStore
 from mana_agent.integrations.codex.backend import CodexCodingBackend
+from mana_agent.repository_evidence.observations import read_source
 from mana_agent.services.activity_context import ActivityContext, activity_scope
 
 
@@ -84,7 +87,59 @@ def test_known_file_rejects_investigation(scoped_reader, tmp_path, monkeypatch):
                                          "requests": [{"tool": "read_file", "path": "src/handler.py"}]},
                             call_id="known")
     assert rejected["error_code"] == "EVIDENCE_ALREADY_CURRENT"
+    nested = investigate(tools, {"tool": "read_file", "path": "src/handler.py"})
+    assert nested["error_code"] == "EVIDENCE_ALREADY_CURRENT"
     assert calls == [] and remaining == [1]
+
+
+def test_investigation_reuses_current_tool_artifact_without_legacy_references(scoped_reader, tmp_path, monkeypatch):
+    tools, _, _, _, remaining = scoped_reader
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "mana-home"))
+    (tmp_path / "src").mkdir()
+    handler = tmp_path / "src/handler.py"
+    handler.write_text("def handler():\n    return 1\n")
+    calls = []
+    remaining[0] = 2
+
+    def dispatch(name, args, *, call_id):
+        calls.append(name)
+        if name == "repo_search":
+            return {"ok": True, "matches": []}
+        result = read_source(tmp_path, args["path"], start_line=args["start_line"])
+        reference = ContextArtifactStore().put(result, session_id="session", repository_id="repo",
+                                               workspace_id="checkout", content_type="execution/result")
+        return {**result, "artifact_ref": reference.artifact_id, "repository_evidence_refs": []}
+
+    def legacy_board(**kwargs):
+        pytest.fail("Current file evidence should not open the Evidence Board")
+
+    tools.dispatch = dispatch
+    tools.workspace_id = lambda: "checkout"
+    tools.taskboard.evidence_board = legacy_board
+    read = {"tool": "read_file", "path": "src/handler.py"}
+    assert investigate(tools, read, {"tool": "repo_search", "query": "handler", "paths": ["src"]})["ok"]
+    assert calls == ["read_file", "repo_search"]
+
+    reopened = CodingEvidenceTools(tools.taskboard, tools.task_id, tools.root, dispatch=dispatch,
+                                   remaining=tools.remaining, charge=tools.charge, workspace_id=tools.workspace_id)
+    reused = investigate(reopened, read, call_id="reused")
+    observation, = reused["observations"]
+    assert observation["reused"] and "return 1" in observation["result"]["content"]
+    assert calls == ["read_file", "repo_search"]
+    handler.write_text("def handler():\n    return 2\n")
+    assert investigate(reopened, read, call_id="drift")["error_code"] == "EVIDENCE_ALREADY_CURRENT"
+    assert calls == ["read_file", "repo_search"]
+
+
+def test_investigation_cannot_be_called_from_hosted_program():
+    validated, rejection, call_id = validate_adaptive_group(
+        [{"id": "compound", "name": INVESTIGATE, "args": {},
+          "caller": {"type": "program", "caller_id": "hosted"}}],
+        None, {INVESTIGATE},
+    )
+    assert not validated
+    assert rejection[0] == "INVALID_TOOL_CALLER"
+    assert call_id == "compound"
 
 
 def test_file_evidence_tools_round_trip_and_conflict(scoped_reader, tmp_path, monkeypatch):

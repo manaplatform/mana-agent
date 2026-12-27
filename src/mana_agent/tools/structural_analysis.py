@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from mana_agent.repository_evidence.models import relative_source
+from mana_agent.repository_evidence.observations import SourceSnapshot
 
 MAX_SOURCE_BYTES = 2_000_000
 MAX_FILES = 128
@@ -500,14 +501,17 @@ class StructuralAnalysis:
             return parsed, status, parsed.lexical
 
     def analyze(self, path: str, check: Callable[[], None], *, data: bytes | None = None,
-                parse: bool = True, marker: tuple | None = None) -> tuple[ParsedSource, str]:
+                parse: bool = True, marker: tuple | None = None,
+                snapshot: SourceSnapshot | None = None) -> tuple[ParsedSource, str]:
         check()
         language = language_for(path)
         if not language and data is None:
             return ParsedSource(path, "", "", "none", limitation="unsupported_language"), "skipped"
-        if data is None:
-            data = source_bytes(checked_source(self.root, path))
-        digest = sha256(data).hexdigest()
+        if snapshot is None:
+            data = source_bytes(checked_source(self.root, path)) if data is None else data
+            digest = sha256(data).hexdigest()
+        else:
+            data, digest = snapshot.data, snapshot.digest
         with self._lock:
             check()
             if marker is None:
@@ -556,7 +560,7 @@ def inspect_structure(root: Path, tool: str, arguments: dict, *, cache: Structur
                       scope: tuple[str, ...] | None = None, max_output_bytes: int = 48_000) -> dict:
     """Run one model-selected structural operation in an already assigned checkout."""
     from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
-    from mana_agent.repository_evidence.observations import read_source
+    from mana_agent.repository_evidence.observations import read_source, source_snapshot
     from mana_agent.tools.repository import list_files, normalize_discovery_path, repo_search
 
     operation = current_operation()
@@ -633,6 +637,7 @@ def inspect_structure(root: Path, tool: str, arguments: dict, *, cache: Structur
     cache = cache or StructuralAnalysis(root, cache_files=0)
     rows, limitations, backends = [], [], set()
     cache_hits = files_parsed = processed = 0
+    symbol_snapshot = None
     needle = query.casefold()
     wanted_kind = arguments.get("kind")
     if tool == "call_graph" or tool == "navigate_symbol" and action in {"imports", "implementations", "callers", "callees"}:
@@ -648,7 +653,8 @@ def inspect_structure(root: Path, tool: str, arguments: dict, *, cache: Structur
                 limitations.append({"file": selected, "reason": "unsupported_language"})
             continue
         try:
-            parsed, status = cache.analyze(selected, check)
+            snapshot = source_snapshot(root, selected) if tool == "read_symbol" else None
+            parsed, status = cache.analyze(selected, check, snapshot=snapshot)
         except (OSError, ValueError) as exc:
             limitations.append({"file": selected, "reason": str(exc)})
             continue
@@ -692,6 +698,8 @@ def inspect_structure(root: Path, tool: str, arguments: dict, *, cache: Structur
                           and (needle in row["qualified_name"].casefold() if tool == "find_symbols" else
                                not needle or needle in {row["name"].casefold(), row["qualified_name"].casefold()})
                           and (not arguments.get("line") or row["start_line"] <= arguments["line"] <= row["end_line"])]
+        if snapshot is not None and not rows and candidates:
+            symbol_snapshot = snapshot
         rows.extend(candidates[:max(0, limit + 1 - len(rows))])
         if len(rows) > limit:
             break
@@ -716,7 +724,7 @@ def inspect_structure(root: Path, tool: str, arguments: dict, *, cache: Structur
                     "error": "Select a specific definition path and range.", "symbols": rows[:limit], **metadata}
         symbol = rows[0]
         result = read_source(root, symbol["file"], start_line=symbol["start_line"], end_line=symbol["end_line"],
-                             max_chars=max_output_bytes)
+                             max_chars=max_output_bytes, snapshot=symbol_snapshot)
         if result.get("sha256") != symbol["sha256"]:
             return {"ok": False, "stale": True, "error_code": "STALE_EVIDENCE",
                     "error": "Source changed while reading the selected symbol."}

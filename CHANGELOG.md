@@ -6,6 +6,15 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-27 — Reuse verified source snapshots for native Coding evidence,
+  skip all record and index writes for unchanged files, and refresh from
+  settled mutation receipts. AUTO and DEBUG keep targeted tools available
+  and enable broad investigation for unresolved scoped lookups. Current
+  source reuse follows ToolRunner artifacts and existing authorization.
+  User-owned checks are
+  `python -m pytest -q tests/coding/test_file_evidence.py tests/coding/test_scoped_evidence_tools.py tests/coding/test_tool_runner_execution.py tests/coding/test_adaptive_progress.py`
+  and
+  `python -m pytest -q tests/test_adaptive_coding_runtime.py tests/test_internal_coding_engine_workflow.py tests/test_programmatic_tool_calling.py tests/gateway/test_debug_plan_mode_contract.py tests/test_observability.py`.
 - 2026-12-27 — Describe `batch_read_files` and `repo_batch_read` file items
   in the registered schema, require at least one selection, and reject empty
   `files` arrays instead of returning a successful zero-file read. Coding

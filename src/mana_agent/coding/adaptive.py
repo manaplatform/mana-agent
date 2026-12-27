@@ -26,7 +26,8 @@ REPOSITORY_EVIDENCE_TOOLS = frozenset({
     *FILE_EVIDENCE_TOOLS,
 })
 SCOPED_SOURCE_TOOLS = frozenset({"ls", "read_file", "repo_search", "find_symbols", "call_graph",
-                                  "read_symbol", "navigate_symbol", "repository_map", "retrieve_repository_evidence"})
+                                  "read_symbol", "navigate_symbol", "repository_map", "retrieve_repository_evidence",
+                                  "batch_read_files", "repo_batch_read"})
 SCOPED_DISCOVERY_TOOLS = frozenset({
     "repo_search", "list_files", "find_symbols", "call_graph", "read_symbol", "navigate_symbol", "repository_map",
     "repo_batch_search", "batch_search_files", "batch_list_files", "retrieve_repository_evidence",
@@ -188,6 +189,10 @@ def validate_adaptive_group(
     validated = []
     for call in calls:
         name = call["name"]
+        if name == INVESTIGATE:
+            caller = call.get("caller") or {}
+            if caller.get("type") not in {None, "direct"} or caller.get("caller_id") or caller.get("call_id"):
+                return [], ("INVALID_TOOL_CALLER", "Select investigate_repository as a direct tool call."), call["id"]
         args = dict(call.get("args") or {})
         need = args.pop(EVIDENCE_NEED, None)
         if need is not None and (not isinstance(need, str) or len(need) > EVIDENCE_NEED_MAX_LENGTH):
@@ -206,7 +211,8 @@ def validate_adaptive_group(
                 rejection = "INVALID_SEARCH_SCOPE", f"{exc} Use ls if the top-level location is unknown."
         if rejection:
             return [], rejection, call["id"]
-        validated.append({"id": call["id"], "name": name, "args": args, "caller": call.get("caller")})
+        validated.append({"id": call["id"], "name": name, "args": args, "caller": call.get("caller"),
+                          **({EVIDENCE_NEED: need} if need and name in SCOPED_SOURCE_TOOLS else {})})
     return validated, None, None
 
 

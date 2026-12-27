@@ -37,6 +37,32 @@ def test_new_irrelevant_files_do_not_extend_recovery_and_relevant_source_can():
     }, goal="Fix the response from handler.py", targets=set())
 
 
+def test_new_ranges_after_edit_readiness_need_a_decision_relevant_use(tmp_path):
+    from mana_agent.repository_evidence.observations import read_source
+
+    source = tmp_path / "handler.py"
+    source.write_text("first = 1\nsecond = 2\nthird = 3\n")
+    progress = AdaptiveProgress(binding="handler-assignment")
+    targets = {"handler.py"}
+    args = {"path": "handler.py"}
+    first = read_source(tmp_path, "handler.py", start_line=1, end_line=1)
+    scope = {"goal": "Fix handler.py", "targets": targets}
+    assert progress.assess("read_file", {**args, "start_line": 1}, first, **scope).meaningful
+    progress.observe_source_context("read_file", args, first, targets=targets)
+    assert progress.actionable_source(tmp_path)
+    extra = read_source(tmp_path, "handler.py", start_line=2, end_line=2)
+    added = progress.assess("read_file", {**args, "start_line": 2}, extra, **scope, actionable_source=True)
+    assert added.ineffective and not added.meaningful
+    focused = read_source(tmp_path, "handler.py", start_line=3, end_line=3)
+    needed = progress.assess("read_file", {**args, "start_line": 3}, focused,
+                             **scope, actionable_source=True, evidence_need=True)
+    assert needed.meaningful
+    resumed = AdaptiveProgress.restore(progress.checkpoint(), binding="handler-assignment")
+    assert resumed.actionable_source(tmp_path)
+    source.write_text("external edit\n")
+    assert not resumed.actionable_source(tmp_path)
+
+
 def test_scoped_finding_only_advances_if_followed_by_the_relevant_observation():
     progress = AdaptiveProgress()
     goal = "Locate the TOKEN_OLD setting and update its value"

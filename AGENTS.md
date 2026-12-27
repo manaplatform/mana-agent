@@ -129,9 +129,10 @@ chooses tools and capabilities during recovery. Preserve validated results,
 current grants, and reconciliation boundaries across replanning and resume.
 Reuse complete, current source ranges automatically within the same native
 assignment and its authorized resumes. Check source revision and ToolRunner
-scope on every reuse. Earlier assignments remain accessible through the
-existing authorized Evidence Board lookup. Reused lines never count as new
-semantic progress.
+scope on every reuse. Find retained source through the task's scoped operation
+receipts and artifacts. File evidence provides verified summaries across
+assignments. Keep historical Evidence Board links readable. Reused lines never
+count as new semantic progress.
 
 Rank only eligible context. Preserve provider-accepted messages and correlated
 tool groups, active approvals, current requirements, and required verification

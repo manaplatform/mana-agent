@@ -229,16 +229,17 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
                         from mana_agent.coding.file_evidence import assignment_state, record_agent_edit, store_for
                         from mana_agent.workspaces.paths import repository_id_for_path
 
-                        repository_id = repository_id_for_path(self.working_directory)
+                        assigned = board.get_task(task_id)
+                        scope = assigned.coding_assignment.get("allowed_scope", [])
+                        if scope and "." not in scope and any(not any(path == selected or path.startswith(selected + "/")
+                                for selected in scope) for path in paths):
+                            raise PermissionError("The coding result changed files outside its assigned scope; reconcile the retained checkout")
+                        repository_id = assigned.primary_repository_id or repository_id_for_path(self.repo_root)
                         store = store_for(self.working_directory, repository_id)
                         assignment = assignment_state(repository_id, task_id)
                         for path in paths:
                             deleted = not (self.working_directory / path).exists()
                             record_agent_edit(store, path, assignment=assignment, deleted=deleted)
-                        scope = board.get_task(task_id).coding_assignment.get("allowed_scope", [])
-                        if scope and "." not in scope and any(not any(path == selected or path.startswith(selected + "/")
-                                for selected in scope) for path in paths):
-                            raise PermissionError("The coding result changed files outside its assigned scope; reconcile the retained checkout")
                 return result
 
             # Internal Native Execution
@@ -286,7 +287,10 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
             engine.api_key = None
             engine.base_url = None
         evidence_tools = []
-        if runtime.get("taskboard") is not None:
+        realtime_write = (runtime.get("adaptive_usage_estimates_only")
+                          and kwargs.get("adaptive_mode") in {"auto", "debug"}
+                          and kwargs.get("execution_mode") not in {"plan", "read_only"})
+        if runtime.get("taskboard") is not None and not realtime_write:
             from mana_agent.repository_evidence.context_tools import context_tools
             evidence_tools = context_tools(runtime["taskboard"].evidence_board(root=self.working_directory))
         for tool in [*runtime.get("context_tools", []), *evidence_tools]:

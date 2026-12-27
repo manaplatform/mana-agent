@@ -380,7 +380,9 @@ class InternalCodingEngine(CodingEngine):
 
             dispatcher.evidence_tools = CodingEvidenceTools(self.taskboard, task_id, workspace.worktree_path,
                 dispatch=dispatcher.dispatch, remaining=None if usage_estimates_only else remaining_reads,
-                charge=charge_read, authorize=getattr(self, "tool_authorize", None))
+                charge=charge_read, authorize=getattr(self, "tool_authorize", None),
+                workspace_id=lambda: dispatcher.runner.workspace_id,
+                historical_tools=not (usage_estimates_only and task.requires_repository_write))
         from mana_agent.multi_agent.registry.agent_registry import AgentRegistry
         from mana_agent.multi_agent.core.types import AgentRole
         registry = getattr(self, "execution_registry", None) or AgentRegistry()
@@ -734,6 +736,7 @@ class InternalCodingEngine(CodingEngine):
         )
         from mana_agent.repository_evidence.models import CodingAssignment
         from mana_agent.coding.evidence_tools import INVESTIGATE
+        from mana_agent.coding.file_evidence import assignment_state, current_summaries, store_for
         from mana_agent.coding.adaptive import (
             EVIDENCE_NEED, EVIDENCE_NEED_DESCRIPTION, EVIDENCE_NEED_MAX_LENGTH,
             REPOSITORY_EVIDENCE_TOOLS, REPOSITORY_INSPECTION_DESCRIPTION, SCOPED_SOURCE_TOOLS,
@@ -756,11 +759,13 @@ class InternalCodingEngine(CodingEngine):
         from mana_agent.repository_evidence.observations import SOURCE_OUTPUT_BYTES
         from mana_agent.services.activity_context import emit_activity
         from mana_agent.services.activity_context import current_activity_context
+        from mana_agent.workspaces.paths import repository_id_for_path
 
         investigation = task.context.get("repository_investigation")
         adaptive_mode = task.context.get("adaptive_mode")
         adaptive_write = bool(adaptive_mode and task.requires_repository_write)
         usage_estimates_only = bool(adaptive_mode) and not session.enforce_tool_limit
+        adaptive_evidence_policy = adaptive_write and usage_estimates_only and not investigation
         realtime_projection = usage_estimates_only and isinstance(llm, NativeLLMEngine)
         historical_context = task.context.get("coding_historical_context")
         memory_context = None
@@ -770,6 +775,12 @@ class InternalCodingEngine(CodingEngine):
         session.dispatcher.require_exact_patch = adaptive_write
         session.dispatcher.compact_results = bool(adaptive_mode)
         activity = current_activity_context()
+        authority = getattr(getattr(session.dispatcher, "runner", None), "authority", None)
+        scope = (getattr(authority, "coding_assignment", {}) or {}).get("allowed_scope") or ()
+        repository_id = (getattr(activity, "repository_id", None)
+                         or repository_id_for_path(workspace.repository_path))
+        file_evidence = store_for(workspace.worktree_path, repository_id)
+        evidence_assignment = assignment_state(repository_id, task.task_id)
         durable_approvals = bool(adaptive_write and activity and activity.defer_action_approval)
         patch_proposal = bool(task.context.get("mode_patch_proposal"))
         tool_defs = self._build_tool_definitions(session.dispatcher)
@@ -860,14 +871,11 @@ class InternalCodingEngine(CodingEngine):
             context_parts.append("Earlier conversation for reference:\n" + json.dumps(historical_context, ensure_ascii=False))
         context_parts.append(f"Repository Root: {workspace.repository_path}")
         context_parts.append(f"Workspace Directory: {workspace.worktree_path}")
-        try:
-            from mana_agent.coding.file_evidence import current_summaries, store_for
-
-            evidence_summary = current_summaries(store_for(workspace.worktree_path))
-            if evidence_summary:
-                context_parts.append(evidence_summary)
-        except (OSError, ValueError):
-            pass
+        last_evidence_summary = current_summaries(
+            file_evidence, task.allowed_files, scope=scope, assignment=evidence_assignment,
+        )
+        if last_evidence_summary:
+            context_parts.append(last_evidence_summary)
 
         if self.global_memory is not None:
             try:
@@ -1002,6 +1010,8 @@ class InternalCodingEngine(CodingEngine):
         progress_binding = canonical_digest([task.task_id, str(workspace.repository_path), str(workspace.worktree_path)])
         saved_progress = saved_native.get("native_adaptive_progress") or {}
         progress = AdaptiveProgress.restore(saved_progress, binding=progress_binding)
+        if adaptive_evidence_policy and session.dispatcher.evidence_tools is not None:
+            session.dispatcher.evidence_tools.discovery_gap = lambda: progress.discovery_gap
         if usage_estimates_only and saved_native and not saved_native.get("adaptive_usage_estimates_only"):
             if progress.recovering and (saved_progress.get("renewal_waiting")
                     or saved_native.get("legacy_model_allowance_reached") or saved_native.get("legacy_tool_allowance_reached")
@@ -1042,7 +1052,11 @@ class InternalCodingEngine(CodingEngine):
         history_records = {}
         last_working_summary = ""
         assignment_started = time.monotonic()
-        reported_milestones = set()
+        reported_milestones = {"first_successful_mutation"} if session.state.changed_files else set()
+        actionable_source = False
+        first_edit_selected = any(operation.get("tool") in session.dispatcher.tool_contracts
+                                  and classify_tool_operation(operation["tool"]) is OperationKind.WRITE
+                                  for operation in session.state.executed_operations)
 
         def checkpoint(*, poll=False):
             nonlocal continuation, messages, source_changes, progress_goal, steering, history_records, no_progress_result_required
@@ -1142,9 +1156,14 @@ class InternalCodingEngine(CodingEngine):
                 return detail
             return None
 
-        def assess_result(name, arguments, result, call_id):
+        def assess_result(name, arguments, result, call_id, *, need=""):
             started = time.monotonic()
-            observation = progress.assess(name, arguments, result, goal=progress_goal, targets=progress_targets)
+            observation = progress.assess(
+                name, arguments, result, goal=progress_goal, targets=progress_targets,
+                actionable_source=actionable_source, evidence_need=bool(need),
+            )
+            if adaptive_evidence_policy:
+                progress.observe_source_context(name, arguments, result, targets=progress_targets, need=need)
             if utility_mode != "disabled":
                 try:
                     redundancy = "equivalent_evidence" if observation.repetition else ""
@@ -1171,6 +1190,9 @@ class InternalCodingEngine(CodingEngine):
                 if observation.evidence and name in REPOSITORY_EVIDENCE_TOOLS:
                     emit_telemetry("evidence.discovered", task_id=task.task_id, operation_id=operation,
                                    tool_name=name, engine="internal")
+            if name == INVESTIGATE and result.get("observations"):
+                emit_telemetry("coding.investigation", task_id=task.task_id, operation_id=operation,
+                               engine="internal", investigation_calls=1)
             if observation.recovery == "change_investigation_strategy":
                 result = {**result, "recovery": {"category": "multi_action_cycle",
                                                 "guidance": "Recent actions returned equivalent observations. "
@@ -1185,7 +1207,7 @@ class InternalCodingEngine(CodingEngine):
             return observation, result
 
         def observe_results(indexed_calls):
-            nonlocal last_working_summary
+            nonlocal last_working_summary, last_evidence_summary
             observations = []
             last_result_index = None
             for index, call in indexed_calls:
@@ -1198,8 +1220,16 @@ class InternalCodingEngine(CodingEngine):
                     continue
                 last_result_index = index
                 name, arguments = call["name"], call.get("args") or {}
-                observed, result = assess_result(name, arguments, result, message.tool_call_id)
+                observed, result = assess_result(name, arguments, result, message.tool_call_id,
+                                                 need=call.get(EVIDENCE_NEED, ""))
                 observations.append(observed)
+                if usage_estimates_only and "first_successful_mutation" not in reported_milestones and any(
+                    row.get("status") == "applied" for row in result.get("mutations", ()) if isinstance(row, dict)
+                ):
+                    reported_milestones.add("first_successful_mutation")
+                    emit_telemetry("coding.first_mutation", task_id=task.task_id, operation_id=message.tool_call_id,
+                                   engine="internal", tool_name=name, time_to_first_successful_mutation_ms=round(
+                                       (time.monotonic() - assignment_started) * 1000))
                 if usage_estimates_only and observed.meaningful:
                     for milestone, reached in (
                         ("first_useful_operation", True), ("first_source_edit", any(
@@ -1246,12 +1276,22 @@ class InternalCodingEngine(CodingEngine):
                 from mana_agent.coding.working_context import working_context_summary
 
                 context_summary = working_context_summary(progress, session.state, root=workspace.worktree_path)
-                if context_summary and context_summary != last_working_summary:
-                    last_working_summary = context_summary
+                update = {}
+                if context_summary != last_working_summary:
+                    update["working_context"] = last_working_summary = context_summary
+                relevant_paths = [
+                    *task.allowed_files, *reversed(progress.diagnostic_paths[-6:]),
+                    *reversed(session.state.changed_files[-6:]), *reversed(progress.relevant_paths[-6:]),
+                ]
+                evidence_summary = current_summaries(file_evidence, relevant_paths, scope=scope,
+                                                     assignment=evidence_assignment)
+                if evidence_summary != last_evidence_summary:
+                    update["current_file_evidence"] = last_evidence_summary = evidence_summary
+                if update:
                     current = messages[last_result_index]
                     payload = json.loads(current.content)
                     messages[last_result_index] = current.model_copy(update={"content": json.dumps(
-                        {**payload, "working_context": context_summary}, ensure_ascii=False,
+                        {**payload, **update}, ensure_ascii=False,
                     )})
             if notice := record_progress(observations):
                 last = messages[-1]
@@ -1361,6 +1401,10 @@ class InternalCodingEngine(CodingEngine):
             offered_names: set[str] = set()
             if adaptive_mode:
                 definitions = tool_defs
+                if adaptive_evidence_policy:
+                    actionable_source = progress.actionable_source(workspace.worktree_path)
+                    if not progress.discovery_gap:
+                        definitions = [entry for entry in definitions if entry["function"]["name"] != INVESTIGATE]
                 if no_progress_result_required or (not adaptive_write and not usage_estimates_only
                         and (remaining == 0 or max_turns - turn == 1)):
                     definitions = [entry for entry in definitions if entry["function"]["name"] == CODING_RESULT_TOOL]
@@ -1429,6 +1473,7 @@ class InternalCodingEngine(CodingEngine):
                         last_progress=progress.recent[-1]["assessment"]["classification"] if progress.recent else "",
                         verification_incomplete=bool((getattr(session.state, "verification_recommendation", None) or {}).get("incomplete_coverage")),
                         verification_risk=str((getattr(session.state, "verification_recommendation", None) or {}).get("risk_level") or ""),
+                        actionable_source=actionable_source if adaptive_evidence_policy else None,
                     ), mode=utility_mode)
                     emit_telemetry(
                         "tool.decision", task_id=task.task_id, operation_id=f"utility-{task.task_id}-{turn}",
@@ -1753,6 +1798,15 @@ class InternalCodingEngine(CodingEngine):
                     turn += 1
                     continue
                 tool_calls = scoped_calls
+            if usage_estimates_only and not first_edit_selected:
+                first_edit = next((call for call in tool_calls
+                                   if classify_tool_operation(call["name"]) is OperationKind.WRITE), None)
+                if first_edit:
+                    first_edit_selected = True
+                    emit_telemetry("coding.first_edit", task_id=task.task_id, operation_id=first_edit["id"],
+                                   engine="internal", tool_name=first_edit["name"],
+                                   model_requests_before_first_edit=session.state.native_model_requests,
+                                   time_to_first_edit_ms=round((time.monotonic() - assignment_started) * 1000))
             session.dispatcher.source_output_bytes = SOURCE_OUTPUT_BYTES
             if isinstance(model_with_tools, NativeLLMEngine) and any(
                 call.get("name") in REPOSITORY_EVIDENCE_TOOLS for call in tool_calls
@@ -2193,7 +2247,7 @@ class InternalCodingEngine(CodingEngine):
             if not patch_proposal and not adaptive_mode and not evidence_only and session.state.tool_calls_executed >= session.state.max_tool_calls:
                 break
 
-            if evidence_only:
+            if evidence_only and not usage_estimates_only:
                 session.state.native_evidence_elapsed_ms += round((time.monotonic() - tools_started) * 1000)
             if adaptive_mode or investigation:
                 calls = {call["id"]: call for call in tool_calls}
