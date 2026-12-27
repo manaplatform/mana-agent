@@ -1,5 +1,31 @@
 # Unified adaptive coding
 
+## Realtime inspection that never reaches an edit
+
+Two December 27 NetPeek assignments reached usable source and then continued
+inspecting without choosing an edit. One repeatedly reopened no-progress
+recovery. The other kept returning fresh ranges and avoided the threshold
+entirely. Both used the supervised native engine in DEBUG.
+
+On December 28, recovery started on a new NetPeek assignment. The model ran
+a scoped search and a passing baseline, then returned to inspection without
+selecting an edit. Both receipts were useful, and their arrival also closed
+recovery prematurely. The native loop now retains these receipts during the
+episode and still requires a stated need for additional scoped inspection.
+
+The scripted AUTO and DEBUG regression covers both inspection patterns. It
+checks that a previously unseen range is retained, that recovery rejects an
+inspection group with no stated need before dispatch, and that relabeling a
+cached read leaves recovery active. A scoped search and a passing baseline
+leave recovery active too. A scoped dependency read answers the model's
+declared question and the assignment then edits and verifies in the same
+checkout. The group validation fixture also covers whitespace-only needs and
+an operation outside the assignment's authorization.
+
+```sh
+python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/coding/test_scoped_evidence_tools.py -k 'realtime_recovery_keeps_working or recovery_rejects_an_unfocused_inspection'
+```
+
 ## Revision-based file evidence
 
 At the file-evidence baseline, one read could maintain evidence before and
@@ -16,7 +42,9 @@ The scripted AUTO and DEBUG cases cover direct edits and model-selected
 investigation before any search. They also cover a search and read after an
 edit in direct and hosted tool modes. Progress fixtures cover fresh source
 after edit context exists, partial batch-search results, repeated evidence,
-and one recovery notice per continuous stall.
+and one recovery notice per continuous stall. Compact adaptive reads keep
+the gathered `file_evidence` summary, and a coding resume still offers
+`investigate_repository` with the rest of the authorized inventory.
 
 Run from the checkout root.
 

@@ -25,7 +25,8 @@ require source-backed runtime reachability and existing integration verification
 
 Realtime Internal coding can choose scoped reads, batch reads, text or
 symbol searches, top-level listings, Git observations, edits, and diagnostics
-from the assignment's registered tools. `evidence_need` is optional context.
+from the assignment's registered tools. Direct inspection can include
+`evidence_need` to explain which decision the requested source can support.
 Read a known file or line range directly. When the location is unknown, search
 by filename, symbol, or text using literal repository-relative paths or targeted
 globs. The model can choose any currently offered action after a result. A Git
@@ -89,14 +90,22 @@ changes can accompany the same failure. A mutation can advance implementation
 while independent verification remains outstanding.
 
 The configured no-progress threshold counts consecutive groups with
-corroborated ineffective results. Realtime Internal AUTO and DEBUG use that
-threshold to ask the model for a different approach with the authorized tools
-still available. The model can use `evidence_need` on a scoped operation to
-identify the hypothesis it is testing. New, relevant tool observations advance
-progress even when the model has current source available for a different
-action. Repeated unchanged observations count toward one recovery notice per
-continuous stall. The model can submit a verified outcome or a concrete blocker using
-the typed result. Staged workflows retain their bounded recovery policy.
+corroborated ineffective results. Once an AUTO or DEBUG write assignment has
+current source available for editing, further inspection without a stated
+evidence need still records new source. Inspection of that kind counts toward
+replanning if the group produces no other meaningful result.
+
+Recovery asks the model to select a scoped edit, a focused diagnostic, or a
+concrete blocker. If it chooses further scoped reads, searches, listings, or
+retained source retrieval, `evidence_need` identifies the missing fact and the
+edit or check the answer could change. `investigate_repository` uses its
+existing `objective` for the same purpose. An unfocused inspection group is
+returned for correction before dispatch. Repeating a current cached read with
+a new explanation still earns no progress credit. Recovery retains new findings
+and passing baselines for subsequent decisions. A meaningful diagnostic or
+settled change can clear the episode. All authorized tools remain available,
+and the typed result still requires current verification for completion.
+Staged workflows retain their bounded recovery policy.
 [Scoring, regression fixtures, and rollout evidence](evals/p0-e1.md)
 
 The realtime Internal coding coordinator and its child omit the default

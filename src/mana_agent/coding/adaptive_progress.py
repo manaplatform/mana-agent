@@ -325,8 +325,8 @@ class AdaptiveProgress:
     def invalidate(self, paths=(), *, goal_changed=False):
         """Clear stall deductions after the host reconciles source or objective drift."""
         self.epoch += 1
-        self.cycles = self.recovery_cycles = 0
-        self.exhausted = False
+        self._clear_stall()
+        self.recovery_episode = ""
         affected = set(paths)
         self.relevant_paths = [path for path in self.relevant_paths if path not in affected and not goal_changed]
         self.diagnostic_paths = [path for path in self.diagnostic_paths if path not in affected and not goal_changed]

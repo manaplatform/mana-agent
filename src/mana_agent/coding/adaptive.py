@@ -28,6 +28,7 @@ REPOSITORY_EVIDENCE_TOOLS = frozenset({
 SCOPED_SOURCE_TOOLS = frozenset({"ls", "list_files", "read_file", "repo_search", "find_symbols", "call_graph",
                                   "read_symbol", "navigate_symbol", "repository_map", "retrieve_repository_evidence",
                                   "batch_read_files", "repo_batch_read", "repo_batch_search", "batch_search_files"})
+FOCUSED_INSPECTION_TOOLS = SCOPED_SOURCE_TOOLS | {"batch_list_files", "context_read_artifact"}
 SCOPED_DISCOVERY_TOOLS = frozenset({
     "repo_search", "list_files", "find_symbols", "call_graph", "read_symbol", "navigate_symbol", "repository_map",
     "repo_batch_search", "batch_search_files", "batch_list_files", "retrieve_repository_evidence",
@@ -167,7 +168,7 @@ def isolated_check_follows_latest_write(operations: list[dict[str, Any]]) -> boo
 
 def validate_adaptive_group(
     calls: list[dict[str, Any]], budget: AdaptiveWriteBudget | None, offered_names: set[str],
-    *, unauthorized_names: frozenset[str] = frozenset(),
+    *, unauthorized_names: frozenset[str] = frozenset(), require_focused_inspection: bool = False,
 ) -> tuple[list[dict[str, Any]], tuple[str, str] | None, str | None]:
     from mana_agent.tools.repository import DiscoveryScopeRequired, validate_delegated_discovery
     from mana_agent.tools.repository_search import InvalidSearchPattern
@@ -197,6 +198,7 @@ def validate_adaptive_group(
         need = args.pop(EVIDENCE_NEED, None)
         if need is not None and (not isinstance(need, str) or len(need) > EVIDENCE_NEED_MAX_LENGTH):
             return [], ("INVALID_EVIDENCE_NEED", EVIDENCE_NEED_DESCRIPTION), call["id"]
+        need = need.strip() if need else ""
         rejection = validate_adaptive_tool(name, args)
         if not rejection and name in SCOPED_DISCOVERY_TOOLS:
             try:
@@ -211,8 +213,11 @@ def validate_adaptive_group(
                 rejection = "INVALID_SEARCH_SCOPE", f"{exc} Use ls if the top-level location is unknown."
         if rejection:
             return [], rejection, call["id"]
+        if require_focused_inspection and name in FOCUSED_INSPECTION_TOOLS and not need:
+            detail = f"Supply {EVIDENCE_NEED}. {EVIDENCE_NEED_DESCRIPTION}"
+            return [], ("FOCUSED_INSPECTION_REQUIRED", detail), call["id"]
         validated.append({"id": call["id"], "name": name, "args": args, "caller": call.get("caller"),
-                          **({EVIDENCE_NEED: need} if need and name in SCOPED_SOURCE_TOOLS else {})})
+                          **({EVIDENCE_NEED: need} if need and name in FOCUSED_INSPECTION_TOOLS else {})})
     return validated, None, None
 
 

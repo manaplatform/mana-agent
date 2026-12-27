@@ -206,8 +206,6 @@ def model_result(result: ToolOperationResult, authority: ToolExecutionAuthority,
             return [bounded(item, depth + 1) for item in value[:100]]
         return value
     payload = _public_value(result.result, _protected_text(authority))
-    if compact:
-        payload.pop("file_evidence", None)
     if result.tool_name in SOURCE_OBSERVATION_TOOLS:
         payload = project_source_observations(payload)
     if compact and isinstance(payload.get("execution"), dict):

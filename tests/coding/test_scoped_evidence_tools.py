@@ -142,6 +142,34 @@ def test_investigation_cannot_be_called_from_hosted_program():
     assert call_id == "compound"
 
 
+def test_recovery_rejects_an_unfocused_inspection_without_admitting_its_group():
+    edit = {"id": "edit", "name": "write_file", "args": {"path": "app.py", "content": "fixed\n"}}
+    check = {"id": "read", "name": "read_file", "args": {"path": "dependency.py", "evidence_need": "  "}}
+    offered = {"read_file", "write_file"}
+
+    validated, rejection, call_id = validate_adaptive_group(
+        [edit, check], None, offered, require_focused_inspection=True,
+    )
+    assert not validated
+    assert rejection[0] == "FOCUSED_INSPECTION_REQUIRED"
+    assert call_id == "read"
+
+    check["args"]["evidence_need"] = "Confirm the input consumed by the edit in app.py."
+    validated, rejection, call_id = validate_adaptive_group(
+        [check], None, offered, require_focused_inspection=True,
+    )
+    assert not rejection and call_id is None
+    assert validated[0]["args"] == {"path": "dependency.py"}
+    assert validated[0]["evidence_need"] == check["args"]["evidence_need"]
+
+    validated, rejection, call_id = validate_adaptive_group(
+        [check], None, offered, unauthorized_names=frozenset({"read_file"}), require_focused_inspection=True,
+    )
+    assert not validated
+    assert rejection[0] == "TOOL_NOT_AUTHORIZED"
+    assert call_id == "read"
+
+
 def test_file_evidence_tools_round_trip_and_conflict(scoped_reader, tmp_path, monkeypatch):
     monkeypatch.setenv("MANA_HOME", str(tmp_path / "mana-home"))
     tools, task, _, _, _ = scoped_reader

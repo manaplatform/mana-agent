@@ -72,6 +72,28 @@ read fingerprints that include `file_evidence`.
 User-owned check:
 `venv/bin/python -m pytest -q tests/coding/test_file_evidence.py tests/coding/test_investigation_engines.py tests/evidence/test_repository_evidence_board.py tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_evidence_driven_orchestration.py tests/test_internal_coding_engine_workflow.py`.
 
+## Investigation reuse and compact reads dropped current file evidence
+
+After board writes stopped, investigation reuse still needed a historical
+board row so `board.get(supporting)` could skip a second `validate_source`.
+The engine test seeded that row, then asserted `query()["records"] == []`.
+Compact adaptive results also removed `file_evidence`, so the first
+`read_file` no longer showed the gathered path for `evidence_read`. A resume
+fixture still required `investigate_repository` to disappear even though
+realtime Coding now offers every authorized tool.
+
+Investigation now reuses a current file-evidence record when the live hash
+matches, verifies the citation against a host source read, and writes no
+board rows. Compact model results keep the short `file_evidence` summary.
+Resume keeps `investigate_repository` in the offered set.
+
+**Do not reintroduce** investigation reuse that depends on new Evidence
+Board rows, compact results that strip `file_evidence`, or a resume path
+that hides `investigate_repository` after a known-file read.
+
+User-owned check:
+`venv/bin/python -m pytest -q tests/coding/test_investigation_engines.py tests/gateway/test_debug_plan_mode_contract.py -k 'investigation_uses_selected_engine or adaptive_coding_resumes_after_a_model_wait_failure or adaptive_coding_corrects_evidence_reference'`.
+
 ## Symptoms and demonstrated mechanisms
 
 An editable install failed at CLI startup with `SyntaxError: keyword argument

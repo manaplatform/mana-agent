@@ -76,6 +76,25 @@ def _citation_excerpt(
     return None, "file excerpt does not occur in the selected lines"
 
 
+def _current_file_observation(root: Path, repository_id: str, citation: InvestigationCitation) -> dict | None:
+    """Reuse a current file-evidence record without writing Evidence Board rows."""
+    if citation.source_kind != "file":
+        return None
+    from mana_agent.coding.file_evidence import source_digest, store_for
+    from mana_agent.repository_evidence.observations import read_source
+
+    store = store_for(root, repository_id)
+    record = store.read(citation.path)
+    live = source_digest(root, citation.path)
+    if record is None or record.get("status") != "current" or live is None or live != record.get("sha256"):
+        return None
+    result = read_source(root, citation.path, start_line=citation.start_line, end_line=citation.end_line)
+    if not result.get("ok") or not result.get("source_evidence"):
+        return None
+    result["repository_evidence_refs"] = []
+    return result
+
+
 def execute_investigation(*, taskboard, task_id, coding_agent, decision_id, validate_source, runtime=None):
     task = taskboard.get_task(task_id)
     if task.task_kind not in {"investigation", "understanding"}:
@@ -187,8 +206,11 @@ def execute_investigation(*, taskboard, task_id, coding_agent, decision_id, vali
                 if excerpt is not None:
                     break
             else:
-                # Execute only the exact scoped read selected by the model.
-                result = validate_source(citation)
+                # Reuse a current file observation when the live hash still matches.
+                result = _current_file_observation(root, task.primary_repository_id, citation)
+                if result is None:
+                    # Execute only the exact scoped read selected by the model.
+                    result = validate_source(citation)
                 stamp = result.get("source_evidence")
                 if not result.get("ok") or not stamp:
                     raise ValueError("The selected source read returned no complete source version")

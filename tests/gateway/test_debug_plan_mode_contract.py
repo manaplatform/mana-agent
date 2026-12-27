@@ -1266,12 +1266,14 @@ def test_checkout_identity_change_marks_observations_historical_with_unchanged_c
 
 
 @pytest.mark.parametrize("mode", ["auto", "debug"])
-def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monkeypatch, mode):
+@pytest.mark.parametrize("new_ranges", [False, True], ids=["repeated-read", "new-ranges"])
+def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monkeypatch, mode, new_ranges):
     from datetime import timedelta
 
     from mana_agent.coding.facade import UnifiedCodingAgentFacade
     from mana_agent.coding.internal_engine import InternalCodingEngine
     from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+    from mana_agent.repository_evidence.tool_queue import ToolQueueStore
 
     gateway, workflow = mode_gateway
     gateway._entry_router.llm = Decisions()
@@ -1281,6 +1283,7 @@ def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monk
     now = started
     monkeypatch.setattr(supervisor, "clock", lambda: now)
     monkeypatch.setattr(supervisor.config, "default_task_deadline_seconds", 2)
+    (gateway.root / "app.py").write_text("\n".join(f"value_{i} = {i}" for i in range(1, 6)) + "\n")
     (gateway.root / "dependency.py").write_text("expected = True\n")
     warnings = []
     calls = []
@@ -1290,15 +1293,26 @@ def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monk
             warnings.append(title)
 
     monkeypatch.setattr("mana_agent.services.activity_context.emit_activity", activity)
-    repeated_reads = 5
-    selections = [
-        *[("read_file", {"path": "app.py"}) for _ in range(repeated_reads)],
-        ("read_file", {"path": "dependency.py", "evidence_need":
-                       "Confirm the value this caller should consume before editing app.py."}),
-        ("write_file", {"path": "app.py", "content": "from dependency import expected\n"}),
-        (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
-        (CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Verified the repair."}),
+    inspection = [
+        (f"inspection-{index}", "read_file", {"path": "app.py", "start_line": line, "end_line": line})
+        for index, line in enumerate(range(1, 6) if new_ranges else [1] * 5)
     ]
+    selections = [
+        *inspection,
+        # Reframing a cached read does not resolve the stall.
+        ("cached", "read_file", {**inspection[0][2], "evidence_need": "Confirm the first assignment before replacing it."}),
+        ("after-cache", "read_file", inspection[-1][2]),
+        ("focused-search", "repo_search", {"query": "expected", "paths": ["dependency.py"],
+                                           "evidence_need": "Find the dependency assignment before choosing the edit."}),
+        ("baseline", ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"], "purpose": "baseline"}),
+        ("after-baseline", "read_file", inspection[-1][2]),
+        ("focused-read", "read_file", {"path": "dependency.py", "evidence_need":
+                                       "Confirm the value this caller should consume before editing app.py."}),
+        ("edit", "write_file", {"path": "app.py", "content": "from dependency import expected\n"}),
+        ("check", ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
+        ("complete", CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Verified the repair."}),
+    ]
+    rejected_calls = {"inspection-2", "inspection-3", "inspection-4", "after-cache", "after-baseline"}
 
     class Model:
         def with_tools(self, tools):
@@ -1309,16 +1323,35 @@ def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monk
             nonlocal now
             index = len(calls)
             assert {"read_file", "write_file", ISOLATED_CHECK_TOOL} <= self.offered
-            if index == repeated_reads:
-                assert warnings
-                now = started + timedelta(seconds=3)
-            name, args = selections[index]
-            calls.append(name)
-            return ModelResponse(tool_calls=[{"id": f"recovery-{index}", "name": name, "args": args}])
+            call_id, name, args = selections[index]
+            if index >= 2:
+                receipts = {message.tool_call_id: json.loads(message.content) for message in messages
+                            if message.role == "tool"}
+                assert "evidence_need" in receipts["inspection-1"]["progress_notice"]
+                if new_ranges:
+                    assert receipts["inspection-1"]["content"] == "value_2 = 2\n"
+                for rejected_id in rejected_calls.intersection(receipts):
+                    rejected = receipts[rejected_id]
+                    assert rejected["error_code"] == "FOCUSED_INSPECTION_REQUIRED" and not rejected["executed"]
+                if call_id == "focused-search":
+                    assert receipts["cached"]["reused"]
+                    now = started + timedelta(seconds=3)
+                if call_id == "after-baseline":
+                    assert receipts["focused-search"]["matches"]
+                    assert receipts["baseline"]["purpose"] == "baseline" and receipts["baseline"]["passed"]
+                if call_id == "edit":
+                    assert rejected_calls <= receipts.keys()
+                    assert receipts["focused-read"]["content"] == "expected = True\n"
+            calls.append(call_id)
+            return ModelResponse(tool_calls=[{"id": call_id, "name": name, "args": args}])
 
     async def verify(root, command, *, task_id):
         assert now > started + timedelta(seconds=supervisor.config.default_task_deadline_seconds)
-        assert (root / "app.py").read_text() == "from dependency import expected\n"
+        content = (root / "app.py").read_text()
+        if command.purpose == "baseline":
+            assert content.startswith("value_1 = 1\n")
+        else:
+            assert content == "from dependency import expected\n"
         return {"passed": True, "exit_code": 0, "output": "checked"}
 
     monkeypatch.setattr("mana_agent.gateway.mode_workflow.run_checkout_verification", verify)
@@ -1329,11 +1362,15 @@ def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monk
     result = workflow.start("session", "Fix app.py", mode=mode, repair=True, workflow=workflow_choice(mode=mode))
 
     assert result.status == "success", result.message
-    assert calls == [name for name, _ in selections]
+    assert calls == [call_id for call_id, _, _ in selections]
     assert len(warnings) == 1
     task_id = result.data["task_id"]
     child, = workflow.board.list_tasks(parent_task_id=task_id)
     assert all(supervisor.get_task(task).deadline_at is None for task in (task_id, child.task_id))
+    receipts = ToolQueueStore(workflow.board.store.db).operation_receipts(child.task_id)
+    assert rejected_calls.isdisjoint(row["tool_call_id"] for row in receipts)
+    saved_progress = workflow.board.get_task(task_id).mode_workflow["adaptive_continuation"]["native_adaptive_progress"]
+    assert not saved_progress["recovering"] and not saved_progress["recovery_episode"]
     assert supervisor.get_verified_execution_result(child.task_id).is_verified
 
 
@@ -1464,7 +1501,7 @@ def test_adaptive_coding_resumes_after_a_model_wait_failure(mode_gateway, monkey
                 assert any("same assignment" in message.content for message in messages)
                 assert any('"stale": true' in message.content for message in messages)
                 assert "read_file" in self.offered
-                assert "investigate_repository" not in self.offered
+                assert "investigate_repository" in self.offered
                 results = {message.tool_call_id: json.loads(message.content) for message in messages
                            if message.role == "tool"}
                 assert results["missing"]["error_code"] == "file_not_found"

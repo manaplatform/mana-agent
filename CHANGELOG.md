@@ -6,6 +6,22 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-28 — Keep realtime Internal AUTO and DEBUG recovery active after
+  additional repository findings or a passing baseline. Preserve both as
+  evidence for the model's next diagnostic or edit. User-owned check is
+  `python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k realtime_recovery_keeps_working`.
+- 2026-12-27 — Keep fresh source observations while replanning realtime
+  Internal AUTO and DEBUG write tasks that stall in unfocused inspection.
+  Recovery requires a specific evidence need for further scoped inspection
+  and uses settled findings, diagnostics, and edits to resume progress.
+  User-owned check is
+  `python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/coding/test_scoped_evidence_tools.py -k 'realtime_recovery_keeps_working or recovery_rejects_an_unfocused_inspection'`.
+- 2026-12-27 — Reuse current file evidence when an investigation citation
+  matches the live source hash, keep `file_evidence` on compact adaptive
+  read results, and leave `investigate_repository` offered after a coding
+  resume. Replace `datetime.utcnow()` with timezone-aware UTC timestamps.
+  User-owned checks are
+  `venv/bin/python -m pytest -q tests/coding/test_investigation_engines.py tests/gateway/test_debug_plan_mode_contract.py -k 'investigation_uses_selected_engine or adaptive_coding_resumes_after_a_model_wait_failure or adaptive_coding_corrects_evidence_reference'`.
 - 2026-12-27 — Credit novel goal-relevant Coding observations after source
   becomes available for editing. Associate partial batch-search output with
   its selected query, report one recovery notice per continuous stall, and
