@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Check, KeyRound, RefreshCw } from 'lucide-react'
-import type { Permission, RuntimePreferences, Settings } from '../../contracts'
+import type { ModelCapabilities, Permission, RuntimePreferences, Settings } from '../../contracts'
 import { Button } from '../components/ui/button'
 import { ModelSelect, useModelCatalog } from '../model-selector'
 import { errorMessage, Feedback, LoadError, Loading, NumberField, Row, Section, validRange, type FeedbackValue } from './controls'
@@ -13,6 +13,40 @@ const roles = [
   ['fast_model', 'Fast/Tool model', 'Tool execution and lightweight tasks.'],
 ] as const
 
+function useSelectedModelCapabilities(preferences?: RuntimePreferences) {
+  const { provider, model, coding_model, fast_model, engine } = preferences ?? {}
+  const [refresh, setRefresh] = useState(0)
+  const requested = useRef(0)
+  const [reply, setReply] = useState<{ selection: string; refresh: number; data: ModelCapabilities }>()
+  const selection = JSON.stringify([provider, model, coding_model, fast_model, engine])
+  useEffect(() => {
+    if (!provider || !engine || !(model || coding_model || fast_model)) return
+    let current = true
+    const check = async (force = false) => {
+      try {
+        const data = await window.mana.modelCapabilities({
+          provider, engine, model: model ?? '', coding_model: coding_model ?? '', fast_model: fast_model ?? '', force,
+        })
+        if (!current) return
+        setReply({ selection, refresh, data })
+        if (data.refresh_at) timer = window.setTimeout(() => { void check() }, Math.max(1000, Date.parse(data.refresh_at) - Date.now()))
+      } catch {
+        if (current) timer = window.setTimeout(() => { void check() }, 60_000)
+      }
+    }
+    let timer = window.setTimeout(() => {
+      const force = requested.current !== refresh
+      requested.current = refresh
+      void check(force)
+    }, 150)
+    return () => { current = false; window.clearTimeout(timer) }
+  }, [provider, model, coding_model, fast_model, engine, selection, refresh])
+  return {
+    diagnostics: reply?.selection === selection && reply.refresh === refresh ? reply.data.diagnostics : undefined,
+    refresh: () => setRefresh((value) => value + 1),
+  }
+}
+
 export function useRuntimeSettings(section: SectionId, refreshProviders: () => Promise<void>) {
   const [draft, setDraft] = useState<RuntimePreferences>()
   const [saved, setSaved] = useState<RuntimePreferences>()
@@ -23,6 +57,7 @@ export function useRuntimeSettings(section: SectionId, refreshProviders: () => P
   const savedModels = saved?.provider === draft?.provider ? saved : undefined
   const modelsChanged = !!draft && (!savedModels || roles.some(([role]) => draft[role] !== savedModels[role]))
   const catalog = useModelCatalog(section === modelsSection || modelsChanged ? draft?.provider ?? '' : '')
+  const capabilities = useSelectedModelCapabilities(section === modelsSection ? draft : undefined)
   useEffect(() => { if (section === modelsSection) setModelsVisited(true) }, [section])
 
   const load = useCallback(async () => {
@@ -88,7 +123,7 @@ export function useRuntimeSettings(section: SectionId, refreshProviders: () => P
     finally { setSaving(false) }
   }
 
-  return { draft, savedModels, loadError, feedback, saving, modelsVisited, catalog, dirty, invalid,
+  return { draft, savedModels, loadError, feedback, saving, modelsVisited, catalog, capabilities, dirty, invalid,
     set, selectProvider, submit, cancel, load }
 }
 
@@ -107,7 +142,7 @@ function Models({ editor, providers, providerError, retryProviders, onCredential
   const [saving, setSaving] = useState(false)
   const [feedback, setFeedback] = useState<FeedbackValue>()
   const keyInput = useRef<HTMLInputElement>(null)
-  const { draft, catalog, savedModels } = editor
+  const { draft, catalog, capabilities, savedModels } = editor
   useLayoutEffect(() => {
     onCredentialDirty(hasKey)
     return () => onCredentialDirty(false)
@@ -118,6 +153,7 @@ function Models({ editor, providers, providerError, retryProviders, onCredential
   const allProviders = providers ?? noProviders
   const selected = allProviders.find(({ id }) => id === draft.provider)
   const credential = allProviders.find(({ id }) => id === editing)
+  const refreshModels = () => { catalog.refresh(); capabilities.refresh() }
 
   const openCredential = (id: string) => {
     if (id === editing) {
@@ -145,7 +181,7 @@ function Models({ editor, providers, providerError, retryProviders, onCredential
         return
       }
       closeCredential()
-      if (editing === draft.provider) catalog.refresh()
+      if (editing === draft.provider) refreshModels()
       try {
         await retryProviders()
         setFeedback({ tone: 'success', text: 'Credential saved.' })
@@ -206,15 +242,23 @@ function Models({ editor, providers, providerError, retryProviders, onCredential
         <p role="status" data-tone={catalog.error ? 'error' : undefined}>
           {catalog.loading ? 'Fetching models…' : catalog.error || (catalog.models.length ? '' : 'No compatible models discovered.')}
         </p>
-        <Button type="button" disabled={!draft.provider || saving || editor.saving || catalog.loading} onClick={catalog.refresh}>
+        <Button type="button" disabled={!draft.provider || saving || editor.saving || catalog.loading} onClick={refreshModels}>
           <RefreshCw size={14} aria-hidden="true" /> Refresh models
         </Button>
       </div>
-      {roles.map(([role, label, description]) => <Row key={role} label={label} htmlFor={'settings-' + role} description={description}>
-        <ModelSelect id={'settings-' + role} describedBy={'settings-' + role + '-description'} label={label} value={draft[role]}
-          select={(value) => editor.set(role, value)} models={catalog.models} savedValue={savedModels?.[role]}
-          placeholder={role === 'model' ? 'Select a model' : 'Use Main model'} disabled={saving || editor.saving} />
-      </Row>)}
+      {roles.map(([role, label, description]) => {
+        const id = 'settings-' + role
+        const diagnostic = capabilities.diagnostics?.[role]
+        return <Row key={role} label={label} htmlFor={id} description={description}>
+          <div className="settings-model-assignment">
+            <ModelSelect id={id} describedBy={id + '-description' + (diagnostic ? ' ' + id + '-diagnostic' : '')}
+              label={label} value={draft[role]} select={(value) => editor.set(role, value)} models={catalog.models}
+              savedValue={savedModels?.[role]} showCapabilities={false}
+              placeholder={role === 'model' ? 'Select a model' : 'Use Main model'} disabled={saving || editor.saving} />
+            {diagnostic && <p id={id + '-diagnostic'} role="status">{diagnostic}</p>}
+          </div>
+        </Row>
+      })}
     </Section>
     <p className="settings-callout"><KeyRound size={16} aria-hidden="true" /> Desktop saves provider keys to the system credential store.
       Model assignments are shared with the CLI and TUI.</p>

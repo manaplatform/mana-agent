@@ -29,7 +29,7 @@ const allowed = new Set([
   'execution.start', 'execution.inspect', 'execution.steer', 'execution.cancel', 'execution.preview', 'execution.pause', 'execution.resume',
   'canvas.surfaces', 'canvas.action', 'canvas.close',
   'execution.approve', 'execution.respond', 'execution.content', 'taskboard.read', 'git.status', 'git.diff',
-  'settings.read', 'settings.models', 'settings.preferences', 'inbox.list', 'computer.read',
+  'settings.read', 'settings.models', 'settings.model_capabilities', 'settings.preferences', 'inbox.list', 'computer.read',
 ])
 const idPattern = /^[a-zA-Z0-9_-]{1,100}$/
 let window: BrowserWindow
@@ -273,7 +273,7 @@ ipcMain.handle('mana:runtime', async (event, method: unknown, values: unknown) =
     try { return await runtime.call(method, params) }
     finally { cancellingTurns.delete(active.turn) }
   }
-  if (!['project.list', 'settings.read', 'settings.models', 'settings.preferences'].includes(method)) verifyProject(params)
+  if (!['project.list', 'settings.read', 'settings.models', 'settings.model_capabilities', 'settings.preferences'].includes(method)) verifyProject(params)
   if (method === 'session.watch') {
     if (!project || typeof params.session !== 'string' || !idPattern.test(params.session)) throw new Error('Invalid session.')
     watchedSession = { project: project.id, session: params.session }

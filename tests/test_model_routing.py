@@ -58,6 +58,16 @@ def test_main_model_selects_even_when_candidate_is_more_expensive():
     assert {item["id"] for item in selected.decision_model.calls[0]["candidates"]} == {"fixture/cheap", "fixture/strong", "fixture/verifier"}
 
 
+def test_provider_bound_routing_does_not_offer_a_different_provider():
+    other = replace(CHEAP, provider="another-provider")
+    decision_model = SelectionModel(STRONG.key)
+    selected = ModelRouter([other, STRONG], decision_model=decision_model)
+    decision = selected.route(request(provider_constraint=STRONG.provider))
+    call, = decision_model.calls
+    assert decision.provider == STRONG.provider
+    assert [candidate["id"] for candidate in call["candidates"]] == [STRONG.key]
+
+
 def test_main_model_can_choose_a_verifier_with_no_execution_role():
     verifier = replace(VERIFIER, supported_roles=frozenset({"verifier"}))
     decision_model = SelectionModel("fixture/strong", mode="single_with_verification", verifier=verifier.key)
@@ -224,7 +234,8 @@ def test_missing_repository_metadata_is_empty(tmp_path):
 
 
 def test_unknown_names_do_not_get_maintained_capabilities(monkeypatch):
-    monkeypatch.setattr("mana_agent.model_routing.profiles.resolve_model_capability", lambda provider, model: NativeProfile(provider=provider, model_id=model))
+    monkeypatch.setattr("mana_agent.model_routing.profiles.resolve_model_capability",
+                        lambda provider, model, **_: NativeProfile(provider=provider, model_id=model))
     candidate = configured_profiles([{"provider": "openai", "model_id": "gpt-6-luna"}])[0]
     assert candidate.context_window == 0
     assert not candidate.can_tool_call

@@ -44,6 +44,17 @@ def _settings(**values) -> Settings:
     return Settings(**defaults)
 
 
+def test_routing_initialization_does_not_inventory_the_repository(tmp_path, monkeypatch):
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "home"))
+
+    def unexpected(*_args):
+        pytest.fail("Routing initialization should not inventory the repository")
+
+    monkeypatch.setattr("mana_agent.model_routing.repository.RepositoryMetadataInspector.inspect", unexpected)
+    authority = GatewayRoutingAuthority(tmp_path, settings=_settings(), profiles=[_profile("one", "selected", reliability=.95, cost=1)])
+    assert not authority.repository.fingerprint
+
+
 def test_gateway_authority_persists_every_invocation_and_emits_events(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

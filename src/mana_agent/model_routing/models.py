@@ -64,6 +64,12 @@ INTERNAL_MODEL_CONFIGURATION_KEYS = frozenset(
         "capability_descriptor",
         "token_profile_confidence",
         "pricing_known",
+        "configured_price_overrides",
+        "configured_capability_overrides",
+        "configured_capability_tools",
+        "configured_capability_patch",
+        "configured_capability_verify",
+        "token_prices",
     }
 )
 
@@ -312,6 +318,7 @@ class RoutingRequest:
     assignment_only: bool = False
     allow_learned_selection: bool = False
     explicit_model: bool = False
+    provider_constraint: str = ""
 
     def __post_init__(self) -> None:
         if not self.role.strip() or not self.task_description.strip() or not self.task_type.strip():

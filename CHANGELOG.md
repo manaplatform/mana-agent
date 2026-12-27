@@ -6,6 +6,15 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-27 — Discover capabilities, token limits, supported API protocols and
+  available prices for model selections in the background. Replace the TUI
+  capability tab with inline diagnostics and integrate matching diagnostics into
+  Desktop Models & Providers. Reuse current endpoint-scoped evidence in routing
+  and token accounting. Start gateway routing without a provider-wide refresh
+  or repository inventory. User-owned verification is
+  `venv/bin/python -m pytest -q tests/llm/test_selected_model_capabilities.py tests/llm/test_discovery_and_probes.py tests/test_model_routing.py tests/gateway/test_routing_authority.py tests/test_tui_startup.py`
+  and `npm --prefix apps/desktop run build && npm --prefix apps/desktop run test:e2e -- tests/model-selector.spec.ts`.
+  See [automatic settings discovery](docs/native-llm-engine.md#configuration-workflow).
 - 2026-12-27 — Refactor supervised realtime Internal AUTO and DEBUG. Keep
   repository investigation optional, reuse the validated model assignment
   and stable tool definitions, and schedule model-selected groups by their

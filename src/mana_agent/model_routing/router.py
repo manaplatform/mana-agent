@@ -124,6 +124,7 @@ class ModelRouter:
                     unsupported_caps.append(cap)
         from mana_agent.llm.probes import is_probe_authorized
         from mana_agent.config.settings import Settings
+        from mana_agent.model_routing.profiles import current_routing_evidence, routing_capability_evidence
         settings = getattr(self, "settings", None) or Settings()
         probe_ok = any(is_probe_authorized(settings, profile.provider, profile.model_id, c) for c in (unknown_caps + stale_caps))
         recovery_action = (
@@ -157,16 +158,28 @@ class ModelRouter:
         settings = getattr(self, "settings", None) or Settings()
         discovery_service = self.metadata_discovery or ModelDiscoveryService()
         updated_profiles = list(self.profiles)
+        native_capabilities = {"patch": "tool_calling", "repository_read": "tool_calling",
+            "repository_write": "tool_calling", "shell": "tool_calling", "tool_calls": "tool_calling",
+            "parallel_tools": "parallel_tool_calls", "native_structured_output": "native_structured_output",
+            "streaming": "streaming", "reasoning": "reasoning"}
+        required_evidence = {native_capabilities[name] for name in request.required_capabilities if name in native_capabilities}
+        if request.required_tools:
+            required_evidence.add("tool_calling")
 
         for idx, profile in enumerate(updated_profiles):
             check_runtime_startup()
+            if request.provider_constraint and request.provider_constraint != profile.provider:
+                continue
             desc = getattr(profile, "capability_descriptor", None)
+            overrides = profile.configuration.get("configured_capability_overrides")
+            if overrides is not None:
+                desc = routing_capability_evidence(profile.provider, profile.model_id, overrides)
+                profile = current_routing_evidence(profile, desc)
+                updated_profiles[idx] = profile
             needs_refresh = (
                 desc is None
-                or not desc.is_known
-                or not (desc.supports("input_text", allow_stale=True) and desc.supports("output_text", allow_stale=True))
-                or (desc.context_window is None or desc.max_output_tokens is None)
-                or any(desc.fact(c).state is CapabilityState.UNKNOWN for c in request.required_capabilities)
+                or any(desc.fact(name).state in {CapabilityState.UNKNOWN, CapabilityState.STALE}
+                       for name in required_evidence | {"input_text", "output_text", "context_window", "max_output_tokens"})
             )
             if not needs_refresh:
                 continue
@@ -190,7 +203,9 @@ class ModelRouter:
                                   operation_id=operation, metadata=metadata,
                                   duration_ms=int((monotonic() - started) * 1000))
             check_runtime_startup()
-            if refreshed is not None:
+            if overrides is not None:
+                desc = routing_capability_evidence(profile.provider, profile.model_id, overrides)
+            elif refreshed is not None:
                 desc = refreshed
             elif desc is None:
                 desc = resolve_model_capability(profile.provider, profile.model_id)
@@ -209,23 +224,28 @@ class ModelRouter:
                 if (runtime_startup_cancellation() is None and not desc.supports(cap, allow_stale=True)
                         and is_probe_authorized(settings, profile.provider, profile.model_id, cap)):
                     try:
-                        from mana_agent.llm.engine import NativeLLMEngine
+                        from mana_agent.llm.engine import create_model
                         from mana_agent.config.inference_provider import resolve_inference_connection
                         conn = resolve_inference_connection(settings, provider=profile.provider, require_api_key=False)
-                        engine = NativeLLMEngine(
+                        engine = create_model(
                             provider=profile.provider,
                             model=profile.model_id,
                             api_key=conn.api_key,
                             base_url=conn.base_url,
+                            default_headers=conn.headers,
+                            default_query=conn.query_params,
                         )
                         probe = run_capability_probe(engine, cap, authorized=True)
                         asyncio.run(control.wait(probe) if control is not None else probe)
-                        desc = resolve_model_capability(profile.provider, profile.model_id)
+                        desc = (routing_capability_evidence(profile.provider, profile.model_id, overrides)
+                                if overrides is not None else resolve_model_capability(profile.provider, profile.model_id))
                     except Exception:
                         if control is not None:
                             control.remaining()
 
-            if desc is not None and desc.is_known:
+            if overrides is not None:
+                updated_profiles[idx] = current_routing_evidence(profile, desc)
+            elif desc is not None and desc.is_known:
                 pricing = desc.catalog_pricing
                 pricing_known = all(profile.configuration.get(s, pricing.get(f)) is not None for s, f in
                     (("input_cost_per_million", "input"), ("output_cost_per_million", "output")))
@@ -606,7 +626,7 @@ class ModelRouter:
         ):
             return None
         profile = next((item for item in self.profiles if item.key == selected), None)
-        if profile is None or profile.source_level == "pinned":
+        if profile is None or profile.source_level == "pinned" or profile.provider != baseline.provider:
             return None
         resource = self._resource_score(profile, request)
         if self._reject(profile, request, resource):
@@ -639,6 +659,8 @@ class ModelRouter:
 
     def _reject(self, profile: ModelProfile, request: RoutingRequest, resource: RoutingResourceScore) -> list[str]:
         reasons: list[str] = []
+        if request.provider_constraint and request.provider_constraint != profile.provider:
+            reasons.append("The existing routing assignment is bound to a different provider")
         if not profile.available:
             reasons.append("model is unavailable")
         if self.resource_availability is not None:
@@ -662,7 +684,7 @@ class ModelRouter:
         )
         if requires_token_accounting and (profile.context_window <= 0 or profile.max_output_tokens <= 0):
             reasons.append("context/output limits are UNKNOWN")
-        pricing_known = bool(
+        pricing_known = bool(profile.configuration.get("pricing_known")) if "token_prices" in profile.configuration else bool(
             profile.configuration.get("pricing_known")
             or profile.input_cost_per_million > 0
             or profile.output_cost_per_million > 0
@@ -678,6 +700,10 @@ class ModelRouter:
         if desc is not None:
             if desc.is_unsupported("input_text") or desc.is_unsupported("output_text"):
                 reasons.append("Text capability is explicitly unsupported")
+            elif "configured_capability_overrides" in profile.configuration and not all(
+                desc.supports(name) for name in ("input_text", "output_text")
+            ):
+                reasons.append("Text capability evidence is absent or expired")
             elif requires_token_accounting and (not desc.context_window or not desc.max_output_tokens):
                 reasons.append("Text or token-limit evidence is absent or expired")
         missing_tools = request.required_tools - profile.supported_tools
@@ -763,7 +789,7 @@ class ModelRouter:
         else:
             unit_cost = (
                 (profile.input_cost_per_million + profile.output_cost_per_million) / 2
-                if profile.input_cost_per_million or profile.output_cost_per_million
+                if profile.configuration.get("pricing_known") or profile.input_cost_per_million or profile.output_cost_per_million
                 else profile.logical_cost_per_1k_tokens
             )
             cost_score = 1.0 / (1.0 + max(0.0, unit_cost))

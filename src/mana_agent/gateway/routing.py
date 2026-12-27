@@ -20,15 +20,13 @@ if TYPE_CHECKING:
     from mana_agent.gateway.entry_routing import EntryRoutingControl
     from mana_agent.execution_supervisor.models import AttemptRecord, EscrowResult, TaskRecord, VerificationReport
 
-from mana_agent.config.model_capabilities import resolve_model_capability
 from mana_agent.config.settings import Settings, mana_home
-from mana_agent.config.catalog_service import ModelCatalogService
-from mana_agent.config.inference_provider import resolve_inference_connection
 from mana_agent.llm.discovery import ModelDiscoveryService
 from mana_agent.model_routing.history import JsonlRoutingHistory
 from mana_agent.model_routing.models import (
     Complexity,
     ModelProfile,
+    RepositoryMetadata,
     RiskLevel,
     RoutingDecision,
     RoutingFailure,
@@ -37,7 +35,6 @@ from mana_agent.model_routing.models import (
     RoutingRequest,
 )
 from mana_agent.model_routing.profiles import configured_profiles, profiles_from_legacy_configuration
-from mana_agent.model_routing.repository import RepositoryMetadataInspector
 from mana_agent.model_routing.router import ModelRouter
 from mana_agent.model_routing.rollout import RolloutConfig, RoutingRollout
 from mana_agent.model_routing.telemetry import (
@@ -82,13 +79,13 @@ class GatewayRoutingAuthority:
             raise GatewayRoutingError(
                 "Gateway-wide model routing enforcement is disabled. No model action was executed."
             )
-        if profiles is None and refresh_metadata_on_init:
-            self._refresh_configured_metadata()
         candidates = tuple(profiles) if profiles is not None else self._configured_profiles()
         if not candidates:
             raise GatewayRoutingError(
                 "No model profiles are configured for gateway routing. No fallback model was selected."
             )
+        if profiles is None and refresh_metadata_on_init:
+            self.metadata_discovery.warm_public_catalog()
         self.policy = self._policy()
         self.decision_path = decision_path or (mana_home() / "routing" / "telemetry.sqlite3")
         if self.decision_path.suffix == ".jsonl":
@@ -113,7 +110,9 @@ class GatewayRoutingAuthority:
         self.metadata_discovery.bind_routing_models([(profile.provider, profile.model_id) for profile in candidates])
         self.router.metadata_discovery = self.metadata_discovery
         self.router.settings = self.settings
-        self.repository = RepositoryMetadataInspector().inspect(self.root)
+        # Routing can consume scoped caller metadata without making repository
+        # inventory a prerequisite for startup or a turn unrelated to code.
+        self.repository = RepositoryMetadata()
         self.event_sink = event_sink
         self.context_cost_governor: Any | None = None
         self._spirit_by_task: dict[str, SpiritRef] = {}
@@ -156,8 +155,6 @@ class GatewayRoutingAuthority:
             router.metadata_discovery = self.metadata_discovery
             router.settings = self.settings
             self.router = router
-            if self.context_cost_governor is not None:
-                self.context_cost_governor.register_model_profiles(candidates)
         router.context_cost_governor = self.context_cost_governor
         invocation_id = request.request_id or f"route_req_{uuid.uuid4().hex}"
         budgets = (
@@ -200,6 +197,8 @@ class GatewayRoutingAuthority:
                 raise GatewayRoutingError("Router returned an invalid decision identity. No model action was executed.")
             if self.context_cost_governor is not None:
                 try:
+                    if self._uses_configured_profiles:
+                        self.context_cost_governor.register_model_profiles(router.profiles)
                     self.context_cost_governor.reserve_routing_children(decision)
                 except ValueError as exc:
                     raise GatewayRoutingError(
@@ -300,6 +299,7 @@ class GatewayRoutingAuthority:
             request,
             request_id="",
             previous_verification_failed=verification_failed,
+            provider_constraint=previous_decision.provider,
         ), fallback_of_decision_id=previous_decision.decision_id, fallback_reason=str(failure_kind or "provider_error"))
 
     def latest(self, *, session_id: str = "", task_id: str = "") -> dict[str, Any] | None:
@@ -454,63 +454,14 @@ class GatewayRoutingAuthority:
         if row and row.rollout.applied and task.assigned_model in (row.selected_key, row.selected_model):
             self.history.journal.rollback(row, "security_or_authorization_violation")
 
-    def _refresh_configured_metadata(self) -> None:
-        from concurrent.futures import ThreadPoolExecutor
-        from mana_agent.llm.discovery import ModelDiscoveryService
-        from mana_agent.config.user_config import load_model_cache, get_setting
-        from mana_agent.config.provider_registry import split_qualified_model_id
-        from datetime import datetime, timedelta, timezone
-        ai_provider = getattr(self.settings, "mana_ai_provider", "openai") or "openai"
-        configured_providers = getattr(self.settings, "mana_configured_providers", ["openai"]) or ["openai"]
-        candidate_providers = set()
-        raw_profiles = getattr(self.settings, "mana_model_profiles", []) or []
-        if isinstance(raw_profiles, str):
-            try:
-                import json
-                raw_profiles = json.loads(raw_profiles)
-            except Exception:
-                raw_profiles = []
-        if isinstance(raw_profiles, list):
-            for item in raw_profiles:
-                if isinstance(item, dict):
-                    p = item.get("provider") or split_qualified_model_id(item.get("model_id") or item.get("model") or "")[0]
-                    if p:
-                        candidate_providers.add(p)
-        for setting_name in ("mana_primary_model", "openai_chat_model", "mana_codex_model",
-                             "MODEL_LEVEL_1_FAST_TOOL", "MODEL_LEVEL_2_CODING", "MODEL_LEVEL_3_HIGH_REASONING",
-                             "MANA_MODEL_MAIN", "MANA_MODEL_HEAD_DECISION"):
-            val = str(getattr(self.settings, setting_name, None) or get_setting(setting_name, "") or "").strip()
-            if val:
-                p = split_qualified_model_id(val, default_provider=ai_provider)[0]
-                if p:
-                    candidate_providers.add(p)
-        providers = list(dict.fromkeys([ai_provider, *configured_providers, *sorted(candidate_providers)]))
-        connections = [resolve_inference_connection(self.settings, provider=provider, require_api_key=False) for provider in providers]
-        def refresh(connection):
-            if not connection.api_key:
-                return
-            cached = load_model_cache(connection.provider, connection.base_url)
-            if cached:
-                try:
-                    created = datetime.fromisoformat(cached.created_at)
-                    if created.tzinfo and created + timedelta(hours=24) > datetime.now(timezone.utc):
-                        return
-                except ValueError:
-                    pass
-            ModelDiscoveryService().discover_models(provider=connection.provider, base_url=connection.base_url, api_key=connection.api_key)
-        with ThreadPoolExecutor(max_workers=2) as workers:
-            futures = [workers.submit(refresh, connection) for connection in connections]
-            for future in futures:
-                try:
-                    future.result()
-                except Exception as exc:
-                    self._metadata_errors = [*getattr(self, "_metadata_errors", []), type(exc).__name__]
-
     def _configured_profiles(self) -> tuple[ModelProfile, ...]:
         explicit = configured_profiles(getattr(self.settings, "mana_model_profiles", []))
         if explicit:
             return explicit
-        return profiles_from_legacy_configuration(global_model=str(getattr(self.settings, "mana_primary_model", None) or getattr(self.settings, "openai_chat_model", "") or ""),
+        configured = getattr(self.settings, "mana_primary_model", "")
+        if not configured and "openai_chat_model" in getattr(self.settings, "model_fields_set", {"openai_chat_model"}):
+            configured = getattr(self.settings, "openai_chat_model", "")
+        return profiles_from_legacy_configuration(global_model=str(configured or ""),
             default_provider=getattr(self.settings, "mana_ai_provider", "openai") or "openai")
 
     def _policy(self) -> RoutingPolicy:

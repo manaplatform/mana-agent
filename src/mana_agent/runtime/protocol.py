@@ -104,6 +104,14 @@ class ModelCatalogRequest(Parameters):
     provider: Identifier
 
 
+class ModelCapabilitiesRequest(ModelCatalogRequest):
+    model: str = Field(default="", max_length=250)
+    coding_model: str = Field(default="", max_length=250)
+    fast_model: str = Field(default="", max_length=250)
+    engine: Literal["internal", "external"]
+    force: bool = False
+
+
 class OpenProject(Parameters):
     directory: str = Field(min_length=1, max_length=4096)
 
@@ -280,6 +288,7 @@ METHODS = {
     "git.apply": GitApply,
     "settings.read": Parameters,
     "settings.models": ModelCatalogRequest,
+    "settings.model_capabilities": ModelCapabilitiesRequest,
     "settings.credential": Credential,
     "settings.preferences": Parameters,
     "settings.configure": RuntimePreferences,

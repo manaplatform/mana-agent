@@ -94,7 +94,7 @@ class NativeLLMEngine:
         updated.metadata_discovery = self.metadata_discovery
         self.__dict__.update(updated.__dict__)
 
-    def profile(self, parameters: dict[str, Any] | None = None):
+    def profile(self, parameters: dict[str, Any] | None = None, *, observed_only: bool = False):
         scoped_parameters = dict(self.parameters if parameters is None else parameters)
         if parameters is not None:
             for name in ("stream", "max_output_tokens", "max_tokens", "max_completion_tokens"):
@@ -106,7 +106,7 @@ class NativeLLMEngine:
             transport=self.endpoint, configuration={"parameters": scoped_parameters,
                 "headers_revision": hashlib.sha256(json.dumps(self.headers, sort_keys=True).encode()).hexdigest(),
                 "query_revision": hashlib.sha256(json.dumps(self.query, sort_keys=True).encode()).hexdigest()},
-            credential_revision=hashlib.sha256(self.api_key.encode()).hexdigest())
+            credential_revision=hashlib.sha256(self.api_key.encode()).hexdigest(), observed_only=observed_only)
 
     def _request(self, messages: Any, *, schema: Any = None, continuation: Any = None,
                  realtime_context: RealtimeCodingContext | None = None, **options: Any) -> InferenceRequest:
@@ -160,7 +160,7 @@ class NativeLLMEngine:
             elif mode not in {"auto", "required", "none"}:
                 raise CapabilityError("Choose auto, required, none, or a registered function")
             if not profile.supports_value("tool_choice", mode):
-                raise CapabilityError(f"Tool-choice mode {mode} lacks current evidence. Configure or probe it in model settings.")
+                raise CapabilityError(f"Tool-choice mode {mode} lacks current evidence. Choose a model with verified support or supply an explicit capability override.")
         if schema is not None:
             required.append("native_structured_output")
         if parameters.get("reasoning_effort") is not None:
@@ -562,7 +562,7 @@ class NativeLLMEngine:
                 extra += f" ({catalog_error})"
             raise CapabilityError(
                 f"{self.provider}/{self.model}: {detail}.{extra}. "
-                "Open model settings to refresh metadata, configure an override, or initiate a capability test."
+                "Check the provider connection or choose another model in settings."
             )
         except asyncio.CancelledError:
             status = "cancelled"
@@ -571,7 +571,7 @@ class NativeLLMEngine:
             detail = str(exc).strip() or "Model metadata refresh timed out"
             raise CapabilityError(
                 f"{self.provider}/{self.model}: {detail}. "
-                "Open model settings to refresh metadata, configure an override, or initiate a capability test."
+                "Check the provider connection or choose another model in settings."
             ) from exc
         finally:
             _emit_inference_activity("model.metadata", title=title, status=status, operation_id=operation_id,
@@ -903,6 +903,15 @@ def create_model(*, api_key: str, model: str, base_url: str | None = None, provi
     bare_model = model_id_for_provider(definition.id, model)
     mode = str(get_setting("MANA_LLM_API_MODE", "auto") or "auto")
     endpoint = inference_protocol_for_model(definition.id, bare_model, mode=mode)
+    headers = {**connection.headers, **(default_headers or {})}
+    query = {**connection.query_params, **(default_query or {})}
+    if mode == "auto":
+        from mana_agent.llm.registry import GLOBAL_CAPABILITY_REGISTRY, metadata_binding, observed_inference_protocol
+
+        binding = metadata_binding(definition.id, effective_base_url, hashlib.sha256(api_key.encode()).hexdigest(),
+            hashlib.sha256(json.dumps(headers, sort_keys=True).encode()).hexdigest(),
+            hashlib.sha256(json.dumps(query, sort_keys=True).encode()).hexdigest())
+        endpoint = observed_inference_protocol(GLOBAL_CAPABILITY_REGISTRY.get(definition.id, bare_model, binding), endpoint)
     timeout = float(options.pop("timeout", options.pop("request_timeout", 600)))
     attempts = int(options.pop("max_retries", 1)) + 1
     from mana_agent.model_routing.models import provider_request_overrides_from_configuration
@@ -913,6 +922,5 @@ def create_model(*, api_key: str, model: str, base_url: str | None = None, provi
     if effort and "reasoning_effort" not in parameters:
         parameters["reasoning_effort"] = effort
     return NativeLLMEngine(provider=definition.id, model=bare_model, api_key=api_key, base_url=effective_base_url,
-        endpoint=endpoint, headers={**connection.headers, **(default_headers or {})},
-        query={**connection.query_params, **(default_query or {})},
+        endpoint=endpoint, headers=headers, query=query,
         parameters=parameters, timeout=timeout, max_attempts=attempts)

@@ -14,6 +14,7 @@ from mana_agent.chat.attachments import ChatAttachment
 from mana_agent.chat.history import ChatHistory
 from mana_agent.commands import chat_cli, main_cli
 from mana_agent.commands.cli import app as cli
+from mana_agent.config.session import ConfigurationDraft
 from mana_agent.coding.facade import UnifiedCodingAgentFacade
 from mana_agent.gateway.chat_gateway import RichChatContext
 from mana_agent.llm.discovery import ModelDiscoveryService
@@ -186,6 +187,37 @@ def test_setup_checks_github_only_when_tab_opens(monkeypatch):
             await pilot.pause()
             assert tabs.active == "overview"
         assert cancelled.is_set()
+
+    asyncio.run(run())
+
+
+def test_setup_discovers_selected_models_inline_without_a_capability_tab(monkeypatch):
+    async def run():
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def inspect(_service, **request):
+            assert request["selections"]["high-model"].model == "fixture-model"
+            started.set()
+            await release.wait()
+            return {"diagnostics": {"fast-model": "Unsupported: Tool calling. Choose another model for this role."},
+                    "refresh_at": None}
+
+        monkeypatch.setattr("mana_agent.tui.configuration_app.inspect_selected_models", inspect)
+        values = {"MANA_AI_PROVIDER": "openai", "OPENAI_API_KEY": "fixture-key", "OPENAI_CHAT_MODEL": "fixture-model"}
+        app = ManaConfigurationApp(draft=ConfigurationDraft(original=dict(values), values=values))
+        async with app.run_test(size=(200, 40)) as pilot:
+            tabs = app.query_one(TabbedContent)
+            assert len(app.query("#model-capabilities")) == 0
+            await pilot.click(tabs.get_tab("models"))
+            await asyncio.wait_for(started.wait(), 3)
+            diagnostic = app.query_one("#fast-model-diagnostic", Static)
+            assert not diagnostic.display
+            release.set()
+            await pilot.pause()
+            assert diagnostic.display
+            assert "Unsupported: Tool calling" in str(diagnostic.renderable)
+            assert not app.query_one("#high-model-diagnostic", Static).display
 
     asyncio.run(run())
 

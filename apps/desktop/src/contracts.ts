@@ -40,6 +40,8 @@ export type Settings = {
 }
 export type CatalogModel = { id: string; capabilities: string[] }
 export type ProviderModels = { provider: string; models: CatalogModel[] }
+export type ModelCapabilitiesRequest = Pick<RuntimePreferences, 'provider' | 'model' | 'coding_model' | 'fast_model' | 'engine'> & { force?: boolean }
+export type ModelCapabilities = { diagnostics: Partial<Record<'model' | 'coding_model' | 'fast_model', string>>; refresh_at: string | null }
 export type ProjectView = 'evidence' | 'memory' | 'automations' | 'observability' | 'connectors' | 'fleet' | 'processes' | 'reports' | 'skills'
 export type RuntimePreferences = {
   activity: 'minimal' | 'normal' | 'verbose'; provider: string; model: string; coding_model: string; fast_model: string
@@ -186,6 +188,7 @@ export type DesktopAPI = {
   gitDiff(params: Scope & { path: string; staged: boolean }): Promise<{ diff: string }>
   settings(): Promise<Settings>
   models(provider: string): Promise<ProviderModels>
+  modelCapabilities(request: ModelCapabilitiesRequest): Promise<ModelCapabilities>
   preferences(): Promise<RuntimePreferences>
   configureRuntime(values: RuntimePreferences): Promise<{ saved?: boolean }>
   saveCredential(provider: string, key: string): Promise<{ saved?: boolean }>

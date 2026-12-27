@@ -288,7 +288,7 @@ def build_chat_stack(
         preserve_explicit_models=bool(cfg.pin_models or cfg.model or cfg.coding_model),
     )
     if cfg.interactive_tui:
-        mark_startup("repository_metadata_ready")
+        mark_startup("routing_authority_ready")
     context_cost_governor = ContextCostGovernor(
         session_id=session_id,
         repository_id=str(repository_id or ""),

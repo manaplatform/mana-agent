@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import getpass
 import logging
 import os
@@ -73,6 +74,7 @@ class DesktopRuntime:
         self._last_retention: float | None = None
         self._closing = False
         self._catalog_warmup_started = False
+        self._selected_model_discovery = ModelDiscoveryService()
         from mana_agent.runtime.integrations import DesktopIntegrations
 
         self.integrations = DesktopIntegrations(self)
@@ -813,6 +815,20 @@ class DesktopRuntime:
             for model in filter_models(descriptors, ModelPurpose.AGENT)
             if len(model.id) <= 250 and api_key not in model.id
         ]}
+
+    def settings_model_capabilities(self, params: p.ModelCapabilitiesRequest) -> dict:
+        from mana_agent.config.selected_model_capabilities import (
+            TEXT_REQUIREMENTS, TOOL_REQUIREMENTS, SelectedModel, inspect_selected_models,
+        )
+
+        api_key, base_url = credentials_from_mapping(load_effective_settings(), provider=params.provider)
+        coding_requirements = TOOL_REQUIREMENTS if params.engine == "internal" else ()
+        return asyncio.run(inspect_selected_models(self._selected_model_discovery, provider=params.provider,
+            base_url=base_url, api_key=api_key, force=params.force, selections={
+                "model": SelectedModel(params.model, TEXT_REQUIREMENTS),
+                "coding_model": SelectedModel(params.coding_model or params.model, coding_requirements),
+                "fast_model": SelectedModel(params.fast_model or params.model, TOOL_REQUIREMENTS),
+            }))
 
     def close(self) -> None:
         with self._lock:

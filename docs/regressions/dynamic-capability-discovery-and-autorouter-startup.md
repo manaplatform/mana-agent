@@ -122,7 +122,33 @@ The [native inference engine](../../src/mana_agent/llm/engine.py) now runs its e
 
 **Do not reintroduce** decision capability checks ahead of metadata refresh, or treat a cached token limit as current solely because it has a numerical value.
 
-Run `venv/bin/python -m pytest -q tests/llm/test_engine.py -k entry_route_refreshes_capability_evidence` to check same-model recovery, expired token limits, and failure before inference when text output is still unverified. Restart Mana and resend the original request to verify the live provider path. To recover on an older build, open `mana-agent --configure`, select OpenRouter, then use **Model capabilities → Refresh metadata** for `deepseek/deepseek-v4.1-flash`. The agent did not run the tests or replay the live request.
+Run `venv/bin/python -m pytest -q tests/llm/test_engine.py -k entry_route_refreshes_capability_evidence` to check same-model recovery, expired token limits, and failure before inference when text output is still unverified. Restart Mana and resend the original request to verify the live provider path. On the current build, select the model in terminal **Model routing** or Desktop **Models & Providers** to trigger discovery. The agent did not run the tests or replay the live request.
+
+### Automatic discovery from model settings
+
+The terminal wizard previously required an exact model ID in a separate tab to
+refresh evidence. An authenticated model list could be current while evidence
+needed for tool use was missing or expired. Separately, a provider pricing
+object with one missing field produced a zero price for that field. A new
+gateway also refreshed all configured providers and inventoried the repository
+before it knew what context the task needed.
+
+The settings selectors now request background discovery for their active
+assignments. Provider credentials and endpoint bind each observation. Fresh
+evidence is reused, and settings schedule a check at expiry. The shared registry
+retains observed token limits, protocol metadata, capabilities and prices.
+Routing treats absent prices as unknown, keeps retries on the assigned provider,
+and accepts repository context supplied by the caller. Persisted explicit
+overrides still apply. Previously cached prices without provenance require one
+metadata refresh to establish current evidence.
+
+**Do not reintroduce** mandatory inventory at gateway startup, model-name
+capability grants, implicit zero prices, or automatic paid probes from settings.
+Fixtures cover stale and current evidence, exact endpoint matching, absent price
+fields, provider-bound routing and inline TUI and Desktop behavior. Run
+`venv/bin/python -m pytest -q tests/llm/test_selected_model_capabilities.py tests/llm/test_discovery_and_probes.py tests/test_model_routing.py tests/gateway/test_routing_authority.py tests/test_tui_startup.py`
+and `npm --prefix apps/desktop run build && npm --prefix apps/desktop run test:e2e -- tests/model-selector.spec.ts`.
+Runtime verification remains pending.
 
 ## Stale tool calling with a fresh catalog
 

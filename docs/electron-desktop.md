@@ -472,8 +472,11 @@ Verify with `npm --prefix apps/desktop run build` and
 ## Provider credentials and models
 
 In **Settings → Models & Providers**, select an inference provider and choose Main,
-Coding, and Fast/Tool models from its fetched catalog. **Refresh models**
-reloads that provider's models. Coding and Fast/Tool can inherit the Main model.
+Coding, and Fast/Tool models from its fetched catalog. Capability and pricing
+metadata for the selected models loads in the background. **Refresh models**
+reloads the provider catalog and requests a fresh evidence check. A diagnostic
+appears next to a selection when its role requires missing or unsupported
+capability evidence. Coding and Fast/Tool can inherit the Main model.
 Saving the selection updates the shared configuration used by
 `mana-agent configure`. The chat composer uses that configuration by default
 and supports an explicit provider and model override.
@@ -524,9 +527,8 @@ still require current evidence for the requested operation.
 
 The observed public catalog reported tool calling for 15 of the 17 text IDs.
 It lacked entries for `auto` and `decision-model`. Tool calling alone grants
-no tool-choice modes. Use **Model capabilities → Refresh metadata** to update
-the evidence for a model. **Test selected capability** requires consent and
-uses a paid request. [Qwen4-Max specifications](https://docs.qwencloud.com/developer-guides/getting-started/latest-model)
+no tool-choice modes. Select the exact upstream ID in model settings to trigger
+the background check. [Qwen4-Max specifications](https://docs.qwencloud.com/developer-guides/getting-started/latest-model)
 
 For `deepseek-v4.1-flash`, the cached Token Plan entry reports function
 calling, reasoning, image input, a 1M-token context and a 384K-token output

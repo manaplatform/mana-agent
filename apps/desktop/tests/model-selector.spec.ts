@@ -35,7 +35,8 @@ test('Desktop loads the selected provider catalog and shares Configure model set
       const ids = provider === 'openai' ? [holdOpenAI ? 'fixture-openai-late' : 'fixture-openai-live'] :
         ['nvidia/fixture-main', 'nvidia/fixture-coding']
       response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
-        data: ids.map((id) => ({ id, output_modalities: ['text'] })),
+        data: ids.map((id) => ({ id, input_modalities: ['text'], output_modalities: ['text'],
+          context_window: 32768, max_output_tokens: 4096, tool_calling: id !== 'nvidia/fixture-main' })),
       }))
     }
     if (provider === 'openai' && holdOpenAI) {
@@ -79,6 +80,7 @@ draft.save()
     await expect(page.getByRole('heading', { name: 'Sessions', exact: true })).toBeVisible(sidecarWait)
     await page.getByRole('button', { name: 'Settings', exact: true }).click()
     await page.getByRole('link', { name: 'Models & Providers', exact: true }).click()
+    await expect(page.getByRole('link', { name: 'Capability Evidence' })).toHaveCount(0)
     const settingsProvider = page.getByLabel('Inference provider', { exact: true })
     const main = page.getByRole('combobox', { name: 'Main model', exact: true })
     await expect(settingsProvider).toHaveValue('openai', sidecarWait)
@@ -117,6 +119,9 @@ draft.save()
     await expect(save).toBeDisabled()
     await main.selectOption('nvidia/fixture-main')
     await page.getByRole('combobox', { name: 'Coding model', exact: true }).selectOption('nvidia/fixture-coding')
+    await expect(save).toBeEnabled()
+    await expect(page.locator('#settings-fast_model-diagnostic')).toContainText('Unsupported: Tool calling', sidecarWait)
+    await expect(page.locator('#settings-model-diagnostic')).toHaveCount(0)
     await save.click()
     await expect(page.getByText('Shared settings saved.')).toBeVisible()
     const saved = await page.evaluate(() => (window as unknown as { mana: DesktopAPI }).mana.preferences())
