@@ -6,6 +6,10 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-28 — Await internal coding cancel and close from the sync facade
+  even when the CLI or TUI event loop is already running. Ctrl+C no longer
+  leaves `InternalCodingEngine.cancel` unawaited. User-owned check is
+  `venv/bin/python -m pytest -q tests/test_coding_engine_modes.py -k 'facade_cancel_awaits_internal_engine or engine_cancellation'`.
 - 2026-12-28 — Keep realtime Internal AUTO and DEBUG recovery active after
   additional repository findings or a passing baseline. Preserve both as
   evidence for the model's next diagnostic or edit. User-owned check is

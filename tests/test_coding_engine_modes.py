@@ -270,6 +270,42 @@ def test_engine_cancellation_and_failure_recovery(tmp_path: Path) -> None:
     assert status.status == "cancelled"
 
 
+def test_facade_cancel_awaits_internal_engine_on_a_running_loop(tmp_path: Path) -> None:
+    """Ctrl+C cancel must await InternalCodingEngine.cancel even when a loop is live."""
+    import warnings
+
+    engine = InternalCodingEngine()
+    engine._cancellation_events["task-live"] = asyncio.Event()
+    facade = UnifiedCodingAgentFacade(
+        repo_root=tmp_path,
+        working_directory=tmp_path,
+        default_mode="internal",
+        internal_engine=engine,
+        codex_settings=CodexSettings(),
+    )
+    facade._active_task_id = "task-live"
+
+    async def exercise() -> None:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            assert facade.cancel("task-live") is True
+        assert engine._cancellation_events["task-live"].is_set()
+        assert (await engine.get_status("task-live")).status == "cancelled"
+        assert not [
+            warning for warning in caught
+            if issubclass(warning.category, RuntimeWarning) and "never awaited" in str(warning.message)
+        ]
+
+    try:
+        asyncio.run(exercise())
+        facade._active_task_id = "task-live"
+        engine._cancellation_events["task-live"] = asyncio.Event()
+        assert facade.cancel("task-live") is True
+        assert engine._cancellation_events["task-live"].is_set()
+    finally:
+        facade.close()
+
+
 def test_registry_supports_internal_and_external() -> None:
     """Registry resolves internal and external backends."""
     registry = CodingBackendRegistry()

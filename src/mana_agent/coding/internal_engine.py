@@ -256,6 +256,9 @@ class InternalCodingEngine(CodingEngine):
     async def start(self) -> None:
         return None
 
+    async def close(self) -> None:
+        return None
+
     def _should_use_programmatic(self) -> bool:
         if not self.supports_responses_api or not self.programmatic_tool_calling_enabled:
             return False

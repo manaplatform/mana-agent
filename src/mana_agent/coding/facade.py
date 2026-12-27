@@ -130,6 +130,25 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
             self._active_mode = norm  # type: ignore[assignment]
             logger.info("Coding engine switched to: %s", self._active_mode)
 
+    @staticmethod
+    def _run_engine_coroutine(coro):
+        """Await an engine coroutine from sync cancel/close, including on a live loop."""
+        try:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None and loop.is_running():
+                import concurrent.futures
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    return pool.submit(asyncio.run, coro).result()
+            return asyncio.run(coro)
+        except Exception:
+            if asyncio.iscoroutine(coro) and coro.cr_frame is not None:
+                coro.close()
+            raise
+
     def cancel(self, task_id: str | None = None) -> bool:
         with self._execution_lock:
             workers = list(self._assignment_workers.values())
@@ -144,10 +163,10 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
             engine = self._running_internal_engine or self._internal_engine
             if engine is not None and active_id:
                 try:
-                    asyncio.run(engine.cancel(active_id))
+                    self._run_engine_coroutine(engine.cancel(active_id))
                     c_int = True
                 except Exception:
-                    pass
+                    logger.debug("Internal coding cancel failed for %s", active_id, exc_info=True)
             self._task_in_progress = False
             self._active_task_id = None
             return cancelled or c_ext or c_int
@@ -159,11 +178,12 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
             worker.close()
         super().close()
         engine = self._running_internal_engine or self._internal_engine
-        if engine is not None:
+        close = getattr(engine, "close", None) if engine is not None else None
+        if callable(close):
             try:
-                asyncio.run(engine.close())
+                self._run_engine_coroutine(close())
             except Exception:
-                pass
+                logger.debug("Internal coding close failed", exc_info=True)
         if self._assignment_parent is not None:
             with self._assignment_parent._execution_lock:
                 self._assignment_parent._assignment_workers.pop(id(self), None)
