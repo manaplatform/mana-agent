@@ -366,7 +366,7 @@ When a model response returns multiple tool calls within a single turn, the engi
 ### Batch Filesystem Layer
 
 High-throughput batch tools allow models to perform multiple operations in a single tool call:
-- `batch_read_files`: Concurrently reads multiple repository files with per-file SHA-256 hashes, line range slicing, and size caps.
+- `batch_read_files`: Concurrently reads multiple repository files with per-file SHA-256 hashes, line range slicing, and size caps. `files` must contain at least one path or range object.
 - `batch_write_files`: Staged atomic writes into temporary files with optimistic concurrency check (`expected_sha256`) and transactional rollback on partial failure.
 - `batch_apply_patches`: Multi-file Codex patch application with dry-run validation pass and rollback support.
 - `batch_search_files`: Scoped regex or literal searches with per-query results and one shared deadline.

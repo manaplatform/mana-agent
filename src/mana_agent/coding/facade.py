@@ -226,8 +226,15 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
                             if not target.is_relative_to(self.working_directory.resolve()):
                                 raise PermissionError("The coding result contains a change outside its assigned checkout")
                             paths.append(target.relative_to(self.working_directory.resolve()).as_posix())
-                        board.evidence_board(root=self.working_directory).invalidate_sources(paths,
-                            task_id=task_id, reason="Observed external coding result")
+                        from mana_agent.coding.file_evidence import assignment_state, record_agent_edit, store_for
+                        from mana_agent.workspaces.paths import repository_id_for_path
+
+                        repository_id = repository_id_for_path(self.working_directory)
+                        store = store_for(self.working_directory, repository_id)
+                        assignment = assignment_state(repository_id, task_id)
+                        for path in paths:
+                            deleted = not (self.working_directory / path).exists()
+                            record_agent_edit(store, path, assignment=assignment, deleted=deleted)
                         scope = board.get_task(task_id).coding_assignment.get("allowed_scope", [])
                         if scope and "." not in scope and any(not any(path == selected or path.startswith(selected + "/")
                                 for selected in scope) for path in paths):

@@ -2963,7 +2963,8 @@ class ModeWorkflow:
 
     def _authorize_proposal_read(self, task_id, name):
         if name in {"repository_evidence_query", "repository_evidence_get",
-                    "investigate_repository", "integrate_repository_evidence"}:
+                    "investigate_repository", "integrate_repository_evidence",
+                    "evidence_read", "evidence_list", "evidence_query"}:
             self._check_live(task_id)
             return self.lane.authorize_tool(task_id, name)
         return self._authorize_batch_read(task_id, name)

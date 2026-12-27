@@ -11,7 +11,7 @@ from pydantic_core import PydanticCustomError
 
 from mana_agent.agent.mode import VerificationCommand
 from mana_agent.agent.plan_service import Question
-from mana_agent.coding.evidence_tools import INTEGRATE, INVESTIGATE
+from mana_agent.coding.evidence_tools import FILE_EVIDENCE_TOOLS, INTEGRATE, INVESTIGATE
 from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
 from mana_agent.coding.scheduler import OperationKind, classify_tool_operation
 from mana_agent.repository_evidence.models import RuntimeWiringEvidence
@@ -23,6 +23,7 @@ REPOSITORY_EVIDENCE_TOOLS = frozenset({
     "repo_search", "repo_batch_search", "batch_search_files", "find_symbols", "call_graph",
     "read_symbol", "navigate_symbol", "repository_map", "context_read_artifact",
     "repository_evidence_query", "retrieve_repository_evidence", EVIDENCE_REFERENCE_TOOL, INVESTIGATE, INTEGRATE,
+    *FILE_EVIDENCE_TOOLS,
 })
 SCOPED_SOURCE_TOOLS = frozenset({"ls", "read_file", "repo_search", "find_symbols", "call_graph",
                                   "read_symbol", "navigate_symbol", "repository_map", "retrieve_repository_evidence"})

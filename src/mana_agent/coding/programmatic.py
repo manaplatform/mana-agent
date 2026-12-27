@@ -725,11 +725,16 @@ class ToolExecutionDispatcher:
             return execute_repository_discovery(self.repo_root, name, args)
 
         elif name in {"repo_batch_read", "batch_read_files"}:
+            selected_files = args.get("files")
+            if not isinstance(selected_files, list) or not selected_files:
+                return {"ok": False, "error_code": "EMPTY_FILE_SELECTION",
+                        "error": "Select at least one repository-relative file path in files.",
+                        "files": [], "errors": [], "total_files": 0, "successful_count": 0, "truncated": False}
             room = min(self.source_output_bytes, int(args.get("max_bytes") or self.source_output_bytes))
             cap = min(room, int(args.get("max_bytes_per_file") or room))
             rows = []
             seen = set()
-            for selected in args.get("files", [])[:100]:
+            for selected in selected_files[:100]:
                 if not isinstance(selected, (str, dict)):
                     rows.append({"ok": False, "path": "", "error": "Select a path or a file range object"})
                     continue

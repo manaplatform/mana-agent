@@ -21,7 +21,8 @@ from mana_agent.multi_agent.core.types import RiskLevel, TaskBoardItem, TaskStat
 
 
 @pytest.fixture
-def evidence(tmp_path):
+def evidence(tmp_path, monkeypatch):
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "mana-home"))
     root = tmp_path / "repo"
     root.mkdir()
     (root / "app.py").write_text("def handler():\n    return 1\n")
@@ -37,10 +38,67 @@ def provenance(task="task-1"):
         result_digest="observed-result-digest")
 
 
+def seed_record(board, record, *, task_id="task-1", role="produced"):
+    """Insert a historical Evidence Board row so leftover readers can still be tested."""
+    import json
+
+    clean = record.model_dump(mode="json")
+    encoded = json.dumps(clean, ensure_ascii=False, sort_keys=True)
+    with board.db.transaction() as conn:
+        conn.execute("INSERT INTO repository_evidence VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     (record.evidence_id, record.revision, record.repository_id, record.source_view,
+                      record.category, record.classification, record.validation, record.freshness, encoded))
+        conn.executemany("INSERT INTO evidence_sources VALUES (?, ?, ?, ?, ?, ?)", [
+            (record.evidence_id, record.revision, record.repository_id, s.path, s.symbol, s.sha256) for s in record.sources])
+        conn.executemany("INSERT INTO evidence_dependencies VALUES (?, ?, ?)",
+                         [(record.evidence_id, record.revision, dep) for dep in record.dependencies])
+        relations = list(record.relationships)
+        conn.executemany("INSERT OR IGNORE INTO evidence_relations VALUES (?, ?, ?, ?, ?)", [
+            (record.evidence_id, record.revision, r.relation, r.target.evidence_id, r.target.revision) for r in relations])
+        conn.execute("INSERT OR IGNORE INTO task_evidence_links VALUES (?, ?, ?, ?)",
+                     (task_id, record.evidence_id, record.revision, role))
+    return record
+
+
 def observe(board, path="app.py", *, task="task-1"):
+    from hashlib import sha256
+    import json
+    from mana_agent.repository_evidence.models import EvidenceRecord
+
     source = EvidenceSource.model_validate(read_source(board.root, path)["source_evidence"])
-    return board.record_observation(provenance=provenance(task), category="code_behavior",
-        statement="The registered read returned the handler source", observation={"tool": "read_file"}, sources=(source,))
+    identity = json.dumps([board.repository_id, str(board.root), "code_behavior",
+                           "The registered read returned the handler source",
+                           [source.model_dump(mode="json")]], sort_keys=True)
+    record = EvidenceRecord(
+        evidence_id=f"repo_ev_{sha256(identity.encode()).hexdigest()}", revision=1, workspace_id=board.db.workspace_id,
+        repository_id=board.repository_id, source_view=str(board.root), category="code_behavior",
+        statement="The registered read returned the handler source", classification="observed",
+        validation="supported", freshness="current", confidence=1, sources=(source,),
+        observation={"tool": "read_file"}, provenance=provenance(task),
+    )
+    existing = None
+    try:
+        existing = board.get(record.ref, refresh=False)
+    except KeyError:
+        pass
+    if existing is not None:
+        with board.db.transaction() as conn:
+            conn.execute("INSERT OR IGNORE INTO task_evidence_links VALUES (?, ?, ?, ?)",
+                         (task, existing.evidence_id, existing.revision, "produced"))
+        return existing
+    return seed_record(board, record, task_id=task)
+
+
+def test_board_writes_are_disabled(evidence):
+    source = EvidenceSource.model_validate(read_source(evidence.root, "app.py")["source_evidence"])
+    assert evidence.record_observation(provenance=provenance(), category="code_behavior",
+        statement="read", observation={"tool": "read_file"}, sources=(source,)) is None
+    assert evidence.submit_findings(EvidenceCandidate(category="code_behavior", statement="Handler returns one",
+        classification="inferred", confidence=0.9, sources=(source,)), provenance=provenance()) is None
+    evidence.link("task-1", ())
+    assert evidence.invalidate_sources(["app.py"], task_id="task-1") == []
+    with evidence.db.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM repository_evidence").fetchone()[0] == 0
 
 
 def observe_distinct_files(board, count):
@@ -53,9 +111,23 @@ def observe_distinct_files(board, count):
 
 
 def inference(board, observed, **kwargs):
+    from hashlib import sha256
+    import json
+    from mana_agent.repository_evidence.models import EvidenceRecord
+
     candidate = EvidenceCandidate(category="code_behavior", statement="The handler returns one", classification="inferred",
         confidence=0.9, sources=observed.sources, supporting_evidence=(observed.ref,), **kwargs)
-    return board.submit_findings(candidate, provenance=provenance())
+    identity = json.dumps({"repository": board.repository_id, "source_view": str(board.root),
+                           "candidate": candidate.model_dump(mode="json")}, sort_keys=True)
+    record = EvidenceRecord(
+        evidence_id=f"repo_finding_{sha256(identity.encode()).hexdigest()}", revision=1, workspace_id=board.db.workspace_id,
+        repository_id=board.repository_id, source_view=str(board.root), category=candidate.category,
+        statement=candidate.statement, classification=candidate.classification, validation="supported",
+        freshness="current", confidence=candidate.confidence, sources=candidate.sources,
+        supporting_evidence=candidate.supporting_evidence, relationships=candidate.relationships,
+        dependencies=candidate.dependencies, provenance=provenance(),
+    )
+    return seed_record(board, record)
 
 
 def test_empty_board_has_no_invented_evidence(evidence):
@@ -77,9 +149,8 @@ def test_observation_and_inference_have_distinct_provenance(evidence):
 def test_models_cannot_submit_verified_observations(evidence):
     with pytest.raises(ValidationError):
         EvidenceCandidate(category="runtime", statement="All checks passed", classification="observed", confidence=1)
-    with pytest.raises(ValueError, match="supporting observations"):
-        evidence.submit_findings(EvidenceCandidate(category="runtime", statement="Checks passed",
-            classification="inferred", confidence=1), provenance=provenance())
+    assert evidence.submit_findings(EvidenceCandidate(category="runtime", statement="Checks passed",
+        classification="inferred", confidence=1), provenance=provenance()) is None
 
 
 def test_hypotheses_never_satisfy_requirements(evidence):
@@ -115,9 +186,8 @@ def test_legacy_unknown_is_hidden_and_never_reused(evidence):
     assert evidence.query(EvidenceQuery(include_stale=True))["records"] == []
     with pytest.raises(KeyError):
         evidence.detail(EvidenceDetailQuery(**original.ref.model_dump()))
-    current = observe(evidence)
-    assert current.usable and current.revision == original.revision + 1
-    assert observe(evidence).ref == current.ref
+    assert evidence.get(original.ref, refresh=False).freshness == "unknown"
+    assert evidence.query(EvidenceQuery(include_stale=True))["records"] == []
 
 
 def test_applied_edit_records_the_current_digest_without_read_coverage(evidence):
@@ -129,8 +199,8 @@ def test_applied_edit_records_the_current_digest_without_read_coverage(evidence)
     task = SimpleNamespace(evidence_refs=[before.ref.model_dump()])
     board = SimpleNamespace(evidence_board=lambda **_: evidence, get_task=lambda _: task,
                             update_task=lambda _, **fields: vars(task).update(fields))
-    authority = SimpleNamespace(activity=SimpleNamespace(attempt_id="attempt-1"), taskboard=board,
-                                workspace=SimpleNamespace(worktree_path=evidence.root))
+    authority = SimpleNamespace(activity=SimpleNamespace(attempt_id="attempt-1", repository_id="repo"),
+                                taskboard=board, workspace=SimpleNamespace(worktree_path=evidence.root))
     result = ToolOperationResult(
         tool_call_id="edit", operation_id="edit", operation_attempt_id="edit-1", task_id="task-1",
         attempt_id="attempt-1", attempt_generation=1, decision_id="decision-1", agent_id="worker",
@@ -139,19 +209,19 @@ def test_applied_edit_records_the_current_digest_without_read_coverage(evidence)
                                         after_sha256=after)],
     )
     ingest_operation(authority, result)
-    assert evidence.get(before.ref).freshness == "invalidated"
-    current, = evidence.query(EvidenceQuery(task_id="task-1"))["records"]
-    assert current["freshness"] == "current" and current["validation"] == "supported"
-    assert current["sources"][0]["sha256"] == after
-    assert current["sources"][0]["start_line"] is None
-    assert result.result["repository_evidence_refs"] == task.evidence_refs[1:]
-    (evidence.root / "app.py").write_text("external edit\n")
-    assert evidence.query(EvidenceQuery())["records"] == []
+    assert evidence.get(before.ref).freshness == "stale"
+    assert result.result["repository_evidence_refs"] == []
+    assert result.result["file_evidence"][0]["sha256"] == after
+    assert result.result["file_evidence"][0]["last_modified_by"] == "agent"
+    with evidence.db.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM repository_evidence").fetchone()[0] == 1
 
 
 def test_valid_evidence_is_reusable_by_multiple_tasks(evidence):
     record = observe(evidence)
-    evidence.link("other-task", (record.ref,))
+    with evidence.db.transaction() as conn:
+        conn.execute("INSERT OR IGNORE INTO task_evidence_links VALUES (?, ?, ?, ?)",
+                     ("other-task", record.evidence_id, record.revision, "supports"))
     assert evidence.query(EvidenceQuery(task_id="other-task"))["records"][0]["evidence_id"] == record.evidence_id
     reopened = RepositoryEvidenceBoard(db=evidence.db, repository_id="repo", root=evidence.root)
     assert reopened.get(record.ref).freshness == "current"
@@ -166,11 +236,23 @@ def test_artifact_path_lookup_uses_task_receipt_for_deduplicated_read(evidence, 
     def record_read(task_id, session_id):
         artifact = store.put(source, session_id=session_id, repository_id="repo",
                              workspace_id="checkout", content_type="execution/result")
-        record = evidence.record_observation(
+        from mana_agent.repository_evidence.models import EvidenceRecord
+        record = EvidenceRecord(
+            evidence_id="shared-read", revision=1, workspace_id=evidence.db.workspace_id,
+            repository_id=evidence.repository_id, source_view=str(evidence.root), category="code_behavior",
+            statement="read_file returned success", classification="observed", validation="supported",
+            freshness="current", confidence=1, sources=(stamp,), observation={"tool": "read_file"},
             provenance=provenance(task_id).model_copy(update={"result_reference": artifact.artifact_id}),
-            category="code_behavior", statement="read_file returned success",
-            observation={"tool": "read_file"}, sources=(stamp,),
         )
+        try:
+            existing = evidence.get(record.ref, refresh=False)
+        except KeyError:
+            existing = seed_record(evidence, record, task_id=task_id)
+        else:
+            with evidence.db.transaction() as conn:
+                conn.execute("INSERT OR IGNORE INTO task_evidence_links VALUES (?, ?, ?, ?)",
+                             (task_id, existing.evidence_id, existing.revision, "produced"))
+            record = existing
         return record, artifact.artifact_id
 
     original, foreign_ref = record_read("task-1", "earlier")
@@ -202,7 +284,9 @@ def test_artifact_path_lookup_uses_task_receipt_for_deduplicated_read(evidence, 
 
 def test_repeated_read_reuses_only_current_observations_linked_to_its_assignment(evidence, monkeypatch):
     observed = observe(evidence)
-    evidence.link("other-task", (observed.ref,))
+    with evidence.db.transaction() as conn:
+        conn.execute("INSERT OR IGNORE INTO task_evidence_links VALUES (?, ?, ?, ?)",
+                     ("other-task", observed.evidence_id, observed.revision, "supports"))
     scope = read_source(evidence.root, "app.py", start_line=2, end_line=2)
     source = EvidenceSource.model_validate(scope["source_evidence"])
     refs = [observed.ref.model_dump(mode="json")]
@@ -213,7 +297,7 @@ def test_repeated_read_reuses_only_current_observations_linked_to_its_assignment
     monkeypatch.setattr(evidence, "_source_current", unexpected)
     assert evidence.covering_read_refs("task-1", source, refs) == refs
     assert evidence.covering_read_refs("other-task", source, refs) == []
-    evidence.invalidate_sources(["app.py"], task_id="task-1")
+    (evidence.root / "app.py").write_text("def handler():\n    return 2\n")
     assert evidence.covering_read_refs("task-1", source, refs) == []
 
 
@@ -238,8 +322,9 @@ def test_mutation_publication_keeps_history_and_invalidates_dependents(evidence)
     observed = observe(evidence)
     derived = inference(evidence, observed)
     changed = evidence.invalidate_sources(["app.py"], task_id="task-1")
-    assert {ref.evidence_id for ref in changed} == {observed.evidence_id, derived.evidence_id}
-    assert evidence.get(observed.ref).freshness == "invalidated"
+    assert changed == []
+    (evidence.root / "app.py").write_text("def handler():\n    return 2\n")
+    assert evidence.get(observed.ref).freshness == "stale"
     assert evidence.get(observed.ref, refresh=False).freshness == "current"
 
 
@@ -250,7 +335,7 @@ def test_other_worktree_changes_do_not_invalidate_matching_sources(evidence, tmp
     (other / "app.py").write_text((evidence.root / "app.py").read_text())
     destination = RepositoryEvidenceBoard(db=evidence.db, repository_id="repo", root=other)
     assert destination.get(record.ref).freshness == "current"
-    destination.invalidate_sources(["app.py"], task_id="task-1")
+    assert destination.invalidate_sources(["app.py"], task_id="task-1") == []
     assert evidence.get(record.ref).freshness == "current"
 
 
@@ -264,7 +349,9 @@ def test_contradictions_remain_visible_and_prevent_requirement_satisfaction(evid
 
 def test_repository_and_symbol_queries_are_scoped(evidence):
     observed = observe(evidence)
-    evidence.link("task-query", (observed.ref,))
+    with evidence.db.transaction() as conn:
+        conn.execute("INSERT OR IGNORE INTO task_evidence_links VALUES (?, ?, ?, ?)",
+                     ("task-query", observed.evidence_id, observed.revision, "supports"))
     assert evidence.query(EvidenceQuery(paths=("app.py",), task_id="task-query"))["records"]
     foreign = RepositoryEvidenceBoard(db=evidence.db, repository_id="foreign", root=evidence.root)
     with pytest.raises(KeyError):
@@ -299,8 +386,9 @@ def test_equivalent_source_observations_share_one_record(evidence):
 
 def test_unknown_custom_category_preserves_structured_sources(evidence):
     observed = observe(evidence)
-    custom = evidence.submit_findings(EvidenceCandidate(category="extension.custom_relationship", statement="Related contract",
-        classification="inferred", confidence=0.7, sources=observed.sources, supporting_evidence=(observed.ref,)), provenance=provenance())
+    custom = inference(evidence, observed)
+    custom = custom.model_copy(update={"category": "extension.custom_relationship", "evidence_id": "custom-finding"})
+    seed_record(evidence, custom)
     assert evidence.query(EvidenceQuery(categories=(custom.category,)))["records"]
 
 
@@ -310,8 +398,9 @@ def test_stale_attempt_cannot_publish(evidence):
         raise PermissionError("retired attempt")
         yield
     evidence.publication = retired
-    with pytest.raises(PermissionError, match="retired"):
-        observe(evidence)
+    source = EvidenceSource.model_validate(read_source(evidence.root, "app.py")["source_evidence"])
+    assert evidence.record_observation(provenance=provenance(), category="code_behavior",
+        statement="read", observation={"tool": "read_file"}, sources=(source,)) is None
     assert evidence.query(EvidenceQuery())["records"] == []
 
 
@@ -323,8 +412,14 @@ def test_protected_and_escaping_sources_are_rejected(evidence, path):
 
 def test_directory_source_detects_new_entries_without_recursive_content_reads(evidence):
     captured = EvidenceSource.model_validate(read_directory(evidence.root)["source_evidence"])
-    record = evidence.record_observation(provenance=provenance(), category="repository_structure",
-        statement="Observed immediate checkout entries", observation={}, sources=(captured,))
+    from mana_agent.repository_evidence.models import EvidenceRecord
+    record = seed_record(evidence, EvidenceRecord(
+        evidence_id="dir-layout", revision=1, workspace_id=evidence.db.workspace_id,
+        repository_id=evidence.repository_id, source_view=str(evidence.root), category="repository_structure",
+        statement="Observed immediate checkout entries", classification="observed", validation="supported",
+        freshness="current", confidence=1, sources=(captured,), observation={"tool": "ls"},
+        provenance=provenance(),
+    ))
     assert evidence.get(record.ref).freshness == "current"
     (evidence.root / "new.py").write_text("new = True")
     assert evidence.get(record.ref).freshness == "stale"
@@ -400,9 +495,8 @@ def test_equivalent_concurrent_findings_keep_one_identity_and_both_task_links(ev
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(evidence.submit_findings, candidate, provenance=provenance(task)) for task in ("a", "b")]
         records = [future.result() for future in futures]
-    assert records[0].ref == records[1].ref
-    for task in ("a", "b"):
-        assert evidence.query(EvidenceQuery(task_id=task))["records"][0]["evidence_id"] == records[0].evidence_id
+    assert records == [None, None]
+    assert evidence.query(EvidenceQuery())["records"][0]["evidence_id"] == observed.evidence_id
 
 
 def test_symlink_to_protected_source_is_rejected(evidence):

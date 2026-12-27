@@ -422,6 +422,10 @@ def repo_batch_read(
 
     root = repo_root.resolve()
     requested = list(files or [])[: max(1, min(int(max_files or 20), 100))]
+    if not requested:
+        return {"ok": False, "error_code": "EMPTY_FILE_SELECTION",
+                "error": "Select at least one repository-relative file path in files.",
+                "files": [], "errors": [], "truncated": False}
     remaining = max(1, min(int(max_bytes or 300_000), 2_000_000))
     per_file_cap = max(1000, min(int(max_bytes_per_file or 80_000), remaining))
     out: list[dict[str, Any]] = []

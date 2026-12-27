@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from hashlib import sha256
+from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -248,7 +249,7 @@ def retrieve_coding_context(operation, selection: CodingContextSelection) -> dic
             "next_offset": min(end, len(raw)), "has_more": end < len(raw)}
 
 
-def working_context_summary(progress, execution_state) -> str:
+def working_context_summary(progress, execution_state, *, root=None) -> str:
     """Project source and check identities from existing state into the next tool schema."""
     fields = []
     if execution_state.executed_operations:
@@ -292,4 +293,15 @@ def working_context_summary(progress, execution_state) -> str:
             fields.append(str(pending["recommendation"])[:240])
     if progress.recovering:
         fields.append("A bounded recovery window is active. Use a current diagnostic or a different authorized action.")
+    root = root or getattr(execution_state, "worktree_path", None) or getattr(progress, "root", None)
+    if root:
+        try:
+            from mana_agent.coding.file_evidence import current_summaries, store_for
+
+            paths = [path for path in (progress.relevant_paths or ()) if path][-6:]
+            summary = current_summaries(store_for(Path(root)), paths or None)
+            if summary:
+                fields.append(summary)
+        except (OSError, ValueError):
+            pass
     return " ".join(fields)

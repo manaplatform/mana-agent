@@ -57,6 +57,13 @@ def test_list_files_flat_and_recursive_globs_include_existing_files(tmp_path: Pa
     assert recursive_star == recursive_dir
 
 
+def test_repo_batch_read_rejects_empty_selection(tmp_path: Path) -> None:
+    result = repo_batch_read(tmp_path, files=[])
+    assert result["ok"] is False
+    assert result["error_code"] == "EMPTY_FILE_SELECTION"
+    assert result["files"] == []
+
+
 def test_repo_batch_read_returns_multiple_files_and_errors(tmp_path: Path) -> None:
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "a.py").write_text("alpha\n", encoding="utf-8")

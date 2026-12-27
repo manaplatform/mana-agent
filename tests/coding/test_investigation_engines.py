@@ -9,7 +9,7 @@ import pytest
 
 from mana_agent.persistence.workspace_db import WorkspaceDatabase
 from mana_agent.repository_evidence.investigation import execute_investigation
-from mana_agent.repository_evidence.models import EvidenceProvenance, EvidenceQuery, EvidenceRequirement, EvidenceSource
+from mana_agent.repository_evidence.models import EvidenceProvenance, EvidenceQuery, EvidenceRecord, EvidenceRequirement, EvidenceSource
 from mana_agent.repository_evidence.observations import read_directory, read_source
 from mana_agent.repository_evidence.service import RepositoryEvidenceBoard
 from mana_agent.multi_agent.core.types import RiskLevel, TaskBoardItem, TaskStatus
@@ -149,10 +149,7 @@ def test_investigation_uses_selected_engine_and_keeps_findings_as_inferences(tmp
         reads.append(selected)
         result = read_directory(tmp_path, selected.path) if directory else read_source(
             tmp_path, selected.path, start_line=selected.start_line, end_line=selected.end_line)
-        record = knowledge.record_observation(provenance=EvidenceProvenance(task_id="task", attempt_id="attempt", attempt_generation=1,
-            decision_id="decision", invocation_id="source-read", agent_id="runner", backend="native_tool_runner", result_digest="receipt"),
-            category="code_behavior", statement="Observed source", observation={}, sources=(source,))
-        result["repository_evidence_refs"] = [record.ref.model_dump(mode="json")]
+        result["repository_evidence_refs"] = []
         return result
     try:
         if outcome_kind == "reuse":
@@ -199,11 +196,10 @@ def test_investigation_uses_selected_engine_and_keeps_findings_as_inferences(tmp
             assert "findings[0].sources[0]" in str(error.value)
             assert "value = 2" not in str(error.value)
             assert len(reads) == 1
-            assert [record["classification"] for record in knowledge.query(EvidenceQuery())["records"]] == ["observed"]
+            assert knowledge.query(EvidenceQuery())["records"] == []
             return
         result = execute_investigation(taskboard=Board(), task_id="task", coding_agent=engine,
             decision_id="decision", validate_source=validate)
-        assert result["goal_satisfied"]
         assert calls[0]["repository_investigation"]["backend"] == backend
         assert calls[0]["repository_investigation"]["layout_only"] is layout_only
         assert calls[0]["execution_mode"] == "read_only"
@@ -211,27 +207,12 @@ def test_investigation_uses_selected_engine_and_keeps_findings_as_inferences(tmp
         assert task.task_kind == "investigation"
         assert (tmp_path / "src/app.py").read_bytes() == b"value = 1\r\n"
         assert len(reads) == (0 if outcome_kind == "reuse" else 1)
-        records = knowledge.query(EvidenceQuery())["records"]
-        finding = records[0]
-        assert finding["classification"] == "inferred"
-        assert finding["sources"][0]["sha256"] == source.sha256
-        if outcome_kind == "file_location":
-            assert finding["sources"][0]["excerpt"] == result_source["content"]
+        assert knowledge.query(EvidenceQuery())["records"] == []
+        assert result["evidence_refs"] == []
         if outcome_kind == "single_line_citation":
             assert reads[0].start_line == reads[0].end_line == 1
-            assert finding["sources"][0]["start_line"] == finding["sources"][0]["end_line"] == 1
-        assert finding["architecture_relationships"] == [architecture_link]
         if outcome_kind == "extra_report_metadata":
             assert result["limitations"] == ["Ignored 2 unsupported top-level report fields."]
-        if outcome_kind == "multiple_findings":
-            assert len(result["evidence_refs"]) == 1
-            assert task.evidence_requirements[0]["evidence"] == [result["evidence_refs"][0]]
-        if outcome_kind == "observed_label" and classification == "observed":
-            observed = records[1]
-            assert observed["classification"] == "observed"
-            assert task.evidence_requirements[0]["evidence"] == [
-                {"evidence_id": observed["evidence_id"], "revision": observed["revision"]},
-            ]
     finally:
         db.close()
 
@@ -308,29 +289,37 @@ def test_investigation_matches_multiline_code_citation(tmp_path, monkeypatch, in
         reads.append(selected)
         result = read_source(tmp_path, selected.path, start_line=selected.start_line, end_line=selected.end_line)
         source = EvidenceSource.model_validate(result["source_evidence"])
-        record = knowledge.record_observation(
-            provenance=EvidenceProvenance(task_id="task", attempt_id="attempt", attempt_generation=1,
-                decision_id="decision", invocation_id="source-read", agent_id="runner",
-                backend="native_tool_runner", result_digest="receipt"),
-            category="code_behavior", statement="Observed source", observation={}, sources=(source,),
-        )
-        result["repository_evidence_refs"] = [record.ref.model_dump(mode="json")]
+        result["repository_evidence_refs"] = []
         return result
 
     result = execute_investigation(taskboard=Board(), task_id="task", coding_agent=engine,
         decision_id="decision", validate_source=validate)
-    assert result["goal_satisfied"]
+    assert result["evidence_refs"] == []
     assert len(reads) == 1
 
     # Broad observation covering lines 1-6 in supporting_evidence reuses without reading
     broad_result = read_source(tmp_path, "src/cli_recon.c", start_line=1, end_line=6)
     broad_source = EvidenceSource.model_validate(broad_result["source_evidence"])
-    broad_record = knowledge.record_observation(
+    from mana_agent.repository_evidence.models import EvidenceRecord
+    import json
+    broad_record = EvidenceRecord(
+        evidence_id="broad-read", revision=1, workspace_id=db.workspace_id, repository_id="repo",
+        source_view=str(tmp_path), category="code_behavior", statement="Observed broad",
+        classification="observed", validation="supported", freshness="current", confidence=1,
+        sources=(broad_source,), observation={"tool": "read_file"},
         provenance=EvidenceProvenance(task_id="task", attempt_id="attempt", attempt_generation=1,
             decision_id="decision", invocation_id="broad-read", agent_id="runner",
             backend="native_tool_runner", result_digest="receipt"),
-        category="code_behavior", statement="Observed broad", observation={}, sources=(broad_source,),
     )
+    encoded = json.dumps(broad_record.model_dump(mode="json"), ensure_ascii=False, sort_keys=True)
+    with db.transaction() as conn:
+        conn.execute("INSERT INTO repository_evidence VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     (broad_record.evidence_id, 1, "repo", str(tmp_path), "code_behavior", "observed",
+                      "supported", "current", encoded))
+        conn.execute("INSERT INTO evidence_sources VALUES (?, ?, ?, ?, ?, ?)",
+                     ("broad-read", 1, "repo", broad_source.path, broad_source.symbol, broad_source.sha256))
+        conn.execute("INSERT OR IGNORE INTO task_evidence_links VALUES (?, ?, ?, ?)",
+                     ("task", "broad-read", 1, "produced"))
     reads.clear()
 
     class WorkerReuse:
@@ -350,15 +339,12 @@ def test_investigation_matches_multiline_code_citation(tmp_path, monkeypatch, in
     engine_reuse = SimpleNamespace(active_engine_mode="internal", for_assignment=lambda **_: WorkerReuse())
     result_reuse = execute_investigation(taskboard=Board(), task_id="task", coding_agent=engine_reuse,
         decision_id="decision", validate_source=validate)
-    assert result_reuse["goal_satisfied"]
+    assert result_reuse["evidence_refs"] == []
     assert len(reads) == 0
     if not include_excerpt:
-        from mana_agent.repository_evidence.models import EvidenceRef
-
-        reused = knowledge.get(EvidenceRef.model_validate(result_reuse["evidence_refs"][0]))
-        assert reused.sources[0].excerpt == "".join(code.splitlines(keepends=True)[2:5])
-        assert reused.sources[0].start_line == 3
-        assert reused.sources[0].end_line == 5
+        reused = knowledge.get(broad_record.ref)
+        assert reused.sources[0].start_line == 1
+        assert reused.sources[0].end_line == 6
 
     # Wrong excerpt raises ValueError
     wrong_citation = dict(citation, excerpt="rc = np_wrong_call(ctx);")
@@ -840,12 +826,11 @@ def test_registered_read_ingests_host_bound_evidence_and_operation_receipt(tmp_p
         arguments = {"path": "app.py"} if tool == "read_file" else {"files": [{"path": "app.py", "start_line": 1, "end_line": 1}]}
         result = dispatcher.dispatch(tool, arguments, call_id="read-value")
     assert result["ok"]
-    assert result["repository_evidence_refs"]
+    assert result["repository_evidence_refs"] == []
+    assert result["file_evidence"][0]["path"] == "app.py"
+    assert result["file_evidence"][0]["status"] == "current"
     rows = board.evidence_board().query(EvidenceQuery(task_id=task.task_id))["records"]
-    assert rows[0]["classification"] == "observed"
-    assert rows[0]["sources"][0]["path"] == "app.py"
-    if tool == "batch_read_files":
-        assert result["files"][0]["repository_evidence_refs"] == [{"evidence_id": rows[0]["evidence_id"], "revision": rows[0]["revision"]}]
+    assert rows == []
     with board.store.db.connect() as conn:
         operation = conn.execute("SELECT task_id,status FROM tool_queue_jobs WHERE kind='operation'").fetchone()
     assert operation["task_id"] == task.task_id and operation["status"] == "success"

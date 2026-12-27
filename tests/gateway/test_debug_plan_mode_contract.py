@@ -295,12 +295,10 @@ def test_adaptive_coding_edits_and_repairs_on_one_assignment(mode_gateway, monke
     checks = result.data["verification"]
     assert [check["exit_code"] for check in checks] == expected_exits
     assert len({check["attempt_id"] for check in checks}) == 1
-    evidence_board = workflow.board.evidence_board(root=gateway.root)
-    evidence = [evidence_board.get(EvidenceRef.model_validate(ref), refresh=False)
-                for ref in children[0].evidence_refs]
-    assert all(row.freshness != "unknown" for row in evidence)
-    assert any(row.observation.get("tool") == "write_file" and row.sources[0].path == filename
-               for row in evidence)
+    from mana_agent.coding.file_evidence import store_for
+    evidence = store_for(gateway.root).read(filename)
+    assert evidence is not None and evidence["status"] == "current"
+    assert evidence["last_modified_by"] == "agent"
     actions = workflow.lane.execution_supervisor.store.actions_for_task(children[0].task_id)
     failed_check, = [action for action in actions if action.tool_name == ISOLATED_CHECK_TOOL
                      and action.verification_state["status"] == "failed"]
@@ -847,12 +845,11 @@ def test_interleaved_evidence_uses_one_supervised_coding_assignment(mode_gateway
     assert all(authority is bindings[0][1] and approval == ApprovalMode.FULL_ACCESS
                for _, authority, approval in bindings)
     assert checks == [(child.task_id, "value = 'first_attempt'\n"), (child.task_id, "value = 'fixed'\n")]
-    board = workflow.board.evidence_board(root=root)
-    observations = [board.get(EvidenceRef.model_validate(ref)) for ref in child.evidence_refs]
-    assert any(row.freshness == "current" and any(source.path == "helper.py" for source in row.sources)
-               for row in observations)
-    assert any(row.freshness in {"stale", "invalidated"} and any(source.path == "app.py" for source in row.sources)
-               for row in observations)
+    from mana_agent.coding.file_evidence import store_for
+    helper = store_for(root).read("helper.py")
+    app = store_for(root).read("app.py")
+    assert helper is not None and helper["status"] == "current"
+    assert app is not None and app["status"] == "current"
 
 
 @pytest.mark.parametrize("mode", ["auto", "debug"])
@@ -1676,19 +1673,20 @@ def test_adaptive_coding_corrects_evidence_reference_and_reuses_the_read(mode_ga
                 name, args = "read_file", {"path": "app.py"}
             elif self.step == 2:
                 first = json.loads(messages[-1].content)
-                self.ref, = first["repository_evidence_refs"]
-                name, args = "repository_evidence_get", {**self.ref, "revision": 999}
+                assert first["repository_evidence_refs"] == []
+                assert first["file_evidence"][0]["path"] == "app.py"
+                name, args = "evidence_read", {"path": "app.py"}
             elif self.step == 3:
-                error = json.loads(messages[-1].content)
-                assert error["error_code"] == "UNKNOWN_EVIDENCE_REF" and ":999" in error["error"]
-                name, args = "repository_evidence_get", self.ref
+                current = json.loads(messages[-1].content)
+                assert current["ok"] and current["evidence"]["path"] == "app.py"
+                name, args = "evidence_read", {"path": "app.py"}
             elif self.step == 4:
-                assert json.loads(messages[-1].content)["evidence_id"] == self.ref["evidence_id"]
+                assert json.loads(messages[-1].content)["evidence"]["status"] == "current"
                 name, args = "read_file", {"path": "app.py"}
             else:
                 duplicate = json.loads(messages[-1].content)
                 assert duplicate["reused"] and "content" not in duplicate
-                assert duplicate["repository_evidence_refs"] == [self.ref]
+                assert duplicate["repository_evidence_refs"] == []
                 name, args = CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Observed the current value."}
             return SimpleNamespace(tool_calls=[{"id": f"evidence-{self.step}", "name": name, "args": args}])
 
@@ -1697,7 +1695,9 @@ def test_adaptive_coding_corrects_evidence_reference_and_reuses_the_read(mode_ga
     result = workflow.start("session", "Diagnose app.py", mode="debug",
                             workflow=workflow_choice(mode="debug", effect="read"))
     assert result.status == "success", result.message
-    assert result.data["repository_observations"]["evidence_ids"]
+    from mana_agent.coding.file_evidence import store_for
+    saved = store_for(gateway.root).read("app.py")
+    assert saved is not None and saved["status"] == "current"
     assert result.data["repository_observations"]["workflow_model_decisions"] == 5
 
 
@@ -2192,8 +2192,30 @@ def test_implementation_resumes_exact_step_after_reusing_evidence_from_another_s
                           workflow=workflow_choice(mode="debug", effect="read"))
     assert seed.status == "success", seed.message
     reopened = TaskBoard(gateway.root)
-    saved, = reopened.evidence_board().query(EvidenceQuery(paths=("config.py",)))["records"]
-    ref = {key: saved[key] for key in ("evidence_id", "revision")}
+    from mana_agent.coding.file_evidence import store_for
+    from mana_agent.repository_evidence.models import EvidenceProvenance, EvidenceRecord, EvidenceSource
+    from mana_agent.repository_evidence.observations import read_source
+    saved = store_for(gateway.root).read("config.py")
+    assert saved is not None and saved["status"] == "current"
+    source = EvidenceSource.model_validate(read_source(gateway.root, "config.py")["source_evidence"])
+    knowledge = reopened.evidence_board(root=gateway.root)
+    record = EvidenceRecord(
+        evidence_id="file-config", revision=1, workspace_id=knowledge.db.workspace_id,
+        repository_id=knowledge.repository_id, source_view=str(gateway.root), category="code_behavior",
+        statement="Read the named option", classification="observed", validation="supported",
+        freshness="current", confidence=1, sources=(source,), observation={"tool": "read_file"},
+        provenance=EvidenceProvenance(task_id="seed", attempt_id="seed", attempt_generation=1,
+            decision_id="seed", invocation_id="seed", agent_id="coding", backend="internal",
+            result_digest=source.sha256),
+    )
+    encoded = json.dumps(record.model_dump(mode="json"), ensure_ascii=False, sort_keys=True)
+    with knowledge.db.transaction() as conn:
+        conn.execute("INSERT INTO repository_evidence VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     (record.evidence_id, 1, record.repository_id, record.source_view, record.category,
+                      record.classification, record.validation, record.freshness, encoded))
+        conn.execute("INSERT INTO evidence_sources VALUES (?, ?, ?, ?, ?, ?)",
+                     (record.evidence_id, 1, record.repository_id, source.path, source.symbol, source.sha256))
+    ref = {"evidence_id": "file-config", "revision": 1}
 
     proposed_steps = draft()
     proposed_steps["draft"]["steps"].insert(1, {
@@ -4664,7 +4686,7 @@ def test_adaptive_coding_uses_scoped_structural_discovery_and_retained_range(mod
                 assert hit["parent"] == "Checkout"
                 assert hit["qualified_name"] == "Checkout.accepts_empty_basket"
                 assert "progress_notice" not in result
-                observed["ref"] = result["repository_evidence_refs"][0]
+                observed["ref"] = {"path": "app.py"}
                 name, args = "read_symbol", {"path": hit["file"], "symbol": hit["qualified_name"],
                                             "sha256": hit["sha256"]}
             elif self.index == 2:
@@ -4695,7 +4717,7 @@ def test_adaptive_coding_uses_scoped_structural_discovery_and_retained_range(mod
                             mode="auto", repair=True, workflow=workflow_choice(mode="auto"))
     assert result.status == "success", result.message
     assert "return False" in target.read_text()
-    assert observed["ref"]["evidence_id"]
+    assert observed["ref"]["path"] == "app.py"
 
 
 def test_adaptive_repair_uses_early_diagnostic_artifact_and_gates_failed_patch(mode_gateway):

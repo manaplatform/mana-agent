@@ -6,7 +6,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from mana_agent.coding.evidence_tools import CodingEvidenceTools, INTEGRATE, INVESTIGATE
+from mana_agent.coding.evidence_tools import (
+    CodingEvidenceTools, EVIDENCE_CREATE, EVIDENCE_READ, EVIDENCE_UPDATE, INTEGRATE, INVESTIGATE,
+)
 from mana_agent.integrations.codex.backend import CodexCodingBackend
 from mana_agent.services.activity_context import ActivityContext, activity_scope
 
@@ -70,6 +72,37 @@ def test_invalid_target_rejects_whole_batch(scoped_reader, path):
     with pytest.raises((ValueError, PermissionError)):
         investigate(tools, {"tool": "read_file", "path": "src/handler.py"}, {"tool": "read_file", "path": path})
     assert remaining == [1] and calls == []
+
+
+def test_known_file_rejects_investigation(scoped_reader, tmp_path, monkeypatch):
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "mana-home"))
+    tools, task, calls, _, remaining = scoped_reader
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "handler.py").write_text("def handler():\n    return 1\n")
+    task.coding_assignment["allowed_scope"] = ["src"]
+    rejected = tools.invoke(INVESTIGATE, {"objective": "Confirm handler behavior", "paths": ["src/handler.py"],
+                                         "requests": [{"tool": "read_file", "path": "src/handler.py"}]},
+                            call_id="known")
+    assert rejected["error_code"] == "EVIDENCE_ALREADY_CURRENT"
+    assert calls == [] and remaining == [1]
+
+
+def test_file_evidence_tools_round_trip_and_conflict(scoped_reader, tmp_path, monkeypatch):
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "mana-home"))
+    tools, task, _, _, _ = scoped_reader
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "handler.py").write_text("def handler():\n    return 1\n")
+    created = tools.invoke(EVIDENCE_CREATE, {"path": "src/handler.py", "data": {"summary": "handler"}},
+                           call_id="create")
+    assert created["ok"] and created["evidence"]["status"] == "current"
+    loaded = tools.invoke(EVIDENCE_READ, {"path": "src/handler.py"}, call_id="read")
+    assert loaded["evidence"]["summary"] == "handler"
+    conflict = tools.invoke(EVIDENCE_UPDATE, {"path": "src/handler.py", "data": {"summary": "changed"},
+                                             "expected_sha256": "0" * 64}, call_id="conflict")
+    assert conflict["error_code"] == "EVIDENCE_CONFLICT"
+    updated = tools.invoke(EVIDENCE_UPDATE, {"path": "src/handler.py", "data": {"summary": "changed"},
+                                            "expected_sha256": created["evidence"]["sha256"]}, call_id="update")
+    assert updated["ok"] and updated["evidence"]["summary"] == "changed"
 
 
 def test_integration_queries_require_current_task_or_assigned_paths(scoped_reader):

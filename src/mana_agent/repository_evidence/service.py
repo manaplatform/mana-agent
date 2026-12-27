@@ -6,15 +6,12 @@ from contextlib import nullcontext
 from hashlib import sha256
 import json
 from pathlib import Path
-from time import perf_counter
 from typing import Any
-import uuid
 
 from mana_agent.repository_evidence.models import (
     EvidenceCandidate, EvidenceDetailQuery, EvidenceProvenance, EvidenceQuery, EvidenceRecord, EvidenceRef,
-    EvidenceRelation, EvidenceRequirement, EvidenceSource, has_unknown_evidence, supported_observation,
+    EvidenceRequirement, EvidenceSource,
 )
-from mana_agent.utils.redaction import redact_secrets
 
 
 class EvidenceConflict(RuntimeError):
@@ -95,78 +92,14 @@ class RepositoryEvidenceBoard:
         return record
 
     def _persist(self, record: EvidenceRecord, *, task_id: str, role: str, deduplicate=False) -> EvidenceRecord:
-        started = perf_counter()
-        clean = record.model_dump(mode="json")
-        if has_unknown_evidence(clean) or (record.classification == "observed" and not record.sources):
-            raise ValueError("Repository evidence requires a known classification and a concrete source")
-        from mana_agent.services.activity_context import current_activity_context
-        from mana_agent.chat.activity import safe_text
-        activity = current_activity_context()
-        encoded = json.dumps(clean, ensure_ascii=False, sort_keys=True)
-        if safe_text(encoded, None, protected=getattr(activity, "protected_text", ())) != encoded or redact_secrets(clean) != clean:
-            raise ValueError("Protected material cannot be persisted as repository evidence")
-        with self._fence(), self.db.transaction() as conn:
-            prior = conn.execute("SELECT payload FROM repository_evidence WHERE evidence_id=? ORDER BY revision DESC LIMIT 1", (record.evidence_id,)).fetchone()
-            latest = EvidenceRecord.model_validate_json(prior["payload"]) if prior else None
-            if deduplicate and latest is not None and latest.usable:
-                conn.execute("INSERT OR IGNORE INTO task_evidence_links VALUES (?, ?, ?, ?)",
-                             (task_id, latest.evidence_id, latest.revision, role))
-                conn.execute("INSERT INTO task_events(task_id,event_type,payload,created_at) VALUES (?,?,?,?)",
-                             (task_id, "repository.evidence.reused", json.dumps({"evidence_id": latest.evidence_id,
-                              "revision": latest.revision, "provenance": clean["provenance"]}), record.discovered_at.isoformat()))
-                return latest
-            if deduplicate and latest is not None:
-                record = record.model_copy(update={"revision": latest.revision + 1})
-                clean = record.model_dump(mode="json")
-                encoded = json.dumps(clean, ensure_ascii=False, sort_keys=True)
-            if (latest.revision if latest is not None else 0) != record.revision - 1:
-                raise EvidenceConflict("Evidence revision changed; reload before publishing")
-            conn.execute("INSERT INTO repository_evidence VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                         (record.evidence_id, record.revision, record.repository_id, record.source_view,
-                          record.category, record.classification, record.validation, record.freshness, encoded))
-            conn.executemany("INSERT INTO evidence_sources VALUES (?, ?, ?, ?, ?, ?)", [
-                (record.evidence_id, record.revision, record.repository_id, s.path, s.symbol, s.sha256) for s in record.sources])
-            conn.executemany("INSERT INTO evidence_dependencies VALUES (?, ?, ?)",
-                             [(record.evidence_id, record.revision, dep) for dep in record.dependencies])
-            relations = list(record.relationships) + [EvidenceRelation(relation="derived_from", target=s) for s in record.supporting_evidence]
-            conn.executemany("INSERT OR IGNORE INTO evidence_relations VALUES (?, ?, ?, ?, ?)", [
-                (record.evidence_id, record.revision, r.relation, r.target.evidence_id, r.target.revision) for r in relations])
-            conn.execute("INSERT OR IGNORE INTO task_evidence_links VALUES (?, ?, ?, ?)",
-                         (task_id, record.evidence_id, record.revision, role))
-            conn.execute("INSERT INTO task_events (task_id, event_type, payload, created_at) VALUES (?, ?, ?, ?)",
-                         (task_id, "repository.evidence.updated", json.dumps({"evidence_id": record.evidence_id, "revision": record.revision}), record.discovered_at.isoformat()))
-        from mana_agent.services.activity_context import emit_activity
-        if activity is not None:
-            emit_activity("coding.progress", title="Repository evidence saved", task_id=task_id,
-                status="success", duration_ms=round((perf_counter() - started) * 1000),
-                summary=f"{record.classification} · {record.category} · {record.freshness}",
-                metadata={"evidence_id": record.evidence_id, "evidence_revision": record.revision,
-                          "validation": record.validation, "freshness": record.freshness})
-        return record
+        # Evidence Board writes are disabled. Coding evidence lives in the file store.
+        raise RuntimeError("Evidence Board writes are disabled")
 
     def record_observation(self, *, provenance: EvidenceProvenance, category: str,
                            statement: str, observation: dict[str, Any], sources: tuple[EvidenceSource, ...] = ()) -> EvidenceRecord | None:
         """Host ingestion only: callers must derive provenance from an actual receipt."""
-        # An unknown placeholder looks like a missing fact and prompts repeated discovery.
-        if (not sources or not category.strip() or category.strip().casefold() == "unknown"
-                or not supported_observation(observation)
-                or any(not (s.excerpt or s.start_line or observation.get("operation") in ("edit", "create", "move"))
-                       for s in sources)):
-            return None
-        if not provenance.result_digest:
-            raise ValueError("Repository observation requires an executed result digest")
-        revisions = {(s.path, s.source_kind, s.sha256): s for s in sources}
-        if not all(self._source_current(s) for s in revisions.values()):
-            raise StaleEvidenceSource("Observation sources no longer match the executed read")
-        identity = json.dumps([self.repository_id, str(self.root), category, statement,
-            [source.model_dump(mode="json") for source in sources]], sort_keys=True)
-        record = EvidenceRecord(
-            evidence_id=f"repo_ev_{sha256(identity.encode()).hexdigest()}", revision=1, workspace_id=self.db.workspace_id,
-            repository_id=self.repository_id, source_view=str(self.root), category=category, statement=statement,
-            classification="observed", validation="supported", freshness="current",
-            confidence=1, sources=sources, observation=observation, provenance=provenance,
-        )
-        return self._persist(record, task_id=provenance.task_id, role="produced", deduplicate=True)
+        # Evidence Board writes are disabled; coding evidence is stored as files.
+        return None
 
     def recent_reuse_artifacts(self, task_id: str) -> dict[EvidenceRef, str]:
         """Recover the task's own read receipts for deduplicated observations."""
@@ -228,31 +161,8 @@ class RepositoryEvidenceBoard:
         return []
 
     def submit_findings(self, candidate: EvidenceCandidate, *, provenance: EvidenceProvenance) -> EvidenceRecord | None:
-        if has_unknown_evidence(candidate.model_dump(mode="json")):
-            return None
-        supports = [self.get(ref) for ref in candidate.supporting_evidence]
-        for relation in candidate.relationships:
-            self.get(relation.target)
-        if candidate.classification == "inferred" and not supports:
-            raise ValueError("Inferences require actual supporting observations")
-        if not all(self._source_current(source) for source in candidate.sources):
-            raise ValueError("Finding cites stale source content")
-        if not supports or not all(s.usable for s in supports):
-            return None
-        identity = json.dumps({"repository": self.repository_id, "source_view": str(self.root),
-                               "candidate": candidate.model_dump(mode="json")}, sort_keys=True)
-        record = EvidenceRecord(
-            evidence_id=f"repo_finding_{sha256(identity.encode()).hexdigest()}", revision=1, workspace_id=self.db.workspace_id,
-            repository_id=self.repository_id, source_view=str(self.root), category=candidate.category,
-            statement=candidate.statement, classification=candidate.classification,
-            validation="supported" if candidate.classification == "inferred" else "pending",
-            freshness="current", confidence=candidate.confidence,
-            sources=candidate.sources, supporting_evidence=candidate.supporting_evidence,
-            relationships=candidate.relationships, dependencies=candidate.dependencies,
-            architecture_relationships=candidate.architecture_relationships,
-            limitations=candidate.limitations, errors=candidate.errors, provenance=provenance,
-        )
-        return self._persist(record, task_id=provenance.task_id, role="produced", deduplicate=True)
+        # Evidence Board writes are disabled; coding evidence is stored as files.
+        return None
 
     def detail(self, query: EvidenceDetailQuery) -> dict:
         """Page detail without loading unbounded source text into model context."""
@@ -346,11 +256,8 @@ class RepositoryEvidenceBoard:
                 "context_bytes": used, "repository_id": self.repository_id}
 
     def link(self, task_id: str, refs: tuple[EvidenceRef, ...], *, role="supports") -> None:
-        for ref in refs:
-            self.get(ref)
-        with self._fence(), self.db.transaction() as conn:
-            conn.executemany("INSERT OR IGNORE INTO task_evidence_links VALUES (?, ?, ?, ?)",
-                             [(task_id, ref.evidence_id, ref.revision, role) for ref in refs])
+        # Evidence Board writes are disabled; coding evidence is stored as files.
+        return
 
     def satisfies(self, requirement: EvidenceRequirement) -> bool:
         if not requirement.evidence:
@@ -386,30 +293,5 @@ class RepositoryEvidenceBoard:
                             for s in sources) for path in requirement.paths))
 
     def invalidate_sources(self, paths: list[str], *, task_id: str, reason="Observed source mutation") -> list[EvidenceRef]:
-        if not paths:
-            return []
-        with self.db.connect() as conn:
-            affected = list(dict.fromkeys([*paths, *(str(Path(path).parent) for path in paths)]))
-            rows = conn.execute("SELECT DISTINCT evidence_id, revision FROM evidence_sources WHERE repository_id=? AND path IN (" + ",".join("?" for _ in affected) + ") ORDER BY revision ASC",
-                                (self.repository_id, *affected)).fetchall()
-        pending = [EvidenceRef(evidence_id=r["evidence_id"], revision=r["revision"]) for r in rows]
-        changed, seen = [], set()
-        while pending:
-            ref = pending.pop()
-            if ref.evidence_id in seen:
-                continue
-            old = self.get(ref, refresh=False)
-            # A mutation in another worktree cannot invalidate this view.
-            if old.source_view != str(self.root):
-                continue
-            with self.db.connect() as conn:
-                latest = conn.execute("SELECT MAX(revision) FROM repository_evidence WHERE evidence_id=?", (ref.evidence_id,)).fetchone()[0]
-                dependents = conn.execute("SELECT evidence_id, revision FROM evidence_relations WHERE target_id=? AND target_revision=?", (ref.evidence_id, ref.revision)).fetchall()
-            if latest != old.revision or old.freshness == "invalidated" or has_unknown_evidence(old.model_dump(mode="json")):
-                continue
-            seen.add(ref.evidence_id)
-            updated = old.model_copy(update={"revision": old.revision + 1, "freshness": "invalidated", "freshness_reason": reason})
-            self._persist(updated, task_id=task_id, role="invalidated")
-            changed.append(updated.ref)
-            pending.extend(EvidenceRef(evidence_id=r["evidence_id"], revision=r["revision"]) for r in dependents)
-        return changed
+        # Evidence Board writes are disabled; coding evidence is stored as files.
+        return []

@@ -6,6 +6,19 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-27 — Describe `batch_read_files` and `repo_batch_read` file items
+  in the registered schema, require at least one selection, and reject empty
+  `files` arrays instead of returning a successful zero-file read. Coding
+  Activity now shows the selected `files` argument. User-owned checks are
+  `venv/bin/python -m pytest -q tests/coding/test_batch_read_files.py tests/test_coding_tool_system.py tests/test_batch_file_ops.py tests/test_repository_tools.py`.
+- 2026-12-27 — Replace coding-loop Evidence Board writes with file evidence
+  under `~/.mana/repository/<repo-id>/evidence/`. Gather a short summary only
+  when a path is missing or the source hash changed, update the file after an
+  agent edit, and keep `investigate_repository` for unknown locations. Evidence
+  Board writes are disabled. User-owned checks are
+  `venv/bin/python -m pytest -q tests/coding/test_file_evidence.py tests/coding/test_scoped_evidence_tools.py tests/evidence/test_repository_evidence_board.py tests/coding/test_tool_runner_execution.py`
+  and
+  `venv/bin/python -m pytest -q tests/coding/test_investigation_engines.py tests/gateway/test_evidence_driven_orchestration.py tests/gateway/test_debug_plan_mode_contract.py`.
 - 2026-12-27 — Show a complete nested coding decision in the entry router
   prompt and its single correction. Cover misplaced `mode` and `objective`
   in `record_decision` and repeated schema rejection. User-owned check is

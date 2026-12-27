@@ -34,6 +34,24 @@ def _schema(properties: dict[str, Any], required: list[str] | None = None) -> di
     }
 
 
+_FILE_READ_SPEC = {
+    "type": "object",
+    "properties": {
+        "path": {"type": "string", "description": "Repository-relative file path."},
+        "file_path": {"type": "string", "description": "Alias for path."},
+        "start_line": {"type": "integer", "minimum": 1, "description": "Optional 1-based start line."},
+        "end_line": {"type": "integer", "minimum": 1, "description": "Optional 1-based end line."},
+    },
+    "additionalProperties": False,
+}
+_BATCH_READ_FILES = {
+    "type": "array",
+    "minItems": 1,
+    "maxItems": 100,
+    "description": "One or more repository-relative paths, or objects with path and optional start_line/end_line.",
+    "items": {"anyOf": [{"type": "string", "minLength": 1}, _FILE_READ_SPEC]},
+}
+
 _DISCOVERY_PROPERTIES = {
     "paths": {"type": "array", "items": {"type": "string"}, "description": "Relevant relative files or directories."},
     "glob": {"type": "string", "description": "Targeted filename or repository-relative pattern."},
@@ -536,8 +554,9 @@ def coding_tool_registrations() -> list[ToolRegistration]:
             provider='repository', category='repository', capability='repository_read',
             effect='read_only', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
             groups=('file_system', 'inspect'),
-            description="Read multiple repository text files in one call with per-file errors and truncation metadata.",
-            schema=lambda: _schema({"files": {"type": "array"}}, ["files"]),
+            revision="2",
+            description="Read multiple repository text files in one call with per-file errors and truncation metadata. Supply at least one path in files.",
+            schema=lambda: _schema({"files": dict(_BATCH_READ_FILES)}, ["files"]),
             output=lambda: _schema({"files": {"type": "array"}, "errors": {"type": "array"}, "truncated": {"type": "boolean"}}),
             error=common_error,
             safety_rules=[
@@ -569,10 +588,11 @@ def coding_tool_registrations() -> list[ToolRegistration]:
             lane_capabilities=('repository_read',),
             provider='repository', category='repository', capability='repository_read',
             effect='read_only', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
-            description="Read multiple repository files with per-file SHA-256 hashes and line ranges within a shared output budget.",
+            revision="2",
+            description="Read multiple repository files with per-file SHA-256 hashes and line ranges within a shared output budget. Supply at least one path in files.",
             schema=lambda: _schema(
                 {
-                    "files": {"type": "array", "description": "Array of file paths or spec objects with optional start_line/end_line"},
+                    "files": dict(_BATCH_READ_FILES),
                     "max_bytes": {"type": "integer", "description": "Maximum total bytes across all files"},
                     "max_bytes_per_file": {"type": "integer", "description": "Maximum bytes read per file"},
                     "concurrency": {"type": "integer", "description": "Concurrency limit for parallel reading"},

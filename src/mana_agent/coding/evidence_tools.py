@@ -17,6 +17,15 @@ from mana_agent.utils.redaction import redact_secrets
 
 INVESTIGATE = "investigate_repository"
 INTEGRATE = "integrate_repository_evidence"
+EVIDENCE_READ = "evidence_read"
+EVIDENCE_CREATE = "evidence_create"
+EVIDENCE_UPDATE = "evidence_update"
+EVIDENCE_DELETE = "evidence_delete"
+EVIDENCE_LIST = "evidence_list"
+EVIDENCE_QUERY = "evidence_query"
+FILE_EVIDENCE_TOOLS = frozenset({
+    EVIDENCE_READ, EVIDENCE_CREATE, EVIDENCE_UPDATE, EVIDENCE_DELETE, EVIDENCE_LIST, EVIDENCE_QUERY,
+})
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
 
 
@@ -44,6 +53,28 @@ class InvestigationRequest(BaseModel):
     )
 
 
+class EvidencePathRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: Text
+
+
+class EvidenceWriteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: Text
+    data: dict = Field(default_factory=dict)
+    expected_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+
+class EvidenceQueryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    paths: list[Text] = Field(default_factory=list, max_length=32)
+    symbols: list[Text] = Field(default_factory=list, max_length=32)
+
+
+class EvidenceListRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
 def scoped_paths(root: Path, paths, *, authority=()) -> tuple[str, ...]:
     """Validate the full batch scope before any repository operation."""
     selected = tuple(sorted({relative_source(path) for path in paths}))
@@ -63,8 +94,14 @@ class CodingEvidenceTools:
     """Bound tools shared by native dispatch and Codex app-server dispatch."""
 
     definitions = {
-        INVESTIGATE: (InvestigationRequest, "Record a focused question and execute up to four selected repository reads or searches within literal paths. Call this tool on its own."),
+        INVESTIGATE: (InvestigationRequest, "Record a focused question and execute up to four selected repository reads or searches within literal paths. Call this tool on its own, and only when the location is unknown."),
         INTEGRATE: (EvidenceQuery, "Filter and rank current repository evidence within the selected paths or existing task. Returns observations and conflicts."),
+        EVIDENCE_READ: (EvidencePathRequest, "Return the current file evidence record for a repository path, or null."),
+        EVIDENCE_CREATE: (EvidenceWriteRequest, "Create a file evidence record if none exists. Requires a verified source hash."),
+        EVIDENCE_UPDATE: (EvidenceWriteRequest, "Update an existing file evidence record. expected_sha256 must match the stored hash."),
+        EVIDENCE_DELETE: (EvidencePathRequest, "Remove the evidence file and its index entry for a repository path."),
+        EVIDENCE_LIST: (EvidenceListRequest, "Return the lightweight evidence index of known paths, hashes, and status."),
+        EVIDENCE_QUERY: (EvidenceQueryRequest, "Query the evidence index by paths or symbols without loading every evidence file."),
     }
 
     def __init__(self, taskboard, task_id, root, *, dispatch, remaining, charge, authorize=None):
@@ -80,8 +117,10 @@ class CodingEvidenceTools:
     @classmethod
     def registration(cls, name):
         model, description = cls.definitions[name]
-        return ToolRegistration(name, description, "coding", "repository", "repository_read",
-                                "read_only", model, repository=True, lane_capabilities=("repository_read",))
+        effect = "mutation" if name in {EVIDENCE_CREATE, EVIDENCE_UPDATE, EVIDENCE_DELETE} else "read_only"
+        capability = "repository_write" if effect == "mutation" else "repository_read"
+        return ToolRegistration(name, description, "coding", "repository", capability,
+                                effect, model, repository=True, lane_capabilities=(capability,))
 
     @classmethod
     def contract(cls, name):
@@ -108,6 +147,13 @@ class CodingEvidenceTools:
                     raise PermissionError("Evidence tool is outside the TaskBoard capability scope")
                 assigned = task.coding_assignment.get("allowed_scope") or ()
                 knowledge = self.taskboard.evidence_board(root=self.root, repository_id=task.primary_repository_id)
+            if name in FILE_EVIDENCE_TOOLS:
+                payload = arguments if isinstance(arguments, dict) else {}
+                if name in {EVIDENCE_READ, EVIDENCE_CREATE, EVIDENCE_UPDATE, EVIDENCE_DELETE} and payload.get("path"):
+                    scoped_paths(self.root, (payload["path"],), authority=assigned)
+                elif name == EVIDENCE_QUERY and payload.get("paths"):
+                    scoped_paths(self.root, payload.get("paths"), authority=assigned)
+                return self._invoke_file_evidence(name, arguments, repository_id=task.primary_repository_id)
             if name == INTEGRATE:
                 query = EvidenceQuery.model_validate(arguments)
                 paths = scoped_paths(self.root, query.paths, authority=assigned) if query.paths else ()
@@ -119,6 +165,12 @@ class CodingEvidenceTools:
                 raise ValueError("Unknown Coding evidence tool")
             request = InvestigationRequest.model_validate(arguments)
             paths = scoped_paths(self.root, request.paths, authority=assigned)
+            from mana_agent.coding.file_evidence import investigation_needed, store_for
+
+            store = store_for(self.root, task.primary_repository_id)
+            if not investigation_needed(store, list(paths)):
+                return {"ok": False, "error_code": "EVIDENCE_ALREADY_CURRENT",
+                        "error": "The requested files are known. Use evidence_read or read_file instead of investigate_repository."}
             selected = []
             for operation in request.requests:
                 if self.authorize is not None:
@@ -194,3 +246,38 @@ class CodingEvidenceTools:
             return {"ok": True, "remaining": remaining,
                     "observations": sorted(rows, key=lambda row: row["index"]),
                     "gap": question["objective"] if any(not row["result"].get("ok") for row in rows) else ""}
+
+    def _invoke_file_evidence(self, name, arguments, *, repository_id):
+        from mana_agent.coding.file_evidence import EvidenceConflict, store_for
+
+        store = store_for(self.root, repository_id)
+        try:
+            if name == EVIDENCE_READ:
+                request = EvidencePathRequest.model_validate(arguments)
+                return {"ok": True, "evidence": store.read(request.path)}
+            if name == EVIDENCE_CREATE:
+                request = EvidenceWriteRequest.model_validate(arguments)
+                return {"ok": True, "evidence": store.create(request.path, request.data)}
+            if name == EVIDENCE_UPDATE:
+                request = EvidenceWriteRequest.model_validate(arguments)
+                if not request.expected_sha256:
+                    return {"ok": False, "error_code": "EVIDENCE_CONFLICT",
+                            "error": "Evidence update requires the stored sha256"}
+                return {"ok": True, "evidence": store.update(
+                    request.path, request.data, expected_sha256=request.expected_sha256)}
+            if name == EVIDENCE_DELETE:
+                request = EvidencePathRequest.model_validate(arguments)
+                return {"ok": True, "deleted": store.delete(request.path)}
+            if name == EVIDENCE_LIST:
+                EvidenceListRequest.model_validate(arguments or {})
+                return {"ok": True, "index": store.list()}
+            request = EvidenceQueryRequest.model_validate(arguments)
+            return {"ok": True, "index": store.query(paths=request.paths, symbols=request.symbols)}
+        except EvidenceConflict as exc:
+            return {"ok": False, "error_code": "EVIDENCE_CONFLICT", "error": str(exc)}
+        except FileExistsError as exc:
+            return {"ok": False, "error_code": "EVIDENCE_EXISTS", "error": str(exc)}
+        except FileNotFoundError as exc:
+            return {"ok": False, "error_code": "EVIDENCE_MISSING", "error": str(exc)}
+        except (ValueError, PermissionError) as exc:
+            return {"ok": False, "error_code": "EVIDENCE_REJECTED", "error": str(exc)}

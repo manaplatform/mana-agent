@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 from mana_agent.repository_evidence.models import (
-    EvidenceProvenance, EvidenceSource, InvestigationCitation, has_unknown_evidence, relative_source,
+    EvidenceSource, InvestigationCitation, has_unknown_evidence, relative_source,
     supported_observation,
 )
 
@@ -237,120 +237,46 @@ def source_stamps(row: dict):
 
 
 def ingest_operation(authority, result) -> None:
-    """Use host-bound identities, never identity fields from the tool payload."""
-    context = authority.activity
-    taskboard = authority.taskboard
-    if taskboard is None or context is None or not context.attempt_id or result.tool_name == "context_read_artifact":
-        return
-    board = taskboard.evidence_board(root=Path(result.result.get("execution", {}).get("workspace_root")
-                                                or authority.workspace.worktree_path),
-                                    **({"repository_id": context.repository_id} if result.tool_name ==
-                                       "retrieve_repository_evidence" and context.repository_id else {}))
-    paths = [path for mutation in result.mutations for path in (mutation.path, mutation.old_path) if path]
-    if paths:
-        board.invalidate_sources(paths, reason="Observed repository mutation", task_id=result.task_id)
-    result.result["repository_evidence_refs"] = []
-    if not result.mutations and result.tool_name not in SOURCE_OBSERVATION_TOOLS:
-        return
-    payload = project_source_observations(result.result)
-    if (result.tool_name == "read_file" and result.status == "success" and result.result.get("reused")
-            and payload.get("source_evidence") and payload.get("content")
-            and isinstance(refs := result.result.get("reused_source_refs"), list)
-            and isinstance(stamp := result.result.get("source_evidence"), dict)):
-        covered = board.covering_read_refs(result.task_id, EvidenceSource.model_validate(stamp), refs)
-        if covered:
-            result.result["repository_evidence_refs"] = covered
-            return
-    digest = sha256(json.dumps(result.result, sort_keys=True, default=str).encode()).hexdigest()
-    provenance = EvidenceProvenance(
-        task_id=result.task_id, attempt_id=result.attempt_id, attempt_generation=result.attempt_generation,
-        decision_id=result.decision_id, invocation_id=result.operation_id, agent_id=result.agent_id,
-        backend="native_tool_runner", result_digest=digest,
-        result_reference=next((item.get("reference", "") for item in result.output_references.get("result", [])
-                               if item.get("reference")), ""),
+    """Record file evidence after a coding tool. Evidence Board writes are disabled."""
+    from mana_agent.coding.file_evidence import (
+        assignment_state, ensure_evidence, record_agent_edit, store_for,
     )
-    sources = ()
-    if (result.tool_name in {"read_file", "read_symbol", "ls", "list_files"} and result.status == "success"
-            and payload.get("source_evidence") and payload.get("content")):
-        sources = (EvidenceSource.model_validate(payload["source_evidence"]),)
-    observation = {"tool": result.tool_name, "status": result.status, "exit_code": result.exit_code,
-                   "operation_id": result.operation_id}
-    if result.tool_name in {"find_symbols", "call_graph", "navigate_symbol", "repository_map"} and result.status == "success":
-        locations = list(source_rows(payload))[:32]
-        sources = tuple(dict.fromkeys(EvidenceSource.model_validate(row["source_evidence"]) for row in locations))
-        observation.update(resolution=result.result.get("resolution"), locations=[
-            {key: value for key, value in row.items() if key != "source_evidence"} for row in locations],
-            truncated=bool(result.result.get("truncated")),
-            content_digest=sha256(json.dumps(locations, sort_keys=True).encode()).hexdigest())
-    if result.tool_name == "retrieve_repository_evidence" and result.status == "success":
-        candidates = [row for row in source_rows(payload)
-                      if row.get("freshness") == "current" and supported_observation(row)]
-        sources = tuple(dict.fromkeys(EvidenceSource.model_validate(stamp)
-                                     for row in candidates for stamp in source_stamps(row)))
-        observation.update(retrieval_status=result.result.get("retrieval_status"), coverage=result.result.get("coverage"),
-                           locations=[{key: value for key, value in row.items()
-                                       if key not in {"rrf_score", "preview", "line_identity"}} for row in candidates])
-    if sources and result.tool_name in {"read_file", "read_symbol"}:
-        observation["coverage"] = result.result.get("coverage") or (
-            "truncated" if result.result.get("truncated") else "file" if result.result.get("complete") else "range")
-    produced = []
-    if sources:
-        category = "code_behavior" if sources[0].source_kind == "file" else "repository_structure"
-        record = board.record_observation(
-            provenance=provenance, category=category,
-            statement=f"{result.tool_name} returned {result.status}", sources=sources, observation=observation,
-        )
-        if record is not None:
-            produced.append(record.ref.model_dump(mode="json"))
+    from mana_agent.workspaces.paths import repository_id_for_path
 
-    from mana_agent.repository_evidence.service import StaleEvidenceSource
+    context = authority.activity
+    if context is None or not context.attempt_id or result.tool_name == "context_read_artifact":
+        return
+    root = Path(result.result.get("execution", {}).get("workspace_root") or authority.workspace.worktree_path)
+    repository_id = context.repository_id or repository_id_for_path(root)
+    store = store_for(root, repository_id)
+    assignment = assignment_state(repository_id, result.task_id)
+    result.result["repository_evidence_refs"] = []
+    result.result["file_evidence"] = []
 
     for mutation in result.mutations:
-        if (result.status != "success" or mutation.status != "applied" or not mutation.after_sha256
-                or mutation.operation == "delete"):
+        if result.status != "success" or mutation.status != "applied":
             continue
-        # The settled digest proves the new version. A write conveys no read coverage.
-        try:
-            source = EvidenceSource(path=mutation.path, sha256=mutation.after_sha256)
-            edited = board.record_observation(
-                provenance=provenance, category="code_behavior",
-                statement=f"{result.tool_name} applied a source change", sources=(source,),
-                observation={**observation, "operation": mutation.operation},
-            )
-        except StaleEvidenceSource:
+        if mutation.old_path and mutation.old_path != mutation.path:
+            record_agent_edit(store, mutation.old_path, assignment=assignment, deleted=True)
+        if mutation.operation == "delete":
+            record_agent_edit(store, mutation.path, assignment=assignment, deleted=True)
             continue
-        if edited is not None:
-            produced.append(edited.ref.model_dump(mode="json"))
+        record = record_agent_edit(store, mutation.path, assignment=assignment)
+        if record is not None:
+            result.result["file_evidence"].append(record)
 
-    if result.tool_name in {"batch_read_files", "repo_batch_read"} and result.status in {"success", "failed"}:
-        # Each stamped row identifies the bytes and full lines actually read.
-        # Older truncated batch rows lack this reliable line boundary.
-        files = result.result.get("files", []) if "files" in payload else []
-        for index, row in enumerate(files[:20]):
-            if (not row.get("ok") or not supported_observation(row) or not row.get("content")
-                    or row.get("file_size_bytes", 0) > 2_000_000):
-                continue
-            stamp = row.get("source_evidence")
-            if not stamp and (row.get("truncated") or not row.get("sha256") or "total_lines" not in row):
-                continue
-            start = row.get("start_line", 1)
-            end = row.get("end_line", row.get("total_lines", 0))
-            if end < start:
-                continue
-            source = EvidenceSource.model_validate(stamp) if stamp else EvidenceSource(
-                path=row["path"], sha256=row["sha256"], start_line=start, end_line=end, excerpt=row["content"][:12000])
-            try:
-                file_record = board.record_observation(provenance=provenance, category="code_behavior",
-                    statement="batch_read_files returned a file", sources=(source,),
-                    observation={**observation, "status": "success"})
-            except StaleEvidenceSource:
-                continue
-            if file_record is None:
-                continue
-            ref = file_record.ref.model_dump(mode="json")
-            files[index] = {**row, "repository_evidence_refs": [ref]}
-            produced.append(ref)
-    if produced:
-        refs = list(taskboard.get_task(result.task_id).evidence_refs)
-        taskboard.update_task(result.task_id, evidence_refs=[*refs, *(ref for ref in produced if ref not in refs)])
-    result.result["repository_evidence_refs"] = produced
+    if result.mutations or result.tool_name not in SOURCE_OBSERVATION_TOOLS or result.status != "success":
+        return
+
+    paths = []
+    if result.tool_name in {"read_file", "read_symbol"} and result.result.get("path"):
+        paths.append(result.result["path"])
+    elif result.tool_name in {"batch_read_files", "repo_batch_read"}:
+        paths.extend(row.get("path") for row in result.result.get("files", []) if isinstance(row, dict) and row.get("path"))
+    for path in paths:
+        try:
+            record = ensure_evidence(store, path, assignment=assignment)
+        except (OSError, ValueError):
+            continue
+        if record is not None:
+            result.result["file_evidence"].append(record)

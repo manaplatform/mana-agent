@@ -208,12 +208,29 @@ def test_investigation_recovery_checks_saved_assignment_at_dispatch(board, monke
         (repo / path).write_text("observed = True\n")
         read = read_source(repo, path)
         source = EvidenceSource.model_validate(read["source_evidence"])
-        observations.append(knowledge.record_observation(
+        from mana_agent.repository_evidence.models import EvidenceRecord
+        import json
+        record = EvidenceRecord(
+            evidence_id=f"obs-{name}", revision=1, workspace_id=knowledge.db.workspace_id,
+            repository_id=knowledge.repository_id, source_view=str(repo), category="code_behavior",
+            statement="The source sets observed", classification="observed", validation="supported",
+            freshness="current", confidence=1, sources=(source,), observation=read,
             provenance=EvidenceProvenance(task_id=child.task_id, attempt_id="saved-attempt", attempt_generation=1,
                 decision_id="selected", invocation_id=name, agent_id="coding", backend="internal",
                 result_digest=source.sha256),
-            category="code_behavior", statement="The source sets observed", observation=read, sources=(source,),
-        ))
+        )
+        encoded = json.dumps(record.model_dump(mode="json"), ensure_ascii=False, sort_keys=True)
+        with knowledge.db.transaction() as conn:
+            conn.execute("INSERT INTO repository_evidence VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                         (record.evidence_id, 1, record.repository_id, record.source_view, record.category,
+                          record.classification, record.validation, record.freshness, encoded))
+            conn.execute("INSERT INTO evidence_sources VALUES (?, ?, ?, ?, ?, ?)",
+                         (record.evidence_id, 1, record.repository_id, source.path, source.symbol, source.sha256))
+            conn.execute("INSERT OR IGNORE INTO task_evidence_links VALUES (?, ?, ?, ?)",
+                         (child.task_id, record.evidence_id, 1, "produced"))
+            conn.execute("INSERT OR IGNORE INTO task_evidence_links VALUES (?, ?, ?, ?)",
+                         (root.task_id, record.evidence_id, 1, "supports"))
+        observations.append(record)
     (repo / "src/stale.py").write_text("observed = False\n")
     current, stale = observations
     board.update_task(child.task_id, evidence_refs=[record.ref.model_dump(mode="json") for record in observations])

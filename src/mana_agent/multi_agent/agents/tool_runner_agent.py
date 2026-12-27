@@ -59,7 +59,10 @@ _INVESTIGATION_READ_TOOLS = frozenset({
     "read_file", "repo_read", "repo_batch_read", "batch_read_files", "ls",
     "list_files", "repo_search", "find_symbols", "call_graph", "read_symbol", "navigate_symbol", "repository_map",
 })
-_EVIDENCE_CONTEXT_TOOLS = frozenset({"repository_evidence_query", "repository_evidence_get"})
+_EVIDENCE_CONTEXT_TOOLS = frozenset({
+    "repository_evidence_query", "repository_evidence_get",
+    "evidence_read", "evidence_list", "evidence_query",
+})
 
 
 @dataclass(frozen=True)
@@ -300,7 +303,7 @@ class RunningOperation:
         return _public_value({"command": str(command), "display_argv": argv or [], "cwd": str(cwd),
             "path": str(path), "coding_activity": activity.value if activity else "",
             "display_arguments": {key: value for key, value in args.items() if key in {
-                "path", "paths", "file_path", "query", "glob", "globs", "exclude_dirs", "regex", "case_sensitive",
+                "path", "paths", "file_path", "files", "query", "glob", "globs", "exclude_dirs", "regex", "case_sensitive",
                 "context", "start_line", "end_line", "limit",
                 "command", "script", "cwd", "argv", "timeout", "timeout_ms", "revision", "staged"}}, "timeout_seconds": self.request.timeout_seconds,
             "provenance": "native_tool_runner", "streaming": True,
@@ -723,6 +726,19 @@ class ToolRunnerAgent:
             operation.emit("tool.started")
             operation.check_active()
             execution_started = True
+            if request.tool_name in {"read_file", "read_symbol"} and (request.arguments or {}).get("path"):
+                try:
+                    from mana_agent.coding.file_evidence import (
+                        EvidenceConflict, assignment_state, ensure_evidence, store_for,
+                    )
+                    from mana_agent.workspaces.paths import repository_id_for_path
+
+                    repository_id = (context.repository_id if context is not None and context.repository_id
+                                     else repository_id_for_path(root))
+                    ensure_evidence(store_for(root, repository_id), request.arguments["path"],
+                                    assignment=assignment_state(repository_id, request.task_id))
+                except (OSError, ValueError, EvidenceConflict):
+                    pass
             raw = implementation(copy.deepcopy(request.arguments))
             if not observe_mutations:
                 operation.check_active()
@@ -890,11 +906,12 @@ class ToolRunnerAgent:
                 and (policy.repository or mutations or policy.effect == "command")):
             import sqlite3
             from mana_agent.repository_evidence.observations import ingest_operation
+            from mana_agent.coding.file_evidence import EvidenceConflict as FileEvidenceConflict
             from mana_agent.repository_evidence.service import EvidenceConflict, StaleEvidenceSource
             with context.publication():
                 try:
                     ingest_operation(self.authority, result)
-                except (EvidenceConflict, StaleEvidenceSource, ValueError, sqlite3.Error) as exc:
+                except (EvidenceConflict, FileEvidenceConflict, StaleEvidenceSource, ValueError, sqlite3.Error) as exc:
                     if isinstance(exc, StaleEvidenceSource) and request.tool_name == "retrieve_repository_evidence":
                         from mana_agent.tools.hybrid_retrieval import mark_stale
 

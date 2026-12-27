@@ -198,9 +198,8 @@ def execute_investigation(*, taskboard, task_id, coding_agent, decision_id, vali
                     raise ValueError(f"Investigation source citation failed at findings[{finding_index}]."
                                      f"sources[{source_index}] ({reason})")
                 source_refs = result.get("repository_evidence_refs", [])
-                if not source_refs:
-                    raise ValueError("Source validation returned no durable observation identity")
-                supporting.extend(EvidenceRef.model_validate(item) for item in source_refs)
+                if source_refs:
+                    supporting.extend(EvidenceRef.model_validate(item) for item in source_refs)
                 observed.append(captured)
             sources.append(captured.model_copy(update={
                 "symbol": citation.symbol or captured.symbol,
@@ -210,9 +209,12 @@ def execute_investigation(*, taskboard, task_id, coding_agent, decision_id, vali
             }))
         candidate = EvidenceCandidate(**finding.model_dump(exclude={"sources", "supporting_evidence", "requirement_ids"}),
                                       sources=tuple(sources), supporting_evidence=tuple(dict.fromkeys(supporting)))
+        if candidate.classification == "inferred" and not candidate.supporting_evidence and not sources:
+            raise ValueError("Inferences require actual supporting observations")
         submitted = board.submit_findings(candidate, provenance=provenance)
         if submitted is not None and submitted.usable:
             findings_by_index[finding_index] = submitted.ref
+        # Evidence Board writes are disabled. Investigation still validates source citations.
         observations_by_finding.append(tuple(supporting))
     refs = list(findings_by_index.values())
     task = taskboard.get_task(task_id)

@@ -3,6 +3,48 @@
 Status: implementation on the feature branch with uncommitted follow-up changes.
 Verification status is recorded with each regression.
 
+## Empty batch reads returned success with zero files
+
+On 2026-12-27, DEBUG task `task_20261227_000016` against NetPeek repeatedly
+completed `batch_read_files` and `repo_batch_read` as `Read 0 file selections`.
+The retained native messages show the model sent `{"files": []}` and, for
+`batch_read_files`, `max_bytes: 60000`. The same turn filled
+`batch_search_files.patterns` because that array declared item objects.
+`batch_read_files.files` and `repo_batch_read.files` were untyped arrays, so
+the provider emitted an empty list. Schema validation accepted the empty
+array, execution returned `ok: true` with no rows, and Coding Activity counted
+zero successful file selections.
+
+The registered schemas now describe each file item as a path string or a
+range object, require `minItems: 1`, and use registration revision `2`.
+Empty selections fail validation and, if they still reach execution, return
+`EMPTY_FILE_SELECTION`. Do not register a batch-read `files` array without
+item shapes, and do not treat an empty batch read as a successful observation.
+
+User-owned check:
+`venv/bin/python -m pytest -q tests/coding/test_batch_read_files.py tests/test_coding_tool_system.py tests/test_batch_file_ops.py tests/test_repository_tools.py`.
+
+The agent did not run the tests or replay the live NetPeek task.
+
+## File evidence replaces coding-loop board writes
+
+Coding previously wrote every read and edit onto the SQLite Evidence Board.
+Repeated turns then treated missing or unknown board rows as a reason to
+investigate again. Coding evidence now lives in
+`~/.mana/repository/<repo-id>/evidence/`. A path is gathered only when its
+evidence file is missing or the source hash changed. Agent edits update that
+file immediately. Status is only `current` or `stale`. Unknown is never saved,
+because a missing observation would look like a fact and cause repeated
+discovery. Evidence Board writes are disabled. Leftover PLAN/DEBUG readers
+see only historical board rows.
+
+Do not reintroduce Evidence Board writes from `ingest_operation`,
+`record_observation`, `submit_findings`, or `invalidate_sources`. Do not write
+an evidence file with status `unknown`.
+
+User-owned check:
+`venv/bin/python -m pytest -q tests/coding/test_file_evidence.py tests/evidence/test_repository_evidence_board.py`.
+
 ## Symptoms and demonstrated mechanisms
 
 An editable install failed at CLI startup with `SyntaxError: keyword argument

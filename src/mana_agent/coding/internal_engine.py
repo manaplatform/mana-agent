@@ -860,6 +860,14 @@ class InternalCodingEngine(CodingEngine):
             context_parts.append("Earlier conversation for reference:\n" + json.dumps(historical_context, ensure_ascii=False))
         context_parts.append(f"Repository Root: {workspace.repository_path}")
         context_parts.append(f"Workspace Directory: {workspace.worktree_path}")
+        try:
+            from mana_agent.coding.file_evidence import current_summaries, store_for
+
+            evidence_summary = current_summaries(store_for(workspace.worktree_path))
+            if evidence_summary:
+                context_parts.append(evidence_summary)
+        except (OSError, ValueError):
+            pass
 
         if self.global_memory is not None:
             try:
@@ -1237,7 +1245,7 @@ class InternalCodingEngine(CodingEngine):
             if realtime_projection and last_result_index is not None:
                 from mana_agent.coding.working_context import working_context_summary
 
-                context_summary = working_context_summary(progress, session.state)
+                context_summary = working_context_summary(progress, session.state, root=workspace.worktree_path)
                 if context_summary and context_summary != last_working_summary:
                     last_working_summary = context_summary
                     current = messages[last_result_index]
@@ -1379,7 +1387,7 @@ class InternalCodingEngine(CodingEngine):
 
                     instruction = " ".join(part for part in
                                            ((write_budget.instruction() if write_budget else ""),
-                                            working_context_summary(progress, session.state)) if part)
+                                            working_context_summary(progress, session.state, root=workspace.worktree_path)) if part)
                     definitions = [
                         {**entry, "function": {**entry["function"],
                          "description": f"{entry['function']['description']} {instruction}"}}
