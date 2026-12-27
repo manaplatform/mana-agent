@@ -6,6 +6,12 @@ All notable repository changes should be recorded here.
 
 ### P2 learning and runtime
 
+- 2026-12-27 — Preserve TaskBoard references when refreshing the same
+  persisted revision. Exercise canonical capsule recall through Mem0 and
+  Supermemory, including a capsule link in Supermemory's source document.
+  Verify with `python -m pytest -q tests/gateway/test_followup_and_memory_integration.py tests/gateway/test_multi_task_orchestration.py tests/gateway/test_evidence_driven_orchestration.py`.
+  See the [P2 CI stabilization notes](docs/evals/p2-runtime.md#stabilization).
+
 - 2026-12-26 — Adopt ready compound-task children during execution and after
   the last worker settles. Preserve scoped concurrency and recover the admitted
   plan with current TaskBoard dependencies. Restore newest-first ordering for

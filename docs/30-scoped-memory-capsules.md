@@ -17,7 +17,7 @@ flowchart LR
   A2 -->|denied, expired, or quarantined| D["Discard and audit"]
 ```
 
-Provider search is an availability and ranking mechanism, never a security boundary. Mana retains scope, owner, revision, hash, review, and lineage metadata locally for both internal and external memory modes. If trusted metadata is absent or invalid, the record is not returned. External-provider content retains provider/origin attribution.
+Provider search proposes candidates for ranking. Mana stores scope, owner, revision, hash, review, and lineage locally for both internal and external memory modes. The provider write includes the Mana capsule ID. Search uses that ID to find and authorize the canonical capsule, then returns its locally stored content and attribution. Supermemory can carry the link on the search result or its included source document. A result without a resolvable and authorized local capsule is discarded and audited.
 
 Capsule content enters model context as a `memory` segment labeled untrusted data. It cannot become system or developer instructions and cannot grant itself capabilities. Credential requests, policy overrides, permission escalation, and prompt-injection patterns quarantine the capsule and emit a redacted audit event.
 

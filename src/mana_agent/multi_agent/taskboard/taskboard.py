@@ -112,12 +112,16 @@ class TaskBoard:
 
     @taskboard_write
     def refresh(self) -> None:
-        """Refresh unchanged cached rows without overwriting local edits."""
+        """Load newer persisted rows without replacing current objects or local edits."""
         for saved in self.store.repository.list_tasks():
             cached = self.tasks.get(saved.task_id)
-            if cached is None or self._persisted_snapshots.get(saved.task_id) == json.dumps(serialize(cached), sort_keys=True, default=str):
-                self.tasks[saved.task_id] = saved
-                self._persisted_snapshots[saved.task_id] = json.dumps(serialize(saved), sort_keys=True, default=str)
+            if cached is not None:
+                if saved.row_version <= cached.row_version:
+                    continue
+                if self._persisted_snapshots.get(saved.task_id) != json.dumps(serialize(cached), sort_keys=True, default=str):
+                    continue
+            self.tasks[saved.task_id] = saved
+            self._persisted_snapshots[saved.task_id] = json.dumps(serialize(saved), sort_keys=True, default=str)
 
     def _new_task_id(self) -> str:
         """Allocate an ID unused by this projection or an authoritative store."""

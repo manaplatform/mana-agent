@@ -597,12 +597,7 @@ def test_external_mem0_write_and_followup_recall(tmp_path: Path, monkeypatch: py
                         "id": "mem0-1",
                         "memory": "Database migration succeeded on PostgreSQL 16",
                         "score": 0.95,
-                        "metadata": {
-                            "task_id": "task_mem0_test",
-                            "user_id": "user_test",
-                            "scope": "private",
-                            "title": "Task result task_mem0_test",
-                        },
+                        "metadata": mem0_writes[0]["metadata"],
                     }
                 ]
             }
@@ -655,7 +650,7 @@ def test_external_mem0_write_and_followup_recall(tmp_path: Path, monkeypatch: py
         session_id=session_id,
         authenticated_user_id="user_test",
         capsule_service=gateway._stack.memory_service.capsules,
-        repository_id=str(tmp_path),
+        repository_id=str(gateway._stack.repository_id or ""),
         current_turn_id="turn_mem0_read",
         selected_memory_task_id=binding,
         memory_task_candidates=candidates,
@@ -664,7 +659,10 @@ def test_external_mem0_write_and_followup_recall(tmp_path: Path, monkeypatch: py
     read_payload = json.loads(read_encoded)
     assert read_payload["status"] in {"ok", "matched"}
     assert read_payload["capsules_returned"] == 1
-    assert "Database migration succeeded on PostgreSQL 16" in read_payload["capsules"][0]["summary"]
+    assert read_payload["capsules"][0]["capsule_id"] == mem0_writes[0]["metadata"]["capsule_id"]
+    assert read_payload["capsules"][0]["summary"] == turn_result.answer
+    assert len(mem0_searches) == 1
+    assert mem0_searches[0]["query"] == "migration postgresql"
 
     # Verify provider_memory_read diagnostic event
     read_events = [e for e in events if e[0] == "provider_memory_read"]
@@ -675,8 +673,9 @@ def test_external_mem0_write_and_followup_recall(tmp_path: Path, monkeypatch: py
 # ---------------------------------------------------------------------------
 # Scenario 8: external Supermemory equivalent.
 # ---------------------------------------------------------------------------
+@pytest.mark.parametrize("link_on_document", [False, True], ids=["result-metadata", "source-document-metadata"])
 def test_external_supermemory_write_and_followup_recall(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link_on_document: bool
 ) -> None:
     sm_writes: list[dict[str, Any]] = []
     sm_searches: list[dict[str, Any]] = []
@@ -689,22 +688,19 @@ def test_external_supermemory_write_and_followup_recall(
             return types.SimpleNamespace(id="sm-doc-1", status="queued")
         if method == "search":
             sm_searches.append({"kwargs": kwargs, "args": args})
+            written_metadata = sm_writes[0]["kwargs"]["metadata"]
+            document = types.SimpleNamespace(id="sm-doc-1", title=None, type=None, metadata=written_metadata)
             return types.SimpleNamespace(
                 results=[
                     types.SimpleNamespace(
                         id="sm-memory-1",
-                        memory="Redis cache cluster configured with TLS",
+                        memory="Redis cluster uses TLS 1.3",
                         chunk=None,
                         is_latest=True,
                         is_inference=False,
-                        included=None,
+                        included=types.SimpleNamespace(document=document) if link_on_document else None,
                         similarity=0.92,
-                        metadata={
-                            "task_id": "task_sm_test",
-                            "user_id": "user_test",
-                            "scope": "private",
-                            "title": "Task result task_sm_test",
-                        },
+                        metadata={} if link_on_document else written_metadata,
                         system=types.SimpleNamespace(
                             created_at="2026-10-02T10:00:00Z", updated_at="2026-10-02T10:00:00Z",
                         ),
@@ -765,7 +761,8 @@ def test_external_supermemory_write_and_followup_recall(
     read_payload = json.loads(read_encoded)
     assert read_payload["status"] in {"ok", "matched"}
     assert read_payload["capsules_returned"] == 1
-    assert "Redis cache cluster configured with TLS" in read_payload["capsules"][0]["summary"]
+    assert read_payload["capsules"][0]["capsule_id"] == sm_writes[0]["kwargs"]["metadata"]["capsule_id"]
+    assert read_payload["capsules"][0]["summary"] == turn_result.answer
     assert len(sm_searches) == 1
     assert sm_searches[0]["args"] == sm_writes[0]["args"]
     assert sm_searches[0]["kwargs"]["query"] == "redis cluster TLS"

@@ -108,6 +108,9 @@ def test_saving_one_task_preserves_another_boards_update(board):
     other.update_task(second.task_id, progress="Observed progress")
     board.update_task(first.task_id, progress="Independent progress")
     assert board.store.repository.get_task(second.task_id).aggregate_progress == "Observed progress"
+    board.refresh()
+    assert board.get_task(first.task_id) is first
+    assert board.get_task(second.task_id).aggregate_progress == "Observed progress"
 
 
 def test_queue_admission_and_claims_survive_restart_and_reject_stale_writers(board):

@@ -200,11 +200,13 @@ def test_children_preserve_lineage_context_dependencies_and_serialization(tmp_pa
     assert first.workspace_id == root.workspace_id == "workspace-1"
     assert first.repository_ids == root.repository_ids == ["repository-1"]
     assert second.depends_on == [first.task_id]
+    assert board.get_task(root.task_id) is root
     assert root.decomposition_id_map == mapping
     assert root.child_task_ids == [first.task_id, second.task_id]
 
     reloaded = TaskBoard(tmp_path)
     assert reloaded.get_task(second.task_id).depends_on == [first.task_id]
+    assert reloaded.get_task(root.task_id).decomposition_id_map == mapping
     legacy = task_from_dict({
         "task_id": "legacy", "parent_task_id": None, "root_task_id": "legacy",
         "title": "Legacy", "user_request": "legacy", "normalized_goal": "legacy",

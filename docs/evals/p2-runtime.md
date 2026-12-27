@@ -38,8 +38,9 @@ This optimization targets file enumeration and repeated checkpoint decoding. Per
 - Capsule byte penalties moved shorter and older records ahead of equally relevant, newer records even when both fit. Capsule retrieval now applies the token budget after ranking and keeps timestamp and ID ordering. The receipt-backed learning ranker still applies its context-size penalty.
 - The P2 workflow previously passed literal `+` arguments to pytest. The corrected command uses shell continuations and includes the dynamic-adoption regression.
 - Integration regressions cover provider records without local capsule authority, query warnings lost in final ranking, changing verifier inputs, persisted requirements with newly bound evidence, and escrow index entries that are empty despite an existing result.
+- All eight Python matrix jobs on `e338e683` reported the same three failures. The Mem0 and Supermemory fixtures omitted the written capsule ID and expected provider-generated text in the response. They now round-trip the link and check the local capsule ID and summary, including a Supermemory result whose link is carried by its source document. Separately, compound-plan admission refreshed a parent at the same row version and replaced the object held by its caller. Refresh now retains same-revision references and still discovers newer committed updates. [GitHub Actions run 51998838588](https://github.com/manaplatform/mana-agent/actions/runs/51998838588)
 
-**Do not reintroduce** overlapping unknown effects, ranking capsule size ahead of recency for equivalent matches, or treating provider scope, a changed verifier, or an empty index entry as authoritative evidence.
+**Do not reintroduce** overlapping unknown effects, ranking capsule size ahead of recency for equivalent matches, replacing TaskBoard objects at the same persisted revision, or treating provider scope, a changed verifier, or an empty index entry as authoritative evidence.
 
 ## Offline validation
 
@@ -52,6 +53,7 @@ python scripts/benchmark_external_search.py --split held-out --require-clean --o
 python -m pytest -q tests/test_search_decision.py tests/test_search_router.py \
   tests/gateway/test_turn_engine_search.py tests/test_ask_agent.py \
   tests/memory/test_scoped_capsules.py tests/test_global_learning_memory.py \
+  tests/gateway/test_followup_and_memory_integration.py \
   tests/gateway/test_evidence_driven_orchestration.py tests/gateway/test_multi_task_orchestration.py \
   tests/execution_supervisor/test_escrow_index.py
 python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py \
