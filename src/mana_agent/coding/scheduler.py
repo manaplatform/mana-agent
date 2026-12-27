@@ -701,7 +701,7 @@ class OperationReadCache:
             return
         self.put("source_range", {"path": path, "sha256": digest, "first": first, "last": last},
                  {"ok": True, "path": path, "sha256": digest, "start_line": first, "end_line": last,
-                  "content": content}, {path})
+                  "content": content, "repository_evidence_refs": row.get("repository_evidence_refs", [])}, {path})
 
     def source_ranges(self, path: str) -> tuple[dict[str, Any], ...]:
         now = time.time()

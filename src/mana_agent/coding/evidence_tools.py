@@ -157,7 +157,7 @@ class CodingEvidenceTools:
                         receipts.pop(key)
                         pending.append((index, key, tool, args))
                         continue
-                    if record.freshness == "current" and record.validation == "supported" and record.sources:
+                    if record.usable and record.sources:
                         source = record.sources[0]
                         rows.append({"tool": tool, "index": index, "reused": True, "evidence": [saved_ref],
                                      "result": {**metadata, "content": source.excerpt}})

@@ -6,14 +6,18 @@ from hashlib import sha256
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from mana_agent.repository_evidence.models import EvidenceRef, relative_source
+from mana_agent.human_inbox.models import canonical_digest
+from mana_agent.repository_evidence.models import EvidenceRef, has_unknown_evidence, relative_source
 from mana_agent.repository_evidence.observations import source_rows, source_stamps
 
 
 class CodingContextSelection(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    artifact_ref: str = Field(default="", max_length=80)
+    artifact_ref: str = Field(default="", max_length=80, description=(
+        "Exact artifact_ref from this coding session and checkout. For source lookup by path or lines, "
+        "omit this field. A source sha256 is a file version, not an artifact reference."
+    ))
     evidence_id: str = Field(default="", max_length=100)
     revision: int | None = Field(default=None, ge=1)
     path: str = Field(default="", max_length=500)
@@ -96,7 +100,7 @@ def _slice_source(row, selection):
 
 
 def retrieve_coding_context(operation, selection: CodingContextSelection) -> dict:
-    from mana_agent.context_cost.artifact_store import ContextArtifactStore
+    from mana_agent.context_cost.artifact_store import ArtifactScopeError, ContextArtifactStore
     from mana_agent.context_cost.compression import engineering_projection
 
     context = operation.authority.activity
@@ -121,6 +125,8 @@ def retrieve_coding_context(operation, selection: CodingContextSelection) -> dic
         raise ValueError("Select an ordered source range")
     reference = selection.artifact_ref
     evidence = None
+    retained = None
+    scope_mismatch = False
     if not reference and active:
         selected_task = taskboard.get_task(selection.task_id) if selection.task_id else active
         if (selected_task.session_id != active.session_id
@@ -128,6 +134,11 @@ def retrieve_coding_context(operation, selection: CodingContextSelection) -> dic
                 or selection.task_id and selection.task_id != operation.request.task_id and not active.session_id):
             raise PermissionError("Retained evidence belongs to another conversation or repository")
         board = taskboard.evidence_board(root=root, repository_id=active.primary_repository_id)
+        # A shared observation keeps its original provenance. The selected task
+        # may have read the same bytes under a different session's artifact scope.
+        reused = {}
+        if selection.path and not selection.evidence_id and selection.revision is None:
+            reused = board.recent_reuse_artifacts(selection.task_id or operation.request.task_id)
         deep_queries = 0
         for link in reversed(selected_task.evidence_refs[-80:]):
             operation.check_active()
@@ -136,8 +147,8 @@ def retrieve_coding_context(operation, selection: CodingContextSelection) -> dic
                 continue
             if selection.revision and ref.revision != selection.revision:
                 continue
-            record = board.get(ref, refresh=False)
-            if record.source_view != str(root):
+            record = board.get(ref)
+            if record.source_view != str(root) or not record.usable:
                 continue
             if selection.operation and record.observation.get("tool") != selection.operation:
                 continue
@@ -150,36 +161,49 @@ def retrieve_coding_context(operation, selection: CodingContextSelection) -> dic
                                 and source.end_line >= (selection.line_end or selection.line_start))
                            for source in record.sources):
                     continue
-            if selection.query and selection.query.casefold() not in json.dumps(
-                record.observation, ensure_ascii=False).casefold():
-                artifact = record.provenance.result_reference
+            artifact = reused.get(ref, record.provenance.result_reference)
+            needs_query = selection.query and selection.query.casefold() not in json.dumps(
+                record.observation, ensure_ascii=False).casefold()
+            if needs_query:
                 if not artifact or deep_queries >= 4:
                     continue
                 deep_queries += 1
+            if artifact:
                 try:
-                    body, _ = store.verified_content(artifact, **artifact_scope)
-                except FileNotFoundError:
+                    candidate = store.verified_content(artifact, **artifact_scope)
+                except (FileNotFoundError, ArtifactScopeError) as exc:
+                    # A path lookup can encounter older task links. Only an
+                    # exact selector pins the request to one specific record.
+                    if selection.evidence_id or selection.revision is not None:
+                        raise
+                    scope_mismatch |= isinstance(exc, ArtifactScopeError)
                     continue
-                if selection.query.casefold() not in body.casefold():
+                if needs_query and selection.query.casefold() not in candidate[0].casefold():
                     continue
+                retained = candidate
             evidence = record
-            reference = record.provenance.result_reference
+            reference = artifact
             if reference or selection.evidence_id:
                 break
     if not reference:
+        if scope_mismatch:
+            raise ArtifactScopeError("No matching artifact belongs to the active coding scope")
         if evidence and evidence.observation:
-            # Records that did not store a full tool artifact can still supply an observed diagnostic.
+            # A versioned observation can also be retrieved without a full tool artifact.
             return {"ok": True, "reused": True, "evidence_id": evidence.evidence_id,
-                    "freshness": "historical", "observation": engineering_projection(evidence.observation)}
+                    "freshness": "current", "observation": engineering_projection(evidence.observation)}
         return {"ok": False, "error_code": "RETAINED_CONTEXT_NOT_FOUND",
                 "error": "No retained observation covers the selection. Read current source or adjust the selectors."}
 
-    raw, content_type = store.verified_content(reference, **artifact_scope)
+    raw, content_type = retained if retained is not None else store.verified_content(reference, **artifact_scope)
     try:
         payload = json.loads(raw) if content_type in {"execution/result", "json"} else None
     except ValueError:
         payload = None
     payload = payload if isinstance(payload, dict) else {}
+    if has_unknown_evidence(payload):
+        return {"ok": False, "error_code": "RETAINED_CONTEXT_NOT_FOUND",
+                "error": "The retained output has no supported observation for this selection."}
     stale = _fresh_sources(root, payload, operation.check_active, allowed)
     if evidence:
         if allowed and "." not in allowed and any(
@@ -229,12 +253,22 @@ def working_context_summary(progress, execution_state) -> str:
     fields = []
     if execution_state.executed_operations:
         recent = [str(operation.get("tool", "")) for operation in execution_state.executed_operations[-3:]
-                  if operation.get("ok")]
+                  if operation.get("ok") and not has_unknown_evidence(operation)]
         if recent:
             fields.append(f"Recent completed operations: {', '.join(recent)}.")
-    if progress.relevant_paths:
-        files = ", ".join(path[:100] for path in progress.relevant_paths[-4:])
+    paths = [path for path in progress.relevant_paths if progress.versions.get(path)
+             and progress.versions[path][-1] not in {"unknown", "missing", "unavailable", ""}][-4:]
+    if paths:
+        files = ", ".join(path[:100] for path in paths)
         fields.append(f"Observed relevant paths: {files}.")
+        coverage = []
+        for path in paths:
+            versions = progress.versions.get(path)
+            if versions and (spans := progress.ranges.get(canonical_digest([path, versions[-1]]))):
+                ranges = ", ".join(f"{start}–{end}" for start, end in spans[-3:])
+                coverage.append(f"{path[:100]} lines {ranges}")
+        if coverage:
+            fields.append(f"Already inspected: {' · '.join(coverage)}. Read only missing or changed source.")
     if execution_state.changed_files:
         files = ", ".join(path[:100] for path in execution_state.changed_files[-4:])
         fields.append(f"Changed paths: {files}.")

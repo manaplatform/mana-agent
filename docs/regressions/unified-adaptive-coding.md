@@ -946,6 +946,76 @@ requires Docker and an appropriate local image in a live session.
 
 ## Native verification and tool recovery
 
+### Retained source lookup after a scope rejection
+
+On 2026-12-27, a coding session recovered one source artifact and received
+two scope denials for subsequent `context_read_artifact` calls. The original
+read receipts matched the active session, repository and checkout. The
+activity log omitted the rejected IDs, so the exact references are unknown.
+The generic permission error gave the model no way to distinguish a bad
+reference from a missing grant. A path lookup could also stop at the first
+inaccessible task-linked artifact even when an older matching read was valid.
+
+The store now distinguishes scope rejection from corruption. An exact
+reference outside the active scope still fails. Coding returns a specific
+error and asks the model to select retained source by path and line range.
+Path lookup checks each matching candidate against the original scope and
+uses the first authorized result. Source freshness and assignment checks
+still apply. **Do not reintroduce** cross-scope access, implicit replacement
+of a rejected exact reference, or progress credit for a denied read.
+
+In a later session on December 27, a path-only lookup failed immediately
+after a successful read of the same file. The Evidence Board had reused an
+observation from an earlier session. Its original provenance pointed to that
+session's artifact, while the selected task's `repository.evidence.reused`
+event held the new read receipt.
+
+For path lookups without a pinned evidence ID or revision, coding now
+checks the selected task's latest 80 reuse events. A matching evidence ID
+and revision identify the task's own artifact for the shared observation.
+The store verifies the artifact's integrity and active scope before the
+existing source and range checks. Exact selectors continue to use their
+original references.
+
+User-owned verification remains pending.
+
+```sh
+venv/bin/python -m pytest -q tests/evidence/test_repository_evidence_board.py tests/coding/test_repository_intelligence.py tests/coding/test_adaptive_progress.py tests/context_cost/test_context_cost_core.py -k 'artifact_scope or artifact_path_lookup or artifact_reuse'
+```
+
+### Overlapping cached reads and rejected recovery selections
+
+On 2026-12-27, the realtime coding model requested five overlapping ranges
+from a previously inspected file. The trace showed roughly 25 seconds of
+model wait across those requests. Although the activity labeled the results
+as cached, the file reader reopened and hashed the file, and evidence
+ingestion saved some subsets as separate observations. After the same evidence
+stalled recovery, the first selection outside the terminal-only tool set
+failed immediately with a message telling the model to choose again.
+
+The admitted read implementation now retains bounded file snapshots inside
+the assignment cache. It checks file identity and change metadata before
+using retained bytes. A file change, an evicted snapshot, or a checkpoint
+resume with no live snapshot requires a fresh source read. A covered range
+can use earlier current evidence links for the same task, checkout, and source
+digest. The coding prompt shows which ranges were inspected and points to
+retained output when a repeated range is omitted from the model context.
+Mutation authorization and verification still check their required inputs.
+
+When realtime recovery offers only `submit_coding_result`, a rejected
+selection gets one correction that names the exact tool and result fields.
+Rejection still occurs before dispatch, and completion still requires current
+verification. **Do not reintroduce** duplicate evidence publication for fully
+covered ranges or a terminal-only rejection that promises a correction without
+giving the model that opportunity. Live replay remains unverified.
+
+```sh
+venv/bin/python -m pytest -q tests/coding/test_tool_runner_execution.py tests/evidence/test_repository_evidence_board.py -k 'admitted_realtime_reads or repeated_read_reuses'
+venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k realtime_recovery_corrects
+```
+
+### Verification receipts and exact patch recovery
+
 Long compiler and assertion failures were difficult to repair when the relevant
 diagnostic preceded the final 2,000 characters of command output. Checkout
 verification reduced the output before retaining it, and equivalent failed
@@ -1021,6 +1091,18 @@ than requiring a scan of the pending graph after each settlement.
 reuse of approval after bound input drift, independent tool schemas for the
 same admission, or cached source stamps as proof that checkout bytes stayed
 the same.
+
+### Adaptive file-change notices without a bound activity context
+
+A direct `_reconcile_adaptive_context` call that found changed files crashed
+with `'NoneType' object has no attribute 'protected_text'`. The notice path
+assumed an activity context was always bound. Reconciliation now uses the
+current activity protected text when a context exists, and otherwise falls
+back to the gateway settings redaction list.
+
+**Do not reintroduce** an unguarded `current_activity_context().protected_text`
+read on the adaptive file-change notice path. Run
+`venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'branch_creation or agent_edit or reconciles_workspace_drift'`.
 
 ```sh
 python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'resumes_verification_commands or uses_scoped_structural or runtime_acceptance'

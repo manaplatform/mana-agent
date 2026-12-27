@@ -74,7 +74,7 @@ from mana_agent.gateway.lanes import ACTIVE_LANE_STATES, LaneId, LaneTaskState, 
 from mana_agent.context_cost.accounting import ModelContextLimitError, TokenEstimationRequest
 from mana_agent.context_cost.models import ContextBudgetExceeded
 from mana_agent.context_cost.profiles import ModelIdentity
-from mana_agent.gateway.routing import GatewayRoutingError
+from mana_agent.gateway.routing import GatewayRoutingAuthority, GatewayRoutingError
 from mana_agent.gateway.artifact_routing import (
     artifact_handler_availability,
     artifact_routing_evidence,

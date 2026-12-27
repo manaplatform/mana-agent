@@ -22,7 +22,7 @@ def scoped_reader(tmp_path):
     def dispatch(name, args, *, call_id):
         calls.append((name, args, call_id))
         ref = {"evidence_id": f"read-{len(calls)}", "revision": 1}
-        refs[ref["evidence_id"]] = SimpleNamespace(freshness="current", validation="supported", sources=[
+        refs[ref["evidence_id"]] = SimpleNamespace(usable=True, sources=[
             SimpleNamespace(path=args.get("path"), excerpt="observed", start_line=1, end_line=1),
         ])
         return {"ok": True, "repository_evidence_refs": [ref]}
@@ -59,7 +59,7 @@ def test_batch_budget_is_atomic_and_cached_excerpt_survives_a_new_invocation(sco
     assert task.mode_workflow["coding_investigation"]["objective"] == "Confirm handler behavior"
     assert len(calls) == 1
 
-    refs["read-1"].freshness = "stale"
+    refs["read-1"].usable = False
     assert investigate(reopened, handler)["error_code"] == "BUDGET_EXCEEDED"
     assert len(calls) == 1
 

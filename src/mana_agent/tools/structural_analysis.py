@@ -709,7 +709,7 @@ def inspect_structure(root: Path, tool: str, arguments: dict, *, cache: Structur
     if tool == "repository_map":
         return {**map_result, **metadata, "truncated": map_result["truncated"] or truncated,
                 "relationships": rows[:limit],
-                **({"test_coverage": "syntax_candidates" if rows else "unknown"} if test_symbol else {})}
+                **({"test_coverage": "syntax_candidates"} if test_symbol and rows else {})}
     if tool == "read_symbol":
         if len(rows) != 1 or truncated:
             return {"ok": False, "error_code": "AMBIGUOUS_SYMBOL" if rows else "SYMBOL_NOT_FOUND",

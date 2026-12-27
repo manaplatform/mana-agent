@@ -1077,8 +1077,10 @@ def coding_tool_registrations() -> list[ToolRegistration]:
             lane_capabilities=('context',),
             provider='repository', category='repository', capability='repository_read',
             effect='read_only', repository=False, surfaces=frozenset(('coding',)),
-            description=("Recover retained coding observations by artifact or evidence ID, scoped source path and range, "
-                         "symbol, previous task, operation, or diagnostic text. Current source is checked before reuse."),
+            description=("Recover retained source by path and optional line range in this assignment. "
+                         "For an exact artifact, copy the artifact_ref from a current tool result. "
+                         "Other selectors include evidence ID, symbol, task, operation, or diagnostic text. "
+                         "Current source is checked before reuse."),
             schema=lambda: CodingContextSelection.model_json_schema(),
             output=lambda: _schema({}), error=common_error,
             safety_rules=["Read-only and scoped to the active coding conversation and workspace."],

@@ -259,5 +259,8 @@ def _extract_json(text: str) -> dict[str, Any]:
 def _router_model_name() -> str:
     from mana_agent.config.user_config import get_setting
 
-    main_model = str(get_setting("OPENAI_CHAT_MODEL", "") or "")
+    from mana_agent.config.settings import Settings
+
+    settings = Settings()
+    main_model = str(get_setting("OPENAI_CHAT_MODEL", "") or settings.openai_chat_model or settings.mana_primary_model or "")
     return resolve_model_for_role(AgentRole.HEAD_DECISION, global_model=main_model).resolved_model

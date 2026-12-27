@@ -224,8 +224,8 @@ def test_investigation_uses_selected_engine_and_keeps_findings_as_inferences(tmp
         if outcome_kind == "extra_report_metadata":
             assert result["limitations"] == ["Ignored 2 unsupported top-level report fields."]
         if outcome_kind == "multiple_findings":
-            assert len(result["evidence_refs"]) == 2
-            assert task.evidence_requirements[0]["evidence"] == [result["evidence_refs"][1]]
+            assert len(result["evidence_refs"]) == 1
+            assert task.evidence_requirements[0]["evidence"] == [result["evidence_refs"][0]]
         if outcome_kind == "observed_label" and classification == "observed":
             observed = records[1]
             assert observed["classification"] == "observed"

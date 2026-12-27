@@ -353,7 +353,7 @@ def test_internal_engine_model_tool_calling_loop_and_events(tmp_path: Path) -> N
     )
 
     assert "# Mana-Agent — Internal Coding Engine" in engine.system_instruction
-    assert "Choose each action from the tools offered for the current turn." in engine.system_instruction
+    assert "Choose the most useful available action based on the user's goal," in engine.system_instruction
     assert "Follow repository instructions" in engine.system_instruction
 
     task = CodingTask(

@@ -15,7 +15,7 @@ from pydantic import (
     BaseModel, ConfigDict, Field, StringConstraints, ValidationError, ValidationInfo, field_validator, model_validator,
 )
 from pydantic_core import PydanticCustomError
-from mana_agent.agent.mode import CodingWorkflowDecision
+from mana_agent.agent.mode import CODING_WORKFLOW_REASON_LIMIT, CodingWorkflowDecision
 from mana_agent.context_cost.accounting import ModelContextLimitError
 from mana_agent.context_cost.models import ContextBudgetExceeded
 from mana_agent.evals.ids import stable_hash
@@ -65,9 +65,38 @@ RequiredSource = Literal[
 REQUIRED_SOURCES: set[str] = set(get_args(RequiredSource))
 TOOL_SOURCES = REQUIRED_SOURCES - {"internal_knowledge", "none"}
 _REQUIRED_SOURCES_ERROR = "entry_route_required_sources"
+_CODING_WORKFLOW_ERROR = "entry_route_coding_workflow"
 _REQUIRED_SOURCES_CORRECTION = (
     'Provide a nonempty top-level required_sources array using required_source_rules for your selected route. '
     'Use ["none"] for tool-free routes and explicit source identifiers for executable routes.'
+)
+_CODING_WORKFLOW_SHAPE = (
+    "For route=coding, put mode (auto or debug), objective, investigation_scope, expected_result, "
+    "risk_and_uncertainty, verification_requirements (a list of criteria) and requested_effect (read or write) "
+    "only inside the nested coding_workflow object. Summarize the task in objective. "
+    "Keep route, confidence, reason, required_sources, source_message_ids, and runtime_capability_change "
+    "at the top level. Use a separate reason inside coding_workflow. "
+    "Set runtime_capability_change to true for changes to production capabilities and false otherwise. "
+    f"Write coding_workflow.reason as one short sentence of at most {CODING_WORKFLOW_REASON_LIMIT} characters. "
+    "Use the actual request and observed user message IDs. Example of the complete decision arguments\n"
+    """{
+  "route": "coding",
+  "confidence": 0.95,
+  "reason": "The user requested a repository repair.",
+  "required_sources": ["repository"],
+  "source_message_ids": ["<current user_message_id>"],
+  "runtime_capability_change": false,
+  "coding_workflow": {
+    "mode": "debug",
+    "objective": "Fix the parser failure.",
+    "reason": "The user reported a failing input.",
+    "investigation_scope": "The parser and its callers.",
+    "expected_result": "The reported input parses successfully.",
+    "risk_and_uncertainty": "The failing branch is unknown.",
+    "verification_requirements": ["Replay the failing input."],
+    "requested_effect": "write"
+  }
+}"""
 )
 
 
@@ -308,7 +337,8 @@ class EntryRoutingOutput(_StrictRoutingOutput):
     )
     coding_workflow: CodingWorkflowDecision | None = Field(
         default=None,
-        description="AUTO or DEBUG workflow details. Set runtime_capability_change at the decision root.",
+        description="Required for route=coding. Put mode, objective and all workflow details inside this object. "
+                    "Set runtime_capability_change at the decision root. Use null for other routes.",
     )
     execution_policy: TaskExecutionPolicy = Field(default_factory=TaskExecutionPolicy)
     resolved_request: str = ""
@@ -681,10 +711,8 @@ Examples:
 - “What can you do?” -> conversation, ["none"].
 - “check what is this?” (attached image) -> conversation, ["none"].
 - “Change this function and run its tests” -> coding, ["repository"], coding_workflow.mode=auto.
-- Every coding route requires coding_workflow with mode (auto or debug), objective, reason,
-  investigation_scope, expected_result, risk_and_uncertainty, verification_requirements
-  (a list of criteria), and requested_effect (read or write). The objective summarizes the task.
-  Set top-level runtime_capability_change beside coding_workflow: true for production capability changes, false otherwise.
+- """ + _CODING_WORKFLOW_SHAPE + """
+  Set top-level runtime_capability_change beside coding_workflow.
   Once you can select the coding workflow, route it as a task and let the workflow evaluate any
   missing implementation details. Leave clarification_question empty on a coding route. Use
   debug with read for diagnosis alone and debug with write for a requested repair. Set
@@ -735,7 +763,8 @@ def _routing_correction(validation_error: str, *, code: str = "") -> str:
         return ("Return a complete routing decision with a nonblank top-level reason explaining "
                 "why the selected route fits the request.")
     if "coding workflow" in validation_error:
-        return ("Return a complete coding_workflow for a coding route and cite the current observed "
+        return (f"{_CODING_WORKFLOW_SHAPE} Return a complete coding_workflow for a coding route "
+                "and cite the current observed "
                 "user message ID and any earlier user authorization. Use null on non-coding routes. "
                 "Use response_kind=task and an empty clarification_question on a coding route. "
                 "Do not select PLAN or infer permission from an assistant message.")
@@ -1140,6 +1169,8 @@ class EntryRouter:
                 previous = decision_payload
                 if validation_error.code == _REQUIRED_SOURCES_ERROR:
                     previous = {"route": validation_error.details["route"]}
+                elif validation_error.code == _CODING_WORKFLOW_ERROR:
+                    previous = {"route": "coding"}
                 repair_payload = {
                     **payload,
                     "previous_invalid_decision": previous,
@@ -1630,7 +1661,13 @@ def validate_coding_workflow(
     try:
         decision = CodingWorkflowDecision.model_validate(value)
     except ValidationError as exc:
-        raise EntryRoutingError("A coding workflow requires a complete AUTO or DEBUG decision") from exc
+        from mana_agent.llm.errors import describe_decision_validation
+
+        detail = describe_decision_validation(exc, CodingWorkflowDecision.model_json_schema())
+        raise EntryRoutingError(
+            f"A coding workflow requires a complete AUTO or DEBUG decision. {detail}",
+            code=_CODING_WORKFLOW_ERROR,
+        ) from exc
     if context is None or not context.user_message_id or context.user_message_id not in source_message_ids:
         raise EntryRoutingError("A coding workflow must cite the current user message")
     user_ids = {context.user_message_id}
@@ -1689,10 +1726,11 @@ def _invoke_routing_model(
                 on_decision_accepted=on_decision_accepted,
                 correction_hint=(
                     f"{_REQUIRED_SOURCES_CORRECTION} "
-                    "For a coding route, explicitly set runtime_capability_change at the top level beside "
-                    "coding_workflow. Use true for changes to production capabilities and false otherwise. "
+                    "Explicitly set runtime_capability_change at the top level beside coding_workflow "
+                    "for a coding route. "
                     "Set media_request to null unless route=media. Image and video generation require prompt, "
-                    "voice generation requires text, and generation status or cancellation requires generation_id."
+                    "voice generation requires text, and generation status or cancellation requires generation_id.\n"
+                    f"{_CODING_WORKFLOW_SHAPE}"
                 ),
                 **options,
             )

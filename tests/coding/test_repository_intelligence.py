@@ -9,10 +9,11 @@ from types import SimpleNamespace
 import pytest
 
 from mana_agent.coding.adaptive_progress import AdaptiveProgress
-from mana_agent.coding.working_context import CodingContextSelection, retrieve_coding_context
+from mana_agent.coding.working_context import CodingContextSelection, retrieve_coding_context, working_context_summary
 from mana_agent.context_cost.artifact_store import ArtifactAccessError, ContextArtifactStore
 from mana_agent.context_cost.compression import engineering_projection
-from mana_agent.repository_evidence.observations import read_source
+from mana_agent.repository_evidence.models import EvidenceRef, EvidenceSource
+from mana_agent.repository_evidence.observations import project_source_observations, read_source
 from mana_agent.tools.repository import execute_repository_discovery
 from mana_agent.tools.structural_analysis import StructuralAnalysis
 
@@ -140,6 +141,22 @@ def test_structural_progress_requires_task_backed_novelty(tmp_path):
     assert not progress.observe("repository_map", {}, actual, goal=goal, targets=set())
 
 
+def test_unknown_structure_is_excluded_from_projection_and_working_context(tmp_path):
+    (tmp_path / "app.py").write_text("value = 1\n")
+    source = read_source(tmp_path, "app.py")
+    current = {**source, "freshness": "current", "validation": "supported"}
+    unknown = {**source, "classification": "unknown"}
+    stale = {**source, "freshness": "stale"}
+    projected = project_source_observations({"ok": True, "locations": [unknown, current, stale]})
+    assert projected["locations"] == [current]
+    progress = AdaptiveProgress()
+    assert not progress.observe("read_file", {"path": "app.py"}, unknown, goal="Fix app.py", targets={"app.py"})
+    state = SimpleNamespace(executed_operations=[], changed_files=[], verification_results=[])
+    assert "app.py" not in working_context_summary(progress, state)
+    assert progress.observe("read_file", {"path": "app.py"}, current, goal="Fix app.py", targets={"app.py"})
+    assert "app.py lines 1–1" in working_context_summary(progress, state)
+
+
 def test_artifact_reuse_validates_workspace_revision_and_coverage(tmp_path, monkeypatch):
     root = tmp_path.resolve()
     target = root / "code.py"
@@ -171,6 +188,43 @@ def test_artifact_reuse_validates_workspace_revision_and_coverage(tmp_path, monk
     historical = retrieve(line_start=2, historical=True)
     assert historical["freshness"] == "historical"
     assert historical["content"] == "second\n"
+
+
+def test_artifact_path_lookup_skips_foreign_link_but_exact_reference_fails(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    (root / "code.py").write_text("first\nsecond\n")
+    source = read_source(root, "code.py")
+    store = ContextArtifactStore(root / "artifacts")
+    monkeypatch.setattr("mana_agent.context_cost.artifact_store.ContextArtifactStore", lambda **_: store)
+    records = {}
+    for workspace in ("current", "foreign"):
+        artifact = store.put(source, session_id="session", repository_id="repo",
+                             workspace_id=workspace, content_type="execution/result")
+        records[workspace] = SimpleNamespace(
+            evidence_id=workspace, revision=1, usable=True, source_view=str(root), observation={"tool": "read_file"},
+            sources=(EvidenceSource.model_validate(source["source_evidence"]),),
+            provenance=SimpleNamespace(result_reference=artifact.artifact_id),
+        )
+    task = SimpleNamespace(session_id="session", primary_repository_id="repo", coding_assignment={},
+                           evidence_refs=[EvidenceRef(evidence_id=key, revision=1) for key in records])
+    board = SimpleNamespace(get=lambda ref: records[ref.evidence_id], _source_current=lambda _: True,
+                            recent_reuse_artifacts=lambda _: {})
+    taskboard = SimpleNamespace(get_task=lambda _: task, evidence_board=lambda **_: board)
+    operation = SimpleNamespace(
+        authority=SimpleNamespace(activity=SimpleNamespace(conversation_id="session", repository_id="repo"),
+                                  taskboard=taskboard, workspace=SimpleNamespace(worktree_path=root)),
+        request=SimpleNamespace(task_id="task"), runner=SimpleNamespace(workspace_id="current", retention_days=30),
+        check_active=lambda: None, validate_live=lambda: None,
+    )
+    result = retrieve_coding_context(operation, CodingContextSelection(path="code.py", line_start=2))
+    assert result["content"] == "second\n"
+    assert result["evidence_id"] == "current"
+    with pytest.raises(ArtifactAccessError, match="scope"):
+        retrieve_coding_context(operation, CodingContextSelection(path="code.py", evidence_id="foreign"))
+    with pytest.raises(ArtifactAccessError, match="scope"):
+        retrieve_coding_context(operation, CodingContextSelection(
+            path="code.py", artifact_ref=records["foreign"].provenance.result_reference,
+        ))
 
 
 def test_source_projection_keeps_signatures_ranges_and_failure_receipts(tmp_path):

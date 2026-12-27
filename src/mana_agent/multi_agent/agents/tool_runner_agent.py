@@ -176,7 +176,9 @@ def _protected_text(authority: ToolExecutionAuthority) -> tuple[str, ...]:
 
 def model_result(result: ToolOperationResult, authority: ToolExecutionAuthority, *, compact: bool = False) -> dict[str, Any]:
     """Bound/redact model context; full execution evidence stays in scoped artifacts."""
-    from mana_agent.repository_evidence.observations import SOURCE_OUTPUT_BYTES
+    from mana_agent.repository_evidence.observations import (
+        SOURCE_OBSERVATION_TOOLS, SOURCE_OUTPUT_BYTES, project_source_observations,
+    )
 
     remaining = 64_000
     truncated = False
@@ -201,6 +203,8 @@ def model_result(result: ToolOperationResult, authority: ToolExecutionAuthority,
             return [bounded(item, depth + 1) for item in value[:100]]
         return value
     payload = _public_value(result.result, _protected_text(authority))
+    if result.tool_name in SOURCE_OBSERVATION_TOOLS:
+        payload = project_source_observations(payload)
     if compact and isinstance(payload.get("execution"), dict):
         execution = payload["execution"]
         payload["execution"] = {key: execution[key] for key in (

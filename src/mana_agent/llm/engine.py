@@ -679,12 +679,20 @@ class NativeLLMEngine:
                 try:
                     validate_arguments(arguments, schema_dict, redact_keys=True)
                 except ValueError as exc:
-                    detail = f"Provider tool arguments violate the registered schema for record_decision ({exc})"
+                    diagnostic = str(exc)
+                    typed_detail = ""
                     if isinstance(schema, type) and issubclass(schema, BaseModel):
                         try:
                             schema.model_validate_json(json.dumps(arguments), strict=True, context=validation_context)
                         except ValidationError as error:
-                            detail += ". " + describe_decision_validation(error, schema_dict)
+                            typed_detail = describe_decision_validation(error, schema_dict)
+                    if typed_detail and diagnostic.endswith(": no unambiguous registered schema"):
+                        # A nullable object can fail its object and null branches for different reasons.
+                        # The typed contract identifies the rejected field within the selected object shape.
+                        diagnostic, typed_detail = typed_detail, ""
+                    detail = f"Provider tool arguments violate the registered schema for record_decision ({diagnostic})"
+                    if typed_detail:
+                        detail += f". {typed_detail}"
                     raise StructuredOutputError(detail, public_detail=detail) from None
 
             record_tool = {

@@ -1051,6 +1051,30 @@ def test_coding_without_valid_workflow_fails_instead_of_falling_back(choice):
         router.route(user_prompt="Implement the requested behavior", context=context)
 
 
+def test_entry_route_workflow_reason_correction_omits_rejected_text():
+    calls = []
+
+    def generate(messages):
+        calls.append(json.loads(messages[-1].content))
+        workflow = coding_choice("Fix the handler")
+        if len(calls) == 1:
+            workflow["reason"] = "private-rejected-text " * 20
+        return {"route": "coding", "confidence": 0.9, "reason": "Repair the handler",
+                "required_sources": ["repository"], "source_message_ids": ["user-1"],
+                "runtime_capability_change": False, "coding_workflow": workflow}
+
+    router = EntryRouter(llm=SimpleNamespace(generate_sync=generate), registry=_registry())
+    context = EntryRouteContext(session_id="s", conversation_id="s", turn_id="t", user_message_id="user-1")
+    decision = router.route(user_prompt="Fix the handler", context=context)
+
+    assert decision.coding_workflow.reason == "Handle repository behavior"
+    assert len(calls) == 2
+    assert calls[1]["previous_invalid_decision"] == {"route": "coding"}
+    assert "private-rejected-text" not in json.dumps(calls[1])
+    assert "maximum 240 characters" in calls[1]["validation_error"]
+    assert "coding_workflow.reason" in calls[1]["correction"]
+
+
 def test_coding_cannot_use_an_assistant_message_as_write_authority():
     response = {"route": "coding", "confidence": 0.9, "reason": "Implement", "required_sources": ["repository"],
                 "runtime_capability_change": False, "coding_workflow": coding_choice("Change the code"),

@@ -92,8 +92,11 @@ def route_model(request: RoutingRequest, *, global_model: str, profiles=None) ->
 
         settings = Settings()
         explicit = configured_profiles(settings.mana_model_profiles)
+        selected = str(global_model or "").strip() or str(
+            getattr(settings, "mana_primary_model", "") or getattr(settings, "openai_chat_model", "") or ""
+        ).strip()
         candidates = explicit or profiles_from_legacy_configuration(
-            global_model=global_model,
+            global_model=selected,
             default_provider=getattr(settings, "mana_ai_provider", "openai") or "openai",
         )
         language_preferences = settings.mana_routing_language_preferences if isinstance(settings.mana_routing_language_preferences, dict) else {}

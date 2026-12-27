@@ -71,12 +71,11 @@ def assignment_for(board, task_id, *, backend, decision_id, plan_digest="", cons
         *(ref for requirement in requirements for ref in requirement.evidence),
     ]))
     if task.task_kind in {"investigation", "understanding"}:
-        refs = tuple(ref for ref in refs if evidence_board.get(ref).freshness == "current"
-                     and evidence_board.get(ref).validation == "supported")
+        refs = tuple(ref for ref in refs if evidence_board.get(ref).usable)
     else:
         for ref in refs:
             record = evidence_board.get(ref)
-            if record.freshness != "current" or record.validation != "supported":
+            if not record.usable:
                 raise PermissionError("Coding assignment contains stale or contradictory repository evidence")
     if task.missing_evidence and task.task_kind not in {"investigation", "understanding"}:
         from mana_agent.repository_evidence.models import MissingEvidenceRequest

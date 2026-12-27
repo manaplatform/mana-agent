@@ -258,6 +258,7 @@ def test_adaptive_coding_edits_and_repairs_on_one_assignment(mode_gateway, monke
                 observation = json.loads(next(message.content for message in reversed(messages) if message.role == "tool"))
                 previous, previous_arguments = selections[self.index - 1]
                 if previous == "repo_search":
+                    assert not observation.get("repository_evidence_refs")
                     if "glob" in previous_arguments:
                         assert observation["search_status"] == "invalid_pattern"
                     else:
@@ -297,7 +298,9 @@ def test_adaptive_coding_edits_and_repairs_on_one_assignment(mode_gateway, monke
     evidence_board = workflow.board.evidence_board(root=gateway.root)
     evidence = [evidence_board.get(EvidenceRef.model_validate(ref), refresh=False)
                 for ref in children[0].evidence_refs]
-    assert any({"file": filename, "line": 1} in row.observation.get("match_locations", []) for row in evidence)
+    assert all(row.freshness != "unknown" for row in evidence)
+    assert any(row.observation.get("tool") == "write_file" and row.sources[0].path == filename
+               for row in evidence)
     actions = workflow.lane.execution_supervisor.store.actions_for_task(children[0].task_id)
     failed_check, = [action for action in actions if action.tool_name == ISOLATED_CHECK_TOOL
                      and action.verification_state["status"] == "failed"]
@@ -695,7 +698,7 @@ def test_adaptive_coding_recovers_from_shell_inspection_and_checks_build(mode_ga
             if turn < 6:
                 assert SHELL_TOOL_NAMES <= self.offered.keys()
                 assert {"ls", "git_status", "read_file", ISOLATED_CHECK_TOOL} <= self.offered.keys()
-                assert set(self.offered["ls"]["parameters"]["properties"]) == {"evidence_need"}
+                assert set(self.offered["ls"]["parameters"]["properties"]) == {"evidence_need", "after", "depends_on"}
             if turn == 1:
                 assert outputs["0-1"]["executed"] == 0 and outputs["0-1"]["rejected_call_id"] == "0-0"
                 rejection = outputs["0-0"]
@@ -1129,6 +1132,52 @@ def test_realtime_native_verifies_after_advisory_usage(mode_gateway, monkeypatch
     assert workflow.lane.execution_supervisor.get_verified_execution_result(child.task_id).is_verified
 
 
+@pytest.mark.parametrize("branch_created, external_edit", [(True, False), (True, True), (False, False)])
+def test_branch_creation_preserves_only_matching_reads(mode_gateway, branch_created, external_edit):
+    from hashlib import sha256
+
+    gateway, workflow = mode_gateway
+    path = gateway.root / "app.py"
+    digest = sha256(path.read_bytes()).hexdigest()
+    state = {"adaptive_source_versions": {"app.py": digest}}
+    message = {"role": "tool", "content": json.dumps({
+        "ok": True, "source_evidence": {"source_kind": "file", "path": "app.py", "sha256": digest},
+        "content": "before\n",
+    })}
+    if external_edit:
+        path.write_text("external\n")
+    refreshed = workflow._reconcile_adaptive_context(
+        gateway.root, state, {"native_messages": [message]}, {}, poll=False,
+        checkout_changed=True, preserve_reads=branch_created,
+    )
+    if branch_created and not external_edit:
+        assert refreshed["native_messages"] == [message]
+        assert refreshed["native_progress_drift"] == []
+    else:
+        assert json.loads(refreshed["native_messages"][0]["content"])["stale"]
+
+
+def test_agent_edit_keeps_its_current_version_without_a_drift_notice(mode_gateway):
+    from hashlib import sha256
+
+    gateway, workflow = mode_gateway
+    path = gateway.root / "app.py"
+    before = sha256(path.read_bytes()).hexdigest()
+    path.write_text("edited\n")
+    after = sha256(path.read_bytes()).hexdigest()
+    state = {"adaptive_source_versions": {"app.py": before}}
+    resume = {"native_messages": [{"role": "tool", "content": json.dumps({
+        "ok": True, "source_evidence": {"source_kind": "file", "path": "app.py", "sha256": before},
+        "content": "before\n",
+    })}]}
+    refreshed = workflow._reconcile_adaptive_context(gateway.root, state, resume, {"app.py": after}, poll=True)
+    assert refreshed["native_progress_drift"] == []
+    assert refreshed["changed_files"] == ["app.py"]
+    assert state["adaptive_file_versions"] == {"app.py": after}
+    assert len(refreshed["native_messages"]) == 1
+    assert "content" not in json.loads(refreshed["native_messages"][0]["content"])
+
+
 def test_checkout_identity_change_marks_observations_historical_with_unchanged_content(mode_gateway):
     from hashlib import sha256
 
@@ -1150,6 +1199,60 @@ def test_checkout_identity_change_marks_observations_historical_with_unchanged_c
     assert "content" not in observation
     assert refreshed["native_continuation"] is None
     assert refreshed["verification_results"] == []
+
+
+@pytest.mark.parametrize("corrected", [True, False])
+def test_realtime_recovery_corrects_the_first_unoffered_terminal_selection(mode_gateway, monkeypatch, corrected):
+    from mana_agent.coding.facade import UnifiedCodingAgentFacade
+    from mana_agent.coding.internal_engine import InternalCodingEngine
+    from mana_agent.coding.models import CODING_RESULT_TOOL
+    from mana_agent.llm.capabilities import ModelProfile, observation
+    from mana_agent.llm.engine import NativeLLMEngine
+
+    gateway, workflow = mode_gateway
+    gateway._entry_router.llm = Decisions()
+    gateway._autonomous_controller.config = AutonomousExecutionConfig(max_no_progress_cycles=1)
+    terminal_requests = []
+    read_requests = []
+
+    class Adapter:
+        async def generate(self, request):
+            if {tool["name"] for tool in request.tools} == {CODING_RESULT_TOOL}:
+                terminal_requests.append(request)
+                if len(terminal_requests) == 2 and corrected:
+                    return ModelResponse(tool_calls=[{"id": "blocked", "name": CODING_RESULT_TOOL, "args": {
+                        "disposition": "blocked", "blocker_kind": "no_progress", "summary": "Current evidence could not establish a repair.",
+                    }}])
+                return ModelResponse(tool_calls=[{"id": f"invalid-{len(terminal_requests)}", "name": "read_file", "args": {"path": "app.py"}}])
+            read_requests.append(request)
+            assert len(read_requests) <= 3
+            return ModelResponse(tool_calls=[{"id": f"read-{len(read_requests)}", "name": "read_file", "args": {"path": "app.py"}}])
+
+    model = NativeLLMEngine(provider="openrouter", model="fixture", api_key="fixture",
+                            base_url="https://fixture.invalid", endpoint="chat_completions", adapter=Adapter())
+    profile = ModelProfile(provider="openrouter", model_id="fixture", facts={
+        name: observation(value, source="provider", confidence=1) for name, value in {
+            "tool_calling": True, "input_text": True, "output_text": True, "context_window": 65536,
+            "max_output_tokens": 256,
+        }.items()
+    })
+    monkeypatch.setattr(model, "profile", lambda *_a, **_kw: profile)
+    monkeypatch.setattr(InternalCodingEngine, "max_no_progress_cycles", 1, raising=False)
+    gateway._coding_agent = UnifiedCodingAgentFacade(repo_root=gateway.root, default_mode="internal",
+        internal_engine=InternalCodingEngine(model="fixture", provider="openrouter", llm_client=model,
+                                            programmatic_tool_calling_enabled=False))
+
+    result = workflow.start("session", "Fix app.py", mode="auto", repair=True, workflow=workflow_choice())
+
+    assert len(terminal_requests) == 2
+    assert f"The only offered tool is {CODING_RESULT_TOOL}" in terminal_requests[1].messages[-1].content
+    assert "blocker_kind" in terminal_requests[1].messages[-1].content
+    assert result.status == "error"
+    if corrected:
+        assert "Current evidence could not establish a repair" in result.message
+    else:
+        assert "did not submit a valid result after correction" in result.message
+    assert (gateway.root / "app.py").read_text() == "before\n"
 
 
 @pytest.mark.parametrize("repairs_until_success", [4, None], ids=["success", "repeat"])

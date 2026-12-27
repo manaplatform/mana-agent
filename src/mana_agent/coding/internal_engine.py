@@ -115,6 +115,7 @@ def _evidence_result_fingerprint(result: Any) -> str | None:
                 "backend", "duration_ms", "returncode", "summary", "unavailable_executables",
                 "index", "query", "glob", "regex", "pattern", "artifact_ref", "files_parsed", "cache_hits", "backends",
                 "navigation_hint", "working_context", "reused_source_lines", "new_source_lines",
+                "reused_source_refs", "source_revalidated",
             }}
         if isinstance(value, list):
             return [stable(item) for item in value]
@@ -879,6 +880,13 @@ class InternalCodingEngine(CodingEngine):
             "Respond with a tool call. Call an offered coding tool to continue, or call "
             f"{CODING_RESULT_TOOL} by itself as a direct call to finish, ask for clarification, or report a blocker."
         )
+        recovery_result_instruction = (
+            f"The only offered tool is {CODING_RESULT_TOOL}. Call it once, by itself. "
+            "Include a summary. Use disposition 'blocked' with the concrete blocker if the work is incomplete, "
+            "or 'clarify' if a user decision is required. A 'complete' result requires current verification."
+        )
+        if usage_estimates_only:
+            recovery_result_instruction += " A blocked result also needs blocker_kind, such as 'no_progress'."
         if investigation:
             context_parts.append(INVESTIGATION_REPORT_INSTRUCTION)
         elif adaptive_mode:
@@ -1084,6 +1092,7 @@ class InternalCodingEngine(CodingEngine):
             return True
 
         recovery_started: float | None = None
+        recovery_result_announced = False
 
         def record_progress(observations):
             nonlocal no_progress_result_required, recovery_started
@@ -1203,6 +1212,14 @@ class InternalCodingEngine(CodingEngine):
                         result = {"ok": True, "reused": True, "path": result.get("path"),
                                   "repository_evidence_refs": result.get("repository_evidence_refs", []),
                                   "summary": "Identical observation already present in this assignment. Use the earlier result."}
+                    elif realtime_projection and name == "read_file" and result.get("reused"):
+                        result["summary"] = (f"Source lines {result.get('start_line')}–{result.get('end_line')} of "
+                                             f"{result.get('path')} are already covered at this version. "
+                                             "Use the earlier observation and choose the next scoped action. Read source only for missing coverage.")
+                        if result.get("artifact_ref") and session.dispatcher.is_tool_allowed("context_read_artifact"):
+                            result.pop("content", None)
+                            result["summary"] += (" If the earlier text is outside context, use context_read_artifact "
+                                                  "with this path and the needed line range.")
                 serialized = json.dumps(result, ensure_ascii=False)
                 if result.get("artifact_ref") and len(serialized) > 8_000:
                     from mana_agent.context_cost.compression import engineering_projection
@@ -1242,10 +1259,18 @@ class InternalCodingEngine(CodingEngine):
             emit_activity("coding.progress", title="Coding tool selection rejected", summary=detail,
                           status="rejected", task_id=task.task_id, backend=self.name,
                           operation_id=f"coding-selection-{task.task_id}-{turn}", metadata={
-                              "reason_code": code,
+                              "reason_code": code, "offered_tools": sorted(offered_names),
                               **({"remaining_tool_calls": remaining, "remaining_model_turns": max_turns - turn - 1}
                                  if not usage_estimates_only else {}),
                           })
+            if no_progress_result_required and usage_estimates_only:
+                correction = progress.correction_key("RECOVERY_RESULT_SELECTION", [(CODING_RESULT_TOOL, {})])
+                if correction in progress.corrections:
+                    raise StructuredOutputError(f"Coding recovery did not submit a valid result after correction. {detail}")
+                progress.corrections[:] = [*progress.corrections[-255:], correction]
+                messages.append(UserMessage(recovery_result_instruction))
+                checkpoint()
+                return
             identity = progress.correction_key(code, selections)
             repeated = identity in progress.corrections
             if repeated:
@@ -1317,6 +1342,11 @@ class InternalCodingEngine(CodingEngine):
         while usage_estimates_only or turn < max_turns:
             if cancel_ev.is_set():
                 raise asyncio.CancelledError()
+            if adaptive_mode and no_progress_result_required and not recovery_result_announced:
+                messages.append(UserMessage(recovery_result_instruction))
+                recovery_result_announced = True
+            elif not no_progress_result_required:
+                recovery_result_announced = False
 
             remaining = max(0, session.state.max_tool_calls - session.state.tool_calls_executed)
             write_budget = None
@@ -1500,6 +1530,8 @@ class InternalCodingEngine(CodingEngine):
                     detail = ("The previous reply selected a tool outside the assignment's authorization."
                               if unauthorized else "The previous reply selected a tool outside the offered set. "
                               "Choose from the tools offered now.")
+                    if offered_names and not no_progress_result_required:
+                        detail += f" Offered tools: {', '.join(sorted(offered_names))}."
                 else:
                     code = exc.reason_code.upper()
                     detail = f"{exc.public_detail or 'The provider returned an invalid tool response.'} {action_instruction}"
@@ -1519,6 +1551,13 @@ class InternalCodingEngine(CodingEngine):
                 turn += 1
                 continue
             raw_tool_calls = getattr(response, "tool_calls", None) or []
+            if adaptive_mode and no_progress_result_required and any(
+                call.get("name") != CODING_RESULT_TOOL for call in raw_tool_calls
+            ):
+                request_selection_correction("TOOL_NOT_OFFERED", recovery_result_instruction,
+                                             [(call.get("name", ""), {}) for call in raw_tool_calls])
+                turn += 1
+                continue
             if utility_mode != "disabled" and last_utility is not None and raw_tool_calls:
                 selected = raw_tool_calls[0].get("name")
                 emit_telemetry(
@@ -1594,8 +1633,6 @@ class InternalCodingEngine(CodingEngine):
                 )
                 session.state.native_messages = [message.model_dump(mode="json") for message in messages]
             if adaptive_mode:
-                if no_progress_result_required and any(call.get("name") != CODING_RESULT_TOOL for call in tool_calls):
-                    raise RuntimeError("Coding recovery received a tool selection outside the offered recovery actions.")
                 terminal_calls = [call for call in tool_calls if call.get("name") == CODING_RESULT_TOOL]
                 if terminal_calls:
                     call = terminal_calls[0]
@@ -2222,12 +2259,13 @@ class InternalCodingEngine(CodingEngine):
 
         ops_summary = [
             {
-                "tool": str(op.get("tool", "unknown")),
-                "status": str(op.get("status", "unknown")),
+                "tool": str(op["tool"]),
+                "status": str(op["status"]),
                 "ok": bool(op.get("ok", True)),
                 "output_preview": str(op.get("output_preview", ""))[:120],
             }
             for op in executed_operations[-8:]
+            if op.get("tool") and op.get("status") and op["status"] != "unknown"
         ]
         progress_prompt = (
             "You are Mana-Agent's progress evaluation judge.\n"

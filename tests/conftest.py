@@ -328,6 +328,88 @@ def pytest_sessionstart(session: pytest.Session) -> None:
     _install_real_mana_write_guard()
 
 
+_FIXTURE_ROUTING_FACTS = {
+    "input_text": True,
+    "output_text": True,
+    "tool_calling": True,
+    "native_structured_output": True,
+    "context_window": 128000,
+    "max_output_tokens": 8192,
+    "streaming": True,
+}
+
+
+def _seed_fixture_routing_evidence(profiles) -> list[tuple[str, str, str]]:
+    """Bind current observed facts to the Settings connection used by routing."""
+    import hashlib
+    import json
+
+    from mana_agent.config.inference_provider import resolve_inference_connection
+    from mana_agent.config.provider_registry import PROVIDERS
+    from mana_agent.config.settings import Settings
+    from mana_agent.llm.capabilities import ModelProfile, observation
+    from mana_agent.llm.registry import GLOBAL_CAPABILITY_REGISTRY, metadata_binding
+
+    settings = Settings()
+    seeded: list[tuple[str, str, str]] = []
+    for profile in profiles:
+        try:
+            PROVIDERS.get(profile.provider)
+        except KeyError:
+            continue
+        connection = resolve_inference_connection(
+            settings, provider=profile.provider, require_api_key=False,
+        )
+        binding = metadata_binding(
+            connection.provider,
+            connection.base_url,
+            hashlib.sha256(connection.api_key.encode()).hexdigest(),
+            hashlib.sha256(json.dumps(connection.headers, sort_keys=True).encode()).hexdigest(),
+            hashlib.sha256(json.dumps(connection.query_params, sort_keys=True).encode()).hexdigest(),
+        )
+        existing = GLOBAL_CAPABILITY_REGISTRY.get(connection.provider, profile.model_id, binding)
+        if existing is not None and existing.supports("input_text") and existing.supports("output_text"):
+            continue
+        facts = {
+            name: observation(value, source="provider", scope=binding, confidence=1)
+            for name, value in _FIXTURE_ROUTING_FACTS.items()
+        }
+        GLOBAL_CAPABILITY_REGISTRY.merge(
+            ModelProfile(
+                provider=connection.provider,
+                model_id=profile.model_id,
+                endpoint=connection.base_url,
+                configuration_fingerprint=binding,
+            ),
+            facts,
+        )
+        seeded.append((connection.provider, profile.model_id, binding))
+    return seeded
+
+
+@pytest.fixture(autouse=True)
+def _seed_isolated_routing_capability_evidence(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Give isolated tests current routing evidence without inventing production defaults."""
+    from mana_agent.llm.registry import GLOBAL_CAPABILITY_REGISTRY
+    from mana_agent.model_routing.router import ModelRouter
+
+    original = ModelRouter._ensure_candidate_evidence
+    seeded: list[tuple[str, str, str]] = []
+
+    def wrapped(self, request, control=None):
+        seeded.extend(_seed_fixture_routing_evidence(self.profiles))
+        if control is None:
+            return original(self, request)
+        return original(self, request, control)
+
+    monkeypatch.setattr(ModelRouter, "_ensure_candidate_evidence", wrapped)
+    try:
+        yield
+    finally:
+        for key in seeded:
+            GLOBAL_CAPABILITY_REGISTRY._profiles.pop(key, None)
+
+
 @pytest.fixture(autouse=True)
 def _reset_initialization_recovery_runtime() -> Iterator[None]:
     """Keep process-scoped startup recovery from leaking across tests."""

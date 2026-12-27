@@ -52,7 +52,7 @@ def describe_decision_validation(error: ValidationError, schema: dict[str, Any])
                 collect(value)
 
     collect(schema)
-    errors = error.errors(include_input=False, include_context=False, include_url=False)
+    errors = error.errors(include_input=False, include_context=True, include_url=False)
     inspection_requests = ("decision", "inspect", "requests")
     invalid_inspection_item = any(issue["loc"][:3] == inspection_requests and len(issue["loc"]) > 3
                                   for issue in errors)
@@ -74,6 +74,8 @@ def describe_decision_validation(error: ValidationError, schema: dict[str, Any])
             message = issue["msg"]
         elif code in {"union_tag_invalid", "union_tag_not_found"}:
             message = "Select an action or tool declared in the schema."
+        elif code == "string_too_long" and type(limit := issue.get("ctx", {}).get("max_length")) is int:
+            message = f"string too long (maximum {limit} characters)"
         else:
             message = code.replace("_", " ")
         issues.append(f"{path or 'decision'}: {message}")

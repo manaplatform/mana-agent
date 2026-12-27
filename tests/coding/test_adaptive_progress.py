@@ -4,6 +4,16 @@ from mana_agent.coding.adaptive_progress import AdaptiveProgress, action_identit
 from mana_agent.coding.models import ISOLATED_CHECK_TOOL
 
 
+def test_artifact_scope_mismatch_guides_a_new_selection_without_credit():
+    result = {"ok": False, "error_code": "ARTIFACT_SCOPE_MISMATCH"}
+    category, guidance = recovery_feedback("context_read_artifact", result)
+    assert category == "artifact_scope_mismatch"
+    assert "path" in guidance and "Omit the rejected artifact" in guidance
+    assessment = AdaptiveProgress().assess("context_read_artifact", {"path": "app.py"}, result,
+                                           goal="Fix app.py", targets={"app.py"})
+    assert assessment.ineffective and not assessment.meaningful
+
+
 def test_new_irrelevant_files_do_not_extend_recovery_and_relevant_source_can():
     progress = AdaptiveProgress()
 

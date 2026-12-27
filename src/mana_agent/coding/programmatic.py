@@ -581,8 +581,17 @@ class ToolExecutionDispatcher:
         from mana_agent.repository_evidence.observations import read_source
 
         cache = self.read_cache if getattr(self, "count_admitted_tools", False) else None
-        return read_source(self.repo_root, path, start_line=start_line, end_line=end_line,
-                           max_chars=max_chars, retained=cache.source_ranges(path) if cache is not None else ())
+        if cache is None:
+            return read_source(self.repo_root, path, start_line=start_line, end_line=end_line, max_chars=max_chars)
+
+        def remember(snapshot):
+            cache.put("source_snapshot", {"path": path}, {"ok": True, "snapshot": snapshot}, {path})
+
+        with self._read_locks.setdefault(("source", path), threading.Lock()):
+            cached = cache.get("source_snapshot", {"path": path})
+            return read_source(self.repo_root, path, start_line=start_line, end_line=end_line, max_chars=max_chars,
+                               retained=cache.source_ranges(path), snapshot=cached["snapshot"] if cached else None,
+                               remember_snapshot=remember)
 
     def _execute_builtin_tool(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         from mana_agent.multi_agent.agents.tool_runner_agent import assert_tool_runner
@@ -614,6 +623,7 @@ class ToolExecutionDispatcher:
 
         elif name == "context_read_artifact":
             from mana_agent.coding.working_context import CodingContextSelection, retrieve_coding_context
+            from mana_agent.context_cost.artifact_store import ArtifactScopeError
             from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
             from mana_agent.evals.recorder import record_current
 
@@ -623,6 +633,9 @@ class ToolExecutionDispatcher:
                 result = retrieve_coding_context(operation, CodingContextSelection.model_validate(args))
                 outcome = "retrieved" if result.get("ok") else "unavailable"
                 return result
+            except ArtifactScopeError:
+                return {"ok": False, "error_code": "ARTIFACT_SCOPE_MISMATCH",
+                        "error": "Artifact outside the active coding scope. Select retained source by path and lines."}
             finally:
                 activity = operation.authority.activity
                 record_current("context.artifact.retrieval", {

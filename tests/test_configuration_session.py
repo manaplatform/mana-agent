@@ -31,5 +31,5 @@ def test_settings_offer_unclassified_discovered_models_without_selecting_one(mon
     unknown = ModelDescriptor(provider="openai", id="org/model", capabilities=frozenset())
     inactive = ModelDescriptor(provider="openai", id="inactive", capabilities=frozenset(), available=False)
     assert app._inference_model_options([unknown, inactive], current="configured") == [
-        ("Select an inference model", ""), ("org/model  · Unknown", "org/model"), ("configured · configured", "configured"),
+        ("Select an inference model", ""), ("org/model", "org/model"), ("configured · configured", "configured"),
     ]

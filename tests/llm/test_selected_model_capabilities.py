@@ -15,7 +15,9 @@ from mana_agent.model_routing.profiles import current_routing_evidence, profiles
 
 def test_selected_metadata_is_scoped_cached_and_refreshed_without_inference(tmp_path, monkeypatch):
     monkeypatch.setenv("MANA_HOME", str(tmp_path))
-    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-account")
+    from mana_agent.config.user_config import save_user_secrets
+
+    save_user_secrets({"OPENROUTER_API_KEY": "fixture-account"})
     registry = capabilities.ModelCapabilityRegistry(tmp_path / "capabilities.json")
     monkeypatch.setattr(capabilities, "GLOBAL_CAPABILITY_REGISTRY", registry)
     calls = []

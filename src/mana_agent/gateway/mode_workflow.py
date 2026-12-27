@@ -112,7 +112,11 @@ _TRANSITIONS = {
 
 
 def _investigation_context(evidence: list[dict]) -> list[dict]:
-    return [compact_observation(item) for item in evidence]
+    from mana_agent.repository_evidence.models import supported_observation
+
+    return [compact_observation(item) for item in evidence
+            if not item.get("stale") and isinstance(item.get("result"), dict)
+            and supported_observation(item["result"])]
 
 
 def _refresh_evidence_rows(rows: Iterable[dict], knowledge: RepositoryEvidenceBoard) -> None:
@@ -125,7 +129,7 @@ def _refresh_evidence_rows(rows: Iterable[dict], knowledge: RepositoryEvidenceBo
             record = knowledge.get(EvidenceRef.model_validate(row["board_ref"]))
         except KeyError:
             record = None
-        if record is None or record.freshness != "current" or record.validation != "supported":
+        if record is None or not record.usable:
             # Keep the ID reserved so a later observation cannot inherit it.
             row.pop("board_ref")
             row["stale"] = True
@@ -717,12 +721,13 @@ class ModeWorkflow:
         receipt_versions = self._adaptive_mutations(child_id, root=root)
         source_stamps = lru_cache(maxsize=128)(self._adaptive_source_stamps)
         git_checkout = (root / ".git").exists()
-        checkout_identity = self._checkout_identity(root) if git_checkout else ""
+        checkout = self._checkout_parts(root) if git_checkout else []
+        checkout_identity = canonical_digest(checkout) if git_checkout else ""
         last_checkout_probe = time.monotonic()
         last_command_count = len(state.get("adaptive_continuation", {}).get("commands_run", ()))
 
         def synchronize(context, *, poll=False, starting=False):
-            nonlocal receipt_versions, checkout_identity, last_command_count, last_checkout_probe
+            nonlocal receipt_versions, checkout, checkout_identity, last_command_count, last_checkout_probe
             activity = current_activity_context()
             with activity.publication():
                 parent = self._check_live(task_id)
@@ -737,11 +742,22 @@ class ModeWorkflow:
                     receipt_versions = self._adaptive_mutations(child_id, root=root)
                 command_count = len(context.get("commands_run", ()))
                 now = time.monotonic()
+                branch_created = False
                 if git_checkout and not starting and (
                     command_count > last_command_count or poll and now - last_checkout_probe >= 1
                 ):
                     # A checkout command can change source identity without changing file bytes.
-                    checkout_identity = self._checkout_identity(root)
+                    updated = self._checkout_parts(root)
+                    operations = context.get("executed_operations", ())
+                    branch_created = bool(
+                        not poll and command_count > last_command_count and operations
+                        and operations[-1].get("tool") in {"git_create_branch", "git.create_branch"}
+                        and operations[-1].get("ok")
+                        and checkout[1] and checkout[1] == updated[1]
+                        and updated[0] == "refs/heads/" + operations[-1].get("arguments", {}).get("branch_name", "")
+                    )
+                    checkout = updated
+                    checkout_identity = canonical_digest(checkout)
                     last_checkout_probe = now
                 last_command_count = command_count
                 prior_checkout = state.get("adaptive_checkout_identity")
@@ -751,7 +767,7 @@ class ModeWorkflow:
                 state["adaptive_checkout_identity"] = checkout_identity
                 refreshed = self._reconcile_adaptive_context(
                     root, state, context, receipt_versions, poll=poll, source_stamps=source_stamps,
-                    checkout_changed=checkout_changed,
+                    checkout_changed=checkout_changed, preserve_reads=branch_created,
                 )
                 accepted = set(state.get("adaptive_steering_ids") or ())
                 new_guidance = [item for item in guidance if item["request_id"] not in accepted]
@@ -903,12 +919,13 @@ class ModeWorkflow:
 
     def _reconcile_adaptive_context(self, root: Path, state: dict, resume: dict,
                                     receipts: dict[str, str], *, poll: bool, source_stamps=None,
-                                    checkout_changed: bool = False) -> dict:
+                                    checkout_changed: bool = False, preserve_reads: bool = False) -> dict:
         # A settled tool receipt identifies an edit. The checkout supplies the inputs for the next check.
         read_paths = set(state.get("adaptive_read_drift_paths", ()))
         observed = {path: self._file_digest(root, path) for path in receipts.keys() | read_paths}
         messages, stale_reads = self._refresh_adaptive_history(
-            root, resume, observed, source_stamps=source_stamps, checkout_changed=checkout_changed,
+            root, resume, observed, source_stamps=source_stamps,
+            checkout_changed=checkout_changed and not preserve_reads,
         )
         read_paths.update(path for path in stale_reads if path not in receipts and observed[path] != "unavailable")
         versions = {path: observed[path] for path in sorted(receipts.keys() | read_paths)}
@@ -919,16 +936,19 @@ class ModeWorkflow:
             return resume
 
         changed = sorted(
-            path for path in versions if (poll or path not in owned)
+            path for path in versions if path not in owned
+            and (path in previous or path in stale_reads or path in receipts)
             and (previous.get(path) != versions[path] or (path in previous_owned and path not in owned))
         )
         state.update(adaptive_file_versions=owned, adaptive_source_versions=versions,
                      adaptive_read_drift_paths=sorted(read_paths), files_changed=sorted(owned))
-        if checkout_changed:
+        if checkout_changed and not preserve_reads:
             messages.append({"role": "user", "content": "The checkout identity changed. Use current source "
                              "observations and rerun required verification on the current checkout."})
         if changed:
-            protected = current_activity_context().protected_text
+            activity = current_activity_context()
+            protected = (activity.protected_text if activity
+                         else activity_protected_text(getattr(self.gateway, "settings", None)))
             paths = safe_text(", ".join(changed[:8]), limit=400, protected=protected)
             notice = (f"Repository files changed since the saved observations: {paths}. "
                       "Continue from the current files. Refresh affected evidence before editing "
@@ -936,7 +956,8 @@ class ModeWorkflow:
             messages.append({"role": "user", "content": notice})
             emit_activity("coding.progress", title="Repository changes detected", summary=notice, status="running")
         return {**resume, "changed_files": sorted(owned), "adaptive_source_changes": bool(versions),
-                "native_progress_drift": sorted(set(resume.get("native_progress_drift", ())) | set(changed) | set(stale_reads)),
+                "native_progress_drift": sorted(set(resume.get("native_progress_drift", ())) | set(changed)
+                                                | (stale_reads - owned.keys())),
                 "native_messages": messages,
                 "native_continuation": None if checkout_changed or stale_reads or changed else resume.get("native_continuation"),
                 "native_seen_evidence": [] if stale_reads else resume.get("native_seen_evidence", []),
@@ -946,10 +967,11 @@ class ModeWorkflow:
 
     @staticmethod
     def _adaptive_source_rows(result: dict):
+        from mana_agent.repository_evidence.models import supported_observation
         from mana_agent.repository_evidence.observations import source_rows, source_stamps
 
         for row in source_rows(result):
-            if not row.get("stale"):
+            if supported_observation(row):
                 for source in source_stamps(row):
                     if (source.get("source_kind") == "file"
                             and isinstance(source.get("path"), str) and source["path"]
@@ -1292,7 +1314,8 @@ class ModeWorkflow:
         from mana_agent.repository_evidence.models import EvidenceQuery, EvidenceRef, EvidenceRequirement
         knowledge = self.board.evidence_board(root=self._workspace_root(state))
         root_task = self.board.get_task(task_id)
-        knowledge_context = knowledge.query(EvidenceQuery.model_validate(state.get("evidence_query") or {"task_id": task_id}))
+        knowledge_context = knowledge.query(EvidenceQuery.model_validate(
+            state.get("evidence_query") or {"task_id": task_id}).model_copy(update={"include_stale": False}))
         evidence = state["evidence"]
         _refresh_evidence_rows(evidence, knowledge)
         known = {
@@ -1499,7 +1522,8 @@ class ModeWorkflow:
             prior = state.get("evidence_query") or {"task_id": task_id}
             before = {(ref["evidence_id"], ref["revision"]) for row in evidence
                       if (ref := row.get("board_ref")) and not row.get("stale")}
-            matches = knowledge_context if EvidenceQuery.model_validate(prior) == decision.query else knowledge.query(decision.query)
+            matches = (knowledge_context if EvidenceQuery.model_validate(prior) == decision.query else
+                       knowledge.query(decision.query.model_copy(update={"include_stale": False})))
             refs = {(record["evidence_id"], record["revision"]) for record in matches["records"]
                     if record.get("freshness") == "current" and record.get("validation") == "supported"}
             state["evidence_query"] = query
@@ -1511,7 +1535,7 @@ class ModeWorkflow:
         if decision.action == "use_evidence":
             for ref in decision.evidence:
                 record = knowledge.get(ref)
-                if record.freshness != "current" or record.validation != "supported":
+                if not record.usable:
                     raise ValueError("Selected evidence is stale, contradictory, or unsupported")
             refs = list(root_task.evidence_refs)
             additions = [ref.model_dump(mode="json") for ref in dict.fromkeys(decision.evidence)
@@ -1811,7 +1835,7 @@ class ModeWorkflow:
             for raw in child.evidence_refs:
                 ref = EvidenceRef.model_validate(raw)
                 record = knowledge.get(ref)
-                if record.freshness == "current" and record.validation == "supported":
+                if record.usable:
                     refs.append(ref)
             with activity.publication():
                 self._check_live(task_id)
@@ -2302,13 +2326,17 @@ class ModeWorkflow:
             self.inbox.supersede_for_action(pending["action_id"])
 
     @staticmethod
-    def _checkout_identity(root: Path) -> str:
+    def _checkout_parts(root: Path) -> list[str]:
         outputs = []
         for command in (["symbolic-ref", "--quiet", "HEAD"], ["rev-parse", "--verify", "HEAD"]):
             result = subprocess.run(["git", *command], cwd=root, capture_output=True, text=True,
                                     timeout=10, check=False)
             outputs.append(result.stdout.strip() if result.returncode == 0 else "")
-        return canonical_digest(outputs)
+        return outputs
+
+    @staticmethod
+    def _checkout_identity(root: Path) -> str:
+        return canonical_digest(ModeWorkflow._checkout_parts(root))
 
     @staticmethod
     def _file_digest(root: Path, relative: str) -> str:
@@ -2813,7 +2841,7 @@ class ModeWorkflow:
         current_refs = []
         for ref in self.board.get_task(task_id).evidence_refs:
             record = knowledge.get(EvidenceRef.model_validate(ref))
-            if record.freshness == "current" and record.validation == "supported":
+            if record.usable:
                 current_refs.append(ref)
         child = self.board.get_task(child_id)
         child.execution_repo_root = str(root)
@@ -3195,7 +3223,7 @@ class ModeWorkflow:
                     ref = EvidenceRef.model_validate(value)
                     record = board.get(ref, refresh=False)
                     observation = record.observation
-                    if record.validation != "supported" or not observation.get("match_locations"):
+                    if not record.usable or not observation.get("match_locations"):
                         continue
                     if memory is None:
                         memory = CodingMemoryService(project_root=root, session_id=parent.session_id)

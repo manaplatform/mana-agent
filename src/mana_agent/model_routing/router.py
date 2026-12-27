@@ -124,7 +124,6 @@ class ModelRouter:
                     unsupported_caps.append(cap)
         from mana_agent.llm.probes import is_probe_authorized
         from mana_agent.config.settings import Settings
-        from mana_agent.model_routing.profiles import current_routing_evidence, routing_capability_evidence
         settings = getattr(self, "settings", None) or Settings()
         probe_ok = any(is_probe_authorized(settings, profile.provider, profile.model_id, c) for c in (unknown_caps + stale_caps))
         recovery_action = (
@@ -152,6 +151,7 @@ class ModelRouter:
         from mana_agent.config.model_capabilities import resolve_model_capability
         from mana_agent.llm.probes import run_capability_probe, is_probe_authorized
         from mana_agent.config.settings import Settings
+        from mana_agent.model_routing.profiles import current_routing_evidence, routing_capability_evidence
         from mana_agent.startup_timing import check_runtime_startup, runtime_startup_cancellation
         import asyncio
 

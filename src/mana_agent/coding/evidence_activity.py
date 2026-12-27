@@ -86,7 +86,10 @@ def evidence_activity_summary(
     if tool in _READS and status == "success":
         target = _public_path(result.get("path")) or path or "source"
         start, end = result.get("start_line"), result.get("end_line")
-        label = f"{'Reused cached read of' if cached else 'Read'} {target}"
+        verb = "Read"
+        if cached:
+            verb = "Reused revalidated evidence for" if result.get("source_revalidated") else "Reused cached read of"
+        label = f"{verb} {target}"
         if type(start) is int and type(end) is int and 0 < start <= end:
             label += f", line {start}" if start == end else f", lines {start}–{end}"
         elif result.get("total_lines") == 0:

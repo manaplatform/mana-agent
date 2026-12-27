@@ -145,7 +145,7 @@ def test_retry_records_failure_and_creates_a_new_decision(
         settings=_settings(),
         profiles=(
             _profile("one", "first", reliability=0.9, cost=0.2),
-            _profile("two", "second", reliability=0.89, cost=0.3),
+            _profile("one", "second", reliability=0.89, cost=0.3),
         ),
         decision_path=tmp_path / "decisions.jsonl",
     )
@@ -167,6 +167,7 @@ def test_retry_records_failure_and_creates_a_new_decision(
 
     assert second.decision_id != first.decision_id
     assert second.request_id != first.request_id
+    assert second.provider == first.provider == "one"
     assert second.selected_model == "second"
     assert second.fallback_of_decision_id == first.decision_id
     assert second.fallback_reason == "timeout"

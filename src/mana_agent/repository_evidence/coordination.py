@@ -47,7 +47,7 @@ def coordinate_step(main, root_id, request, route, ctx):
     root = board.get_task(root_id)
     knowledge = board.evidence_board(root=root.execution_repo_root or main.root, repository_id=root.primary_repository_id)
     query = EvidenceQuery.model_validate(ctx.get("repository_evidence_query") or {"task_id": root_id})
-    evidence = knowledge.query(query)
+    evidence = knowledge.query(query.model_copy(update={"include_stale": False}))
     children = board.list_tasks(root_task_id=root_id)
     saved_tasks = {
         task.task_id: main.execution_supervisor.store.get_task_or_none(task.task_id)
@@ -92,7 +92,7 @@ def coordinate_step(main, root_id, request, route, ctx):
             raise ValueError("Evidence reuse needs explicit references")
         for ref in decision.evidence:
             record = knowledge.get(ref)
-            if record.freshness != "current" or record.validation != "supported":
+            if not record.usable:
                 raise ValueError("Repository coordination cannot reuse stale or unsupported evidence")
         knowledge.link(root_id, decision.evidence)
         refs = root.evidence_refs + [ref.model_dump(mode="json") for ref in decision.evidence if ref.model_dump(mode="json") not in root.evidence_refs]
@@ -147,7 +147,7 @@ def coordinate_step(main, root_id, request, route, ctx):
         if decision.evidence is not None:
             for ref in decision.evidence:
                 record = knowledge.get(ref)
-                if record.freshness != "current" or record.validation != "supported":
+                if not record.usable:
                     raise ValueError("Task updates require current and supported evidence")
         with board.transaction():
             board.update_task(decision.task_id, expected_version=decision.expected_version,

@@ -565,6 +565,7 @@ def test_gateway_constructs_minimally(tmp_path: Path, monkeypatch) -> None:
     assert gw is not None
     assert gw.root == tmp_path.resolve()
     assert not gw.owns_coding_stack()
+    assert gw._lane_coordinator.execution_supervisor.routing_observer == gw.routing_authority.observe_execution
     automation_route = gw._entry_route_registry.get("automation")
     assert set(automation_route.tools) == {
         "automation_create", "automation_get", "automation_list", "automation_status",

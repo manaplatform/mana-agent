@@ -13,7 +13,7 @@ from mana_agent.coding.models import ISOLATED_CHECK_TOOL
 from mana_agent.coding.scheduler import extract_target_paths
 from mana_agent.coding.verification_evidence import check_identity, qualifies_for_completion, verification_kind
 from mana_agent.human_inbox.models import canonical_digest
-from mana_agent.repository_evidence.models import relative_source
+from mana_agent.repository_evidence.models import relative_source, supported_observation
 from mana_agent.repository_evidence.observations import source_rows
 from mana_agent.tools.repository_search import search_selection_key
 
@@ -93,6 +93,11 @@ def recovery_feedback(name: str, result: dict[str, Any]) -> tuple[str, str] | No
         return "running", "Wait for the authorized operation to settle."
     if result.get("provider_unavailable"):
         return "provider_unavailable", "Use the existing provider retry or resume path if available."
+    if name == "context_read_artifact" and code == "artifact_scope_mismatch":
+        return "artifact_scope_mismatch", (
+            "Use the current observation. If its text is needed, call context_read_artifact with path "
+            "and optional line_start and line_end only. Omit the rejected artifact and evidence IDs."
+        )
     if code in {"tool_not_authorized", "permissionerror", "permission_denied", "search_permission_denied", "invalid_approval",
                 "sandbox_violation", "execution_authority_rejected", "approval_denied", "approval_expired"
                 } or status == "permission_denied":
@@ -385,7 +390,7 @@ class AdaptiveProgress:
         reverted = []
         for row in rows:
             path, before, after = _path(row.get("path")), row.get("before_sha256"), row.get("after_sha256")
-            if not path or row.get("status") == "unknown" or before == after:
+            if not path or row.get("status") == "unknown" or after == "unknown" or before == after:
                 continue
             seen = self.versions.get(path, []) or [before or "missing"]
             after = after or "missing"
@@ -524,6 +529,8 @@ class AdaptiveProgress:
         new = []
         old = []
         for row in _rows(result.get("matches")):
+            if not supported_observation(row):
+                continue
             path = _path(row.get("file"))
             content = row.get("text")
             if not path or not (in_scope(path) or anchored or isinstance(content, str) and names_text(content)):
@@ -542,7 +549,7 @@ class AdaptiveProgress:
             source = row.get("source_evidence") or {}
             path, version = _path(source.get("path")), source.get("sha256")
             if (not path or not isinstance(version, str) or not version or len(version) > 64
-                    or row.get("stale") or row.get("reused") or row.get("ok") is False
+                    or not supported_observation(row) or row.get("reused")
                     or hybrid and row.get("freshness") != "current"):
                 continue
             structural = name in {"find_symbols", "call_graph", "navigate_symbol", "repository_map"} or (
@@ -626,6 +633,8 @@ class AdaptiveProgress:
                                   uncertainty=("evidence_relevance_unresolved",))
 
     def _operation(self, name, args, result, *, goal, targets, reason):
+        if reason == "artifact_scope_mismatch":
+            return _ineffective(ProgressKind.NO_NEW_INFORMATION, reason)
         if reason in _EXTERNAL:
             return ProgressAssessment(ProgressKind.EXTERNAL_BLOCKER, reason, confidence=1.0,
                                       uncertainty=("continuation_depends_on_execution_authority_or_environment",))
@@ -661,10 +670,13 @@ class AdaptiveProgress:
         if name in {"repository_evidence_query", INTEGRATE}:
             rows = [{"source_evidence": source, "name": source.get("symbol")} for record in _rows(result.get("records"))
                     if record.get("freshness") == "current" and record.get("validation") == "supported"
+                    and supported_observation(record)
                     for source in _rows(record.get("sources"))][:_ROWS_LIMIT]
             if rows:
                 return self._evidence(name, args, {"source_locations": rows}, goal, targets)
         if name in REPOSITORY_EVIDENCE_TOOLS and not result.get("stale") and (result.get("ok") or result.get("files")):
+            if not supported_observation(result) and not result.get("files"):
+                return ProgressAssessment(ProgressKind.INSUFFICIENT_EVIDENCE, "settled_outcome_unqualified")
             return self._evidence(name, args, result, goal, targets)
         return ProgressAssessment(ProgressKind.INSUFFICIENT_EVIDENCE, reason or "settled_outcome_unqualified",
                                   uncertainty=("goal_impact_unconfirmed",))

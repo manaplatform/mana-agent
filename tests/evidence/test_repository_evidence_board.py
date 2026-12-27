@@ -3,16 +3,19 @@
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
 
+from mana_agent.coding.working_context import CodingContextSelection, retrieve_coding_context
+from mana_agent.context_cost.artifact_store import ArtifactScopeError, ContextArtifactStore
 from mana_agent.persistence.workspace_db import WorkspaceDatabase
 from mana_agent.persistence.workspace_repository import WorkspaceRepository
 from mana_agent.repository_evidence.models import (
     EvidenceCandidate, EvidenceDetailQuery, EvidenceProvenance, EvidenceQuery, EvidenceRelation, EvidenceRequirement, EvidenceSource,
 )
-from mana_agent.repository_evidence.observations import read_directory, read_source
+from mana_agent.repository_evidence.observations import ingest_operation, read_directory, read_source
 from mana_agent.repository_evidence.service import EvidenceConflict, RepositoryEvidenceBoard
 from mana_agent.multi_agent.core.types import RiskLevel, TaskBoardItem, TaskStatus
 
@@ -82,10 +85,68 @@ def test_models_cannot_submit_verified_observations(evidence):
 def test_hypotheses_never_satisfy_requirements(evidence):
     record = evidence.submit_findings(EvidenceCandidate(category="root_cause", statement="A race may exist",
         classification="hypothetical", confidence=1), provenance=provenance())
-    requirement = EvidenceRequirement(requirement_id="cause", objective="Find the cause",
-        acceptance_criteria=("Supported causal evidence",), evidence=(record.ref,))
-    assert record.validation == "pending"
-    assert not evidence.satisfies(requirement)
+    assert record is None
+    assert evidence.query(EvidenceQuery(include_stale=True))["records"] == []
+
+
+@pytest.mark.parametrize("category, observation, stamped", [
+    ("repository_structure", {"tool": "git_create_branch"}, False),
+    ("unknown", {}, True),
+    ("repository_structure", {"status": "unknown"}, True),
+    ("repository_structure", {"freshness": "unknown"}, True),
+    ("repository_structure", {"locations": [{"classification": "unknown"}]}, True),
+    ("repository_structure", {"validation": "pending"}, True),
+])
+def test_unqualified_observations_never_enter_the_board(evidence, category, observation, stamped):
+    source = EvidenceSource.model_validate(read_directory(evidence.root)["source_evidence"])
+    assert evidence.record_observation(provenance=provenance(), category=category, statement="Layout",
+                                       observation=observation, sources=(source,) if stamped else ()) is None
+    with evidence.db.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM repository_evidence").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM task_evidence_links").fetchone()[0] == 0
+
+
+def test_legacy_unknown_is_hidden_and_never_reused(evidence):
+    original = observe(evidence)
+    legacy = original.model_copy(update={"freshness": "unknown"})
+    with evidence.db.transaction() as conn:
+        conn.execute("UPDATE repository_evidence SET freshness=?, payload=? WHERE evidence_id=?",
+                     (legacy.freshness, legacy.model_dump_json(), legacy.evidence_id))
+    assert evidence.query(EvidenceQuery(include_stale=True))["records"] == []
+    with pytest.raises(KeyError):
+        evidence.detail(EvidenceDetailQuery(**original.ref.model_dump()))
+    current = observe(evidence)
+    assert current.usable and current.revision == original.revision + 1
+    assert observe(evidence).ref == current.ref
+
+
+def test_applied_edit_records_the_current_digest_without_read_coverage(evidence):
+    from mana_agent.multi_agent.tools.tool_result import FileMutationEvidence, ToolOperationResult
+
+    before = observe(evidence)
+    (evidence.root / "app.py").write_text("value = 2\n")
+    after = read_source(evidence.root, "app.py")["sha256"]
+    task = SimpleNamespace(evidence_refs=[before.ref.model_dump()])
+    board = SimpleNamespace(evidence_board=lambda **_: evidence, get_task=lambda _: task,
+                            update_task=lambda _, **fields: vars(task).update(fields))
+    authority = SimpleNamespace(activity=SimpleNamespace(attempt_id="attempt-1"), taskboard=board,
+                                workspace=SimpleNamespace(worktree_path=evidence.root))
+    result = ToolOperationResult(
+        tool_call_id="edit", operation_id="edit", operation_attempt_id="edit-1", task_id="task-1",
+        attempt_id="attempt-1", attempt_generation=1, decision_id="decision-1", agent_id="worker",
+        status="success", tool_name="write_file", result={"ok": True},
+        mutations=[FileMutationEvidence(path="app.py", operation="edit", before_sha256=before.sources[0].sha256,
+                                        after_sha256=after)],
+    )
+    ingest_operation(authority, result)
+    assert evidence.get(before.ref).freshness == "invalidated"
+    current, = evidence.query(EvidenceQuery(task_id="task-1"))["records"]
+    assert current["freshness"] == "current" and current["validation"] == "supported"
+    assert current["sources"][0]["sha256"] == after
+    assert current["sources"][0]["start_line"] is None
+    assert result.result["repository_evidence_refs"] == task.evidence_refs[1:]
+    (evidence.root / "app.py").write_text("external edit\n")
+    assert evidence.query(EvidenceQuery())["records"] == []
 
 
 def test_valid_evidence_is_reusable_by_multiple_tasks(evidence):
@@ -94,6 +155,66 @@ def test_valid_evidence_is_reusable_by_multiple_tasks(evidence):
     assert evidence.query(EvidenceQuery(task_id="other-task"))["records"][0]["evidence_id"] == record.evidence_id
     reopened = RepositoryEvidenceBoard(db=evidence.db, repository_id="repo", root=evidence.root)
     assert reopened.get(record.ref).freshness == "current"
+
+
+def test_artifact_path_lookup_uses_task_receipt_for_deduplicated_read(evidence, tmp_path, monkeypatch):
+    store = ContextArtifactStore(tmp_path / "artifacts")
+    monkeypatch.setattr("mana_agent.context_cost.artifact_store.ContextArtifactStore", lambda **_: store)
+    source = read_source(evidence.root, "app.py")
+    stamp = EvidenceSource.model_validate(source["source_evidence"])
+
+    def record_read(task_id, session_id):
+        artifact = store.put(source, session_id=session_id, repository_id="repo",
+                             workspace_id="checkout", content_type="execution/result")
+        record = evidence.record_observation(
+            provenance=provenance(task_id).model_copy(update={"result_reference": artifact.artifact_id}),
+            category="code_behavior", statement="read_file returned success",
+            observation={"tool": "read_file"}, sources=(stamp,),
+        )
+        return record, artifact.artifact_id
+
+    original, foreign_ref = record_read("task-1", "earlier")
+    shared, current_ref = record_read("task-2", "current")
+    assert shared.ref == original.ref
+    assert shared.provenance.result_reference == foreign_ref
+
+    task = SimpleNamespace(session_id="current", primary_repository_id="repo", coding_assignment={},
+                           evidence_refs=[shared.ref])
+    taskboard = SimpleNamespace(get_task=lambda _: task, evidence_board=lambda **_: evidence)
+    operation = SimpleNamespace(
+        authority=SimpleNamespace(activity=SimpleNamespace(conversation_id="current", repository_id="repo"),
+                                  taskboard=taskboard, workspace=SimpleNamespace(worktree_path=evidence.root)),
+        request=SimpleNamespace(task_id="task-2"), runner=SimpleNamespace(workspace_id="checkout", retention_days=30),
+        check_active=lambda: None, validate_live=lambda: None,
+    )
+    result = retrieve_coding_context(operation, CodingContextSelection(path="app.py", limit=16000))
+    assert result["artifact_ref"] == current_ref
+    assert result["content"] == source["content"]
+    assert result["evidence_id"] == shared.evidence_id
+    with pytest.raises(ArtifactScopeError):
+        retrieve_coding_context(operation, CodingContextSelection(path="app.py", artifact_ref=foreign_ref))
+    with pytest.raises(ArtifactScopeError):
+        retrieve_coding_context(operation, CodingContextSelection(path="app.py", evidence_id=shared.evidence_id))
+    operation.runner.workspace_id = "other-checkout"
+    with pytest.raises(ArtifactScopeError):
+        retrieve_coding_context(operation, CodingContextSelection(path="app.py"))
+
+
+def test_repeated_read_reuses_only_current_observations_linked_to_its_assignment(evidence, monkeypatch):
+    observed = observe(evidence)
+    evidence.link("other-task", (observed.ref,))
+    scope = read_source(evidence.root, "app.py", start_line=2, end_line=2)
+    source = EvidenceSource.model_validate(scope["source_evidence"])
+    refs = [observed.ref.model_dump(mode="json")]
+
+    def unexpected(_source):
+        pytest.fail("Reusing a freshly checked range must not reopen the source")
+
+    monkeypatch.setattr(evidence, "_source_current", unexpected)
+    assert evidence.covering_read_refs("task-1", source, refs) == refs
+    assert evidence.covering_read_refs("other-task", source, refs) == []
+    evidence.invalidate_sources(["app.py"], task_id="task-1")
+    assert evidence.covering_read_refs("task-1", source, refs) == []
 
 
 @pytest.mark.parametrize("change", ["edit", "delete", "rename"])

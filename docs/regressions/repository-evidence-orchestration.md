@@ -293,8 +293,9 @@ implementation decisions. No repository-specific filenames are encoded.
 Observed, inferred, and hypothetical are separate classifications. Supported,
 contradicted, rejected, and pending validation are separate from freshness.
 Model confidence never promotes a claim into a verified observation. Only host
-ingestion records actual observations. Model findings need supporting evidence;
-unverified hypotheses cannot satisfy a required fact.
+ingestion records actual observations. Findings without current supporting
+evidence produce no board reference. Pending hypotheses cannot satisfy a
+required fact or enter model context.
 
 Queries filter by repository, task, paths, symbols, category, dependency, and
 one-hop relationships. They default to 20 records and a conservative 4,000-byte
@@ -308,8 +309,16 @@ share an identity while each producing task retains its publication receipt.
 
 File stamps come from the bytes read. Bounded immediate-directory manifests can
 support layout observations without recursive source scans. Searches and errors
-without a complete source version remain observations with unknown freshness;
-they cannot silently become reusable confirmed repository facts.
+without a source version remain available in tool results. The board skips
+unstamped observations and unknown labels. Coding queries, detail retrieval
+and retained context select current, supported records, including when the
+workspace contains older rows with unknown freshness.
+
+After a successful write, the host checks the mutation receipt's output digest
+against the affected file and records the current version without claiming
+line coverage. When an agent creates and switches to a branch at the same
+commit, matching file digests preserve prior reads. Checkout changes still
+require fresh verification.
 
 Known mutations invalidate affected findings in that source view and derived
 findings. Query/dispatch/completion also recheck sources to detect external

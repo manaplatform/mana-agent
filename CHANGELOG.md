@@ -6,6 +6,51 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-27 — Show a complete nested coding decision in the entry router
+  prompt and its single correction. Cover misplaced `mode` and `objective`
+  in `record_decision` and repeated schema rejection. User-owned check is
+  `venv/bin/python -m pytest -q tests/llm/test_engine.py -k flat_mode_and_objective`.
+- 2026-12-27 — Resolve retained source by path using the selected task's
+  read receipt when the Evidence Board deduplicates a read across sessions.
+  Exact references retain their original scope checks. User-owned check is
+  `venv/bin/python -m pytest -q tests/evidence/test_repository_evidence_board.py tests/coding/test_repository_intelligence.py tests/coding/test_adaptive_progress.py tests/context_cost/test_context_cost_core.py -k 'artifact_scope or artifact_path_lookup or artifact_reuse'`.
+- 2026-12-27 — Skip unknown and unstamped repository observations, filter
+  coding context to current supported evidence, and record verified post-edit
+  digests. Preserve matching reads when the coding agent creates a branch at
+  the same commit. User-owned checks are
+  `venv/bin/python -m pytest -q tests/evidence/test_repository_evidence_board.py tests/coding/test_repository_intelligence.py tests/gateway/test_debug_plan_mode_contract.py -k 'unqualified_observations or legacy_unknown or applied_edit or unknown_structure or branch_creation or agent_edit or reconciles_workspace_drift'`
+  and
+  `venv/bin/python -m pytest -q tests/evidence/test_repository_evidence_board.py tests/coding/test_investigation_engines.py tests/coding/test_scoped_evidence_tools.py tests/coding/test_repository_intelligence.py tests/coding/test_adaptive_progress.py tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_evidence_driven_orchestration.py`.
+- 2026-12-27 — Guide coding recovery after an artifact scope denial and
+  allow path-based retrieval to find an eligible task-linked source range.
+  User-owned check is `venv/bin/python -m pytest -q tests/coding/test_repository_intelligence.py tests/coding/test_adaptive_progress.py tests/context_cost/test_context_cost_core.py -k 'artifact_scope or artifact_path_lookup or artifact_reuse'`.
+- 2026-12-27 — Keep isolated tests on current connection-bound capability
+  evidence so gateway and CLI startup can route without inventing production
+  model defaults. Align retry, history redaction, settings labels, Luna
+  catalog refresh, pinned price projection, and realtime tool-schema
+  assertions with the current routing and coding contracts. User-owned
+  checks are
+  `venv/bin/python -m pytest -q tests/gateway/test_chat_gateway.py tests/gateway/test_entry_routing.py tests/test_cli_smoke.py tests/gateway/test_routing_authority.py tests/test_model_routing.py tests/llm/test_selected_model_capabilities.py tests/llm/test_engine.py tests/test_configuration_session.py tests/gateway/test_debug_plan_mode_contract.py tests/test_ask_entry_router.py tests/test_mcp.py`.
+  Role routing without a gateway authority now uses the same Settings default
+  model identity when user config has not persisted a chat model. Adaptive
+  recovery now asks for `submit_coding_result` with the concrete blocker.
+  The internal coding engine prompt assertion now matches the current
+  action-selection wording. Adaptive context reconciliation also redacts
+  changed-file notices when no activity context is bound.
+- 2026-12-27 — Clarify the nested entry-routing decision shape and the
+  240-character coding workflow reason limit. Correct nullable-object
+  diagnostics to name the rejected field and report its length bound. The
+  gateway also omits rejected workflow text from unstructured adapter retries.
+  User-owned check is `venv/bin/python -m pytest -q tests/llm/test_engine.py tests/gateway/test_entry_routing.py -k 'qwen_token_plan_entry_route or entry_route_reason_correction or entry_route_workflow_reason_correction'`.
+- 2026-12-27 — Reuse bounded current source snapshots and linked evidence
+  for overlapping realtime Coding reads. Show retained coverage to the
+  model and allow one explicit correction when recovery accepts only
+  `submit_coding_result`. User-owned checks are
+  `venv/bin/python -m pytest -q tests/coding/test_tool_runner_execution.py tests/evidence/test_repository_evidence_board.py -k 'admitted_realtime_reads or repeated_read_reuses'`
+  and `venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k realtime_recovery_corrects`.
+- 2026-12-27 — Fix chat startup imports for configured-model evidence and
+  for the gateway's P3 execution observer. User-owned regression check is
+  `venv/bin/python -m pytest -q tests/test_model_routing.py tests/gateway/test_chat_gateway.py -k 'startup_routes_configured_candidate or gateway_constructs_minimally'`.
 - 2026-12-27 — Discover capabilities, token limits, supported API protocols and
   available prices for model selections in the background. Replace the TUI
   capability tab with inline diagnostics and integrate matching diagnostics into

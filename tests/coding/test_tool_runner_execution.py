@@ -171,10 +171,20 @@ def supervised_tools(tmp_path, monkeypatch):
     return root, supervisor, parent, start_task(parent.task_id)
 
 
-def test_admitted_realtime_reads_reuse_current_overlap_and_reject_changed_source(supervised_tools):
+def test_admitted_realtime_reads_reuse_current_overlap_and_reject_changed_source(supervised_tools, monkeypatch):
+    from mana_agent.repository_evidence import observations
+
     root, _, _, child = supervised_tools
     source = root / "app.py"
     source.write_text("one\ntwo\nthree\nfour\n")
+    loads = []
+    read_bytes = observations._source_bytes
+
+    def count_read(root, path):
+        loads.append(path)
+        return read_bytes(root, path)
+
+    monkeypatch.setattr(observations, "_source_bytes", count_read)
     with activity_scope(child):
         dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=root, task_id=child.task_id)
         dispatcher.count_admitted_tools = True
@@ -189,6 +199,7 @@ def test_admitted_realtime_reads_reuse_current_overlap_and_reject_changed_source
     assert cached["execution"]["operation_id"] == "covered"
     assert current["content"] == "TWO\nthree\n" and not current.get("reused_source_lines")
     assert current["sha256"] != first["sha256"]
+    assert loads == ["app.py", "app.py"]
 
 
 def test_exact_file_search_reuse_checks_current_scope_bytes(supervised_tools):

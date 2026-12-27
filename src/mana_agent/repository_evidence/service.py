@@ -12,7 +12,7 @@ import uuid
 
 from mana_agent.repository_evidence.models import (
     EvidenceCandidate, EvidenceDetailQuery, EvidenceProvenance, EvidenceQuery, EvidenceRecord, EvidenceRef,
-    EvidenceRelation, EvidenceRequirement, EvidenceSource,
+    EvidenceRelation, EvidenceRequirement, EvidenceSource, has_unknown_evidence, supported_observation,
 )
 from mana_agent.utils.redaction import redact_secrets
 
@@ -86,7 +86,7 @@ class RepositoryEvidenceBoard:
         for support in record.supporting_evidence:
             supporting = self.get(support, _visited=visited, _budget=budget)
             current = current and supporting.freshness == "current"
-            if supporting.validation != "supported":
+            if not supporting.usable:
                 record = record.model_copy(update={"validation": "contradicted" if supporting.validation == "contradicted" else "pending"})
         if not current:
             # Query-time freshness is a projection. Publication of a new revision
@@ -97,6 +97,8 @@ class RepositoryEvidenceBoard:
     def _persist(self, record: EvidenceRecord, *, task_id: str, role: str, deduplicate=False) -> EvidenceRecord:
         started = perf_counter()
         clean = record.model_dump(mode="json")
+        if has_unknown_evidence(clean) or (record.classification == "observed" and not record.sources):
+            raise ValueError("Repository evidence requires a known classification and a concrete source")
         from mana_agent.services.activity_context import current_activity_context
         from mana_agent.chat.activity import safe_text
         activity = current_activity_context()
@@ -106,8 +108,7 @@ class RepositoryEvidenceBoard:
         with self._fence(), self.db.transaction() as conn:
             prior = conn.execute("SELECT payload FROM repository_evidence WHERE evidence_id=? ORDER BY revision DESC LIMIT 1", (record.evidence_id,)).fetchone()
             latest = EvidenceRecord.model_validate_json(prior["payload"]) if prior else None
-            if (deduplicate and latest is not None and (latest.freshness == "current"
-                    or latest.freshness == "unknown" and record.classification == "observed")):
+            if deduplicate and latest is not None and latest.usable:
                 conn.execute("INSERT OR IGNORE INTO task_evidence_links VALUES (?, ?, ?, ?)",
                              (task_id, latest.evidence_id, latest.revision, role))
                 conn.execute("INSERT INTO task_events(task_id,event_type,payload,created_at) VALUES (?,?,?,?)",
@@ -144,25 +145,91 @@ class RepositoryEvidenceBoard:
         return record
 
     def record_observation(self, *, provenance: EvidenceProvenance, category: str,
-                           statement: str, observation: dict[str, Any], sources: tuple[EvidenceSource, ...] = ()) -> EvidenceRecord:
+                           statement: str, observation: dict[str, Any], sources: tuple[EvidenceSource, ...] = ()) -> EvidenceRecord | None:
         """Host ingestion only: callers must derive provenance from an actual receipt."""
+        # An unknown placeholder looks like a missing fact and prompts repeated discovery.
+        if (not sources or not category.strip() or category.strip().casefold() == "unknown"
+                or not supported_observation(observation)
+                or any(not (s.excerpt or s.start_line or observation.get("operation") in ("edit", "create", "move"))
+                       for s in sources)):
+            return None
         if not provenance.result_digest:
             raise ValueError("Repository observation requires an executed result digest")
         revisions = {(s.path, s.source_kind, s.sha256): s for s in sources}
         if not all(self._source_current(s) for s in revisions.values()):
             raise StaleEvidenceSource("Observation sources no longer match the executed read")
         identity = json.dumps([self.repository_id, str(self.root), category, statement,
-            [source.model_dump(mode="json") for source in sources] if sources else
-            [provenance.task_id, observation.get("content_digest") or provenance.result_digest]], sort_keys=True)
+            [source.model_dump(mode="json") for source in sources]], sort_keys=True)
         record = EvidenceRecord(
             evidence_id=f"repo_ev_{sha256(identity.encode()).hexdigest()}", revision=1, workspace_id=self.db.workspace_id,
             repository_id=self.repository_id, source_view=str(self.root), category=category, statement=statement,
-            classification="observed", validation="supported", freshness="current" if sources else "unknown",
+            classification="observed", validation="supported", freshness="current",
             confidence=1, sources=sources, observation=observation, provenance=provenance,
         )
         return self._persist(record, task_id=provenance.task_id, role="produced", deduplicate=True)
 
-    def submit_findings(self, candidate: EvidenceCandidate, *, provenance: EvidenceProvenance) -> EvidenceRecord:
+    def recent_reuse_artifacts(self, task_id: str) -> dict[EvidenceRef, str]:
+        """Recover the task's own read receipts for deduplicated observations."""
+        with self.db.connect() as conn:
+            rows = conn.execute("""
+                SELECT payload FROM task_events
+                WHERE task_id=? AND event_type='repository.evidence.reused'
+                ORDER BY event_id DESC LIMIT 80
+            """, (task_id,)).fetchall()
+        artifacts: dict[EvidenceRef, str] = {}
+        for row in rows:
+            event = json.loads(row["payload"])
+            provenance = EvidenceProvenance.model_validate(event["provenance"])
+            if provenance.task_id == task_id and provenance.result_reference:
+                ref = EvidenceRef(evidence_id=event["evidence_id"], revision=event["revision"])
+                artifacts.setdefault(ref, provenance.result_reference)
+        return artifacts
+
+    def covering_read_refs(self, task_id: str, source: EvidenceSource, refs: list[dict]) -> list[dict]:
+        """Reuse current, task-linked observations that cover the freshly checked source range."""
+        start, end = source.start_line, source.end_line
+        if start is None or end is None:
+            return []
+        coverage = []
+        with self.db.connect() as conn:
+            for raw in refs[:40]:
+                try:
+                    ref = EvidenceRef.model_validate(raw)
+                except ValueError:
+                    continue
+                row = conn.execute("""
+                    SELECT e.payload FROM repository_evidence e
+                    JOIN task_evidence_links l ON l.evidence_id=e.evidence_id AND l.revision=e.revision
+                    WHERE l.task_id=? AND e.evidence_id=? AND e.revision=? AND e.repository_id=?
+                      AND e.source_view=? AND e.freshness='current'
+                      AND e.revision=(SELECT MAX(latest.revision) FROM repository_evidence latest
+                                      WHERE latest.evidence_id=e.evidence_id)
+                    """, (task_id, ref.evidence_id, ref.revision, self.repository_id, str(self.root))).fetchone()
+                if row is None:
+                    continue
+                record = EvidenceRecord.model_validate_json(row["payload"])
+                if (record.classification != "observed" or not record.usable
+                        or record.provenance.task_id != task_id):
+                    continue
+                for observed in record.sources:
+                    if (observed.path, observed.sha256, observed.source_kind) == (source.path, source.sha256, source.source_kind):
+                        if observed.start_line is not None and observed.end_line is not None:
+                            coverage.append((observed.start_line, observed.end_line, ref))
+        cursor, selected = start, []
+        for first, last, ref in sorted(coverage, key=lambda item: (item[0], -item[1])):
+            if first > cursor:
+                break
+            if last >= cursor:
+                if ref not in selected:
+                    selected.append(ref)
+                cursor = last + 1
+                if cursor > end:
+                    return [item.model_dump(mode="json") for item in selected]
+        return []
+
+    def submit_findings(self, candidate: EvidenceCandidate, *, provenance: EvidenceProvenance) -> EvidenceRecord | None:
+        if has_unknown_evidence(candidate.model_dump(mode="json")):
+            return None
         supports = [self.get(ref) for ref in candidate.supporting_evidence]
         for relation in candidate.relationships:
             self.get(relation.target)
@@ -170,15 +237,16 @@ class RepositoryEvidenceBoard:
             raise ValueError("Inferences require actual supporting observations")
         if not all(self._source_current(source) for source in candidate.sources):
             raise ValueError("Finding cites stale source content")
-        supported = bool(supports) and all(s.freshness == "current" and s.validation == "supported" for s in supports)
+        if not supports or not all(s.usable for s in supports):
+            return None
         identity = json.dumps({"repository": self.repository_id, "source_view": str(self.root),
                                "candidate": candidate.model_dump(mode="json")}, sort_keys=True)
         record = EvidenceRecord(
             evidence_id=f"repo_finding_{sha256(identity.encode()).hexdigest()}", revision=1, workspace_id=self.db.workspace_id,
             repository_id=self.repository_id, source_view=str(self.root), category=candidate.category,
             statement=candidate.statement, classification=candidate.classification,
-            validation="supported" if supported and candidate.classification == "inferred" else "pending",
-            freshness="current" if supported else "unknown", confidence=candidate.confidence,
+            validation="supported" if candidate.classification == "inferred" else "pending",
+            freshness="current", confidence=candidate.confidence,
             sources=candidate.sources, supporting_evidence=candidate.supporting_evidence,
             relationships=candidate.relationships, dependencies=candidate.dependencies,
             architecture_relationships=candidate.architecture_relationships,
@@ -189,6 +257,8 @@ class RepositoryEvidenceBoard:
     def detail(self, query: EvidenceDetailQuery) -> dict:
         """Page detail without loading unbounded source text into model context."""
         record = self.get(EvidenceRef(evidence_id=query.evidence_id, revision=query.revision))
+        if not record.usable:
+            raise KeyError("The evidence revision is unavailable for current use")
         encoded = json.dumps(record.model_dump(mode="json"), ensure_ascii=False).encode()
         if query.offset > len(encoded) or (query.offset < len(encoded) and encoded[query.offset] & 0xC0 == 0x80):
             raise ValueError("Detail offset must be a returned UTF-8 page boundary")
@@ -206,6 +276,9 @@ class RepositoryEvidenceBoard:
 
     def query(self, query: EvidenceQuery) -> dict[str, Any]:
         clauses = ["e.repository_id=?", "e.revision=(SELECT MAX(n.revision) FROM repository_evidence n WHERE n.evidence_id=e.evidence_id)"]
+        clauses.extend(["e.validation='supported'", "e.freshness!='unknown'", "lower(trim(e.category))!='unknown'"])
+        if not query.include_stale:
+            clauses.append("e.freshness='current'")
         args: list[Any] = [self.repository_id]
         for field, column in (("categories", "e.category"), ("evidence_ids", "e.evidence_id")):
             values = getattr(query, field)
@@ -247,7 +320,8 @@ class RepositoryEvidenceBoard:
         budget = query.max_context_tokens
         for row in rows:
             record = self.get(EvidenceRef(evidence_id=row["evidence_id"], revision=row["revision"]))
-            if not query.include_stale and record.freshness != "current":
+            if not record.supported or record.freshness == "unknown" or (
+                    not query.include_stale and record.freshness != "current"):
                 consumed += 1
                 continue
             summary = {key: value for key, value in record.model_dump(mode="json").items()
@@ -285,7 +359,7 @@ class RepositoryEvidenceBoard:
             records = [self.get(ref) for ref in requirement.evidence]
         except KeyError:
             return False
-        if not all(r.freshness == "current" and r.validation == "supported"
+        if not all(r.usable
                    and r.classification in requirement.acceptable_classifications
                    and (not requirement.categories or r.category in requirement.categories)
                    for r in records):
@@ -298,7 +372,7 @@ class RepositoryEvidenceBoard:
             if key in visited:
                 continue
             visited.add(key)
-            if len(visited) > 64 or record.freshness != "current" or record.validation != "supported":
+            if len(visited) > 64 or not record.usable:
                 return False
             sources.extend(record.sources)
             if record.classification == "observed":
@@ -331,7 +405,7 @@ class RepositoryEvidenceBoard:
             with self.db.connect() as conn:
                 latest = conn.execute("SELECT MAX(revision) FROM repository_evidence WHERE evidence_id=?", (ref.evidence_id,)).fetchone()[0]
                 dependents = conn.execute("SELECT evidence_id, revision FROM evidence_relations WHERE target_id=? AND target_revision=?", (ref.evidence_id, ref.revision)).fetchall()
-            if latest != old.revision or old.freshness == "invalidated":
+            if latest != old.revision or old.freshness == "invalidated" or has_unknown_evidence(old.model_dump(mode="json")):
                 continue
             seen.add(ref.evidence_id)
             updated = old.model_copy(update={"revision": old.revision + 1, "freshness": "invalidated", "freshness_reason": reason})

@@ -19,6 +19,10 @@ class ArtifactAccessError(PermissionError):
     pass
 
 
+class ArtifactScopeError(ArtifactAccessError):
+    """The verified artifact belongs to a different execution scope."""
+
+
 class ContextArtifactStore:
     def __init__(self, root: Path | None = None, *, retention_days: int = 30) -> None:
         self.root = (root or mana_home() / "context-cache" / "tool-results").resolve()
@@ -77,7 +81,7 @@ class ContextArtifactStore:
         expected = (str(session_id), str(repository_id), str(workspace_id))
         actual = (str(record.get("session_id", "")), str(record.get("repository_id", "")), str(record.get("workspace_id", "")))
         if actual != expected:
-            raise ArtifactAccessError("context artifact scope does not match this session, repository, and workspace")
+            raise ArtifactScopeError("context artifact scope does not match this session, repository, and workspace")
         content = str(record.get("content", ""))
         if hashlib.sha256(content.encode("utf-8")).hexdigest() != str(record.get("content_hash") or ""):
             raise ArtifactAccessError("context artifact content does not match its recorded hash")
@@ -182,4 +186,4 @@ class ContextArtifactStore:
         return removed
 
 
-__all__ = ["ArtifactAccessError", "ContextArtifactStore"]
+__all__ = ["ArtifactAccessError", "ArtifactScopeError", "ContextArtifactStore"]
