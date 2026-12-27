@@ -4,6 +4,16 @@ from mana_agent.coding.adaptive_progress import AdaptiveProgress, action_identit
 from mana_agent.coding.models import ISOLATED_CHECK_TOOL
 
 
+def test_realtime_recovery_renews_guidance_without_exhausting_valid_actions():
+    progress = AdaptiveProgress()
+    for cycle in range(4):
+        assert progress.advance(False, 1, continue_after_recovery=True) == "replan"
+        assert progress.recovery_attempt == cycle + 1
+        assert progress.recovering and not progress.exhausted
+    assert progress.advance(True, 1, continue_after_recovery=True) is None
+    assert not progress.recovering
+
+
 def test_artifact_scope_mismatch_guides_a_new_selection_without_credit():
     result = {"ok": False, "error_code": "ARTIFACT_SCOPE_MISMATCH"}
     category, guidance = recovery_feedback("context_read_artifact", result)
@@ -57,6 +67,12 @@ def test_new_ranges_after_edit_readiness_need_a_decision_relevant_use(tmp_path):
     needed = progress.assess("read_file", {**args, "start_line": 3}, focused,
                              **scope, actionable_source=True, evidence_need=True)
     assert needed.meaningful
+    dependency = tmp_path / "dependency.py"
+    dependency.write_text("expected = 3\n")
+    new_source = read_source(tmp_path, "dependency.py")
+    hypothesis = progress.assess("read_file", {"path": "dependency.py"}, new_source,
+                                 **scope, actionable_source=True, evidence_need=True)
+    assert hypothesis.meaningful
     resumed = AdaptiveProgress.restore(progress.checkpoint(), binding="handler-assignment")
     assert resumed.actionable_source(tmp_path)
     source.write_text("external edit\n")

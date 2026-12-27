@@ -354,7 +354,8 @@ def working_context_summary(progress, execution_state, *, root=None) -> str:
         if isinstance(pending, dict) and pending.get("recommendation"):
             fields.append(str(pending["recommendation"])[:240])
     if progress.recovering:
-        fields.append("A bounded recovery window is active. Use a current diagnostic or a different authorized action.")
+        fields.append("Reconsider the current approach. Test a specific hypothesis with current source or "
+                      "diagnostics, or choose another authorized action that advances the task.")
     root = root or getattr(execution_state, "worktree_path", None) or getattr(progress, "root", None)
     if root:
         if getattr(progress, "edit_sources", {}):

@@ -273,6 +273,11 @@ class ModeWorkflow:
                                 "mode_reason": state.get("mode_reason", ""),
                                 "revision": state["revision"], "step_id": state.get("step_id", "")})
 
+    def _uses_realtime_internal_coding(self, policy: TaskExecutionPolicy) -> bool:
+        configured = self.gateway._coding_agent
+        return (not policy.required and getattr(configured, "active_engine_mode", "") == "internal"
+                and getattr(configured, "supports_adaptive_repository_loop", False) is True)
+
     def start(
         self, session_id: str, goal: str, *, mode: str = "plan", repair: bool = False,
         task_id: str = "", no_code: bool = False, save: bool = True,
@@ -304,6 +309,7 @@ class ModeWorkflow:
             return CommandResult(status="error", message="The original repository request is missing from TaskBoard.")
         if not goal:
             return CommandResult(status="input_required", message="What would you like to plan?")
+        realtime_internal = workflow is not None and self._uses_realtime_internal_coding(policy)
         if output and Path(output).expanduser().resolve().is_relative_to(self.gateway.root):
             return CommandResult(status="error", message="Plan exports must be outside the target checkout.")
         if mode == "plan":
@@ -316,6 +322,7 @@ class ModeWorkflow:
                 normalized_intent=f"{mode}: {goal}",
                 lane_id=LaneId.RESEARCH if mode == "plan" else LaneId.CODING,
                 workflow_coordinator=True,
+                apply_default_deadline=not realtime_internal,
                 session_id=session_id, workspace_id=record.workspace_id,
                 repository_id=record.primary_repository_id,
                 trigger_turn_id=activity.execution_id if activity and activity.conversation_id == session_id else "",
@@ -329,6 +336,18 @@ class ModeWorkflow:
                 self.lane.execution_supervisor.store.update_task(task_id, bind_policy)
             self.lane.start(reservation)
         existing = self.board.get_task(task_id).mode_workflow
+        if realtime_internal and (not existing or existing.get("adaptive_coding") and not existing.get("plan")):
+            # A routed turn may already have a running coordinator by the time
+            # the validated coding workflow reaches ModeWorkflow.
+            supervisor = self.lane.execution_supervisor
+            durable = supervisor.get_task(task_id)
+            if (durable.state is ExecutionState.RUNNING and durable.deadline_at is not None
+                    and not durable.deadline_is_explicit):
+                execution = self.lane.inspect_task(task_id)
+                supervisor.clear_realtime_coding_default_deadline(
+                    task_id, workflow_task_id=task_id, attempt_id=execution.supervisor_attempt_id or "",
+                    lease_token=execution.supervisor_lease_token or "",
+                )
         if existing:
             if existing.get("mode") not in {"auto", "debug"} or not workflow:
                 return self.describe(self.board.get_task(task_id))
@@ -370,9 +389,7 @@ class ModeWorkflow:
                 "runtime_capability_change": runtime_capability_change,
                 "model": model, "provider": provider,
             })
-            configured = self.gateway._coding_agent
-            if (not policy.required and getattr(configured, "active_engine_mode", "") == "internal"
-                    and getattr(configured, "supports_adaptive_repository_loop", False) is True):
+            if realtime_internal:
                 state["adaptive_coding"] = True
                 if model and provider and model_configuration is not None:
                     state["adaptive_model_assignment"] = {
@@ -656,6 +673,10 @@ class ModeWorkflow:
                     f"The coding checkpoint has no saved result for {missing.tool_name} action {missing.action_id}. "
                     "Reconcile the checkpoint with its durable receipt before resuming."
                 )
+            if saved.deadline_at is not None and not saved.deadline_is_explicit:
+                self.lane.execution_supervisor.clear_realtime_coding_default_deadline(
+                    child.task_id, workflow_task_id=parent.task_id,
+                )
             if action_response is not None:
                 if saved.state != ExecutionState.QUEUED:
                     raise PermissionError("The action response has no queued coding checkpoint.")
@@ -679,6 +700,7 @@ class ModeWorkflow:
                 normalized_intent=f"{parent.task_id}:{state['mode']}:adaptive", lane_id=LaneId.CODING,
                 session_id=parent.session_id, workspace_id=parent.workspace_id, repository_id=parent.primary_repository_id,
                 parent_task_id=parent.task_id, taskboard_task_id=child.task_id, execution_workspace=root,
+                apply_default_deadline=False,
                 capabilities=capabilities,
                 requested_input_tokens=max(estimate_value_tokens(state["goal"]), parent_budget.reserved_input_tokens
                                            - parent_budget.consumed_input_tokens),
@@ -2185,6 +2207,16 @@ class ModeWorkflow:
             return self.describe(task)
         supervisor = self.lane.execution_supervisor
         durable = supervisor.store.get_task_or_none(task_id)
+        if (durable and durable.deadline_at is not None and not durable.deadline_is_explicit
+                and durable.state in {ExecutionState.WAITING, ExecutionState.FAILED}
+                and state.get("adaptive_coding") and not state.get("plan") and not state.get("in_flight_mutation")
+                and self._uses_realtime_internal_coding(TaskExecutionPolicy.model_validate(
+                    state.get("execution_policy") or {},
+                ))):
+            durable = supervisor.clear_realtime_coding_default_deadline(task_id, workflow_task_id=task_id)
+            if durable.deadline_at is None:
+                state.pop("deadline_expired", None)
+                self._persist(task_id, state)
         if (durable and durable.state not in {ExecutionState.COMPLETED, ExecutionState.CANCELLED}
                 and durable.wall_clock_deadline_exceeded(supervisor.clock())):
             return self._outcome(task_id, {**state, "deadline_expired": True}, _DEADLINE_MESSAGE,

@@ -66,6 +66,10 @@ When an action fails or repeats without meaningful progress:
 - Reconsider the current hypothesis.
 - Choose a different relevant tool, diagnostic, or implementation path.
 
+In realtime AUTO and DEBUG, recovery notices prompt a change of approach.
+Continue with useful authorized work and ground any blocked result in a
+concrete condition that prevents the remaining work.
+
 Do not remain in investigation when an actionable repair is available.
 Do not abandon necessary investigation simply to produce an edit.
 

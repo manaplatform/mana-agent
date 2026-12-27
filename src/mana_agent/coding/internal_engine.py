@@ -1010,6 +1010,14 @@ class InternalCodingEngine(CodingEngine):
         progress_binding = canonical_digest([task.task_id, str(workspace.repository_path), str(workspace.worktree_path)])
         saved_progress = saved_native.get("native_adaptive_progress") or {}
         progress = AdaptiveProgress.restore(saved_progress, binding=progress_binding)
+        if usage_estimates_only and progress.exhausted:
+            # Reopen the inventory of an older result-only checkpoint. Keep its
+            # receipts, correction identities and accepted provider prefix.
+            progress.exhausted = False
+            progress.recovery_cycles = 0
+            progress.recovery_episode = ""
+            messages.append(UserMessage("Continue with the authorized tools. Use the retained observations "
+                                        "to test a relevant hypothesis, edit, or verify the next step."))
         if adaptive_evidence_policy and session.dispatcher.evidence_tools is not None:
             session.dispatcher.evidence_tools.discovery_gap = lambda: progress.discovery_gap
         if usage_estimates_only and saved_native and not saved_native.get("adaptive_usage_estimates_only"):
@@ -1119,14 +1127,18 @@ class InternalCodingEngine(CodingEngine):
         def record_progress(observations):
             nonlocal no_progress_result_required, recovery_started
             meaningful = any(item.meaningful for item in observations)
-            decision = progress.advance(observations, max_evidence_misses)
-            if progress.recovery_episode and (meaningful or decision == "exhausted"):
+            decision = progress.advance(
+                observations, max_evidence_misses, continue_after_recovery=usage_estimates_only,
+            )
+            if progress.recovery_episode and (meaningful or decision in {"replan", "exhausted"}):
                 emit_telemetry("recovery.completed", task_id=task.task_id, operation_id=progress.recovery_episode,
                                duration_seconds=time.monotonic() - recovery_started if recovery_started else None,
                                recovery_attempt=progress.recovery_attempt, recovery_strategy="native_replan",
-                               reason_code="recovery_exhausted" if not meaningful else None,
-                               recovery_outcome="recovered" if meaningful else "exhausted",
-                               completion_impact="continuing" if meaningful else "terminal_decision_required")
+                               reason_code="recovery_exhausted" if decision == "exhausted" else None,
+                               recovery_outcome="recovered" if meaningful else (
+                                   "replanning" if decision == "replan" else "exhausted"
+                               ),
+                               completion_impact="terminal_decision_required" if decision == "exhausted" else "continuing")
                 progress.recovery_episode = ""
                 recovery_started = None
             if decision == "exhausted":
@@ -1311,14 +1323,6 @@ class InternalCodingEngine(CodingEngine):
                               **({"remaining_tool_calls": remaining, "remaining_model_turns": max_turns - turn - 1}
                                  if not usage_estimates_only else {}),
                           })
-            if no_progress_result_required and usage_estimates_only:
-                correction = progress.correction_key("RECOVERY_RESULT_SELECTION", [(CODING_RESULT_TOOL, {})])
-                if correction in progress.corrections:
-                    raise StructuredOutputError(f"Coding recovery did not submit a valid result after correction. {detail}")
-                progress.corrections[:] = [*progress.corrections[-255:], correction]
-                messages.append(UserMessage(recovery_result_instruction))
-                checkpoint()
-                return
             identity = progress.correction_key(code, selections)
             repeated = identity in progress.corrections
             if repeated:

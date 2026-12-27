@@ -109,12 +109,19 @@ provisional reservation forecasts are advisory. Keep actual and estimated usage
 separate through accounting and result publication. Keep explicitly authorized
 caps binding. A context deficit requires provider capacity evidence after safe
 selection, rather than an overage against a ratio, safety margin, or forecast.
+Realtime Internal AUTO and DEBUG omit the default assignment deadline.
+Explicit or still-governing inherited deadlines remain binding, as do
+per-operation limits, cancellation, and supervisor leases.
 
 ### Rule 27 — Account for budget renewals
 Where a workflow enforces an allowance, use its existing accounting-backed renewal policy, including remaining entitlement, progress, per-renewal increments, renewal count, and any necessary approval. Log the reason and resulting allocation on the same task. Realtime Internal AUTO and DEBUG reconcile provider-call forecasts through the existing accounting reservation path and require no renewal for a turn or tool-call estimate.
 
 ### Rule 28 — Detect no-progress loops
 Measure meaningful changes in evidence, completed subtasks, and external state. Repeatedly calling the same tools or restating the same plan does not count as progress. At the configured no-progress threshold, ask the model to replan, wait, or stop; never recurse indefinitely to consume a budget.
+
+In realtime Internal AUTO and DEBUG, the threshold prompts replanning with
+the authorized tools still available. The model can test hypotheses with
+scoped operations. Credit comes from settled, goal-relevant observations.
 
 In native coding, ground progress in settled, goal-relevant observations. A
 different relevant source range or relationship can advance investigation at

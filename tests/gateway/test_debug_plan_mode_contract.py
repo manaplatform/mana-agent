@@ -1266,58 +1266,75 @@ def test_checkout_identity_change_marks_observations_historical_with_unchanged_c
     assert refreshed["verification_results"] == []
 
 
-@pytest.mark.parametrize("corrected", [True, False])
-def test_realtime_recovery_corrects_the_first_unoffered_terminal_selection(mode_gateway, monkeypatch, corrected):
+@pytest.mark.parametrize("mode", ["auto", "debug"])
+def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monkeypatch, mode):
+    from datetime import timedelta
+
     from mana_agent.coding.facade import UnifiedCodingAgentFacade
     from mana_agent.coding.internal_engine import InternalCodingEngine
-    from mana_agent.coding.models import CODING_RESULT_TOOL
-    from mana_agent.llm.capabilities import ModelProfile, observation
-    from mana_agent.llm.engine import NativeLLMEngine
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
 
     gateway, workflow = mode_gateway
     gateway._entry_router.llm = Decisions()
     gateway._autonomous_controller.config = AutonomousExecutionConfig(max_no_progress_cycles=1)
-    terminal_requests = []
-    read_requests = []
+    supervisor = workflow.lane.execution_supervisor
+    started = utc_now()
+    now = started
+    monkeypatch.setattr(supervisor, "clock", lambda: now)
+    monkeypatch.setattr(supervisor.config, "default_task_deadline_seconds", 2)
+    (gateway.root / "dependency.py").write_text("expected = True\n")
+    warnings = []
+    calls = []
 
-    class Adapter:
-        async def generate(self, request):
-            if {tool["name"] for tool in request.tools} == {CODING_RESULT_TOOL}:
-                terminal_requests.append(request)
-                if len(terminal_requests) == 2 and corrected:
-                    return ModelResponse(tool_calls=[{"id": "blocked", "name": CODING_RESULT_TOOL, "args": {
-                        "disposition": "blocked", "blocker_kind": "no_progress", "summary": "Current evidence could not establish a repair.",
-                    }}])
-                return ModelResponse(tool_calls=[{"id": f"invalid-{len(terminal_requests)}", "name": "read_file", "args": {"path": "app.py"}}])
-            read_requests.append(request)
-            assert len(read_requests) <= 3
-            return ModelResponse(tool_calls=[{"id": f"read-{len(read_requests)}", "name": "read_file", "args": {"path": "app.py"}}])
+    def activity(_event, *, title=None, **fields):
+        if fields.get("metadata", {}).get("reason_code") == "CODING_NO_PROGRESS":
+            warnings.append(title)
 
-    model = NativeLLMEngine(provider="openrouter", model="fixture", api_key="fixture",
-                            base_url="https://fixture.invalid", endpoint="chat_completions", adapter=Adapter())
-    profile = ModelProfile(provider="openrouter", model_id="fixture", facts={
-        name: observation(value, source="provider", confidence=1) for name, value in {
-            "tool_calling": True, "input_text": True, "output_text": True, "context_window": 65536,
-            "max_output_tokens": 256,
-        }.items()
-    })
-    monkeypatch.setattr(model, "profile", lambda *_a, **_kw: profile)
-    monkeypatch.setattr(InternalCodingEngine, "max_no_progress_cycles", 1, raising=False)
-    gateway._coding_agent = UnifiedCodingAgentFacade(repo_root=gateway.root, default_mode="internal",
-        internal_engine=InternalCodingEngine(model="fixture", provider="openrouter", llm_client=model,
-                                            programmatic_tool_calling_enabled=False))
+    monkeypatch.setattr("mana_agent.services.activity_context.emit_activity", activity)
+    repeated_reads = 5
+    selections = [
+        *[("read_file", {"path": "app.py"}) for _ in range(repeated_reads)],
+        ("read_file", {"path": "dependency.py", "evidence_need":
+                       "Confirm the value this caller should consume before editing app.py."}),
+        ("write_file", {"path": "app.py", "content": "from dependency import expected\n"}),
+        (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
+        (CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Verified the repair."}),
+    ]
 
-    result = workflow.start("session", "Fix app.py", mode="auto", repair=True, workflow=workflow_choice())
+    class Model:
+        def with_tools(self, tools):
+            self.offered = {entry["function"]["name"] for entry in tools}
+            return self
 
-    assert len(terminal_requests) == 2
-    assert f"The only offered tool is {CODING_RESULT_TOOL}" in terminal_requests[1].messages[-1].content
-    assert "blocker_kind" in terminal_requests[1].messages[-1].content
-    assert result.status == "error"
-    if corrected:
-        assert "Current evidence could not establish a repair" in result.message
-    else:
-        assert "did not submit a valid result after correction" in result.message
-    assert (gateway.root / "app.py").read_text() == "before\n"
+        async def generate(self, messages, *, continuation):
+            nonlocal now
+            index = len(calls)
+            assert {"read_file", "write_file", ISOLATED_CHECK_TOOL} <= self.offered
+            if index == repeated_reads:
+                assert warnings
+                now = started + timedelta(seconds=3)
+            name, args = selections[index]
+            calls.append(name)
+            return ModelResponse(tool_calls=[{"id": f"recovery-{index}", "name": name, "args": args}])
+
+    async def verify(root, command, *, task_id):
+        assert now > started + timedelta(seconds=supervisor.config.default_task_deadline_seconds)
+        assert (root / "app.py").read_text() == "from dependency import expected\n"
+        return {"passed": True, "exit_code": 0, "output": "checked"}
+
+    monkeypatch.setattr("mana_agent.gateway.mode_workflow.run_checkout_verification", verify)
+    gateway._coding_agent = UnifiedCodingAgentFacade(
+        repo_root=gateway.root, default_mode="internal",
+        internal_engine=InternalCodingEngine(llm_client=Model(), programmatic_tool_calling_enabled=False),
+    )
+    result = workflow.start("session", "Fix app.py", mode=mode, repair=True, workflow=workflow_choice(mode=mode))
+
+    assert result.status == "success", result.message
+    assert calls == [name for name, _ in selections]
+    task_id = result.data["task_id"]
+    child, = workflow.board.list_tasks(parent_task_id=task_id)
+    assert all(supervisor.get_task(task).deadline_at is None for task in (task_id, child.task_id))
+    assert supervisor.get_verified_execution_result(child.task_id).is_verified
 
 
 @pytest.mark.parametrize("repairs_until_success", [4, None], ids=["success", "repeat"])
@@ -1391,7 +1408,7 @@ def test_adaptive_checkout_build_continues_or_alarms_on_repeat(mode_gateway, mon
     if repairs_until_success is None:
         assert result.status == "error"
         assert len(builds) == 1  # Repeated failures on the same observed source reuse the diagnostic.
-        assert len(alarms) == 1
+        assert alarms
     else:
         assert result.status == "success", result.message
         parent = workflow.board.get_task(result.data["task_id"])
@@ -1403,6 +1420,8 @@ def test_adaptive_checkout_build_continues_or_alarms_on_repeat(mode_gateway, mon
 
 @pytest.mark.parametrize("external_edit", [False, True])
 def test_adaptive_coding_resumes_after_a_model_wait_failure(mode_gateway, monkeypatch, external_edit):
+    from datetime import timedelta
+
     from mana_agent.coding.facade import UnifiedCodingAgentFacade
     from mana_agent.coding.internal_engine import InternalCodingEngine
     from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
@@ -1471,8 +1490,22 @@ def test_adaptive_coding_resumes_after_a_model_wait_failure(mode_gateway, monkey
     if external_edit:
         (gateway.root / "app.py").write_text("external edit\n")
 
+    parent = workflow.board.get_task(task_id)
+    state = parent.mode_workflow
+    saved_progress = state["adaptive_continuation"]["native_adaptive_progress"]
+    saved_progress.update(recovering=True, exhausted=True, recovery_cycles=3)
+    workflow.board.update_task(task_id, mode_workflow=state)
+    supervisor = workflow.lane.execution_supervisor
+
+    def set_legacy_default_deadline(task):
+        task.deadline_at = supervisor.clock() - timedelta(seconds=1)
+        task.deadline_is_explicit = False
+
+    for legacy_id in (task_id, child.task_id):
+        supervisor.store.update_task(legacy_id, set_legacy_default_deadline)
     resumed = workflow.retry(task_id)
     assert resumed.status == "success", resumed.message
+    assert all(supervisor.get_task(resumed_id).deadline_at is None for resumed_id in (task_id, child.task_id))
     assert resumed.data["changed_files"] == ([] if external_edit else ["app.py"])
     assert len(workflow.board.list_tasks(parent_task_id=task_id)) == 1
     assert resumed.data["verification"][0]["attempt_id"] != initial_attempt
@@ -1540,7 +1573,8 @@ def test_adaptive_coding_continues_after_baseline_timeout(mode_gateway, monkeypa
     assert supervisor.get_task(child.task_id).state is ExecutionState.COMPLETED
 
 
-def test_adaptive_coding_deadline_stops_checkpointing_without_retry(mode_gateway, monkeypatch):
+def test_adaptive_coding_explicit_deadline_stops_checkpointing_without_retry(mode_gateway, monkeypatch):
+    from datetime import timedelta
     from mana_agent.coding.facade import UnifiedCodingAgentFacade
     from mana_agent.coding.internal_engine import InternalCodingEngine
     from mana_agent.gateway.chat_gateway import AgentChatGateway
@@ -1580,7 +1614,21 @@ def test_adaptive_coding_deadline_stops_checkpointing_without_retry(mode_gateway
     model = Model()
     gateway._coding_agent = UnifiedCodingAgentFacade(repo_root=gateway.root, default_mode="internal",
         internal_engine=InternalCodingEngine(llm_client=model, programmatic_tool_calling_enabled=False))
-    result = workflow.start("session", "Fix app.py", mode="debug", repair=True, workflow=workflow_choice(mode="debug"))
+    workspace = gateway._workspaces.store.get_session("session")
+    reservation = workflow.lane.reserve(
+        normalized_intent="debug: Fix app.py", lane_id=LaneId.CODING, workflow_coordinator=True,
+        session_id="session", workspace_id=workspace.workspace_id, repository_id=workspace.primary_repository_id,
+    )
+
+    def set_explicit_deadline(task):
+        task.deadline_at = now + timedelta(seconds=15)
+        task.deadline_is_explicit = True
+
+    parent_id = reservation.execution.task_id
+    supervisor.store.update_task(parent_id, set_explicit_deadline)
+    workflow.lane.start(reservation)
+    result = workflow.start("session", "Fix app.py", task_id=parent_id, mode="debug",
+                            repair=True, workflow=workflow_choice(mode="debug"))
 
     assert result.status == "error"
     assert result.data["error_code"] == "DEADLINE_EXPIRED"

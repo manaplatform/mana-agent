@@ -59,7 +59,7 @@ Equivalent searches within the same source state are stopped before a
 second command launches. A write or detected checkout drift allows a new
 search. An executed, complete, goal-relevant empty search can narrow an
 investigation within its selected scope. Repeating the same negative search
-adds no evidence. Coding can report a concrete blocker if recovery runs out.
+adds no evidence. Coding can report a concrete blocker when it cannot continue.
 
 Scoped tool receipts retain bounded match locations and provenance. Read or
 cite current source when verifying a finding.
@@ -89,14 +89,21 @@ changes can accompany the same failure. A mutation can advance implementation
 while independent verification remains outstanding.
 
 The configured no-progress threshold counts consecutive groups with
-corroborated ineffective results. The model receives a bounded recovery
-window with the retained observations and guidance. Useful new evidence
-clears that window. Pending approvals, timeouts, mismatched environments, and
-inconclusive results leave the execution and budget authorities in charge.
-Exhausting recovery leaves the typed result available for a verified outcome
-or a concrete blocker. A blocked result in supervised realtime Coding names
-the kind of work obstacle. Accounting and provider admission report their own
-failures. [Scoring, regression fixtures, and rollout evidence](evals/p0-e1.md)
+corroborated ineffective results. Realtime Internal AUTO and DEBUG use that
+threshold to ask the model for a different approach with the authorized tools
+still available. The model can use `evidence_need` on a scoped operation to
+identify the hypothesis it is testing. New, relevant tool observations advance
+progress. Repeated unchanged observations continue to count toward a recovery
+notice. The model can submit a verified outcome or a concrete blocker using
+the typed result. Staged workflows retain their bounded recovery policy.
+[Scoring, regression fixtures, and rollout evidence](evals/p0-e1.md)
+
+The realtime Internal coding coordinator and its child omit the default
+assignment deadline. Explicit deadlines and deadlines inherited from another
+active workflow still apply. Supervisor leases, cancellation, provider
+requests, individual operation limits, and independent verification retain
+their existing controls. An eligible stopped realtime task can adopt the new
+policy during a same-task resume after normal receipt and checkpoint checks.
 
 Failures include stable tool error codes and recovery guidance. A correction
 is keyed to the normalized operation and relevant observed source version.
@@ -204,6 +211,11 @@ model, tool, and verification events measure their own work.
 The realtime regression fixtures cover direct editing, repair after failed
 verification, scoped recovery, operation identity, accounting, cancellation,
 approval replay, provider continuation, and stale source.
+
+The realtime recovery cases pass the previous no-progress cutoff and cross the
+default assignment duration before selecting an edit and reaching verified
+completion. Other fixtures cover older checkpoints, explicit expiry, and the
+leases and operation receipts used during a resume.
 
 ```bash
 venv/bin/python -m pytest -q tests/coding/test_adaptive_progress.py tests/test_internal_coding_engine_workflow.py tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_checkpoint_resume_invariants.py tests/llm/test_engine.py tests/llm/test_providers.py

@@ -447,6 +447,7 @@ class ExecutionSupervisor:
         estimate_source: str = "",
         monetary_budget: float | None = None,
         deadline_at: datetime | None = None,
+        apply_default_deadline: bool = True,
         wait_policy: WaitPolicy = WaitPolicy.WAIT_ALL,
         minimum_success_count: int | None = None,
         execution_fingerprint: str = "",
@@ -611,9 +612,9 @@ class ExecutionSupervisor:
             lease_loss=self.config.default_retry_budget,
             replan=self.config.max_replans,
         )
-        selected_deadline = deadline_at or (
-            self.clock() + timedelta(seconds=self.config.default_task_deadline_seconds)
-        )
+        selected_deadline = deadline_at
+        if selected_deadline is None and apply_default_deadline:
+            selected_deadline = self.clock() + timedelta(seconds=self.config.default_task_deadline_seconds)
         if parent is not None and parent.wall_clock_deadline_exceeded(self.clock()):
             raise BudgetExceededError(
                 "parent task wall-clock deadline exceeded; create a new root task "
@@ -624,7 +625,7 @@ class ExecutionSupervisor:
             and parent.state is not ExecutionState.COMPLETED
             and parent.deadline_at is not None
         ):
-            selected_deadline = min(selected_deadline, parent.deadline_at)
+            selected_deadline = min(selected_deadline, parent.deadline_at) if selected_deadline else parent.deadline_at
         task = TaskRecord(
             task_id=identifier,
             parent_task_id=parent_task_id,
@@ -1113,6 +1114,39 @@ class ExecutionSupervisor:
 
     def get_task(self, task_id: str) -> TaskRecord:
         return self.store.get_task(task_id)
+
+    def clear_realtime_coding_default_deadline(
+        self, task_id: str, *, workflow_task_id: str, attempt_id: str = "", lease_token: str = "",
+    ) -> TaskRecord:
+        """Apply the routed realtime policy to an existing coordinator or its coding child."""
+        def update(task: TaskRecord) -> bool:
+            workflow = task if workflow_task_id == task_id else self.store.get_task(workflow_task_id)
+            if (not workflow.workflow_coordinator or workflow.assigned_agent != "lane:coding"
+                    or workflow.execution_policy.required or task.assigned_agent != "lane:coding"
+                    or task_id != workflow_task_id and task.parent_task_id != workflow_task_id):
+                raise PermissionError("Realtime deadline policy requires the selected coding workflow")
+            if task.deadline_is_explicit or task.deadline_at is None or task.cancellation_status is not None:
+                return False
+            if task.parent_task_id:
+                parent = self.store.get_task(task.parent_task_id)
+                if parent.state is not ExecutionState.COMPLETED and parent.deadline_at is not None:
+                    return False
+            if attempt_id or lease_token:
+                self._validate_lease(task, attempt_id=attempt_id, lease_token=lease_token)
+            elif task.state not in {ExecutionState.WAITING, ExecutionState.FAILED,
+                                     ExecutionState.QUEUED, ExecutionState.RETRY_SCHEDULED}:
+                raise StaleLeaseError("Changing an active coding deadline requires the current lease")
+            if task.waiting_inbox_item_id:
+                return False
+            task.deadline_at = None
+            task.field_provenance["deadline"] = "realtime_internal_coding"
+            task.updated_at = self.clock()
+            return True
+
+        task, changed = self.store.update_task(task_id, update)
+        if changed:
+            self._emit("task.deadline_policy_changed", task, reason="realtime_internal_coding")
+        return task
 
     def _remaining_child_tasks(self, parent: TaskRecord) -> int:
         return max(0, self.config.max_children_per_task - len(parent.child_task_ids))

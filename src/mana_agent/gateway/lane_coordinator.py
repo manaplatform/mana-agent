@@ -637,6 +637,7 @@ class LaneCoordinator:
         important_constraints: Sequence[str] = (),
         execution_workspace: Path | None = None,
         workflow_coordinator: bool = False,
+        apply_default_deadline: bool = True,
     ) -> LaneReservation:
         assigned_root = execution_workspace.resolve() if execution_workspace is not None else self.root
         if assigned_root != self.root:
@@ -843,6 +844,7 @@ class LaneCoordinator:
                 estimate_confidence=budget.estimate_confidence,
                 estimate_source=budget.estimate_source,
                 monetary_budget=contract.cost_budget,
+                apply_default_deadline=apply_default_deadline,
                 execution_fingerprint=fingerprint,
                 session_id=session_id,
                 workspace_id=workspace_id,

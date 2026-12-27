@@ -6,6 +6,14 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-27 — Keep authorized tools available through repeated recovery
+  cycles in realtime Internal AUTO and DEBUG. Credit scoped evidence that
+  tests a focused hypothesis and omit the default assignment deadline for
+  the realtime coordinator and its coding child. Explicit and inherited
+  deadlines still apply. User-owned checks are
+  `python -m pytest -q tests/coding/test_adaptive_progress.py tests/gateway/test_debug_plan_mode_contract.py -k 'realtime_recovery or realtime_coding_resumes or adaptive_coding_resumes or explicit_deadline or new_ranges'`
+  and
+  `python -m pytest -q tests/execution_supervisor/test_supervisor_core.py tests/gateway/test_lane_coordinator.py`.
 - 2026-12-27 — Reuse verified source snapshots for native Coding evidence,
   skip all record and index writes for unchanged files, and refresh from
   settled mutation receipts. AUTO and DEBUG keep targeted tools available

@@ -1,4 +1,4 @@
-"""Receipt-backed progress and bounded recovery within a native coding assignment."""
+"""Receipt-backed progress and recovery within a native coding assignment."""
 
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field, replace
@@ -762,11 +762,11 @@ class AdaptiveProgress:
         self.goal_version = goal_version
         targets = {_path(target) for target in targets} - {""}
         selected = {_path(path) for path in extract_target_paths(name, args)} - {"", "."}
-        declared_sources = targets | set(self.diagnostic_paths) | set(self.relevant_paths)
-        focused_gap = evidence_need and bool(selected) and (
-            name == "repo_search" and search_selection_key(name, args) is not None
-            or bool(selected & declared_sources)
-        )
+        from mana_agent.coding.adaptive import SCOPED_SOURCE_TOOLS
+
+        focused_gap = evidence_need and bool(selected) and name in SCOPED_SOURCE_TOOLS
+        if focused_gap:
+            targets |= selected
         resolves_dependency = name == INVESTIGATE and bool(self.discovery_gap)
         reason, _ = recovery_feedback(name, result) or ("", "")
         observation = self._operation(name, args, result, goal=goal, targets=targets, reason=reason)
@@ -825,7 +825,7 @@ class AdaptiveProgress:
         return self.assess(name, args, result, goal=goal, targets=targets).meaningful
 
     def advance(self, observations: Iterable[ProgressAssessment] | bool, max_cycles: int,
-                *, threshold: float = PROGRESS_THRESHOLD) -> str | None:
+                *, threshold: float = PROGRESS_THRESHOLD, continue_after_recovery: bool = False) -> str | None:
         if isinstance(observations, bool):
             meaningful, ineffective = observations, not observations
         else:
@@ -844,6 +844,10 @@ class AdaptiveProgress:
                 return None
             self.recovery_cycles += 1
             if self.recovery_cycles >= max_cycles:
+                if continue_after_recovery:
+                    self.recovery_cycles = 0
+                    self.recovery_attempt += 1
+                    return "replan"
                 self.exhausted = True
                 return "exhausted"
             return None

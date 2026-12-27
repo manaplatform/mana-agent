@@ -1115,6 +1115,25 @@ def test_retry_budget_backoff_and_idempotency_safety(runtime):
         supervisor.retry(unsafe.task_id, decision(unsafe.task_id))
 
 
+def test_realtime_deadline_policy_preserves_the_explicit_parent_boundary(runtime):
+    supervisor, clock, root = runtime
+    ordinary = create(supervisor, root)
+    realtime = create(supervisor, root, workflow_coordinator=True, assigned_agent="lane:coding",
+                      apply_default_deadline=False)
+    assert ordinary.deadline_at is not None
+    assert realtime.deadline_at is None
+    explicit_deadline = clock() + timedelta(seconds=60)
+    coordinator = create(supervisor, root, workflow_coordinator=True, assigned_agent="lane:coding",
+                         deadline_at=explicit_deadline, apply_default_deadline=False)
+    child = create(supervisor, root, parent_task_id=coordinator.task_id, assigned_agent="lane:coding",
+                   apply_default_deadline=False)
+    assert coordinator.deadline_at == child.deadline_at == explicit_deadline
+    assert child.deadline_is_explicit
+    preserved = supervisor.clear_realtime_coding_default_deadline(child.task_id,
+                                                                 workflow_task_id=coordinator.task_id)
+    assert preserved.deadline_at == explicit_deadline
+
+
 def test_retry_refuses_wall_clock_deadline_dead_task(runtime):
     supervisor, clock, tmp_path = runtime
     task = create(
