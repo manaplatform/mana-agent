@@ -142,17 +142,18 @@ def test_investigation_cannot_be_called_from_hosted_program():
     assert call_id == "compound"
 
 
-def test_recovery_rejects_an_unfocused_inspection_without_admitting_its_group():
+def test_recovery_rejects_an_unfocused_inspection_and_keeps_other_calls():
     edit = {"id": "edit", "name": "write_file", "args": {"path": "app.py", "content": "fixed\n"}}
     check = {"id": "read", "name": "read_file", "args": {"path": "dependency.py", "evidence_need": "  "}}
     offered = {"read_file", "write_file"}
 
     validated, rejection, call_id = validate_adaptive_group(
-        [edit, check], None, offered, require_focused_inspection=True,
+        [edit, check], None, offered, require_focused_inspection=True, allow_partial_inspection=True,
     )
-    assert not validated
-    assert rejection[0] == "FOCUSED_INSPECTION_REQUIRED"
-    assert call_id == "read"
+    assert not rejection and call_id is None
+    assert "inspection_rejection" not in validated[0]
+    assert validated[1]["inspection_rejection"]["error_code"] == "FOCUSED_INSPECTION_REQUIRED"
+    assert validated[1]["inspection_rejection"]["executed"] == 0
 
     check["args"]["evidence_need"] = "Confirm the input consumed by the edit in app.py."
     validated, rejection, call_id = validate_adaptive_group(
@@ -163,11 +164,31 @@ def test_recovery_rejects_an_unfocused_inspection_without_admitting_its_group():
     assert validated[0]["evidence_need"] == check["args"]["evidence_need"]
 
     validated, rejection, call_id = validate_adaptive_group(
-        [check], None, offered, unauthorized_names=frozenset({"read_file"}), require_focused_inspection=True,
+        [edit, check], None, offered, unauthorized_names=frozenset({"read_file"}),
+        require_focused_inspection=True, allow_partial_inspection=True,
     )
     assert not validated
     assert rejection[0] == "TOOL_NOT_AUTHORIZED"
     assert call_id == "read"
+
+
+def test_recovery_probe_requires_distinct_actions_and_strips_host_metadata():
+    arguments = {"path": "dependency.py", "evidence_need": "Check who owns the default before editing app.py."}
+    call = {"id": "read", "name": "read_file", "args": arguments}
+    options = {"allow_partial_inspection": True, "require_focused_inspection": True, "require_recovery_probe": True}
+
+    calls, rejection, _ = validate_adaptive_group([call], None, {"read_file"}, **options)
+    assert rejection is None and calls[0]["inspection_rejection"]["error_code"] == "RECOVERY_PROBE_REQUIRED"
+
+    arguments["recovery_probe"] = {"if_confirmed": "Edit app.py", "if_disconfirmed": " edit   app.py "}
+    calls, rejection, _ = validate_adaptive_group([call], None, {"read_file"}, **options)
+    assert rejection is None and calls[0]["inspection_rejection"]["error_code"] == "INVALID_RECOVERY_PROBE"
+
+    arguments["recovery_probe"]["if_disconfirmed"] = "Run the default-resolution diagnostic."
+    calls, rejection, _ = validate_adaptive_group([call], None, {"read_file"}, **options)
+    assert rejection is None and "inspection_rejection" not in calls[0]
+    assert calls[0]["args"] == {"path": "dependency.py"}
+    assert calls[0]["recovery_probe"] == arguments["recovery_probe"]
 
 
 def test_file_evidence_tools_round_trip_and_conflict(scoped_reader, tmp_path, monkeypatch):

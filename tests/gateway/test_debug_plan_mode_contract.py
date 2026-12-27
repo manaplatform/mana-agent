@@ -528,7 +528,8 @@ def test_adaptive_coding_reconciles_workspace_drift_before_dispatch(mode_gateway
 
 
 @pytest.mark.parametrize("rejected_kind", [
-    "invalid_evidence_need", "unoffered_tool", "unscoped_search", "shell_schema", "malformed_chat_json",
+    "invalid_evidence_need", "unoffered_tool", "unscoped_search", "shell_schema", "search_context",
+    "batch_search_context", "malformed_chat_json",
 ])
 def test_adaptive_coding_keeps_valid_actions_after_evidence_rejection(mode_gateway, monkeypatch, rejected_kind):
     from mana_agent.coding.facade import UnifiedCodingAgentFacade
@@ -590,6 +591,11 @@ def test_adaptive_coding_keeps_valid_actions_after_evidence_rejection(mode_gatew
                     self.turn += 1
                     raise InvalidResponseError("Invalid shell arguments", public_detail="Shell arguments failed validation.",
                                                reason_code="tool_arguments_invalid")
+                if rejected_kind in {"search_context", "batch_search_context"}:
+                    self.turn += 1
+                    error = InvalidResponseError("Invalid search context", reason_code="tool_arguments_invalid")
+                    error.tool_name = "repo_batch_search" if rejected_kind == "batch_search_context" else "repo_search"
+                    raise error
                 if rejected_kind == "malformed_chat_json":
                     self.turn += 1
                     adapter = OpenAIProvider(provider="openrouter", api_key="test", base_url="https://example.org",
@@ -615,6 +621,10 @@ def test_adaptive_coding_keeps_valid_actions_after_evidence_rejection(mode_gatew
                     assert any("Shell arguments failed validation." in message.content and
                                "arguments declared in each offered tool schema" in message.content
                                for message in messages[-2:])
+                if rejected_kind in {"search_context", "batch_search_context"}:
+                    assert any("For context, use 0 through 10 lines." in message.content for message in messages[-2:])
+                if rejected_kind == "batch_search_context":
+                    assert any("inside patterns, an array of objects" in message.content for message in messages[-2:])
                 if rejected_kind == "malformed_chat_json":
                     assert (gateway.root / "app.py").read_text() == "before\n"
                     assert set(outputs) == {"initial-read"}
@@ -763,7 +773,9 @@ def test_adaptive_coding_recovers_from_shell_inspection_and_checks_build(mode_ga
             if turn < 6:
                 assert SHELL_TOOL_NAMES <= self.offered.keys()
                 assert {"ls", "git_status", "read_file", ISOLATED_CHECK_TOOL} <= self.offered.keys()
-                assert set(self.offered["ls"]["parameters"]["properties"]) == {"evidence_need", "after", "depends_on"}
+                assert set(self.offered["ls"]["parameters"]["properties"]) == {
+                    "evidence_need", "recovery_probe", "after", "depends_on",
+                }
             if turn == 1:
                 assert outputs["0-1"]["executed"] == 0 and outputs["0-1"]["rejected_call_id"] == "0-0"
                 rejection = outputs["0-0"]
@@ -1267,7 +1279,8 @@ def test_checkout_identity_change_marks_observations_historical_with_unchanged_c
 
 @pytest.mark.parametrize("mode", ["auto", "debug"])
 @pytest.mark.parametrize("new_ranges", [False, True], ids=["repeated-read", "new-ranges"])
-def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monkeypatch, mode, new_ranges):
+@pytest.mark.parametrize("parallel", [False, True], ids=["sequential", "parallel"])
+def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monkeypatch, mode, new_ranges, parallel):
     from datetime import timedelta
 
     from mana_agent.coding.facade import UnifiedCodingAgentFacade
@@ -1285,6 +1298,7 @@ def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monk
     monkeypatch.setattr(supervisor.config, "default_task_deadline_seconds", 2)
     (gateway.root / "app.py").write_text("\n".join(f"value_{i} = {i}" for i in range(1, 6)) + "\n")
     (gateway.root / "dependency.py").write_text("expected = True\n")
+    (gateway.root / "caller.py").write_text("from dependency import expected\n")
     warnings = []
     calls = []
 
@@ -1297,6 +1311,8 @@ def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monk
         (f"inspection-{index}", "read_file", {"path": "app.py", "start_line": line, "end_line": line})
         for index, line in enumerate(range(1, 6) if new_ranges else [1] * 5)
     ]
+    probe = {"if_confirmed": "Update the caller to import the dependency value.",
+             "if_disconfirmed": "Run the default-resolution diagnostic for the caller."}
     selections = [
         *inspection,
         # Reframing a cached read does not resolve the stall.
@@ -1306,8 +1322,10 @@ def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monk
                                            "evidence_need": "Find the dependency assignment before choosing the edit."}),
         ("baseline", ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"], "purpose": "baseline"}),
         ("after-baseline", "read_file", inspection[-1][2]),
+        ("missing-probe", "read_file", {"path": "dependency.py", "evidence_need":
+                                         "Confirm the value this caller should consume before editing app.py."}),
         ("focused-read", "read_file", {"path": "dependency.py", "evidence_need":
-                                       "Confirm the value this caller should consume before editing app.py."}),
+                                       "Confirm the value this caller should consume before editing app.py.", "recovery_probe": probe}),
         ("edit", "write_file", {"path": "app.py", "content": "from dependency import expected\n"}),
         ("check", ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
         ("complete", CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Verified the repair."}),
@@ -1338,12 +1356,37 @@ def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monk
                     now = started + timedelta(seconds=3)
                 if call_id == "after-baseline":
                     assert receipts["focused-search"]["matches"]
+                    assert "Reconsider the current hypothesis" in receipts["focused-search"]["progress_notice"]
+                    assert "recovery_probe" in receipts["focused-search"]["progress_notice"]
                     assert receipts["baseline"]["purpose"] == "baseline" and receipts["baseline"]["passed"]
+                if call_id == "focused-read":
+                    assert receipts["scoped-sibling"]["content"] == "from dependency import expected\n"
+                    assert receipts["dependent"]["error_code"] == "DEPENDENCY_FAILED"
+                    assert receipts["missing-scope"]["error_code"] == "SCOPED_EVIDENCE_REQUIRED"
+                    assert receipts["missing-probe"]["error_code"] == "RECOVERY_PROBE_REQUIRED"
                 if call_id == "edit":
                     assert rejected_calls <= receipts.keys()
                     assert receipts["focused-read"]["content"] == "expected = True\n"
+                    assert "matching outcome" in receipts["focused-read"]["recovery_next_action"]
             calls.append(call_id)
-            return ModelResponse(tool_calls=[{"id": call_id, "name": name, "args": args}])
+            group = [{"id": call_id, "name": name, "args": args}]
+            if call_id == "after-baseline":
+                group.extend([
+                    {"id": "scoped-sibling", "name": "read_file", "args": {
+                        "path": "caller.py", "after": [call_id],
+                        "evidence_need": "Check the existing import before editing the adapter in app.py.",
+                        "recovery_probe": probe,
+                    }},
+                    {"id": "dependent", "name": "read_file", "args": {
+                        "path": "dependency.py", "depends_on": [call_id],
+                        "evidence_need": "Check the expected value after confirming the assignment in app.py.",
+                        "recovery_probe": probe,
+                    }},
+                    {"id": "missing-scope", "name": "repo_search", "args": {
+                        "query": "expected", "evidence_need": "Find other callers before broadening the edit.",
+                    }},
+                ])
+            return ModelResponse(tool_calls=group)
 
     async def verify(root, command, *, task_id):
         assert now > started + timedelta(seconds=supervisor.config.default_task_deadline_seconds)
@@ -1357,7 +1400,8 @@ def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monk
     monkeypatch.setattr("mana_agent.gateway.mode_workflow.run_checkout_verification", verify)
     gateway._coding_agent = UnifiedCodingAgentFacade(
         repo_root=gateway.root, default_mode="internal",
-        internal_engine=InternalCodingEngine(llm_client=Model(), programmatic_tool_calling_enabled=False),
+        internal_engine=InternalCodingEngine(llm_client=Model(), programmatic_tool_calling_enabled=False,
+                                            parallel_scheduling_enabled=parallel),
     )
     result = workflow.start("session", "Fix app.py", mode=mode, repair=True, workflow=workflow_choice(mode=mode))
 
@@ -1368,9 +1412,12 @@ def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monk
     child, = workflow.board.list_tasks(parent_task_id=task_id)
     assert all(supervisor.get_task(task).deadline_at is None for task in (task_id, child.task_id))
     receipts = ToolQueueStore(workflow.board.store.db).operation_receipts(child.task_id)
-    assert rejected_calls.isdisjoint(row["tool_call_id"] for row in receipts)
+    executed = {row["tool_call_id"] for row in receipts}
+    assert "scoped-sibling" in executed
+    assert (rejected_calls | {"dependent", "missing-scope", "missing-probe"}).isdisjoint(executed)
     saved_progress = workflow.board.get_task(task_id).mode_workflow["adaptive_continuation"]["native_adaptive_progress"]
     assert not saved_progress["recovering"] and not saved_progress["recovery_episode"]
+    assert not saved_progress["recovery_probe_required"]
     assert supervisor.get_verified_execution_result(child.task_id).is_verified
 
 

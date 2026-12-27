@@ -955,6 +955,50 @@ def test_failed_running_task_resume_retry_behavior_intact(
     assert "currently running" in turn_res.answer or turn_res.payload.get("status") == "running"
 
 
+@pytest.mark.parametrize("workflow_coordinator", [True, False], ids=["workflow", "legacy-coding"])
+def test_coding_turn_cannot_select_checkpoint_from_another_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workflow_coordinator: bool,
+) -> None:
+    from mana_agent.chat_commands.models import CommandResult
+
+    gateway, _ = _create_gateway(tmp_path, monkeypatch, _RouteModel("coding"), _CodingAgent())
+    monkeypatch.setattr(gateway, "_coding_agent_is_custom", False)
+    owner = gateway.create_session(frontend="test")
+    other_chat = gateway.create_session(frontend="test")
+    lane = gateway._lane_coordinator
+    request = "Repair the default value"
+    original = lane.reserve(
+        normalized_intent=request, lane_id=LaneId.CODING, session_id=owner,
+        workspace_id=lane.taskboard.store.workspace_id, repository_id=lane.taskboard.store.repository_id,
+        workflow_coordinator=workflow_coordinator,
+    )
+    old_id = original.execution.task_id
+    lane.start(original)
+    lane.checkpoint(old_id, boundary="before-edit", pending_steps=("edit",))
+    lane.finish(old_id, state=LaneTaskState.FAILED, error="worker interrupted")
+    before = lane.execution_supervisor.store.get_task(old_id).model_dump()
+
+    def reject_unexpected_recovery(*_args, **_kwargs):
+        pytest.fail("The foreign checkpoint must not reach the recovery model")
+
+    seen = []
+
+    def start_workflow(session_id, user_request, *, task_id, **_kwargs):
+        assert session_id == other_chat and user_request == request
+        assert lane.taskboard.get_task(task_id).session_id == other_chat
+        seen.append(task_id)
+        return CommandResult(status="success", message="Handled in the current chat")
+
+    monkeypatch.setattr("mana_agent.gateway.chat_gateway.CheckpointResumeDecider.decide", reject_unexpected_recovery)
+    monkeypatch.setattr(gateway.mode_workflow, "start", start_workflow)
+    reply = gateway.process_turn(other_chat, request)
+
+    assert not reply.error, reply.answer
+    new_id, = seen
+    assert new_id != old_id
+    assert lane.execution_supervisor.store.get_task(old_id).model_dump() == before
+
+
 # ---------------------------------------------------------------------------
 # Scenario 12: /new and session switching must not leak task-private memory between sessions.
 # ---------------------------------------------------------------------------

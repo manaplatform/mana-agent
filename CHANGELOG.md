@@ -6,6 +6,22 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-28 — Require distinct confirm and rule-out actions for further
+  inspection after repeated realtime recovery with current exact source.
+  Reuse the same continuation policy after approval resumes, and give
+  models the nested batch search argument shape and context range.
+  User-owned check is
+  `python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/coding/test_scoped_evidence_tools.py tests/coding/test_adaptive_progress.py -k 'realtime_recovery_keeps_working or recovery_probe or keeps_valid_actions_after_evidence_rejection'`.
+- 2026-12-28 — Keep automatic coding checkpoint selection in the owning chat
+  and check session ownership before lease or retry state changes. User-owned
+  check is
+  `python -m pytest -q tests/gateway/test_lane_coordinator.py tests/gateway/test_followup_and_memory_integration.py -k 'coding_workflow_rejects_foreign_session or coding_turn_cannot_select_checkpoint or recovery_candidates_include_failed_task_from_another_session'`.
+- 2026-12-28 — Return missing focus and search scope as per-call corrections in
+  realtime Internal AUTO and DEBUG while dispatching independently validated
+  siblings. Preserve dependency outcomes, refresh model guidance during
+  continued inspection, and show the registered arguments after schema errors.
+  User-owned check is
+  `python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/coding/test_scoped_evidence_tools.py tests/test_parallel_tool_scheduler.py -k 'realtime_recovery_keeps_working or recovery_rejects_an_unfocused_inspection or keeps_valid_actions_after_evidence_rejection or rejected_inspection_preserves_ordering'`.
 - 2026-12-28 — Await internal coding cancel and close from the sync facade
   even when the CLI or TUI event loop is already running. Ctrl+C no longer
   leaves `InternalCodingEngine.cancel` unawaited. User-owned check is

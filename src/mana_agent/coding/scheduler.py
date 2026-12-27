@@ -324,7 +324,7 @@ class ToolOperationNode:
     approval_dependencies: set[str] = field(default_factory=set)
     failed_prerequisites: set[str] = field(default_factory=set)
     dependents: set[str] = field(default_factory=set)
-    status: str = "pending"  # pending, running, completed, failed, skipped, cancelled, superseded
+    status: str = "pending"  # pending, running, completed, failed, rejected, skipped, cancelled, superseded
     result: dict[str, Any] | None = None
     duration_ms: int = 0
     error: str | None = None
@@ -796,12 +796,13 @@ class ParallelToolExecutor:
         concurrency = min(self.max_concurrency, max(1, concurrency_limit)) if concurrency_limit is not None else self.max_concurrency
         approval_wait = False
         completed_nodes: set[str] = {cid for cid, node in graph.nodes.items() if node.status == "completed"}
-        failed_nodes: set[str] = set()
+        failed_nodes: set[str] = {cid for cid, node in graph.nodes.items() if node.status == "rejected"}
         unresolved = {
-            cid: len([pred for pred in node.dependencies if graph.nodes[pred].status != "completed"])
+            cid: len(node.dependencies - completed_nodes)
             for cid, node in graph.nodes.items()
         }
-        ready_queue = [cid for cid in graph.order if not unresolved[cid] and graph.nodes[cid].status != "completed"]
+        waiting_statuses = {"pending", "rejected"}
+        ready_queue = [cid for cid in graph.order if not unresolved[cid] and graph.nodes[cid].status in waiting_statuses]
         ready_at = {cid: time.monotonic() for cid in ready_queue}
 
         total_nodes = len(graph.nodes)
@@ -830,6 +831,8 @@ class ParallelToolExecutor:
 
         async def _run_single_node(node: ToolOperationNode) -> None:
             nonlocal active_concurrency, peak_concurrency, approval_wait
+            if node.status == "rejected":
+                return
             if node.status == "completed" and node.reused:
                 completed_nodes.add(node.call_id)
                 return
@@ -1033,13 +1036,13 @@ class ParallelToolExecutor:
                     node = graph.nodes[running_tasks.pop(finished)]
                     if node.status == "waiting_approval":
                         continue
-                    if node.status == "failed" and node.dependents:
+                    if node.status in {"failed", "rejected"} and node.dependents:
                         repair = graph.repair(failed=node.call_id, success_only=True)
                         if on_event is not None and len(repair["affected"]) > 1:
                             on_event("group.repaired", repair)
                     for child in sorted(node.dependents, key=lambda cid: graph.nodes[cid].index):
                         unresolved[child] -= 1
-                        if not unresolved[child] and graph.nodes[child].status == "pending":
+                        if not unresolved[child] and graph.nodes[child].status in waiting_statuses:
                             ready_queue.append(child)
                             ready_at[child] = time.monotonic()
         finally:

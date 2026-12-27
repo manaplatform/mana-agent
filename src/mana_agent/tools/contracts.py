@@ -71,6 +71,10 @@ _TEXT_SEARCH_PROPERTIES = {
     "context": {"type": "integer", "minimum": 0, "maximum": 10, "description": "Lines of context on either side of a match."},
     "limit": {"type": "integer"},
 }
+_SEARCH_BATCH_DESCRIPTION = (
+    "Pass patterns as an array of independent queries. Each item has query, scope in paths or a targeted glob, "
+    "and optional context from 0 through 10. Use repo_search for a single query. "
+)
 
 
 def _command_action_output() -> dict[str, Any]:
@@ -572,7 +576,7 @@ def coding_tool_registrations() -> list[ToolRegistration]:
             provider='search', category='search', capability='repository_read',
             effect='read_only', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
             groups=('file_system', 'inspect', 'search'),
-            description="Run independent scoped repository queries in one tool call. " + DISCOVERY_DESCRIPTION,
+            description=_SEARCH_BATCH_DESCRIPTION + DISCOVERY_DESCRIPTION,
             schema=lambda: _schema({"patterns": {"type": "array", "items": _schema(_TEXT_SEARCH_PROPERTIES, ["query"])}}, ["patterns"]),
             output=lambda: _schema({"results": {"type": "array"}, "errors": {"type": "array"}}),
             error=common_error,
@@ -677,7 +681,7 @@ def coding_tool_registrations() -> list[ToolRegistration]:
             lane_capabilities=('repository_read',),
             provider='search', category='search', capability='repository_read',
             effect='read_only', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
-            description="Run multiple scoped regex or literal searches. " + DISCOVERY_DESCRIPTION,
+            description=_SEARCH_BATCH_DESCRIPTION + DISCOVERY_DESCRIPTION,
             schema=lambda: _schema(
                 {
                     "patterns": {"type": "array", "items": _schema(_TEXT_SEARCH_PROPERTIES, ["query"])},

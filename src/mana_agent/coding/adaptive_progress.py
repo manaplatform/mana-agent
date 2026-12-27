@@ -7,7 +7,10 @@ import json
 import re
 from typing import Any
 
-from mana_agent.coding.adaptive import EVIDENCE_NEED, REPOSITORY_EVIDENCE_TOOLS, SCOPED_SOURCE_TOOLS, SHELL_TOOL_NAMES
+from mana_agent.coding.adaptive import (
+    EVIDENCE_NEED, EVIDENCE_NEED_DESCRIPTION, RECOVERY_PROBE, RECOVERY_PROBE_DESCRIPTION, REPOSITORY_EVIDENCE_TOOLS,
+    SCOPED_SOURCE_TOOLS, SHELL_TOOL_NAMES,
+)
 from mana_agent.coding.evidence_tools import INTEGRATE, INVESTIGATE
 from mana_agent.coding.models import ISOLATED_CHECK_TOOL
 from mana_agent.coding.scheduler import extract_target_paths
@@ -48,7 +51,8 @@ def _engineering_terms(text: str) -> set[str]:
 
 
 def action_identity(name: str, arguments: dict[str, Any]) -> str:
-    normalized = {key: value for key, value in arguments.items() if key not in {EVIDENCE_NEED, "repository_reason"}}
+    normalized = {key: value for key, value in arguments.items()
+                  if key not in {EVIDENCE_NEED, RECOVERY_PROBE, "repository_reason"}}
     search = search_selection_key(name, normalized)
     if search is not None:
         # Result limits and surrounding context change presentation, not the search strategy.
@@ -98,6 +102,14 @@ def recovery_feedback(name: str, result: dict[str, Any]) -> tuple[str, str] | No
             "Use the current observation. If its text is needed, call context_read_artifact with path "
             "and optional line_start and line_end only. Omit the rejected artifact and evidence IDs."
         )
+    if name == "context_read_artifact" and code == "retained_context_not_found":
+        return "retained_context_not_found", "Use the retained summary or read the precise missing source range."
+    if code == "focused_inspection_required":
+        return code, EVIDENCE_NEED_DESCRIPTION
+    if code in {"recovery_probe_required", "invalid_recovery_probe"}:
+        return code, RECOVERY_PROBE_DESCRIPTION
+    if code == "scoped_evidence_required":
+        return code, "Use literal repository-relative paths or a targeted filename glob for the search."
     if code in {"tool_not_authorized", "permissionerror", "permission_denied", "search_permission_denied", "invalid_approval",
                 "sandbox_violation", "execution_authority_rejected", "approval_denied", "approval_expired"
                 } or status == "permission_denied":
@@ -272,6 +284,7 @@ class AdaptiveProgress:
     recovery_context: dict = field(default_factory=dict)
     recovery_episode: str = ""
     recovery_attempt: int = 0
+    recovery_probe_required: bool = False
     exhausted: bool = False
 
     @classmethod
@@ -387,6 +400,7 @@ class AdaptiveProgress:
     def _clear_stall(self) -> None:
         self.cycles = self.recovery_cycles = 0
         self.recovering = self.exhausted = False
+        self.recovery_probe_required = False
 
     def correction_key(self, code: str, selections: list[tuple[str, dict]]) -> str:
         paths = {path for name, args in selections for path in extract_target_paths(name, args)}
@@ -685,7 +699,10 @@ class AdaptiveProgress:
         if evidence_need and name in SCOPED_SOURCE_TOOLS:
             selected = {_path(path) for path in extract_target_paths(name, args)} - {"", "."}
             targets = targets | selected
-        if reason == "artifact_scope_mismatch":
+        if reason in {
+            "artifact_scope_mismatch", "retained_context_not_found", "focused_inspection_required", "scoped_evidence_required",
+            "recovery_probe_required", "invalid_recovery_probe",
+        }:
             return _ineffective(ProgressKind.NO_NEW_INFORMATION, reason)
         if reason in _EXTERNAL:
             return ProgressAssessment(ProgressKind.EXTERNAL_BLOCKER, reason, confidence=1.0,

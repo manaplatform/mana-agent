@@ -337,7 +337,9 @@ def working_context_summary(progress, execution_state) -> str:
         fields.append(f"Changed paths: {files}.")
     if execution_state.verification_results:
         latest = execution_state.verification_results[-1].get("result", {})
-        if latest.get("passed") is not None:
+        if latest.get("purpose") == "baseline" and latest.get("passed") is True:
+            fields.append("Latest check passed on the baseline. Use it as the before-state for the next edit or diagnostic.")
+        elif latest.get("passed") is not None:
             fields.append("Latest recorded check passed." if latest["passed"] else "Latest recorded check failed.")
         if progress.recovering and latest.get("passed") is False and latest.get("diagnostics"):
             diagnostic = latest["diagnostics"][0]

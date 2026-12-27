@@ -14,6 +14,27 @@ def test_realtime_recovery_renews_guidance_without_exhausting_valid_actions():
     assert not progress.recovering
 
 
+def test_recovery_probe_requirement_survives_checkpoint_until_progress_or_drift():
+    progress = AdaptiveProgress(binding="attempt-scope")
+    progress.advance(False, 1, continue_after_recovery=True)
+    progress.recovery_probe_required = True
+    saved = progress.checkpoint()
+
+    restored = AdaptiveProgress.restore(saved, binding="attempt-scope")
+    assert restored.recovery_probe_required
+    assert restored.advance(False, 1, continue_after_recovery=True) == "replan"
+    assert restored.recovery_probe_required
+    restored.advance(True, 1, continue_after_recovery=True)
+    assert not restored.recovery_probe_required
+
+    drifted = AdaptiveProgress.restore(saved, binding="attempt-scope")
+    drifted.invalidate(["app.py"])
+    assert not drifted.recovery_probe_required
+    legacy = AdaptiveProgress.restore({k: v for k, v in saved.items() if k != "recovery_probe_required"},
+                                      binding="attempt-scope")
+    assert not legacy.recovery_probe_required
+
+
 def test_artifact_scope_mismatch_guides_a_new_selection_without_credit():
     result = {"ok": False, "error_code": "ARTIFACT_SCOPE_MISMATCH"}
     category, guidance = recovery_feedback("context_read_artifact", result)

@@ -13,17 +13,34 @@ selecting an edit. Both receipts were useful, and their arrival also closed
 recovery prematurely. The native loop now retains these receipts during the
 episode and still requires a stated need for additional scoped inspection.
 
+In the next attempt, a `read_file` with an evidence need was rejected along
+with a sibling that omitted its need. Realtime Coding now publishes a
+correction against the specific call. Other calls follow the existing
+dependency and approval rules. Repeated inspection during recovery prompts
+the model to reconsider the next edit or diagnostic within the same episode.
+
+In a later run, valid inspection calls kept succeeding even after several
+replans, while no edit or diagnostic was selected. Batch search also repeated
+invalid `patterns` arguments. Continued inspection after actionable source
+now requires concrete, distinct actions for the two possible outcomes. The
+model can select an edit or diagnostic directly while that requirement is
+active. The requirement survives resume and clears when an accepted receipt
+advances the repair or the observed checkout changes.
+
 The scripted AUTO and DEBUG regression covers both inspection patterns. It
-checks that a previously unseen range is retained, that recovery rejects an
-inspection group with no stated need before dispatch, and that relabeling a
-cached read leaves recovery active. A scoped search and a passing baseline
-leave recovery active too. A scoped dependency read answers the model's
-declared question and the assignment then edits and verifies in the same
-checkout. The group validation fixture also covers whitespace-only needs and
-an operation outside the assignment's authorization.
+checks that a previously unseen range is retained, a call without a stated
+need is rejected before dispatch, and relabeling a cached read leaves recovery
+active. The mixed group checks that valid siblings keep their results, calls
+requiring a rejected read receive a dependency failure, and a search missing
+its scope receives its own correction in sequential and parallel execution.
+A scoped search and passing baseline leave recovery active, then the model
+uses a dependency read to make and verify an edit in the same checkout.
+Additional fixtures cover whitespace-only needs, authorization, ordering
+through a rejected call, probe validation and restoration, and provider
+correction for literal and batch search context outside the registered range.
 
 ```sh
-python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/coding/test_scoped_evidence_tools.py -k 'realtime_recovery_keeps_working or recovery_rejects_an_unfocused_inspection'
+python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/coding/test_scoped_evidence_tools.py tests/coding/test_adaptive_progress.py tests/test_parallel_tool_scheduler.py -k 'realtime_recovery_keeps_working or recovery_rejects_an_unfocused_inspection or recovery_probe or keeps_valid_actions_after_evidence_rejection or rejected_inspection_preserves_ordering'
 ```
 
 ## Revision-based file evidence

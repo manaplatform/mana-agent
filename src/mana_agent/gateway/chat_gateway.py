@@ -4893,12 +4893,12 @@ class AgentChatGateway:
                 elif action == "pause":
                     payload = self.pause_task(task_id)
                 elif action == "resume":
-                    payload = self.resume_task(task_id)
+                    payload = self.resume_task(task_id, session_id=session_id)
                 elif action == "retry":
                     payload = self.retry_task_control(task_id, session_id=session_id)
                 else:
                     payload = self.replan_task_control(task_id, session_id=session_id)
-            except LaneCoordinatorError as exc:
+            except (LaneCoordinatorError, PermissionError) as exc:
                 return f"Gateway task control failed: {exc}"
             return json.dumps(payload, indent=2, default=str)
         # Reserved verbs are not task IDs. Operators often type /task create or
@@ -5148,15 +5148,17 @@ class AgentChatGateway:
     ) -> dict[str, Any]:
         return asdict(self._lane_coordinator.pause(task_id, reason=reason))
 
-    def resume_task(self, task_id: str) -> dict[str, Any]:
+    def resume_task(self, task_id: str, *, session_id: str = "") -> dict[str, Any]:
         """Resume a paused/waiting task, or same-task retry when already stopped."""
         self._require_recovery_task(task_id)
         mode_task = self._lane_coordinator.taskboard.store.repository.get_task_or_none(task_id)
         if mode_task and mode_task.mode_workflow:
+            if session_id and session_id != mode_task.session_id:
+                raise PermissionError("Open the chat that owns this coding workflow to recover it")
             if mode_task.mode_workflow.get("plan_id"):
                 raise LaneCoordinatorError("Resume the owning plan, which checks the approved step scope")
             return self.mode_workflow.retry(task_id).model_dump()
-        execution = self._lane_coordinator.ensure_recoverable_execution(task_id)
+        execution = self._lane_coordinator.ensure_recoverable_execution(task_id, session_id=session_id or None)
         if execution.state is LaneTaskState.PAUSED:
             return asdict(self._lane_coordinator.resume(task_id))
         if execution.state in {
@@ -5191,7 +5193,7 @@ class AgentChatGateway:
         mode_task = self._lane_coordinator.taskboard.store.repository.get_task_or_none(task_id)
         if mode_task and mode_task.mode_workflow:
             if session_id and session_id != mode_task.session_id:
-                raise PermissionError("The mode task belongs to a different session")
+                raise PermissionError("Open the chat that owns this coding workflow to recover it")
             if mode_task.mode_workflow.get("plan_id"):
                 raise LaneCoordinatorError("Retry the owning plan, which checks the approved step scope")
             return self.mode_workflow.retry(task_id).model_dump()
@@ -5509,16 +5511,14 @@ class AgentChatGateway:
             if bool(item.get("waiting_for_human")):
                 continue
             if session_id and str(item.get("session_id") or "") not in {"", session_id}:
-                # Prefer the active session when one is bound, but still allow
-                # cross-session recovery when the only matches are elsewhere.
+                # Prefer the active session before considering workspace-scoped work.
                 continue
             rows.append(item)
         if not rows and session_id:
-            # Fall back to workspace-scoped recoverable tasks when the session
-            # has none; still requires exactly one candidate to auto-select.
+            # Auto-select workspace-scoped work only when it has one eligible candidate.
             for item in self._recovery_candidates(
                 lane_id=None,
-                session_id="",
+                session_id=session_id,
                 workspace_id=self._lane_coordinator.taskboard.store.workspace_id,
                 repository_id=self._lane_coordinator.taskboard.store.repository_id,
             ):
@@ -7043,6 +7043,7 @@ class AgentChatGateway:
                         session_id=session_id,
                         workspace_id=self._lane_coordinator.taskboard.store.workspace_id,
                         repository_id=self._lane_coordinator.taskboard.store.repository_id,
+                        same_session_only=workflow_coordinator,
                     )
                     # Status / follow-up classification may still see deadline-dead
                     # tasks. Resume and retry candidates never include them.
@@ -10217,6 +10218,7 @@ class AgentChatGateway:
         session_id: str,
         workspace_id: str,
         repository_id: str,
+        same_session_only: bool = False,
     ) -> list[dict[str, Any]]:
         """List durable tasks eligible for chat-turn auto resume/retry/replan/status.
 
@@ -10227,6 +10229,8 @@ class AgentChatGateway:
         - lane projections that are blocked/paused/failed even when the durable
           state is still waiting
 
+        Coding workflows are scoped to their owning chat. Callers may require
+        the same session for all candidates. Other recovery remains workspace scoped.
         Excludes active leased/running work and human-inbox waits (those resume
         only through the durable inbox claim path).
         """
@@ -10269,6 +10273,10 @@ class AgentChatGateway:
                 if execution is not None
                 else str(task.assigned_agent).removeprefix("lane:")
             )
+            if task.session_id != session_id and (
+                same_session_only or (session_id and task.workflow_coordinator and selected_lane == LaneId.CODING)
+            ):
+                continue
             waiting_for_human = bool(getattr(task, "waiting_inbox_item_id", "") or "")
             intervention = supervisor.store.get_recovery_intervention(
                 task.recovery_intervention_id

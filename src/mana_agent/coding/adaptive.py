@@ -36,6 +36,9 @@ SCOPED_DISCOVERY_TOOLS = frozenset({
 EVIDENCE_NEED = "evidence_need"
 EVIDENCE_NEED_MAX_LENGTH = 500
 EVIDENCE_NEED_DESCRIPTION = "Name the missing fact and the specific edit or check the answer could change."
+RECOVERY_PROBE = "recovery_probe"
+RECOVERY_PROBE_TOOLS = FOCUSED_INSPECTION_TOOLS | {INVESTIGATE}
+RECOVERY_PROBE_DESCRIPTION = "State what you would do if the evidence confirms the hypothesis and what you would do if it rules it out."
 SHELL_TOOL_NAMES = frozenset({"run_command", "run_script_once", "shell"})
 USE_REPOSITORY_TOOL = "USE_REPOSITORY_TOOL"
 REPOSITORY_INSPECTION_DESCRIPTION = (
@@ -166,9 +169,31 @@ def isolated_check_follows_latest_write(operations: list[dict[str, Any]]) -> boo
     return last_check > last_write
 
 
+class CodingRecoveryProbe(BaseModel):
+    """A source inspection whose two outcomes would lead to different decisions."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    if_confirmed: str = Field(
+        min_length=1, max_length=EVIDENCE_NEED_MAX_LENGTH,
+        description="The edit or check you would choose if the observation supports the hypothesis.",
+    )
+    if_disconfirmed: str = Field(
+        min_length=1, max_length=EVIDENCE_NEED_MAX_LENGTH,
+        description="The different action you would choose if the observation rules out the hypothesis.",
+    )
+
+    @model_validator(mode="after")
+    def distinct_actions(self):
+        if " ".join(self.if_confirmed.casefold().split()) == " ".join(self.if_disconfirmed.casefold().split()):
+            raise ValueError("Supply different next actions for the two outcomes.")
+        return self
+
+
 def validate_adaptive_group(
     calls: list[dict[str, Any]], budget: AdaptiveWriteBudget | None, offered_names: set[str],
     *, unauthorized_names: frozenset[str] = frozenset(), require_focused_inspection: bool = False,
+    allow_partial_inspection: bool = False, require_recovery_probe: bool = False,
 ) -> tuple[list[dict[str, Any]], tuple[str, str] | None, str | None]:
     from mana_agent.tools.repository import DiscoveryScopeRequired, validate_delegated_discovery
     from mana_agent.tools.repository_search import InvalidSearchPattern
@@ -196,6 +221,7 @@ def validate_adaptive_group(
                 return [], ("INVALID_TOOL_CALLER", "Select investigate_repository as a direct tool call."), call["id"]
         args = dict(call.get("args") or {})
         need = args.pop(EVIDENCE_NEED, None)
+        probe = args.pop(RECOVERY_PROBE, None) if name in RECOVERY_PROBE_TOOLS else None
         if need is not None and (not isinstance(need, str) or len(need) > EVIDENCE_NEED_MAX_LENGTH):
             return [], ("INVALID_EVIDENCE_NEED", EVIDENCE_NEED_DESCRIPTION), call["id"]
         need = need.strip() if need else ""
@@ -211,13 +237,31 @@ def validate_adaptive_group(
                              "Use ls if the top-level location is unknown.")
             except (TypeError, ValueError) as exc:
                 rejection = "INVALID_SEARCH_SCOPE", f"{exc} Use ls if the top-level location is unknown."
-        if rejection:
-            return [], rejection, call["id"]
-        if require_focused_inspection and name in FOCUSED_INSPECTION_TOOLS and not need:
+        if not rejection and require_focused_inspection and name in FOCUSED_INSPECTION_TOOLS and not need:
             detail = f"Supply {EVIDENCE_NEED}. {EVIDENCE_NEED_DESCRIPTION}"
-            return [], ("FOCUSED_INSPECTION_REQUIRED", detail), call["id"]
-        validated.append({"id": call["id"], "name": name, "args": args, "caller": call.get("caller"),
-                          **({EVIDENCE_NEED: need} if need and name in FOCUSED_INSPECTION_TOOLS else {})})
+            rejection = "FOCUSED_INSPECTION_REQUIRED", detail
+        if not rejection and name in RECOVERY_PROBE_TOOLS:
+            if probe is None:
+                if require_recovery_probe:
+                    rejection = ("RECOVERY_PROBE_REQUIRED", f"Supply {RECOVERY_PROBE}. {RECOVERY_PROBE_DESCRIPTION}")
+            else:
+                try:
+                    CodingRecoveryProbe.model_validate(probe)
+                except ValueError:
+                    rejection = "INVALID_RECOVERY_PROBE", RECOVERY_PROBE_DESCRIPTION
+        selected = {"id": call["id"], "name": name, "args": args, "caller": call.get("caller")}
+        if need and name in FOCUSED_INSPECTION_TOOLS:
+            selected[EVIDENCE_NEED] = need
+        if probe is not None and not rejection:
+            selected[RECOVERY_PROBE] = probe
+        if rejection:
+            code, detail = rejection
+            if not allow_partial_inspection or code not in {
+                "FOCUSED_INSPECTION_REQUIRED", "SCOPED_EVIDENCE_REQUIRED", "RECOVERY_PROBE_REQUIRED", "INVALID_RECOVERY_PROBE",
+            }:
+                return [], rejection, call["id"]
+            selected["inspection_rejection"] = {"ok": False, "executed": 0, "error_code": code, "error": detail}
+        validated.append(selected)
     return validated, None, None
 
 

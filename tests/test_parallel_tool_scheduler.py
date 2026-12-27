@@ -36,6 +36,31 @@ class MockDispatcher:
         return {"ok": True, "result": f"Executed {tool_name}", "files_changed": [arguments.get("path")] if "path" in arguments else []}
 
 
+def test_rejected_inspection_preserves_ordering_and_requires_success() -> None:
+    graph = DependencyGraph.build([
+        {"id": "first", "name": "read_file", "args": {"path": "first.py"}},
+        {"id": "rejected", "name": "read_file", "args": {"path": "missing.py", "after": ["first"]}},
+        {"id": "ordered", "name": "read_file", "args": {"path": "ordered.py", "after": ["rejected"]}},
+        {"id": "dependent", "name": "read_file", "args": {"path": "dependent.py", "depends_on": ["rejected"]}},
+    ])
+    graph.nodes["rejected"].status = "rejected"
+    graph.nodes["rejected"].result = {"ok": False, "executed": 0, "error_code": "FOCUSED_INSPECTION_REQUIRED"}
+    dispatcher = MockDispatcher()
+    events = []
+
+    def record(event, data):
+        if "call_id" in data:
+            events.append((event, data["call_id"]))
+
+    results = asyncio.run(ParallelToolExecutor(max_concurrency=2).execute_turn(graph, dispatcher, on_event=record))
+
+    assert [args["path"] for _, args in dispatcher.invocations] == ["first.py", "ordered.py"]
+    assert events.index(("tool.completed", "first")) < events.index(("tool.started", "ordered"))
+    assert ("tool.started", "rejected") not in events
+    assert json.loads(results["rejected"]["output"])["error_code"] == "FOCUSED_INSPECTION_REQUIRED"
+    assert json.loads(results["dependent"]["output"])["error_code"] == "DEPENDENCY_FAILED"
+
+
 def test_dependency_graph_independent_reads_have_no_dependencies() -> None:
     tool_calls = [
         {"id": "call_1", "name": "read_file", "arguments": {"path": "src/a.py"}},

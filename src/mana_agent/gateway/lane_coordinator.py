@@ -2288,7 +2288,7 @@ class LaneCoordinator:
             self._persist_locked()
             self._condition.notify_all()
 
-    def ensure_recoverable_execution(self, task_id: str) -> LaneExecution:
+    def ensure_recoverable_execution(self, task_id: str, *, session_id: str | None = None) -> LaneExecution:
         """Return the lane projection, rehydrating it from the supervisor when needed.
 
         Recovery candidates are listed from the durable supervisor store. After a
@@ -2301,6 +2301,11 @@ class LaneCoordinator:
         if durable is None:
             raise LaneCoordinatorError(f"Task {task_id} has no saved execution record for recovery")
         existing = self._executions.get(task_id)
+        lane_token = (existing.owning_lane if existing is not None
+                      else str(durable.assigned_agent or "").removeprefix("lane:"))
+        if (session_id is not None and durable.workflow_coordinator and lane_token == LaneId.CODING
+                and durable.session_id != session_id):
+            raise PermissionError("Open the chat that owns this coding workflow to recover it")
         if existing is not None:
             return existing
         if durable.state in {
@@ -2313,8 +2318,6 @@ class LaneCoordinator:
                 f"durable task {task_id} is still active in the supervisor and cannot "
                 "be rehydrated for recovery yet"
             )
-        agent = str(durable.assigned_agent or "")
-        lane_token = agent.removeprefix("lane:") if agent.startswith("lane:") else agent
         try:
             lane_id = LaneId(lane_token) if lane_token else LaneId.RESEARCH
         except ValueError:
@@ -2402,7 +2405,7 @@ class LaneCoordinator:
         session_id: str,
     ) -> LaneReservation:
         """Requeue the exact checkpoint selected by a validated model decision."""
-        execution = self.ensure_recoverable_execution(task_id)
+        execution = self.ensure_recoverable_execution(task_id, session_id=session_id)
         durable = self.execution_supervisor.store.get_task(task_id)
         if not durable.checkpoint_id or durable.checkpoint_id != decision.resume_checkpoint_id:
             raise LaneCoordinatorError(
@@ -2437,7 +2440,7 @@ class LaneCoordinator:
             raise LaneCoordinatorError(
                 "same-task retry requires an explicit authorized retry decision"
             )
-        execution = self.ensure_recoverable_execution(task_id)
+        execution = self.ensure_recoverable_execution(task_id, session_id=session_id)
         if execution.state not in self._RETRYABLE_LANE_STATES:
             raise LaneCoordinatorError("model-selected task is not in a retryable stopped state")
         return self._retry_existing_task(
@@ -2458,7 +2461,7 @@ class LaneCoordinator:
         """Requeue the same stopped task after a model-selected plan revision."""
         if decision.action is not RecoveryAction.REPLAN:
             raise LaneCoordinatorError("same-task replan requires an explicit replan decision")
-        execution = self.ensure_recoverable_execution(task_id)
+        execution = self.ensure_recoverable_execution(task_id, session_id=session_id)
         if execution.state not in self._RETRYABLE_LANE_STATES:
             raise LaneCoordinatorError("model-selected task is not in a replannable stopped state")
         return self._retry_existing_task(

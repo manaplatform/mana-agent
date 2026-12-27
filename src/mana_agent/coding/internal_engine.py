@@ -743,8 +743,9 @@ class InternalCodingEngine(CodingEngine):
         from mana_agent.coding.file_evidence import assignment_state, current_summaries, store_for
         from mana_agent.coding.adaptive import (
             EVIDENCE_NEED, EVIDENCE_NEED_DESCRIPTION, EVIDENCE_NEED_MAX_LENGTH, FOCUSED_INSPECTION_TOOLS,
+            RECOVERY_PROBE, RECOVERY_PROBE_TOOLS,
             REPOSITORY_EVIDENCE_TOOLS, REPOSITORY_INSPECTION_DESCRIPTION, SCOPED_SOURCE_TOOLS,
-            AdaptiveCodingResult, AdaptiveWriteBudget, RealtimeCodingResult, compact_adaptive_history,
+            AdaptiveCodingResult, AdaptiveWriteBudget, CodingRecoveryProbe, RealtimeCodingResult, compact_adaptive_history,
             compact_tool_schema, isolated_check_follows_latest_write, result_tool,
             validate_adaptive_group,
         )
@@ -800,21 +801,30 @@ class InternalCodingEngine(CodingEngine):
             tool_defs.append(result_tool(result_model))
         if adaptive_write:
             evidence_need_tools = FOCUSED_INSPECTION_TOOLS if adaptive_evidence_policy else SCOPED_SOURCE_TOOLS
+            probe_schema = CodingRecoveryProbe.model_json_schema() if adaptive_evidence_policy else None
             for entry in tool_defs:
                 function = entry["function"]
                 if function["name"] in evidence_need_tools:
                     schema = dict(function["parameters"])
                     properties = dict(schema["properties"])
+                    description = EVIDENCE_NEED_DESCRIPTION
+                    if adaptive_evidence_policy:
+                        description += " Required on each scoped inspection call during recovery."
                     properties[EVIDENCE_NEED] = {"type": "string", "maxLength": EVIDENCE_NEED_MAX_LENGTH,
-                                                 "description": EVIDENCE_NEED_DESCRIPTION}
+                                                 "description": description}
                     if function["name"] == "repo_search":
                         function["description"] = ("Find literal text or set regex=true for a pattern. Supply relevant files or directories in paths, "
                                                    "a targeted filename glob, or an array of globs. Use ls when the top-level layout is relevant.")
                         properties.pop("repository_reason", None)
                     elif function["name"] == "ls":
-                        function["description"] = "List top-level repository entries."
+                        function["description"] = "List top-level repository entries. Use list_files to inspect a specific directory."
                     schema["properties"] = properties
                     function["parameters"] = schema
+                if probe_schema is not None and function["name"] in RECOVERY_PROBE_TOOLS:
+                    schema = function["parameters"]
+                    function["parameters"] = {**schema, "properties": {
+                        **schema["properties"], RECOVERY_PROBE: probe_schema,
+                    }}
         if adaptive_mode:
             for entry in tool_defs:
                 function = entry["function"]
@@ -929,6 +939,13 @@ class InternalCodingEngine(CodingEngine):
             if usage_estimates_only:
                 context_parts.append("Usage estimates are informational. Continue selecting useful authorized actions. "
                                      "The host reports actual accounting and provider restrictions.")
+            if adaptive_evidence_policy:
+                context_parts.append(
+                    "During recovery each scoped inspection call needs evidence_need. State both the missing fact "
+                    "and the edit or diagnostic the answer could change. For example, 'Confirm which layer assigns the "
+                    "default timeout before choosing where to edit it.' Use the returned evidence to make that choice. "
+                    "When a call is rejected, reuse any sibling results that already settled."
+                )
             if task.context.get("runtime_capability_change"):
                 context_parts.append(
                     "Completion requires a passing check that exercises the changed runtime path. In wiring.edges, "
@@ -1021,6 +1038,7 @@ class InternalCodingEngine(CodingEngine):
             progress.exhausted = False
             progress.recovery_cycles = 0
             progress.recovery_episode = ""
+            progress.recovery_probe_required = False
             messages.append(UserMessage("Use the retained observations to choose the next authorized action."))
         if usage_estimates_only and saved_native and not saved_native.get("adaptive_usage_estimates_only"):
             if progress.recovering and (saved_progress.get("renewal_waiting")
@@ -1125,15 +1143,33 @@ class InternalCodingEngine(CodingEngine):
         recovery_started: float | None = None
         recovery_result_announced = False
 
-        def record_progress(observations):
+        def record_progress(observations, *, continued_inspection=False):
             nonlocal no_progress_result_required, recovery_started
             meaningful = any(item.meaningful for item in observations)
             decision = progress.advance(
                 observations, max_evidence_misses, continue_after_recovery=usage_estimates_only,
             )
             if usage_estimates_only and progress.recovery_episode and decision == "replan":
-                # Further ineffective groups belong to the same episode until
-                # a settled observation advances the assignment.
+                # Keep the same activity episode and feed the next decision back to the model.
+                if adaptive_evidence_policy:
+                    if actionable_source and continued_inspection:
+                        progress.recovery_probe_required = True
+                    detail = (
+                        "Reconsider the current hypothesis using the settled results. Select a scoped edit if "
+                        "the evidence supports it, or a diagnostic whose outcome distinguishes the remaining causes. "
+                        f"For more inspection, use {EVIDENCE_NEED} to identify a different unresolved fact and its "
+                        f"effect on the edit or check. Report a concrete blocker through {CODING_RESULT_TOOL} if needed."
+                    )
+                    if progress.recovery_probe_required:
+                        detail += (f" Any further inspection also needs {RECOVERY_PROBE} with different next actions "
+                                   "for confirming and ruling out the hypothesis.")
+                    if actionable_source:
+                        paths = ", ".join(list(progress.edit_sources)[-4:])
+                        detail += (f" Current exact source is available in {safe_text(paths, limit=280)}. "
+                                   "If it establishes the cause, choose an offered exact edit tool. "
+                                   f"If the cause is uncertain, use {ISOLATED_CHECK_TOOL} with purpose diagnostic "
+                                   "and a criterion that distinguishes the candidates.")
+                    return detail
                 return None
             if progress.recovery_episode and (meaningful or decision in {"replan", "exhausted"}):
                 emit_telemetry("recovery.completed", task_id=task.task_id, operation_id=progress.recovery_episode,
@@ -1233,10 +1269,29 @@ class InternalCodingEngine(CodingEngine):
                                                        "Inspect the failures before claiming verified progress."}
             return observation, result
 
+        def inspection_stall_reason(name, arguments, result, observation, need):
+            if not adaptive_evidence_policy:
+                return ""
+            if (actionable_source and name in FOCUSED_INSPECTION_TOOLS and not need
+                    and observation.classification in {ProgressKind.INVESTIGATION_PROGRESS,
+                                                       ProgressKind.RECOVERY_PROGRESS,
+                                                       ProgressKind.INSUFFICIENT_EVIDENCE}):
+                return "inspection_without_stated_need"
+            if progress.recovery_episode and observation.classification not in {
+                ProgressKind.EXTERNAL_BLOCKER, ProgressKind.REGRESSION,
+            }:
+                source_observation = (name in REPOSITORY_EVIDENCE_TOOLS and result.get("ok") is True
+                                      and not result.get("mutations"))
+                passing_baseline = (name == ISOLATED_CHECK_TOOL and result.get("passed") is True
+                                    and result.get("purpose", arguments.get("purpose")) == "baseline")
+                if source_observation or passing_baseline:
+                    return "recovery_without_diagnostic_or_edit"
+            return ""
+
         def observe_results(indexed_calls):
             nonlocal last_working_summary, last_evidence_summary
             observations = []
-            unfocused_inspection = False
+            inspection_stall = ""
             last_result_index = None
             for index, call in indexed_calls:
                 message = messages[index]
@@ -1250,20 +1305,11 @@ class InternalCodingEngine(CodingEngine):
                 name, arguments = call["name"], call.get("args") or {}
                 need = call.get(EVIDENCE_NEED, "")
                 observed, result = assess_result(name, arguments, result, message.tool_call_id, need=need)
-                source_observation = name in REPOSITORY_EVIDENCE_TOOLS and not result.get("mutations")
-                passing_baseline = (name == ISOLATED_CHECK_TOOL and result.get("passed") is True
-                                    and result.get("purpose", arguments.get("purpose")) == "baseline")
                 # Retain useful findings and baseline receipts while the next edit or diagnostic is unresolved.
-                recovery_evidence = (adaptive_evidence_policy and progress.recovery_episode and observed.meaningful
-                                     and (source_observation or passing_baseline))
-                if (adaptive_evidence_policy and actionable_source and name in FOCUSED_INSPECTION_TOOLS and not need
-                        and observed.classification in {ProgressKind.INVESTIGATION_PROGRESS,
-                                                       ProgressKind.RECOVERY_PROGRESS,
-                                                       ProgressKind.INSUFFICIENT_EVIDENCE}):
-                    # Preserve novel source in the evidence record. Once current source is available,
-                    # further inspection needs a stated purpose to reset the continuation stall.
-                    unfocused_inspection = True
-                elif not recovery_evidence:
+                if stall := inspection_stall_reason(name, arguments, result, observed, need):
+                    if not inspection_stall or stall == "recovery_without_diagnostic_or_edit":
+                        inspection_stall = stall
+                else:
                     observations.append(observed)
                 if usage_estimates_only and "first_successful_mutation" not in reported_milestones and any(
                     row.get("status") == "applied" for row in result.get("mutations", ()) if isinstance(row, dict)
@@ -1300,6 +1346,11 @@ class InternalCodingEngine(CodingEngine):
                             result.pop("content", None)
                             result["summary"] += (" If the earlier text is outside context, use context_read_artifact "
                                                   "with this path and the needed line range.")
+                if call.get(RECOVERY_PROBE) and observed.meaningful:
+                    result["recovery_next_action"] = (
+                        "Use the returned observation to choose the next action declared for the matching outcome. "
+                        "If the observation is inconclusive, identify the remaining fact that can distinguish the outcomes."
+                    )
                 serialized = json.dumps(result, ensure_ascii=False)
                 if result.get("artifact_ref") and len(serialized) > 8_000:
                     from mana_agent.context_cost.compression import engineering_projection
@@ -1335,13 +1386,14 @@ class InternalCodingEngine(CodingEngine):
                     messages[last_result_index] = current.model_copy(update={"content": json.dumps(
                         {**payload, **update}, ensure_ascii=False,
                     )})
-            if unfocused_inspection and not any(
+            if inspection_stall and not any(
                 item.meaningful or item.classification in {ProgressKind.EXTERNAL_BLOCKER, ProgressKind.REGRESSION}
                 for item in observations
             ):
                 observations = [ProgressAssessment(ProgressKind.NO_NEW_INFORMATION,
-                                                   "inspection_without_stated_need", ineffective=True)]
-            if notice := record_progress(observations):
+                                                   inspection_stall, ineffective=True)]
+            continued_inspection = inspection_stall == "recovery_without_diagnostic_or_edit"
+            if notice := record_progress(observations, continued_inspection=continued_inspection):
                 last = messages[-1]
                 if isinstance(last, ToolResultMessage) and isinstance(result := json.loads(last.content), dict):
                     messages[-1] = last.model_copy(update={
@@ -1395,7 +1447,7 @@ class InternalCodingEngine(CodingEngine):
                 raise asyncio.CancelledError()
             if response.get("approval_id"):
                 arguments = {key: value for key, value in original.args.items()
-                             if key not in {"after", "depends_on", EVIDENCE_NEED}}
+                             if key not in {"after", "depends_on", EVIDENCE_NEED, RECOVERY_PROBE}}
                 tool_result = await settled_thread(session.handle_function_call, {
                     "call_id": call_id, "name": original.name, "arguments": arguments, "caller": original.caller,
                 }, approval_id=response["approval_id"])
@@ -1410,9 +1462,15 @@ class InternalCodingEngine(CodingEngine):
                         checkpoint()
                     raise
                 resumed_result = json.loads(output)
-                observation, resumed_result = assess_result(original.name, original.args, resumed_result, call_id,
-                                                            need=original.args.get(EVIDENCE_NEED) or "")
-                if notice := record_progress([observation]):
+                if adaptive_evidence_policy:
+                    actionable_source = progress.actionable_source(workspace.worktree_path)
+                need = original.args.get(EVIDENCE_NEED) or ""
+                observation, resumed_result = assess_result(original.name, arguments, resumed_result, call_id, need=need)
+                stall = inspection_stall_reason(original.name, arguments, resumed_result, observation, need)
+                continuation_observation = (ProgressAssessment(ProgressKind.NO_NEW_INFORMATION, stall, ineffective=True)
+                                            if stall else observation)
+                if notice := record_progress([continuation_observation],
+                                             continued_inspection=stall == "recovery_without_diagnostic_or_edit"):
                     resumed_result["progress_notice"] = notice
                 output = json.dumps(resumed_result, ensure_ascii=False)
             else:
@@ -1614,6 +1672,20 @@ class InternalCodingEngine(CodingEngine):
                     code = "TOOL_ARGUMENTS_INVALID"
                     detail = (f"{exc.public_detail or 'The previous tool arguments failed validation.'} "
                               "Resubmit needed calls using only the arguments declared in each offered tool schema.")
+                    name = getattr(exc, "tool_name", "")
+                    properties = next((entry["function"]["parameters"].get("properties", {}) for entry in definitions
+                                       if entry["function"]["name"] == name), {})
+                    if properties:
+                        detail += f" {name} accepts {', '.join(properties)}."
+                    search_properties = properties
+                    if name in {"repo_batch_search", "batch_search_files"}:
+                        search_properties = properties.get("patterns", {}).get("items", {}).get("properties", {})
+                        detail += (" Put each query and its scope inside patterns, an array of objects. "
+                                   "For example, patterns: [{\"query\": \"name\", \"paths\": [\"src\"]}]. "
+                                   "Use repo_search for a single query.")
+                    bounds = search_properties.get("context", {})
+                    if name in {"repo_search", "repo_batch_search", "batch_search_files"} and {"minimum", "maximum"} <= bounds.keys():
+                        detail += f" For context, use {bounds['minimum']} through {bounds['maximum']} lines."
                 elif exc.reason_code == "tool_not_offered":
                     name = getattr(exc, "tool_name", "")
                     unauthorized = (name in session.dispatcher.tool_contracts
@@ -1811,6 +1883,7 @@ class InternalCodingEngine(CodingEngine):
             session.state.native_messages = [message.model_dump(mode="json") if hasattr(message, "model_dump") else message for message in messages]
 
             compound = any(call.get("name") == INVESTIGATE for call in tool_calls)
+            inspection_rejections = {}
             if adaptive_write or usage_estimates_only:
                 unauthorized = frozenset(
                     call["name"] for call in tool_calls
@@ -1820,6 +1893,8 @@ class InternalCodingEngine(CodingEngine):
                 scoped_calls, rejection, rejected_call_id = validate_adaptive_group(
                     tool_calls, write_budget, offered_names, unauthorized_names=unauthorized,
                     require_focused_inspection=adaptive_evidence_policy and bool(progress.recovery_episode),
+                    allow_partial_inspection=adaptive_evidence_policy,
+                    require_recovery_probe=adaptive_evidence_policy and progress.recovery_probe_required,
                 )
                 if rejection:
                     code, detail = rejection
@@ -1839,6 +1914,8 @@ class InternalCodingEngine(CodingEngine):
                     turn += 1
                     continue
                 tool_calls = scoped_calls
+                inspection_rejections = {call["id"]: call["inspection_rejection"] for call in tool_calls
+                                         if "inspection_rejection" in call}
             if usage_estimates_only and not first_edit_selected:
                 first_edit = next((call for call in tool_calls
                                    if classify_tool_operation(call["name"]) is OperationKind.WRITE), None)
@@ -1902,7 +1979,7 @@ class InternalCodingEngine(CodingEngine):
                 for source in (call.get("args") or {}, call.get("caller") or {})
                 for key in ("after", "depends_on")
             )
-            if parallel or adaptive_mode and (len(tool_calls) > 1 or has_dependencies):
+            if parallel or inspection_rejections or adaptive_mode and (len(tool_calls) > 1 or has_dependencies):
                 try:
                     graph = DependencyGraph.build(
                         tool_calls,
@@ -1928,6 +2005,18 @@ class InternalCodingEngine(CodingEngine):
                         checkpoint()
                     turn += 1
                     continue
+            if inspection_rejections:
+                for call_id, result in inspection_rejections.items():
+                    node = graph.nodes[call_id]
+                    node.status = "rejected"
+                    node.result = result
+                    node.error = result["error"]
+                first = next(iter(inspection_rejections.values()))
+                emit_activity("coding.progress", title="Coding inspection needs correction", summary=first["error"],
+                              status="rejected", task_id=task.task_id, backend=self.name,
+                              operation_id=f"coding-inspection-{task.task_id}-{turn}", metadata={
+                                  "reason_code": first["error_code"], "count": len(inspection_rejections),
+                              })
             if parallel:
                 if (not usage_estimates_only
                         and len(tool_calls) > session.state.max_tool_calls - session.state.tool_calls_executed):
@@ -2063,13 +2152,14 @@ class InternalCodingEngine(CodingEngine):
                 if cancel_ev.is_set():
                     raise asyncio.CancelledError()
 
+                settled_count = sum(node.status in {"completed", "failed"} for node in graph.nodes.values())
                 publish_coding_event(AgentEvent(
                     event_type="parallel.group.completed",
                     task_id=task.task_id,
                     backend=self.name,
                     sequence=session._next_sequence(),
                     title="Tool group settled",
-                    summary=f"Settled {sum(node.status in {'completed', 'failed'} for node in graph.nodes.values())} operations",
+                    summary=f"Settled {settled_count} operations",
                     visibility="progress",
                     semantic_kind="tool_execution",
                     payload={"count": len(tool_calls)},
@@ -2112,7 +2202,7 @@ class InternalCodingEngine(CodingEngine):
                             action_wait = {"action_id": pending.action_id, "inbox_item_id": pending.inbox_item_id,
                                            "call_id": pending_approval.call_id}
                             settled = {tc["id"]: tc for tc in tool_calls
-                                       if graph.nodes[tc["id"]].status in {"completed", "failed"}}
+                                       if graph.nodes[tc["id"]].status in {"completed", "failed", "rejected"}}
                             observe_results((index, settled[message.tool_call_id])
                                             for index, message in enumerate(messages[result_start:], result_start)
                                             if isinstance(message, ToolResultMessage) and message.tool_call_id in settled)
@@ -2135,7 +2225,7 @@ class InternalCodingEngine(CodingEngine):
                     try:
                         self.taskboard.update_task(
                             task_id=task.task_id,
-                            progress=f"Executed {len(tool_calls)} operations",
+                            progress=f"Executed {settled_count} operations",
                         )
                     except Exception:
                         pass
@@ -2162,6 +2252,7 @@ class InternalCodingEngine(CodingEngine):
 
             else:
                 successful = set()
+                op_names = []
                 for index, tc in enumerate(tool_calls):
                     if cancel_ev.is_set():
                         raise asyncio.CancelledError()
@@ -2170,13 +2261,18 @@ class InternalCodingEngine(CodingEngine):
                     call_id = tc["id"]
                     node = graph.nodes[call_id] if graph else None
                     args = node.arguments if node else tc.get("args") or {}
-                    if node and (failed := node.failed_prerequisites | (node.success_dependencies - successful)):
+                    if node and node.status == "pending" and (
+                        failed := node.failed_prerequisites | (node.success_dependencies - successful)
+                    ):
                         node.status = "skipped"
-                        messages.append(ToolResultMessage(content=json.dumps({
+                        node.result = {
                             "ok": False, "executed": 0, "error_code": "DEPENDENCY_FAILED",
                             "error": "A required operation did not succeed.",
                             "dependencies": sorted(failed),
-                        }), tool_call_id=call_id, caller=tc.get("caller")))
+                        }
+                    if node and node.status in {"skipped", "rejected"}:
+                        messages.append(ToolResultMessage(content=json.dumps(node.result), tool_call_id=call_id,
+                                                          caller=tc.get("caller")))
                         session.state.native_pending_calls = [
                             identity for identity in session.state.native_pending_calls if identity != call_id]
                         continue
@@ -2204,6 +2300,7 @@ class InternalCodingEngine(CodingEngine):
 
                     call_spec = {"call_id": call_id, "name": fn_name, "arguments": args, "caller": tc.get("caller")}
                     fn_output = await settled_thread(session.handle_function_call, call_spec) if adaptive_mode else session.handle_function_call(call_spec)
+                    op_names.append(fn_name)
                     if cancel_ev.is_set():
                         raise asyncio.CancelledError()
                     output_str = fn_output.get("output", "")
@@ -2226,14 +2323,19 @@ class InternalCodingEngine(CodingEngine):
                         if durable_approvals and pending.action_id and pending.inbox_item_id:
                             action_wait = {"action_id": pending.action_id, "inbox_item_id": pending.inbox_item_id,
                                            "call_id": call_id}
+                            completed = {call["id"]: call for call in tool_calls[:index + 1]}
                             for skipped in tool_calls[index + 1:]:
+                                rejected = inspection_rejections.get(skipped["id"])
+                                if rejected:
+                                    completed[skipped["id"]] = skipped
                                 messages.append(ToolResultMessage(
-                                    content=json.dumps({"ok": False, "executed": 0, "error_code": "WAITING_FOR_APPROVAL",
-                                                        "error": "This call was not dispatched while the earlier action waits."}),
+                                    content=json.dumps(rejected or {
+                                        "ok": False, "executed": 0, "error_code": "WAITING_FOR_APPROVAL",
+                                        "error": "This call was not dispatched while the earlier action waits.",
+                                    }),
                                     tool_call_id=skipped["id"], caller=skipped.get("caller"),
                                 ))
                             session.state.native_pending_calls = []
-                            completed = {call["id"]: call for call in tool_calls[:index + 1]}
                             observe_results((position, completed[message.tool_call_id])
                                             for position, message in enumerate(messages[result_start:], result_start)
                                             if isinstance(message, ToolResultMessage) and message.tool_call_id in completed)
@@ -2260,11 +2362,9 @@ class InternalCodingEngine(CodingEngine):
                             )
                             break
 
-                op_names = [tc.get("name") for tc in tool_calls if tc.get("name")]
                 seq_summary = (
-                    f"Executed {len(tool_calls)} operation(s): {', '.join(op_names[:3])}"
-                    if op_names
-                    else f"Executed {len(tool_calls)} operation(s)"
+                    f"Executed {len(op_names)} operation(s): {', '.join(op_names[:3])}"
+                    if op_names else "No tool operations executed"
                 )
                 if self.execution_supervisor is not None and hasattr(self.execution_supervisor, "record_action"):
                     try:

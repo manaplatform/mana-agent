@@ -10,6 +10,13 @@ Execution Supervisor fences the attempt and confirms completion. Explicit PLAN
 retains its exact-revision approval boundary. External Codex, explicit Batch,
 and existing staged tasks keep their staged execution contracts.
 
+Automatic coding recovery selects checkpoints from the current chat. To
+recover a coding workflow after restarting the terminal, open its owning
+chat using `mana-agent chat --root-dir <checkout> --session <session-id>`.
+When its saved state permits operator recovery, use `/task resume <task-id>`
+in that chat. Session ownership is checked before requeueing the task or
+acquiring a lease.
+
 `verify_coding_change` runs selected arguments in the assigned checkout for
 realtime write tasks. Read-only verification uses the isolated Docker verifier.
 A failed check returns its exit code, observed diagnostics and retained output
@@ -97,15 +104,31 @@ replanning if the group produces no other meaningful result.
 
 Recovery asks the model to select a scoped edit, a focused diagnostic, or a
 concrete blocker. If it chooses further scoped reads, searches, listings, or
-retained source retrieval, `evidence_need` identifies the missing fact and the
-edit or check the answer could change. `investigate_repository` uses its
-existing `objective` for the same purpose. An unfocused inspection group is
-returned for correction before dispatch. Repeating a current cached read with
-a new explanation still earns no progress credit. Recovery retains new findings
-and passing baselines for subsequent decisions. A meaningful diagnostic or
-settled change can clear the episode. All authorized tools remain available,
-and the typed result still requires current verification for completion.
-Staged workflows retain their bounded recovery policy.
+retained source retrieval, each call uses `evidence_need` to identify the
+missing fact and the edit or check the answer could change.
+`investigate_repository` uses its existing `objective` for the same purpose.
+A call missing a focus or a search scope receives a correction before
+dispatch. Independent valid calls can run in the same group. A call whose
+`depends_on` prerequisite was rejected receives a dependency failure, and
+`after` treats rejection as a settled outcome. All calls retain their
+original result IDs.
+
+Repeating a cached read with a new explanation earns no progress credit.
+Recovery retains new findings and passing baselines for subsequent
+decisions. Continued inspection refreshes the model's replanning guidance
+at the configured threshold within the same recovery episode. When another
+review follows continued inspection with current exact source available,
+subsequent inspections include a `recovery_probe` with two distinct actions in
+`if_confirmed` and `if_disconfirmed`. The selected edit or diagnostic uses
+its normal tool and authority checks. A meaningful diagnostic or settled
+change clears the episode, and completion requires current verification.
+The recovery guidance identifies current observed files and the available
+diagnostic path even with utility scoring in `shadow` mode. Staged workflows
+retain their bounded recovery policy.
+
+`repo_batch_search` and `batch_search_files` put each query, scope, and
+optional `context` from 0 through 10 inside an item of `patterns`. Provider
+corrections give this shape and the range when a batch call is malformed.
 [Scoring, regression fixtures, and rollout evidence](evals/p0-e1.md)
 
 The realtime Internal coding coordinator and its child omit the default
@@ -124,7 +147,8 @@ supervisor continues to own reconciliation of uncertain side effects.
 Structured inspection tools remain available after a shell selection fails.
 For advanced `rg` or `grep` use direct `argv` with `-e` and name the source
 files after `--`. The command policy and exact approval flow still apply.
-Invalid tool groups dispatch nothing. A connection failure before provider
+Malformed provider replies, invalid dependencies, and authorization failures
+reject the group before dispatch. A connection failure before provider
 acceptance can retry once. When the native context governor rejects the request
 for window capacity, the loop can compact large, unaccepted source results
 with their evidence references and retry once. The provider-accepted prefix
