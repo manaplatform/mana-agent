@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from dataclasses import replace
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -52,7 +53,9 @@ def seed_record(board, record, *, task_id="task-1", role="produced"):
             (record.evidence_id, record.revision, record.repository_id, s.path, s.symbol, s.sha256) for s in record.sources])
         conn.executemany("INSERT INTO evidence_dependencies VALUES (?, ?, ?)",
                          [(record.evidence_id, record.revision, dep) for dep in record.dependencies])
-        relations = list(record.relationships)
+        relations = list(record.relationships) + [
+            EvidenceRelation(relation="derived_from", target=support) for support in record.supporting_evidence
+        ]
         conn.executemany("INSERT OR IGNORE INTO evidence_relations VALUES (?, ?, ?, ?, ?)", [
             (record.evidence_id, record.revision, r.relation, r.target.evidence_id, r.target.revision) for r in relations])
         conn.execute("INSERT OR IGNORE INTO task_evidence_links VALUES (?, ?, ?, ?)",
@@ -252,6 +255,14 @@ def test_artifact_path_lookup_uses_task_receipt_for_deduplicated_read(evidence, 
             with evidence.db.transaction() as conn:
                 conn.execute("INSERT OR IGNORE INTO task_evidence_links VALUES (?, ?, ?, ?)",
                              (task_id, existing.evidence_id, existing.revision, "produced"))
+                reused = provenance(task_id).model_copy(update={"result_reference": artifact.artifact_id})
+                conn.execute(
+                    "INSERT INTO task_events(task_id,event_type,payload,created_at) VALUES (?,?,?,?)",
+                    (task_id, "repository.evidence.reused", json.dumps({
+                        "evidence_id": existing.evidence_id, "revision": existing.revision,
+                        "provenance": reused.model_dump(mode="json"),
+                    }), "2026-12-27T00:00:00+00:00"),
+                )
             record = existing
         return record, artifact.artifact_id
 
@@ -298,6 +309,9 @@ def test_repeated_read_reuses_only_current_observations_linked_to_its_assignment
     assert evidence.covering_read_refs("task-1", source, refs) == refs
     assert evidence.covering_read_refs("other-task", source, refs) == []
     (evidence.root / "app.py").write_text("def handler():\n    return 2\n")
+    source = EvidenceSource.model_validate(
+        read_source(evidence.root, "app.py", start_line=2, end_line=2)["source_evidence"]
+    )
     assert evidence.covering_read_refs("task-1", source, refs) == []
 
 

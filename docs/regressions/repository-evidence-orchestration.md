@@ -45,6 +45,33 @@ an evidence file with status `unknown`.
 User-owned check:
 `venv/bin/python -m pytest -q tests/coding/test_file_evidence.py tests/evidence/test_repository_evidence_board.py`.
 
+## File-evidence migration left DEBUG readers and duplicate accounting behind
+
+After board writes stopped, several leftover readers still assumed every
+observation had a `board_ref`. Refreshing a stale file observation called
+`row.pop("board_ref")` and raised `KeyError`. `query_evidence` opened the
+board only when a historical reference already existed, so the first query
+failed with `'NoneType' object has no attribute 'query'`. Native duplicate
+read detection hashed `file_evidence`, which is present on the first gather
+and empty on a cache hit, so identical reads looked novel. C symbol
+extraction required the function body to start on the next line. Historical
+`seed_record` helpers omitted `derived_from` relations and reuse receipts
+that leftover board queries still need. Investigation recovery linked
+current rows through `link()`, which had been turned into a no-op.
+
+DEBUG refresh now drops a missing board reference safely, `query_evidence`
+loads leftover board rows and current file records, fingerprints ignore
+`file_evidence`, one-line C functions are indexed, leftover task links can
+be attached without writing new board rows, and historical test seeds restore
+relations and reuse receipts.
+
+**Do not reintroduce** a required `board_ref` on file observations, a
+`query_evidence` path that assumes the board is already open, or duplicate
+read fingerprints that include `file_evidence`.
+
+User-owned check:
+`venv/bin/python -m pytest -q tests/coding/test_file_evidence.py tests/coding/test_investigation_engines.py tests/evidence/test_repository_evidence_board.py tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_evidence_driven_orchestration.py tests/test_internal_coding_engine_workflow.py`.
+
 ## Symptoms and demonstrated mechanisms
 
 An editable install failed at CLI startup with `SyntaxError: keyword argument

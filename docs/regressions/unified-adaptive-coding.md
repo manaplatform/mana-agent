@@ -12,9 +12,11 @@ tool supplies it, read-only reuse of a matching record, one publication per
 changed path, and refresh after a later external edit. They also check
 concurrent record and index updates, artifact reuse without Evidence Board
 references, and omission of summaries whose source is stale or out of scope.
-The scripted AUTO and DEBUG cases check that a known target can proceed
-directly to an edit and that a scoped unresolved lookup can reopen
-investigation in direct and hosted tool modes with scoring disabled.
+The scripted AUTO and DEBUG cases cover direct edits and model-selected
+investigation before any search. They also cover a search and read after an
+edit in direct and hosted tool modes. Progress fixtures cover fresh source
+after edit context exists, partial batch-search results, repeated evidence,
+and one recovery notice per continuous stall.
 
 Run from the checkout root.
 

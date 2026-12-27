@@ -98,7 +98,7 @@ class CodingEvidenceTools:
     """Bound tools shared by native dispatch and Codex app-server dispatch."""
 
     definitions = {
-        INVESTIGATE: (InvestigationRequest, "Execute up to four scoped repository reads or searches for a location that focused discovery could not resolve. Call this tool on its own."),
+        INVESTIGATE: (InvestigationRequest, "Execute up to four selected repository reads or searches within literal paths. State what the combined observations should resolve. Call this tool on its own."),
         INTEGRATE: (EvidenceQuery, "Filter and rank current repository evidence within the selected paths or existing task. Returns observations and conflicts."),
         EVIDENCE_READ: (EvidencePathRequest, "Return the current file evidence record for a repository path, or null."),
         EVIDENCE_CREATE: (EvidenceWriteRequest, "Create a file evidence record if none exists. Requires a verified source hash."),
@@ -109,7 +109,7 @@ class CodingEvidenceTools:
     }
 
     def __init__(self, taskboard, task_id, root, *, dispatch, remaining, charge, authorize=None, workspace_id=None,
-                 historical_tools=True):
+                 realtime=False):
         self.taskboard = taskboard
         self.task_id = task_id
         self.root = Path(root).resolve()
@@ -118,9 +118,8 @@ class CodingEvidenceTools:
         self.charge = charge
         self.authorize = authorize
         self.workspace_id = workspace_id
-        self.discovery_gap = None
-        self.historical_tools = historical_tools
-        if not historical_tools:
+        self.realtime = realtime
+        if realtime:
             self.definitions = {name: definition for name, definition in self.definitions.items() if name != INTEGRATE}
         self.lock = threading.RLock()
 
@@ -200,13 +199,6 @@ class CodingEvidenceTools:
                     raise ValueError("Select each read or search once per investigation request")
                 selected.append((key, operation.tool, args))
 
-            if self.discovery_gap is not None:
-                from mana_agent.coding.file_evidence import investigation_needed
-
-                gap = self.discovery_gap()
-                if not investigation_needed(gap, selected):
-                    return {"ok": False, "error_code": "INVESTIGATION_NOT_NEEDED",
-                            "error": "Use direct source tools or expand discovery for the unresolved dependency."}
             with activity.publication():
                 state = dict(self.taskboard.get_task(self.task_id).mode_workflow)
                 saved = state.get("coding_investigation") or {}
@@ -248,7 +240,7 @@ class CodingEvidenceTools:
                         continue
                 pending.append((index, key, tool, args))
 
-            if (pending and self.discovery_gap is None and all(tool == "read_file" for _, _, tool, _ in pending)
+            if (pending and not self.realtime and all(tool == "read_file" for _, _, tool, _ in pending)
                     and all((self.root / args["path"]).is_file() for _, _, _, args in pending)):
                 return {"ok": False, "error_code": "EVIDENCE_ALREADY_CURRENT",
                         "error": "The selected paths are known. Use read_file for the required range."}

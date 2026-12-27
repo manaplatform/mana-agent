@@ -225,7 +225,7 @@ class ToolExecutionDispatcher:
 
         registrations = {tool_key(item.name): item for item in builtin_tools().list(surface="coding")}
         if self.evidence_tools is not None:
-            if not self.evidence_tools.historical_tools:
+            if self.evidence_tools.realtime:
                 for name in (INTEGRATE, "repository_evidence_get", "repository_evidence_query"):
                     registrations.pop(name, None)
             for name in self.evidence_tools.definitions:

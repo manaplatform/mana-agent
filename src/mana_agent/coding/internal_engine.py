@@ -111,7 +111,8 @@ def _evidence_result_fingerprint(result: Any) -> str | None:
         if isinstance(value, dict):
             return {key: stable(item) for key, item in value.items() if key not in {
                 "cache_hit", "retained_detail_identity", "tool_execution", "operation_id", "execution_id",
-                "execution", "repository_evidence_refs", "repository_evidence_warning", "reused", "evidence",
+                "execution", "repository_evidence_refs", "repository_evidence_warning", "file_evidence",
+                "reused", "evidence",
                 "backend", "duration_ms", "returncode", "summary", "unavailable_executables",
                 "index", "query", "glob", "regex", "pattern", "artifact_ref", "files_parsed", "cache_hits", "backends",
                 "navigation_hint", "working_context", "reused_source_lines", "new_source_lines",
@@ -382,7 +383,7 @@ class InternalCodingEngine(CodingEngine):
                 dispatch=dispatcher.dispatch, remaining=None if usage_estimates_only else remaining_reads,
                 charge=charge_read, authorize=getattr(self, "tool_authorize", None),
                 workspace_id=lambda: dispatcher.runner.workspace_id,
-                historical_tools=not (usage_estimates_only and task.requires_repository_write))
+                realtime=usage_estimates_only and task.requires_repository_write)
         from mana_agent.multi_agent.registry.agent_registry import AgentRegistry
         from mana_agent.multi_agent.core.types import AgentRole
         registry = getattr(self, "execution_registry", None) or AgentRegistry()
@@ -1016,10 +1017,7 @@ class InternalCodingEngine(CodingEngine):
             progress.exhausted = False
             progress.recovery_cycles = 0
             progress.recovery_episode = ""
-            messages.append(UserMessage("Continue with the authorized tools. Use the retained observations "
-                                        "to test a relevant hypothesis, edit, or verify the next step."))
-        if adaptive_evidence_policy and session.dispatcher.evidence_tools is not None:
-            session.dispatcher.evidence_tools.discovery_gap = lambda: progress.discovery_gap
+            messages.append(UserMessage("Use the retained observations to choose the next authorized action."))
         if usage_estimates_only and saved_native and not saved_native.get("adaptive_usage_estimates_only"):
             if progress.recovering and (saved_progress.get("renewal_waiting")
                     or saved_native.get("legacy_model_allowance_reached") or saved_native.get("legacy_tool_allowance_reached")
@@ -1130,6 +1128,10 @@ class InternalCodingEngine(CodingEngine):
             decision = progress.advance(
                 observations, max_evidence_misses, continue_after_recovery=usage_estimates_only,
             )
+            if usage_estimates_only and progress.recovery_episode and decision == "replan":
+                # Further ineffective groups belong to the same episode until
+                # a settled observation advances the assignment.
+                return None
             if progress.recovery_episode and (meaningful or decision in {"replan", "exhausted"}):
                 emit_telemetry("recovery.completed", task_id=task.task_id, operation_id=progress.recovery_episode,
                                duration_seconds=time.monotonic() - recovery_started if recovery_started else None,
@@ -1158,13 +1160,13 @@ class InternalCodingEngine(CodingEngine):
                                reason_code="no_progress")
                 emit_telemetry("progress.stalled", task_id=task.task_id, operation_id=progress.recovery_episode,
                                reason_code="no_progress", engine="internal")
-                last = progress.last_action or "the last selection"
-                detail = (f"Recent work stopped advancing the goal. Review the result of {last} and use retained "
-                          "observations to choose a different scoped query, caller, diagnostic, or repair.")
-                emit_activity("coding.progress", title="Coding needs a different approach", summary=detail,
+                detail = ("Recent actions yielded no new goal-relevant evidence. Use the available "
+                          "observations to choose the next authorized action that advances the task.")
+                emit_activity("coding.progress", title="Coding progress review", summary=detail,
                               status="warning", task_id=task.task_id, backend=self.name,
                               operation_id=f"coding-no-progress-{task.task_id}-{turn}",
-                              metadata={"reason_code": "CODING_NO_PROGRESS", "cycles": progress.cycles})
+                              metadata={"reason_code": "CODING_NO_PROGRESS", "cycles": progress.cycles,
+                                        "last_tool": progress.last_action})
                 return detail
             return None
 
@@ -1172,10 +1174,10 @@ class InternalCodingEngine(CodingEngine):
             started = time.monotonic()
             observation = progress.assess(
                 name, arguments, result, goal=progress_goal, targets=progress_targets,
-                actionable_source=actionable_source, evidence_need=bool(need),
+                evidence_need=bool(need),
             )
             if adaptive_evidence_policy:
-                progress.observe_source_context(name, arguments, result, targets=progress_targets, need=need)
+                progress.observe_source_context(name, result, targets=progress_targets, need=need)
             if utility_mode != "disabled":
                 try:
                     redundancy = "equivalent_evidence" if observation.repetition else ""
@@ -1287,7 +1289,7 @@ class InternalCodingEngine(CodingEngine):
             if realtime_projection and last_result_index is not None:
                 from mana_agent.coding.working_context import working_context_summary
 
-                context_summary = working_context_summary(progress, session.state, root=workspace.worktree_path)
+                context_summary = working_context_summary(progress, session.state)
                 update = {}
                 if context_summary != last_working_summary:
                     update["working_context"] = last_working_summary = context_summary
@@ -1407,8 +1409,6 @@ class InternalCodingEngine(CodingEngine):
                 definitions = tool_defs
                 if adaptive_evidence_policy:
                     actionable_source = progress.actionable_source(workspace.worktree_path)
-                    if not progress.discovery_gap:
-                        definitions = [entry for entry in definitions if entry["function"]["name"] != INVESTIGATE]
                 if no_progress_result_required or (not adaptive_write and not usage_estimates_only
                         and (remaining == 0 or max_turns - turn == 1)):
                     definitions = [entry for entry in definitions if entry["function"]["name"] == CODING_RESULT_TOOL]
@@ -1435,7 +1435,7 @@ class InternalCodingEngine(CodingEngine):
 
                     instruction = " ".join(part for part in
                                            ((write_budget.instruction() if write_budget else ""),
-                                            working_context_summary(progress, session.state, root=workspace.worktree_path)) if part)
+                                            working_context_summary(progress, session.state)) if part)
                     definitions = [
                         {**entry, "function": {**entry["function"],
                          "description": f"{entry['function']['description']} {instruction}"}}

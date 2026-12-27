@@ -8,7 +8,7 @@ import pytest
 
 from mana_agent.coding.file_evidence import (
     AssignmentEvidence, EvidenceConflict, FileEvidenceStore, current_summaries, ensure_evidence,
-    evidence_needed, gather_stats, investigation_needed, record_agent_edit, source_digest,
+    evidence_needed, gather_stats, record_agent_edit, source_digest,
 )
 from mana_agent.multi_agent.tools.tool_result import FileMutationEvidence, ToolOperationResult
 from mana_agent.repository_evidence.observations import ingest_operation
@@ -97,16 +97,6 @@ def test_index_query_and_nested_path(store):
     assert store.query(symbols=["recon_subcommand"])[0]["path"] == "src/cli_scan.c"
     assert (store.directory / "src" / "cli_scan.c.json").is_file()
     assert (store.directory / "index.json").is_file()
-
-
-def test_investigation_requires_a_new_scope_for_an_unresolved_query():
-    read = ("read", "read_file", {"path": "src/app.py"})
-    search = ("search", "repo_search", {"paths": ["src"], "query": "handler"})
-    gap = {"paths": ["src/api"], "query": "handler"}
-    assert not investigation_needed({}, [search])
-    assert not investigation_needed(gap, [read])
-    assert not investigation_needed(gap, [("repeat", "repo_search", {"paths": ["src/api"], "query": "handler"})])
-    assert investigation_needed(gap, [search, read])
 
 
 def test_only_relevant_authorized_current_summaries(store):

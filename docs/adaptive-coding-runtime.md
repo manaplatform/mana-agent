@@ -64,14 +64,14 @@ adds no evidence. Coding can report a concrete blocker when it cannot continue.
 Scoped tool receipts retain bounded match locations and provenance. Read or
 cite current source when verifying a finding.
 
-In realtime AUTO and DEBUG write assignments, broad investigation becomes
-available after a focused lookup leaves a concrete unresolved location. Once
-the current range supports the next edit, keep using the relevant edit or
-focused tools. A new dependency can restore broad investigation on the next
-settled turn. Record the missing fact with the targeted lookup. A directory
-scope alone supplies no evidence of a gap. The same inventory rules apply
-with utility scoring disabled and when tools can be called from a hosted
-program. Explicit investigation and read-only PLAN use their existing paths.
+In realtime AUTO and DEBUG write assignments, the model chooses between
+available reads, searches, edits, diagnostics, verification, and compound
+investigation on each turn. Source coverage informs that choice. Each tool
+admission checks its arguments and the assignment's authority. Compound
+investigation validates the literal scope of every nested operation and
+uses direct calling. The same choice applies with utility scoring disabled
+and when other tools can be called from a hosted program. Explicit
+investigation and read-only PLAN use their existing paths.
 
 ### Progress, recovery, and resources
 
@@ -93,8 +93,9 @@ corroborated ineffective results. Realtime Internal AUTO and DEBUG use that
 threshold to ask the model for a different approach with the authorized tools
 still available. The model can use `evidence_need` on a scoped operation to
 identify the hypothesis it is testing. New, relevant tool observations advance
-progress. Repeated unchanged observations continue to count toward a recovery
-notice. The model can submit a verified outcome or a concrete blocker using
+progress even when the model has current source available for a different
+action. Repeated unchanged observations count toward one recovery notice per
+continuous stall. The model can submit a verified outcome or a concrete blocker using
 the typed result. Staged workflows retain their bounded recovery policy.
 [Scoring, regression fixtures, and rollout evidence](evals/p0-e1.md)
 

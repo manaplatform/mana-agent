@@ -256,8 +256,14 @@ class RepositoryEvidenceBoard:
                 "context_bytes": used, "repository_id": self.repository_id}
 
     def link(self, task_id: str, refs: tuple[EvidenceRef, ...], *, role="supports") -> None:
-        # Evidence Board writes are disabled; coding evidence is stored as files.
-        return
+        """Associate leftover historical board rows with a task. Evidence rows stay read-only."""
+        if not refs:
+            return
+        for ref in refs:
+            self.get(ref)
+        with self._fence(), self.db.transaction() as conn:
+            conn.executemany("INSERT OR IGNORE INTO task_evidence_links VALUES (?, ?, ?, ?)",
+                             [(task_id, ref.evidence_id, ref.revision, role) for ref in refs])
 
     def satisfies(self, requirement: EvidenceRequirement) -> bool:
         if not requirement.evidence:

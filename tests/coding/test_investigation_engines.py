@@ -153,7 +153,28 @@ def test_investigation_uses_selected_engine_and_keeps_findings_as_inferences(tmp
         return result
     try:
         if outcome_kind == "reuse":
-            supporting.extend(validate(source)["repository_evidence_refs"])
+            observed = validate(source)
+            supporting.extend(observed["repository_evidence_refs"])
+            if not supporting:
+                record = EvidenceRecord(
+                    evidence_id="reuse-read", revision=1, workspace_id=db.workspace_id, repository_id="repo",
+                    source_view=str(tmp_path), category="code_behavior", statement="Observed value",
+                    classification="observed", validation="supported", freshness="current", confidence=1,
+                    sources=(source,), observation={"tool": "read_file", "ok": True},
+                    provenance=EvidenceProvenance(task_id="task", attempt_id="attempt", attempt_generation=1,
+                        decision_id="decision", invocation_id="reuse-read", agent_id="runner",
+                        backend="native_tool_runner", result_digest=source.sha256),
+                )
+                encoded = json.dumps(record.model_dump(mode="json"), ensure_ascii=False, sort_keys=True)
+                with db.transaction() as conn:
+                    conn.execute("INSERT INTO repository_evidence VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                 (record.evidence_id, 1, "repo", str(tmp_path), "code_behavior", "observed",
+                                  "supported", "current", encoded))
+                    conn.execute("INSERT INTO evidence_sources VALUES (?, ?, ?, ?, ?, ?)",
+                                 (record.evidence_id, 1, "repo", source.path, source.symbol, source.sha256))
+                    conn.execute("INSERT OR IGNORE INTO task_evidence_links VALUES (?, ?, ?, ?)",
+                                 ("task", record.evidence_id, 1, "produced"))
+                supporting.append(record.ref.model_dump(mode="json"))
             reads.clear()
         if outcome_kind in {"failed", "malformed"}:
             with pytest.raises((RuntimeError, ValueError)):

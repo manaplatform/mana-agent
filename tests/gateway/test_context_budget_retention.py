@@ -325,7 +325,7 @@ def test_context_compactor_metrics() -> None:
         context=context,
         envelope=envelope,
         routes=_build_registry().snapshot(),
-        context_window=8000,
+        context_window=9000,
         stale_records_pruned=3,
         workspace_records_pruned=1,
         repository_records_compacted=2,

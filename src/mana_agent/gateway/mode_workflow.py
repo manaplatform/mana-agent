@@ -143,7 +143,7 @@ def _refresh_evidence_rows(rows: Iterable[dict], knowledge: RepositoryEvidenceBo
                     current = current and verified[path] == digest
         if not current:
             # Keep the ID reserved so a later observation cannot inherit it.
-            row.pop("board_ref")
+            row.pop("board_ref", None)
             row["stale"] = True
             row["result"] = {"ok": False, "error": "Repository evidence is no longer current and supported."}
 
@@ -231,9 +231,15 @@ class ModeWorkflow:
 
     def _persist(self, task_id: str, state: dict) -> None:
         if state.get("schema_version", 1) < 2:
+            from mana_agent.repository_evidence.observations import source_rows, source_stamps
+
             for row in state.get("evidence", []):
-                if not row.get("board_ref") and isinstance(row.get("result"), dict):
-                    row["result"] = {**row["result"], "ok": False, "legacy_unvalidated": True}
+                result = row.get("result")
+                if row.get("board_ref") or not isinstance(result, dict):
+                    continue
+                if any(stamp.get("sha256") for observation in source_rows(result) for stamp in source_stamps(observation)):
+                    continue
+                row["result"] = {**result, "ok": False, "legacy_unvalidated": True}
         if state.get("phase") in {"understanding", "investigating"}:
             state["phase"] = Phase.ACTIVE.value
         elif state.get("phase") == Phase.INTEGRATING.value:
@@ -1555,16 +1561,29 @@ class ModeWorkflow:
             self._persist(task_id, state)
             return self._execute(task_id, state, service) if planning else None
         if decision.action == "query_evidence":
+            from mana_agent.coding.file_evidence import store_for
+
             started = time.monotonic()
             query = decision.query.model_dump(mode="json")
             prior = state.get("evidence_query") or {"task_id": task_id}
+            if knowledge is None:
+                knowledge = self.board.evidence_board(root=root)
+                knowledge_context = knowledge.query(EvidenceQuery.model_validate(
+                    state.get("evidence_query") or {"task_id": task_id}).model_copy(update={"include_stale": False}))
             before = {(ref["evidence_id"], ref["revision"]) for row in evidence
                       if (ref := row.get("board_ref")) and not row.get("stale")}
+            before.update((path, digest) for path, digest in (state.get("file_evidence_query") or ()))
             matches = (knowledge_context if EvidenceQuery.model_validate(prior) == decision.query else
                        knowledge.query(decision.query.model_copy(update={"include_stale": False})))
             refs = {(record["evidence_id"], record["revision"]) for record in matches["records"]
                     if record.get("freshness") == "current" and record.get("validation") == "supported"}
+            files = store_for(root, root_task.primary_repository_id).query(
+                paths=list(decision.query.paths) or None, symbols=list(decision.query.symbols) or None,
+            )
+            file_refs = {(row["path"], row["sha256"]) for row in files if row.get("status") == "current"}
+            refs.update(file_refs)
             state["evidence_query"] = query
+            state["file_evidence_query"] = [list(item) for item in sorted(file_refs)]
             self._record_evidence_progress(task_id, state, new=len(refs - before), reused=len(refs & before),
                                            title="Searched saved repository evidence",
                                            summary=f"Found {len(refs)} current repository records.",

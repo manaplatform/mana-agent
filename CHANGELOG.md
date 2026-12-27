@@ -6,6 +6,19 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-27 — Credit novel goal-relevant Coding observations after source
+  becomes available for editing. Associate partial batch-search output with
+  its selected query, report one recovery notice per continuous stall, and
+  let the realtime model choose any authorized tool without a required search
+  sequence. User-owned checks are
+  `python -m pytest -q tests/coding/test_adaptive_progress.py tests/coding/test_scoped_evidence_tools.py tests/gateway/test_debug_plan_mode_contract.py -k 'progress or recovery or investigation or batch_search'`.
+- 2026-12-27 — Finish the file-evidence migration for leftover PLAN/DEBUG
+  readers and native duplicate-read accounting. C symbols include one-line
+  functions, stale file observations no longer require a board reference,
+  `query_evidence` searches current file records, historical task links can
+  still be attached, and repeated reads ignore `file_evidence` payload drift.
+  User-owned checks are
+  `venv/bin/python -m pytest -q tests/coding/test_file_evidence.py tests/coding/test_investigation_engines.py tests/evidence/test_repository_evidence_board.py tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_evidence_driven_orchestration.py tests/gateway/test_context_budget_retention.py tests/test_internal_coding_engine_workflow.py`.
 - 2026-12-27 — Keep authorized tools available through repeated recovery
   cycles in realtime Internal AUTO and DEBUG. Credit scoped evidence that
   tests a focused hypothesis and omit the default assignment deadline for

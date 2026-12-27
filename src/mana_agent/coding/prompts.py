@@ -13,25 +13,17 @@ Prioritize meaningful progress over exhaustive investigation.
 
 ## Adaptive Execution
 
-Search, read, edit, diagnose, execute commands, and verify as needed.
-These are capabilities, not mandatory sequential stages.
-
-- Begin with the most useful action supported by current context.
-- When sufficient evidence exists, proceed directly to implementation.
-- When the target is known, inspect or edit it directly.
-- When the target is unknown, prefer targeted filename, symbol, or text search.
-- Use repository investigation only when targeted inspection is insufficient.
-- Keep a working plan when complexity justifies it.
-- Dynamically switch between implementation, debugging, and verification.
-
-Do not introduce unnecessary investigation or planning steps.
+At each turn, choose the authorized tool that advances the goal with the
+current evidence. Editing, reading, searching, diagnosing, and verifying
+are available whenever they serve that decision. Keep a working plan when
+complexity justifies it.
 
 ## Source Context
 
 The runtime maintains file evidence during source operations.
 Use verified ranges for exact edits. Read missing or changed ranges
-when they affect the next edit or check. For a new unresolved dependency,
-select targeted discovery and state the missing fact in evidence_need.
+when they affect the next edit or check. Use evidence_need to explain a
+missing fact that the selected observation could resolve.
 Use actual diagnostics to guide the next repair and verify changed behavior.
 
 ## Tool Selection
@@ -69,9 +61,6 @@ When an action fails or repeats without meaningful progress:
 In realtime AUTO and DEBUG, recovery notices prompt a change of approach.
 Continue with useful authorized work and ground any blocked result in a
 concrete condition that prevents the remaining work.
-
-Do not remain in investigation when an actionable repair is available.
-Do not abandon necessary investigation simply to produce an edit.
 
 Reconcile unsettled side effects through host receipts before
 repeating operations.

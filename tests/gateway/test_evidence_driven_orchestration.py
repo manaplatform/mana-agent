@@ -228,8 +228,6 @@ def test_investigation_recovery_checks_saved_assignment_at_dispatch(board, monke
                          (record.evidence_id, 1, record.repository_id, source.path, source.symbol, source.sha256))
             conn.execute("INSERT OR IGNORE INTO task_evidence_links VALUES (?, ?, ?, ?)",
                          (child.task_id, record.evidence_id, 1, "produced"))
-            conn.execute("INSERT OR IGNORE INTO task_evidence_links VALUES (?, ?, ?, ?)",
-                         (root.task_id, record.evidence_id, 1, "supports"))
         observations.append(record)
     (repo / "src/stale.py").write_text("observed = False\n")
     current, stale = observations

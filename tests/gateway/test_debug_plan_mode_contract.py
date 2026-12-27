@@ -69,7 +69,7 @@ def workflow_choice(*, mode="auto", effect="write"):
 
 @pytest.mark.parametrize("mode", ["auto", "debug"])
 @pytest.mark.parametrize("hosted", [False, True], ids=["direct", "hosted"])
-def test_broad_investigation_reappears_for_a_new_dependency(mode_gateway, monkeypatch, mode, hosted):
+def test_model_can_choose_investigation_first_and_search_after_edit(mode_gateway, monkeypatch, mode, hosted):
     from mana_agent.coding.facade import UnifiedCodingAgentFacade
     from mana_agent.coding.internal_engine import InternalCodingEngine
     from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
@@ -79,13 +79,11 @@ def test_broad_investigation_reappears_for_a_new_dependency(mode_gateway, monkey
     monkeypatch.setenv("MANA_TOOL_UTILITY_MODE", "disabled")
     (gateway.root / "dependency.py").write_text("SENTINEL = False\n")
     selections = [
-        ("read_file", {"path": "app.py", "evidence_need": "Read the exact line to update."}),
+        ("investigate_repository", {"objective": "Read the exact line to update", "paths": ["app.py"],
+                                    "requests": [{"tool": "read_file", "path": "app.py"}]}),
         ("write_file", {"path": "app.py", "content": "from dependency import SENTINEL\n"}),
-        ("repo_search", {"paths": ["app.py"], "query": "SENTINEL =", "evidence_need":
+        ("repo_search", {"paths": ["dependency.py"], "query": "SENTINEL =", "evidence_need":
                          "Locate the definition of SENTINEL for the dependency edit."}),
-        ("investigate_repository", {"objective": "Locate the SENTINEL definition", "paths": ["dependency.py"],
-                                    "requests": [{"tool": "repo_search", "paths": ["dependency.py"],
-                                                  "query": "SENTINEL ="}]}),
         ("read_file", {"path": "dependency.py"}),
         ("write_file", {"path": "dependency.py", "content": "SENTINEL = True\n"}),
         (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
@@ -105,12 +103,13 @@ def test_broad_investigation_reappears_for_a_new_dependency(mode_gateway, monkey
             index = len(provider_calls)
             name, args = selections[index]
             assert name in self.offered
-            assert ("investigate_repository" in self.offered) is (index == 3)
+            assert "investigate_repository" in self.offered
             assert not {"integrate_repository_evidence", "repository_evidence_query",
                         "repository_evidence_get"} & self.offered.keys()
             assert "read_file" in self.offered and "repo_search" in self.offered
-            if hosted and index == 3:
+            if hosted and name == "investigate_repository":
                 assert self.offered[name]["allowed_callers"] == ["direct"]
+            if hosted and index == 3:
                 assert messages[-1].caller["caller_id"] == "test-program"
             caller = ({"type": "program", "caller_id": "test-program"}
                       if hosted and name in {"read_file", "repo_search"} else None)
@@ -1331,6 +1330,7 @@ def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monk
 
     assert result.status == "success", result.message
     assert calls == [name for name, _ in selections]
+    assert len(warnings) == 1
     task_id = result.data["task_id"]
     child, = workflow.board.list_tasks(parent_task_id=task_id)
     assert all(supervisor.get_task(task).deadline_at is None for task in (task_id, child.task_id))
@@ -1872,7 +1872,7 @@ def test_auto_records_internal_plan_before_applying_and_verifying(mode_gateway, 
         assert task.mode_workflow["phase"] == "executing"
         assert task.owning_lane == "coding"
         if not inspect:
-            assert bool(task.evidence_refs) is investigate
+            assert bool(task.mode_workflow.get("evidence")) is investigate
         assert not any(child.task_kind == "investigation"
                        for child in workflow.board.list_tasks(parent_task_id=task.task_id))
         assert kwargs["execution_mode"] == "read_only"
@@ -1900,7 +1900,12 @@ def test_auto_records_internal_plan_before_applying_and_verifying(mode_gateway, 
     assert result.data["repository_observations"]["findings"] == "The handler returns the wrong value."
     task = workflow.board.get_task(result.data["task_id"])
     if investigate:
-        assert task.mode_workflow["evidence"][0]["board_ref"] in task.evidence_refs
+        from mana_agent.coding.file_evidence import store_for
+
+        observed = task.mode_workflow["evidence"][0]
+        assert observed["id"] == "evidence-1" and observed["result"]["path"] == "app.py"
+        saved = store_for(gateway.root).read("app.py")
+        assert saved is not None and saved["status"] == "current"
     else:
         assert len(task.mode_workflow["evidence"]) == int(inspect)
         assert result.data["repository_observations"]["workflow_model_decisions"] == budget
@@ -3504,7 +3509,8 @@ def test_coding_inspection_has_no_investigator_round_trips_at_child_limit(mode_g
     task = workflow.board.get_task(result.data["task_id"])
     state = task.mode_workflow
     assert (state["decision_count"], state["tool_operations"]) == (22, 63)
-    assert len(state["evidence"]) == len(task.evidence_refs) == 63
+    assert len(state["evidence"]) == 63
+    assert [row["id"] for row in state["evidence"]] == [f"evidence-{index}" for index in range(1, 64)]
     assert not workflow.board.list_tasks(parent_task_id=task.task_id)
     assert not supervisor.get_task(task.task_id).child_task_ids
 
@@ -3551,7 +3557,9 @@ def test_coding_inspection_rereads_a_stale_source_changed_during_the_model_decis
     assert previous["id"] == "evidence-1" and previous["stale"]
     assert "content" not in previous["result"]
     assert current["id"] == "evidence-2" and current["result"]["content"] == "new value\n"
-    assert current["board_ref"] in task.evidence_refs
+    from mana_agent.coding.file_evidence import store_for
+    saved = store_for(gateway.root).read("app.py")
+    assert saved is not None and saved["status"] == "current"
     assert model.inputs[-1]["reused_evidence_ids"] == ["evidence-2"]
     assert result.data["repository_observations"]["workflow_tool_operations"] == 2
 

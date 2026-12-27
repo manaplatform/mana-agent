@@ -27,7 +27,7 @@ REPOSITORY_EVIDENCE_TOOLS = frozenset({
 })
 SCOPED_SOURCE_TOOLS = frozenset({"ls", "list_files", "read_file", "repo_search", "find_symbols", "call_graph",
                                   "read_symbol", "navigate_symbol", "repository_map", "retrieve_repository_evidence",
-                                  "batch_read_files", "repo_batch_read"})
+                                  "batch_read_files", "repo_batch_read", "repo_batch_search", "batch_search_files"})
 SCOPED_DISCOVERY_TOOLS = frozenset({
     "repo_search", "list_files", "find_symbols", "call_graph", "read_symbol", "navigate_symbol", "repository_map",
     "repo_batch_search", "batch_search_files", "batch_list_files", "retrieve_repository_evidence",

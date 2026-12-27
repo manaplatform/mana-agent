@@ -47,7 +47,7 @@ def test_new_irrelevant_files_do_not_extend_recovery_and_relevant_source_can():
     }, goal="Fix the response from handler.py", targets=set())
 
 
-def test_new_ranges_after_edit_readiness_need_a_decision_relevant_use(tmp_path):
+def test_edit_ready_source_does_not_suppress_other_relevant_observations(tmp_path):
     from mana_agent.repository_evidence.observations import read_source
 
     source = tmp_path / "handler.py"
@@ -58,25 +58,44 @@ def test_new_ranges_after_edit_readiness_need_a_decision_relevant_use(tmp_path):
     first = read_source(tmp_path, "handler.py", start_line=1, end_line=1)
     scope = {"goal": "Fix handler.py", "targets": targets}
     assert progress.assess("read_file", {**args, "start_line": 1}, first, **scope).meaningful
-    progress.observe_source_context("read_file", args, first, targets=targets)
+    progress.observe_source_context("read_file", first, targets=targets)
     assert progress.actionable_source(tmp_path)
     extra = read_source(tmp_path, "handler.py", start_line=2, end_line=2)
-    added = progress.assess("read_file", {**args, "start_line": 2}, extra, **scope, actionable_source=True)
-    assert added.ineffective and not added.meaningful
+    assert progress.assess("read_file", {**args, "start_line": 2}, extra, **scope).meaningful
+    assert progress.assess("read_file", {**args, "start_line": 2}, extra, **scope).ineffective
     focused = read_source(tmp_path, "handler.py", start_line=3, end_line=3)
     needed = progress.assess("read_file", {**args, "start_line": 3}, focused,
-                             **scope, actionable_source=True, evidence_need=True)
+                             **scope, evidence_need=True)
     assert needed.meaningful
     dependency = tmp_path / "dependency.py"
     dependency.write_text("expected = 3\n")
     new_source = read_source(tmp_path, "dependency.py")
+    unrelated = progress.assess("read_file", {"path": "dependency.py"}, new_source, **scope)
+    assert unrelated.ineffective and not unrelated.meaningful
     hypothesis = progress.assess("read_file", {"path": "dependency.py"}, new_source,
-                                 **scope, actionable_source=True, evidence_need=True)
+                                 **scope, evidence_need=True)
     assert hypothesis.meaningful
     resumed = AdaptiveProgress.restore(progress.checkpoint(), binding="handler-assignment")
     assert resumed.actionable_source(tmp_path)
     source.write_text("external edit\n")
     assert not resumed.actionable_source(tmp_path)
+
+
+@pytest.mark.parametrize("name", ["repo_batch_search", "batch_search_files"])
+def test_batch_search_scores_the_returned_member_against_its_selected_scope(name):
+    progress = AdaptiveProgress(edit_sources={"app.py": [0, 0, 0, 0, 0]})
+    scope = {"goal": "Fix app.py", "targets": {"app.py"}}
+    limits = {"patterns": [{"query": "wrong", "paths": ["unrelated.py"]},
+                           {"query": "expected", "paths": ["dependency.py"]}]}
+    # A partial projection kept the second row. Its index still identifies
+    # the model's selected query, even though it is the first returned row.
+    row = {"index": 1, "ok": True, "search_status": "matches",
+           "matches": [{"file": "dependency.py", "line": 4, "text": "expected = 3"}]}
+    result = {"ok": False, "results": [row]}
+    assert not progress.assess(name, limits, result, **scope).meaningful
+    assert progress.assess(name, limits, result, **scope, evidence_need=True).meaningful
+    repeat = {"ok": True, "results": [{**row, "duration_ms": 912}]}
+    assert progress.assess(name, limits, repeat, **scope, evidence_need=True).ineffective
 
 
 def test_scoped_finding_only_advances_if_followed_by_the_relevant_observation():

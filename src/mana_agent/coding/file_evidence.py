@@ -37,7 +37,7 @@ _DECL = re.compile(
     re.M,
 )
 _C_FUNC = re.compile(
-    r"^[A-Za-z_][\w\s\*]*\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*\)\s*\{?\s*$",
+    r"^[A-Za-z_][\w\s\*]*\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*\)\s*(?:\{.*)?\s*$",
     re.M,
 )
 
@@ -596,16 +596,3 @@ def current_summaries(store: FileEvidenceStore, paths: list[str] | None = None, 
             break
     text = "Current file evidence: " + " | ".join(rows) if rows else ""
     return text[:_MAX_CONTEXT_CHARS]
-
-
-def investigation_needed(gap: dict, requests: list[tuple[str, str, dict]]) -> bool:
-    """A selected search must expand a settled, unresolved targeted lookup."""
-    prior_paths = gap.get("paths") or ()
-    searches = [args for _, tool, args in requests if tool == "repo_search"]
-    return bool(prior_paths and searches and all(
-        args["query"] == gap.get("query") and any(
-            not any(path == prior or path.startswith(prior + "/") for prior in prior_paths)
-            for path in args["paths"]
-        )
-        for args in searches
-    ))
