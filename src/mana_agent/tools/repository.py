@@ -252,6 +252,28 @@ def _selected_discovery_scope(
     raise DiscoveryScopeRequired(DISCOVERY_DESCRIPTION)
 
 
+def normalize_discovery_tool_arguments(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Accept the documented `path` alias before registered-schema admission."""
+    if not isinstance(arguments, dict):
+        return arguments
+    path = arguments.get("path")
+    if not (isinstance(path, str) and path and not arguments.get("paths")):
+        return arguments
+    try:
+        from mana_agent.tool_runtime.providers import builtin_tools
+
+        registration = builtin_tools().resolve(tool)
+        properties = (registration.input_schema() if registration is not None else {}).get("properties") or {}
+    except Exception:
+        return arguments
+    if "paths" in properties and "path" not in properties:
+        normalized = dict(arguments)
+        normalized["paths"] = [path]
+        normalized.pop("path", None)
+        return normalized
+    return arguments
+
+
 def validate_repository_discovery(args: dict[str, Any], *, tool: str = "") -> tuple[str, ...] | None:
     """Validate discovery arguments and return the resolved literal scope, if any."""
     if tool == "retrieve_repository_evidence" and args.get("mode") == "exact_path" and not args.get("paths"):

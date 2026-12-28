@@ -1092,6 +1092,8 @@ class InternalCodingEngine(CodingEngine):
         review_coding = getattr(self, "review_coding", None) if usage_estimates_only and not investigation else None
         stale_review = bool(saved_native.get("native_progress_drift"))
         review_stall = "" if stale_review else saved_native.get("native_main_review_stall", "")
+        stall_review_applied = bool(saved_native.get("native_main_review_stall_applied"))
+        stall_review_source_key = str(saved_native.get("native_main_review_source_key") or "")
         goal_context = "\n".join((task.goal, *task.requirements, *task.acceptance_criteria))
         steering_prefix = "Live guidance for this coding assignment:\n"
 
@@ -1123,7 +1125,7 @@ class InternalCodingEngine(CodingEngine):
 
         def checkpoint(*, poll=False):
             nonlocal continuation, messages, source_changes, progress_goal, steering, history_records, no_progress_result_required
-            nonlocal review_stall
+            nonlocal review_stall, stall_review_applied, stall_review_source_key
             save = getattr(self, "save_native_continuation", None)
             current_records = {}
             for message in messages:
@@ -1145,6 +1147,8 @@ class InternalCodingEngine(CodingEngine):
                     "adaptive_source_changes": source_changes,
                     "adaptive_usage_estimates_only": usage_estimates_only,
                     "native_main_review_stall": review_stall,
+                    "native_main_review_stall_applied": stall_review_applied,
+                    "native_main_review_source_key": stall_review_source_key,
                 }
             if not callable(save):
                 return False
@@ -1293,7 +1297,7 @@ class InternalCodingEngine(CodingEngine):
             )))
 
         def record_progress(observations, *, inspecting=False, target_located=False, outcome=()):
-            nonlocal no_progress_result_required, recovery_started, review_stall
+            nonlocal no_progress_result_required, recovery_started, review_stall, stall_review_applied
             if realtime_write_progress:
                 decision = progress.advance_engineering(observations, max_evidence_misses, inspecting=inspecting,
                                                         target_located=target_located, outcome=outcome)
@@ -1305,6 +1309,7 @@ class InternalCodingEngine(CodingEngine):
                     progress.recovery_episode = ""
                     recovery_started = None
                     review_stall = ""
+                    stall_review_applied = False
                     try:
                         from mana_agent.multi_agent.communication.broadcast import publish_board_change
                         publish_board_change(
@@ -1316,7 +1321,8 @@ class InternalCodingEngine(CodingEngine):
                         pass
                 if outcome:
                     review_stall = ""
-                if target_located and not outcome and review_coding:
+                if (target_located and not outcome and review_coding and stall_review_applied
+                        and stall_review_source_key and stall_review_source_key != source_key()):
                     review_stall = "current_target_context_changed"
                 if "diagnostic" in outcome and review_coding:
                     review_stall = "material_diagnostic_available"
@@ -1353,7 +1359,7 @@ class InternalCodingEngine(CodingEngine):
                     emit_telemetry("recovery.started", task_id=task.task_id, operation_id=progress.recovery_episode,
                                    recovery_strategy="native_replan", recovery_attempt=progress.recovery_attempt,
                                    reason_code="continued_engineering_stall")
-                if review_coding:
+                if review_coding and not stall_review_applied:
                     review_stall = "settled_decisions_without_engineering_outcome"
                 return engineering_feedback()
             meaningful = any(item.meaningful for item in observations)
@@ -1371,6 +1377,7 @@ class InternalCodingEngine(CodingEngine):
                                completion_impact="terminal_decision_required" if decision == "exhausted" else "continuing")
                 progress.recovery_episode = ""
                 recovery_started = None
+                stall_review_applied = False
             if decision == "exhausted":
                 no_progress_result_required = True
                 if investigation and not adaptive_mode:
@@ -1383,7 +1390,7 @@ class InternalCodingEngine(CodingEngine):
             elif decision == "replan":
                 progress.recovery_episode = "coding-recovery-" + uuid.uuid4().hex
                 recovery_started = time.monotonic()
-                if review_coding:
+                if review_coding and not stall_review_applied:
                     review_stall = "settled_actions_did_not_advance_the_assignment"
                 emit_telemetry("recovery.started", task_id=task.task_id, operation_id=progress.recovery_episode,
                                recovery_strategy="native_replan", recovery_attempt=progress.recovery_attempt,
@@ -1506,6 +1513,9 @@ class InternalCodingEngine(CodingEngine):
                     reused_ranges += reused
                     if fingerprint and progress.already_displayed(fingerprint) and not observed.meaningful:
                         result = {"ok": True, "reused": True, "path": result.get("path"),
+                                  "sha256": result.get("sha256"),
+                                  "source_evidence": result.get("source_evidence"),
+                                  "start_line": result.get("start_line"), "end_line": result.get("end_line"),
                                   "repository_evidence_refs": result.get("repository_evidence_refs", []),
                                   "summary": "Identical observation already present in this assignment. Use the earlier result."}
                     elif realtime_projection and name in FILE_EVIDENCE_READS | {"read_symbol", "context_read_artifact"} and result.get("reused"):
@@ -1600,6 +1610,7 @@ class InternalCodingEngine(CodingEngine):
                     })
             elif notice:
                 messages.append(UserMessage(notice))
+            start_stall_review()
             if realtime_write_progress and last_result_index is not None:
                 emit_telemetry("coding.evidence", task_id=task.task_id, operation_id=messages[last_result_index].tool_call_id,
                                engine="internal", source_ranges_reused=reused_ranges,
@@ -1697,11 +1708,14 @@ class InternalCodingEngine(CodingEngine):
         previous_directive = ""
 
         def source_key():
-            return canonical_digest([progress_goal, progress.edit_sources, progress.edit_ranges,
-                                     session.state.changed_files, progress.recovery_episode])
+            # Additional ranges of an already retained revision, or the start of
+            # a recovery episode, are not a new stall-review context. Re-review
+            # when a target first arrives or the file revision changes.
+            return canonical_digest([progress_goal, progress.edit_sources,
+                                     session.state.changed_files])
 
         async def apply_ready_reviews():
-            nonlocal review_stall, previous_directive
+            nonlocal review_stall, previous_directive, stall_review_applied, stall_review_source_key
             coordinator = background_review()
             if coordinator is None:
                 return None
@@ -1734,6 +1748,9 @@ class InternalCodingEngine(CodingEngine):
                         }, ensure_ascii=False)
                 guidance = decision.guidance() if point == "stalled" else decision.summary
                 if point == "stalled":
+                    stall_review_applied = True
+                    stall_review_source_key = source_key()
+                    review_stall = ""
                     previous_directive = guidance[:1000]
                     progress.previous_directives.append(previous_directive)
                     try:
@@ -1753,9 +1770,63 @@ class InternalCodingEngine(CodingEngine):
             if applied:
                 checkpoint()
             elif (progress.recovering and review_coding and not review_stall
+                  and not stall_review_applied
                   and coordinator is not None and not coordinator.in_flight("stalled")):
                 review_stall = "advisory_review_unavailable"
             return None
+
+        def stall_review_observation():
+            return {
+                "reason": review_stall,
+                "objective": progress_goal,
+                "acceptance_criteria": list(task.acceptance_criteria),
+                "recent_findings": [row["assessment"]["reason"] for row in progress.recent[-8:]],
+                "recovery_attempt": progress.recovery_attempt,
+                "inspection_rounds": progress.inspection_streak,
+                "duplicate_observations": progress.duplicate_observations,
+                "failed_attempts": progress.failed_attempts,
+                "previous_directive": previous_directive,
+                "previous_directives": list(progress.previous_directives),
+                "decisions_since_outcome": progress.decisions_without_outcome,
+                "first_edit_selected": first_edit_selected,
+                "first_actionable_source_at": progress.first_actionable_source_at,
+                "implementation_readiness": implementation_readiness(progress, session.state),
+                "exact_source_ranges": dict(progress.edit_ranges),
+                "source_coverage": coverage_observation(
+                    progress, session.state,
+                    coverage=session.dispatcher._coverage_index() if hasattr(session.dispatcher, "_coverage_index") else None,
+                ),
+                "source_revisions": {path: progress.edit_sources.get(path) for path in list(progress.edit_sources)[-8:]},
+                "changed_files": list(session.state.changed_files),
+                "recent_searches_and_reads": [
+                    row.get("tool") for row in session.state.executed_operations[-12:]
+                ],
+                "write_allowed": bool(realtime_write_progress),
+                "working_context": working_context_summary(progress, session.state),
+                "verification_status": (session.state.verification_results[-1] if session.state.verification_results else {}),
+                "peer_capacity": {
+                    "consultation_enabled": bool(getattr(self, "advisory_inbox", None)),
+                },
+                "paths": list(progress.edit_sources)[-8:],
+            }
+
+        def start_stall_review():
+            nonlocal review_stall, review_snapshot, stall_review_source_key
+            if not (review_coding and review_stall and not (
+                    stall_review_applied and review_stall in {
+                        "settled_decisions_without_engineering_outcome",
+                        "settled_actions_did_not_advance_the_assignment",
+                        "advisory_review_unavailable",
+                    })):
+                return
+            if coordinator := background_review():
+                if not coordinator.in_flight("stalled"):
+                    observation = stall_review_observation()
+                    review_snapshot = source_key()
+                    stall_review_source_key = review_snapshot
+                    observation["source_key"] = review_snapshot
+                    coordinator.start("stalled", observation)
+                    review_stall = ""
 
         while usage_estimates_only or turn < max_turns:
             if cancel_ev.is_set():
@@ -1769,54 +1840,17 @@ class InternalCodingEngine(CodingEngine):
                 actionable_source = progress.actionable_source(workspace.worktree_path, scope=scope)
             if applied := await apply_ready_reviews():
                 return applied
-            if review_coding and review_stall:
-                observation = {
-                    "reason": review_stall,
-                    "objective": progress_goal,
-                    "acceptance_criteria": list(task.acceptance_criteria),
-                    "recent_findings": [row["assessment"]["reason"] for row in progress.recent[-8:]],
-                    "recovery_attempt": progress.recovery_attempt,
-                    "inspection_rounds": progress.inspection_streak,
-                    "duplicate_observations": progress.duplicate_observations,
-                    "failed_attempts": progress.failed_attempts,
-                    "previous_directive": previous_directive,
-                    "previous_directives": list(progress.previous_directives),
-                    "decisions_since_outcome": progress.decisions_without_outcome,
-                    "first_edit_selected": first_edit_selected,
-                    "first_actionable_source_at": progress.first_actionable_source_at,
-                    "implementation_readiness": implementation_readiness(progress, session.state),
-                    "exact_source_ranges": dict(progress.edit_ranges),
-                    "source_coverage": coverage_observation(
-                        progress, session.state,
-                        coverage=session.dispatcher._coverage_index() if hasattr(session.dispatcher, "_coverage_index") else None,
-                    ),
-                    "source_revisions": {path: progress.edit_sources.get(path) for path in list(progress.edit_sources)[-8:]},
-                    "changed_files": list(session.state.changed_files),
-                    "recent_searches_and_reads": [
-                        row.get("tool") for row in session.state.executed_operations[-12:]
-                    ],
-                    "write_allowed": bool(realtime_write_progress),
-                    "working_context": working_context_summary(progress, session.state),
-                    "verification_status": (session.state.verification_results[-1] if session.state.verification_results else {}),
-                    "peer_capacity": {
-                        "consultation_enabled": bool(getattr(self, "advisory_inbox", None)),
-                    },
-                    "paths": list(progress.edit_sources)[-8:],
-                }
-                if coordinator := background_review():
-                    if not coordinator.in_flight("stalled"):
-                        review_snapshot = source_key()
-                        observation["source_key"] = review_snapshot
-                        coordinator.start("stalled", observation)
-                        review_stall = ""
-                else:
-                    decision = await settled_thread(review_coding, "stalled", observation)
-                    review_stall = ""
-                    guidance = decision.guidance() if hasattr(decision, "guidance") else decision.summary
-                    messages.append(UserMessage(f"Main coding review ({decision.action.value}): {guidance}"))
-                    checkpoint()
-                    if outcome := decision.terminal_coding_result():
-                        return json.dumps(outcome, ensure_ascii=False)
+            start_stall_review()
+            if review_coding and review_stall and background_review() is None:
+                observation = stall_review_observation()
+                decision = await settled_thread(review_coding, "stalled", observation)
+                review_stall = ""
+                stall_review_applied = True
+                guidance = decision.guidance() if hasattr(decision, "guidance") else decision.summary
+                messages.append(UserMessage(f"Main coding review ({decision.action.value}): {guidance}"))
+                checkpoint()
+                if outcome := decision.terminal_coding_result():
+                    return json.dumps(outcome, ensure_ascii=False)
             if adaptive_mode and no_progress_result_required and not recovery_result_announced:
                 messages.append(UserMessage(recovery_result_instruction))
                 recovery_result_announced = True

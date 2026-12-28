@@ -137,6 +137,25 @@ def validate_assignment(board, task_id, *, expected=None):
         raise PermissionError("Task scope, objective, requirements, or dependencies changed; obtain a new coding assignment")
 
 
+def refresh_assignment_evidence(board, task_id: str) -> None:
+    """Keep the admitted assignment aligned with recorded evidence requirements."""
+    task = board.get_task(task_id)
+    if not task.coding_assignment:
+        return
+    assignment = CodingAssignment.model_validate(task.coding_assignment)
+    requirements = tuple(EvidenceRequirement.model_validate(item) for item in task.evidence_requirements)
+    refs = tuple(dict.fromkeys([
+        *assignment.evidence,
+        *(EvidenceRef.model_validate(ref) for ref in task.evidence_refs),
+        *(ref for requirement in requirements for ref in requirement.evidence),
+    ]))
+    if assignment.requirements == requirements and assignment.evidence == refs:
+        return
+    board.update_task(task_id, coding_assignment=assignment.model_copy(
+        update={"requirements": requirements, "evidence": refs},
+    ).model_dump(mode="json"))
+
+
 def evidence_context(board, task, *, query=""):
     return board.evidence_board(root=Path(task.execution_repo_root or board.store.root),
         repository_id=task.primary_repository_id).query(EvidenceQuery(

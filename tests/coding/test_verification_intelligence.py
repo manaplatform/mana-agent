@@ -156,6 +156,35 @@ def test_passing_one_unrelated_check_is_not_sufficient(tmp_path):
         assert "mandatory" in reason.lower() or "broader" in reason
 
 
+def test_independent_receipts_cover_combined_changes_together():
+    receipts = [
+        {"argv": ["python", "-c", "import a; assert a.VALUE == 2"], "passed": True, "exit_code": 0,
+         "purpose": "acceptance", "source_versions": {"a.py": "a2"}, "input_versions": {"a.py": "a2"}},
+        {"argv": ["python", "-c", "import b; assert b.VALUE == 2"], "passed": True, "exit_code": 0,
+         "purpose": "acceptance", "source_versions": {"b.py": "b2"}, "input_versions": {"b.py": "b2"}},
+    ]
+    sufficient, outcome, _ = assess_sufficiency(
+        receipts,
+        {"mandatory_tests": [], "selected_tests": [], "incomplete_coverage": False, "risk_level": "targeted",
+         "escalation": "none", "changes": [
+             {"path": "a.py", "task_owned": True}, {"path": "b.py", "task_owned": True},
+         ]},
+        source_versions={"a.py": "a2", "b.py": "b2"},
+    )
+    assert sufficient is True
+    assert outcome == "verified"
+    partial, partial_outcome, _ = assess_sufficiency(
+        receipts[:1],
+        {"mandatory_tests": [], "selected_tests": [], "incomplete_coverage": False, "risk_level": "targeted",
+         "escalation": "none", "changes": [
+             {"path": "a.py", "task_owned": True}, {"path": "b.py", "task_owned": True},
+         ]},
+        source_versions={"a.py": "a2", "b.py": "b2"},
+    )
+    assert partial is False
+    assert partial_outcome == "not_executed"
+
+
 def test_stale_receipts_cannot_establish_current_correctness():
     receipts = [{
         "argv": ["python", "-m", "pytest", "-q"], "passed": True, "exit_code": 0,

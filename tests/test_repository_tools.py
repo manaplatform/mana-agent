@@ -293,3 +293,14 @@ def test_search_rejects_explicit_escape_and_listing_filters_protected_paths(tmp_
     })["ok"]
     (checkout / ".env.ts").write_text("StorageAreaUsage\n", encoding="utf-8")
     assert execute_repository_discovery(checkout, "list_files", {"paths": ["."]})["files"] == []
+
+
+def test_list_files_path_alias_normalizes_to_registered_paths():
+    from mana_agent.tools.repository import normalize_discovery_tool_arguments
+
+    assert normalize_discovery_tool_arguments("list_files", {"path": "."}) == {"paths": ["."]}
+    assert normalize_discovery_tool_arguments("list_files", {"paths": ["src"]}) == {"paths": ["src"]}
+    assert normalize_discovery_tool_arguments("read_file", {"path": "app.py"}) == {"path": "app.py"}
+    assert normalize_discovery_tool_arguments("read_symbol", {"path": "app.py", "query": "handler"}) == {
+        "path": "app.py", "query": "handler",
+    }

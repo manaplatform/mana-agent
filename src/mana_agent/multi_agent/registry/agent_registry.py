@@ -117,10 +117,13 @@ class AgentRegistry:
     def resolve_coding_owner(self, actor_id: str = "") -> AgentNode:
         """Return the assigned Coding owner. Extra coding slots must not steal the first node."""
         identity = str(actor_id or "").strip()
-        # Lane and TaskBoard placeholders are not Coding agent identities.
-        if not identity or identity in {"coding_agent", "coding"} or identity.startswith("lane:"):
+        # Lane, TaskBoard, and Main identities are not Coding agent identities.
+        if (not identity or identity in {"coding_agent", "coding", "main", self._default_main_agent_id}
+                or identity.startswith("lane:") or identity.startswith("gateway:")):
             return self.find_by_role(AgentRole.CODING)
         node = self.agents.get(identity)
+        if node is not None and node.role == AgentRole.MAIN and node.state != AgentState.DONE:
+            return self.find_by_role(AgentRole.CODING)
         if node is None or node.role != AgentRole.CODING or node.state == AgentState.DONE:
             raise AgentRegistryError("No live Coding owner for this assignment")
         return node

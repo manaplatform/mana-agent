@@ -79,7 +79,10 @@ python -m pytest -q tests/gateway/test_coding_performance_regressions.py
 - Do not leave adaptive DEBUG gateway fixtures on an unbounded read or check
   loop, and do not require a live checkout verification for those offline
   cases.
-- Do not treat `coding_agent` or `lane:coding` as a live Coding registry ID.
+- Do not treat `coding_agent`, `lane:coding`, `gateway:multi_task`, or Main identities such as `main` as a live Coding registry ID.
+- Do not reissue a settled stall review solely because recovery is still open.
+- Do not start a stall review only after the next Coder action has already run.
+- Do not require one verification receipt to bind every file changed by independent coding assignments.
 - Do not construct a coding `WorkspaceContext` for an in-place checkout
   without `allow_in_place_write=True`.
 - Do not start an AUTO workflow with `requested_effect="read"`.
@@ -101,6 +104,26 @@ User-owned verification:
 
 ```bash
 python -m pytest -q tests/gateway/test_multidimensional_broadcast.py
+```
+
+## Independent assignment receipts did not cover the merged change set
+
+Four independent coding slots each wrote and checked one file. Parent
+completion then failed with `No current qualifying acceptance receipt`
+because assessment required a single receipt to bind every merged changed
+file. Each child receipt bound only its own file.
+
+The permanent fix treats current qualifying receipts as jointly covering the
+task-owned change set when their bound sources together include every
+changed path. A partial subset still cannot complete the parent.
+
+Do not require one verification receipt to bind every file changed by
+independent coding assignments.
+
+User-owned verification:
+
+```bash
+python -m pytest -q tests/gateway/test_multidimensional_broadcast.py::test_four_independent_assignments_use_coding_slots tests/coding/test_verification_intelligence.py::test_independent_receipts_cover_combined_changes_together
 ```
 
 ## Recorded DEBUG stall

@@ -256,9 +256,14 @@ def _scoped_codex_workflow(gateway, monkeypatch):
 
 
 def _codex_inspection_turn(params):
-    assert params["approvalPolicy"] == "never"
-    assert params["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}
-    return "findings" in params["outputSchema"]["properties"]
+    properties = (params.get("outputSchema") or {}).get("properties") or {}
+    inspecting = "findings" in properties
+    if inspecting or "sandboxPolicy" in params:
+        assert params["approvalPolicy"] == "never"
+        assert params["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}
+        return inspecting
+    assert params["sandbox"] in {"read-only", "workspace-write"}
+    return False
 
 
 def _codex_workflow_event(root, thread_id, *, inspecting):

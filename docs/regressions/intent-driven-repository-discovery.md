@@ -147,6 +147,8 @@ selection or authorized expansion.
   arguments before checking their scope or comparing them for duplicates.
 - Never require repository-wide scope to list only top-level files. A broad
   filter alone does not authorize recursive traversal.
+- Never reject a documented discovery `path` alias at ToolRunner admission.
+  Normalize `path` to the registered `paths` array before schema checks.
 - Never register a repository or walk the checkout from coverage ingest on a
   localized read. Ingest only from a hub that already exists.
 

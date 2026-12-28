@@ -70,19 +70,85 @@ Coding identities, so `_repository_reader` and the native engine could not
 bind a live owner. Offline `mode_gateway` fixtures also omitted
 `_execution_registry`, so the activity context had no registry to resolve.
 
-The permanent fix maps empty, `coding`, `coding_agent`, and `lane:*`
-placeholders to the registry's live Coding owner, keeps a missing owner ID
-fail-closed, binds the engine to the activity registry when present, and
-gives `mode_gateway` the same execution registry production uses. Mission
+The permanent fix maps empty, `coding`, `coding_agent`, `lane:*`,
+`gateway:*`, and Main identities such as `main` to the registry's live
+Coding owner, keeps a missing owner ID fail-closed, binds the engine to the
+activity registry when present, and gives `mode_gateway` the same execution
+registry production uses. Compound DEBUG children inherit the parent
+`gateway:multi_task` owner, so investigation must resolve that gateway
+identity to Coding rather than treating it as a live Coding actor. Mission
 review failures stay fail-closed; only stall reviews remain advisory.
 
-Do not treat TaskBoard or lane placeholders as Coding agent IDs, and do not
-swallow a failed Main mission review as advisory guidance.
+Do not treat TaskBoard, lane, gateway, or Main placeholders as Coding agent
+IDs, and do not swallow a failed Main mission review as advisory guidance.
 
 User-owned verification:
 
 ```bash
 python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_chat_gateway.py tests/gateway/test_codex_session_lifecycle.py tests/gateway/test_entry_routing.py tests/gateway/test_coding_performance_regressions.py -k 'coding_owner or coding_path or process_turn or debug or auto'
+python -m pytest -q tests/gateway/test_multi_task_orchestration.py::test_compound_debug_child_uses_the_parent_user_message_and_workflow
+```
+
+## Recovery reissued a settled stall review
+
+A DEBUG recovery replay completed successfully, then failed because Main
+recorded two `stalled` reviews. The first review started after the target
+source arrived. A later read of more lines from the same file revision
+changed the stall source key, so the first review was treated as stale and
+Main was asked again. Continued recovery could also reissue a stall review
+after the first one settled.
+
+The permanent fix keys stall reviews by retained source paths and file
+revisions, records that a stall review already applied in the current
+recovery episode, clears a pending continued-stall request when that review
+settles, skips another continued-stall review after that settlement, and
+only retries when the first review never settled. A later recovery episode,
+a newly arrived target, a changed file revision, or a material diagnostic
+can still request a new stall review.
+
+Do not treat an extra range of an already retained file revision as a new
+stall-review context, and do not request a second stall review merely
+because recovery is still open after the first review settled.
+
+User-owned verification:
+
+```bash
+python -m pytest -q "tests/gateway/test_coding_loop_replay.py::test_feedback_responsive_coding_replay[recovery]"
+```
+
+## Stall guidance arrived after the Coder had already moved on
+
+On 2026-12-29, Main stall-review fixtures failed even though the stall was
+requested. Two identical reads with `max_no_progress_cycles=1` started a
+background stall review only at the beginning of the next Coder turn. The
+Coder could write before that review was drained, the retained source key
+then changed, and the completed review was discarded. A DEBUG refresh
+fixture never stalled at all: `list_files` with the documented `path` alias
+was rejected as an unregistered argument, so the listing never settled.
+Ordinary completion reads with the default no-progress window also emitted
+`settled_decisions_without_engineering_outcome` after two progressing reads.
+
+The permanent fix starts the stall review as soon as the settled reads
+stall, keys that review by retained source paths and file revisions, allows
+another stall review when a target first arrives, and admits `path` as the
+registered `paths` alias for discovery tools. A retained-target stall now
+requires a non-meaningful inspection streak at least as long as the
+configured no-progress window. Missing-evidence resume also copies the
+current evidence requirements onto the admitted coding assignment so
+`validate_assignment` does not reject requirement drift. Identical reused
+reads keep `sha256` and `source_evidence`. A failed Main mission review
+still raises.
+
+Do not start a stall review only after the next Coder action has already
+run, do not reject a documented discovery `path` alias at admission, and do
+not stall an ordinary progressing completion read under the default
+no-progress window.
+
+User-owned verification:
+
+```bash
+venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'main_coding_review_returns_completion or main_coding_review_refreshes or main_coding_review_escalates or implementation_resumes_exact_step or debug_mode_activity_keeps_the_frontend_turn'
+venv/bin/python -m pytest -q tests/test_repository_tools.py::test_list_files_path_alias_normalizes_to_registered_paths
 ```
 
 ## Main review used a null Ask-agent model

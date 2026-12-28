@@ -34,6 +34,7 @@ from mana_agent.coding.models import AgentEvent, ISOLATED_CHECK_TOOL, WorkspaceC
 from mana_agent.multi_agent.core.types import AgentRole, AgentState
 from mana_agent.multi_agent.queue.locks import LockTable
 from mana_agent.multi_agent.tools.operation_policy import OperationPolicy, validate_arguments
+from mana_agent.tools.repository import normalize_discovery_tool_arguments
 from mana_agent.multi_agent.tools.tool_request import ToolOperationRequest
 from mana_agent.multi_agent.tools.tool_result import (
     FileMutationEvidence,
@@ -499,7 +500,8 @@ class ToolRunnerAgent:
             agent_id=self.authority.worker_id, decision_id=decision_id, tool_call_id=call_id,
             operation_id=call_id, operation_attempt_id=call_id,
             attempt_id=str(getattr(context, "attempt_id", "") or ""),
-            attempt_generation=int(getattr(context, "attempt_generation", 0)), tool_name=name, arguments=copy.deepcopy(arguments),
+            attempt_generation=int(getattr(context, "attempt_generation", 0)), tool_name=name,
+            arguments=copy.deepcopy(normalize_discovery_tool_arguments(name, arguments)),
             tool_identity=registration.identity if registration else "",
             registration_revision=registration.revision if registration else "",
             invocation_mode=invocation_mode or self.authority.invocation_mode,

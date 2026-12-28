@@ -490,7 +490,11 @@ class AdaptiveProgress:
             return None
         self.cycles += 1
         fast_stall = self.cycles >= max_cycles and all(item.ineffective for item in settled)
-        retained_target = bool(self.edit_sources) and self.inspection_streak >= 2
+        retained_target = (
+            bool(self.edit_sources)
+            and self.inspection_streak >= max(2, max_cycles)
+            and all(not item.meaningful for item in settled)
+        )
         if fast_stall or retained_target or self.decisions_without_outcome >= 2 * max_cycles:
             self.recovering = True
             self.cycles = self.decisions_without_outcome

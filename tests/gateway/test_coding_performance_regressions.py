@@ -83,6 +83,9 @@ def test_coding_owners_retain_distinct_identities(monkeypatch):
     assert registry.resolve_coding_owner("coding_agent").role == AgentRole.CODING
     assert registry.resolve_coding_owner("lane:coding").role == AgentRole.CODING
     assert registry.resolve_coding_owner("").agent_id == primary.agent_id
+    assert registry.resolve_coding_owner("main").agent_id == primary.agent_id
+    assert registry.resolve_coding_owner("gateway:multi_task").agent_id == primary.agent_id
+    assert registry.resolve_coding_owner(registry.find_by_role(AgentRole.MAIN).agent_id).agent_id == primary.agent_id
 
 
 def test_repeated_inspection_cannot_indefinitely_defer_recovery():

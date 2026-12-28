@@ -6,6 +6,33 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-29 — Finish the remaining Main-review and discovery regressions
+  from the AUTO/DEBUG loop. A stall review now starts as soon as the settled
+  reads stall, so Main guidance can reach the Coder before the next mutation.
+  Extra ranges of an already retained revision stay outside the stall source
+  key, a newly arrived target can request another stall review, and ordinary
+  progressing reads with the default no-progress window do not stall.
+  Discovery admission accepts the documented `list_files` `path` alias,
+  missing-evidence resume refreshes the admitted coding assignment, identical
+  reused reads keep their source stamps, and a failed Main mission review
+  stays fail-closed. User verification is
+  `venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_coding_loop_replay.py tests/gateway/test_coding_performance_regressions.py tests/coding/test_adaptive_progress.py tests/test_repository_tools.py::test_list_files_path_alias_normalizes_to_registered_paths`.
+  [Debug and Plan contracts](docs/regressions/debug-plan-execution-contract.md),
+  [intent-driven discovery](docs/regressions/intent-driven-repository-discovery.md),
+  [broadcast](docs/regressions/multidimensional-agent-broadcast.md).
+
+- 2026-12-28 — Finish remaining AUTO/DEBUG coding regressions after the
+  owner-resolution pass. Main and activity identities such as `main` resolve
+  and `gateway:multi_task` resolve to the live Coding owner, a settled stall
+  review is not immediately reissued while recovery continues, independent
+  assignment receipts can
+  jointly cover the merged change set, Codex lifecycle fixtures accept
+  ordinary `sandbox` turns, and the no-progress blocker fixture matches the
+  current `submit_coding_result` recovery instruction. User verification is
+  `python -m pytest -q tests/test_internal_coding_engine_workflow.py::test_adaptive_coding_reports_blocker_after_repeated_reads tests/gateway/test_codex_session_lifecycle.py::test_new_conversation_after_completed_codex_work_uses_thread_start tests/gateway/test_coding_loop_replay.py::test_feedback_responsive_coding_replay[recovery] tests/gateway/test_multi_task_orchestration.py::test_compound_debug_child_uses_the_parent_user_message_and_workflow tests/gateway/test_multidimensional_broadcast.py::test_four_independent_assignments_use_coding_slots tests/gateway/test_coding_performance_regressions.py::test_coding_owners_retain_distinct_identities tests/coding/test_verification_intelligence.py::test_independent_receipts_cover_combined_changes_together`.
+  [Debug and Plan contracts](docs/regressions/debug-plan-execution-contract.md),
+  [broadcast](docs/regressions/multidimensional-agent-broadcast.md).
+
 - 2026-12-28 — Restore coding-owner resolution, scoped-search settlement, and
   localized discovery after the assigned-owner and source-reuse changes.
   TaskBoard placeholders such as `coding_agent` and `lane:coding` resolve to

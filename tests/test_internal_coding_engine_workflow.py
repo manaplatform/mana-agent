@@ -377,7 +377,7 @@ def test_adaptive_coding_reports_blocker_after_repeated_reads(tmp_path):
                 return SimpleNamespace(tool_calls=[{
                     "id": f"read-{self.turns}", "name": "read_file", "args": {"path": "a.py"},
                 }])
-            assert f"The only offered tool is {CODING_RESULT_TOOL}" in messages[-1].content
+            assert f"Report the outcome through {CODING_RESULT_TOOL} by itself" in messages[-1].content
             assert "concrete blocker" in messages[-1].content
             return SimpleNamespace(tool_calls=[{
                 "id": "blocked", "name": CODING_RESULT_TOOL,

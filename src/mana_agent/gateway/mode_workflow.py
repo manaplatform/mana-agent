@@ -2336,6 +2336,8 @@ class ModeWorkflow:
                     raise RuntimeError("The selected evidence has already been applied to this requirement.")
                 knowledge.link(child.task_id, decision.evidence)
                 self.board.update_task(child.task_id, evidence_requirements=requirements)
+                from mana_agent.repository_evidence.tasks import refresh_assignment_evidence
+                refresh_assignment_evidence(self.board, child.task_id)
             else:
                 newly_bound = False
                 if discovery_stop and not additions:
@@ -2598,7 +2600,8 @@ class ModeWorkflow:
                 if inspection["no_progress"] >= self.gateway._autonomous_controller.config.max_no_progress_cycles:
                     inspection["stop"] = "Repository reads stopped yielding new evidence."
                 reused = len(reused_evidence_ids)
-                title = f"Returned {returned} repository observations" if selected else "Reused repository observations"
+                title = (f"Returned {returned} repository operation{'s' if returned != 1 else ''}"
+                         if selected else "Reused repository observations")
                 new_count = f"{new_evidence} new observation{'s' if new_evidence != 1 else ''}"
                 reused_count = f"{reused} saved observation{'s' if reused != 1 else ''}"
                 summary = f"Recorded {new_count} and reused {reused_count}."
@@ -3879,6 +3882,8 @@ class ModeWorkflow:
                 raise ValueError("The coding continuation contains protected material or an invalid checkpoint")
             self.board.update_task(child_id, missing_evidence=[gap.model_dump(mode="json")],
                 evidence_requirements=[gap.requirement.model_dump(mode="json")])
+            from mana_agent.repository_evidence.tasks import refresh_assignment_evidence
+            refresh_assignment_evidence(self.board, child_id)
             state["pending_repository_evidence"] = gap.model_dump(mode="json")
             state.setdefault("coding_continuations", {})[child_id] = continuation
             self._persist(task_id, state)

@@ -1017,6 +1017,7 @@ def verification_assessment(
     covered = set()
     unresolved_failure = set()
     passing_checks: dict[tuple, bool] = {}
+    qualifying_bounds: set[str] = set()
     stale = unavailable = failed = False
     for row in receipts:
         if "tool" in row and row["tool"] != ISOLATED_CHECK_TOOL:
@@ -1044,13 +1045,17 @@ def verification_assessment(
         # Recognized pytest runs with missing per-test outcomes have unknown coverage.
         # Preserve project-specific acceptance commands for tasks without named tests.
         reported = pytest_arguments(receipt["argv"]) is None or bool(execution["verified_scope"])
-        passing_checks[check_identity(receipt)] = (
-            reported and changed_sources <= bound_sources
-            and qualifies_for_completion(receipt, require_runtime=bool(scope.get("requires_runtime")))
+        qualifies = (
+            reported and qualifies_for_completion(receipt, require_runtime=bool(scope.get("requires_runtime")))
         )
+        passing_checks[check_identity(receipt)] = qualifies and changed_sources <= bound_sources
+        if qualifies:
+            qualifying_bounds.update(bound_sources)
         unavailable |= receipt.get("verification_available") is False or receipt.get("exit_code") in {None, 126, 127}
         failed |= receipt.get("passed") is False
-    any_pass = any(passing_checks.values())
+    any_pass = any(passing_checks.values()) or (
+        bool(qualifying_bounds) and changed_sources <= qualifying_bounds
+    )
     missing = required - covered
     unresolved = bool(scope.get("unresolved_requirement"))
     sufficient = not unresolved and (not missing if required else any_pass)

@@ -119,11 +119,15 @@ class BackgroundCodingReview:
             matches = [
                 future for key, future in self._futures.items()
                 if self._points.get(key) == point and future.done() and not future.cancelled()
-                and future.exception() is None
             ]
         if not matches:
             return None
-        return matches[-1].result()
+        latest = matches[-1]
+        if latest.exception() is not None:
+            if point in ADVISORY_POINTS:
+                return None
+            latest.result()
+        return latest.result()
 
     def in_flight(self, point: str) -> bool:
         with self._lock:
