@@ -326,6 +326,21 @@ venv/bin/python -m pytest -q tests/llm/test_engine.py -k invalid_media_request
 The fixtures cover correction and repeated rejection for native structured
 output and decision tools. The agent did not run them or replay the live turn.
 
+On 2026-12-28, a coding request failed after one correction. The first
+`qwen3.8-flash` tool call put coding workflow fields at the decision root.
+The correction then failed with `Use null for media_request when route is
+not media.` The selected route was not media. An empty object is the unused
+nullable field, not a media operation. Non-media routes now treat `{}` as
+absent. A populated media operation on another route remains invalid.
+
+**Do not reintroduce** treating an empty unused `media_request` as a media
+operation, or accepting a populated media operation on another route.
+
+```sh
+python -m pytest -q tests/gateway/test_entry_routing.py -k empty_media_request
+python -m pytest -q tests/llm/test_engine.py -k invalid_media_request
+```
+
 ## Mode decision tool argument regression
 
 On 2026-11-19 at 22:30 Tehran time, workflow `task_20261119_000017`

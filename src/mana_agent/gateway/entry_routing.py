@@ -353,8 +353,11 @@ class EntryRoutingOutput(_StrictRoutingOutput):
     @classmethod
     def validate_media_route(cls, value: Any, info: ValidationInfo) -> Any:
         route = info.data.get("route")
-        if route == "media" and value is None:
+        # Models often emit {} for an unused nullable object. That is absence, not a media operation.
+        if route == "media" and value in (None, {}):
             raise PydanticCustomError("entry_route_media_request", "Provide a complete media_request for route=media.")
+        if route != "media" and value == {}:
+            return None
         if route is not None and route != "media" and value is not None:
             raise PydanticCustomError("entry_route_media_request", "Use null for media_request when route is not media.")
         return value

@@ -6,6 +6,13 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-28 — Accept an empty `media_request` object on a non-media entry
+  route as an unused field. A coding decision no longer fails after correction
+  when the model sends `{}` instead of null. A populated media operation on
+  another route is still rejected. User verification is
+  `python -m pytest -q tests/gateway/test_entry_routing.py -k empty_media_request tests/llm/test_engine.py -k invalid_media_request`.
+  [Media request on a non-media route](docs/regressions/debug-plan-execution-contract.md).
+
 - 2026-12-28 — Collect `tests/evals/test_broadcast_comparison.py` without
   requiring `tests/gateway` to already be on `sys.path`. The comparison module
   now loads the gateway fixture modules from their actual directory. User

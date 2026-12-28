@@ -1570,6 +1570,47 @@ def test_entry_route_required_sources_schema_requires_at_least_one_source() -> N
     assert schema["properties"]["required_sources"]["minItems"] == 1
 
 
+def test_non_media_route_treats_empty_media_request_as_absent() -> None:
+    from pydantic import ValidationError
+
+    decision = EntryRoutingOutput.model_validate({
+        "route": "coding",
+        "confidence": 0.9,
+        "reason": "The user requested a repository repair.",
+        "required_sources": ["repository"],
+        "runtime_capability_change": False,
+        "media_request": {},
+        "coding_workflow": {
+            "mode": "debug",
+            "objective": "Use recon for OS detection.",
+            "reason": "The scan path is slow.",
+            "investigation_scope": "os-detect",
+            "expected_result": "Scan uses recon.",
+            "risk_and_uncertainty": "The call site is unknown.",
+            "verification_requirements": ["Replay the scan."],
+            "requested_effect": "write",
+        },
+    })
+    assert decision.route == "coding"
+    assert decision.media_request is None
+    with pytest.raises(ValidationError, match="Use null for media_request"):
+        EntryRoutingOutput.model_validate({
+            "route": "conversation",
+            "confidence": 0.9,
+            "reason": "Answer in chat.",
+            "required_sources": ["none"],
+            "media_request": {"operation": "voice.generate", "text": "Hello"},
+        })
+    with pytest.raises(ValidationError, match="Provide a complete media_request"):
+        EntryRoutingOutput.model_validate({
+            "route": "media",
+            "confidence": 0.9,
+            "reason": "Generate speech.",
+            "required_sources": ["media"],
+            "media_request": {},
+        })
+
+
 @pytest.mark.parametrize("reason_fields", [{}, {"reason": ""}, {"reason": " \t\n"}])
 def test_entry_route_reason_repairs_unstructured_model_output(reason_fields: dict[str, str]) -> None:
     calls = []
