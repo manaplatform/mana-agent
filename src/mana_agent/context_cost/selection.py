@@ -63,6 +63,8 @@ class RealtimeCodingContext:
     selected: ContextSelection | None = field(default=None, init=False)
     prior_call_ids: frozenset[str] = field(default_factory=frozenset, init=False)
     mandatory_only: bool = False
+    retained_source: tuple[dict, ...] = ()
+    restore_budget_chars: int = 12_000
 
 
 @dataclass(slots=True)
@@ -214,8 +216,24 @@ def select_context(
     started = perf_counter()
     before = estimated_before if estimated_before is not None else fixed_tokens + sum(map(count, messages))
     if before <= budget and not context.mandatory_only:
-        return ContextSelection(messages, before, before, budget, 0, 0, {},
-                                (perf_counter() - started) * 1000)
+        view = messages
+        restored = 0
+        reasons: dict[str, int] = {}
+        if context.retained_source:
+            from mana_agent.coding.working_context import restore_retained_source
+
+            view, restored = restore_retained_source(
+                messages, retained_rows=context.retained_source, focus_paths=tuple(context.relevant_paths),
+                budget_chars=context.restore_budget_chars,
+            )
+            if restored:
+                reasons["restored_retained_source"] = restored
+        after = fixed_tokens + sum(map(count, view))
+        if after > budget:
+            view, after, restored = messages, before, 0
+            reasons.pop("restored_retained_source", None)
+        return ContextSelection(view, before, after, budget, 0, 0, reasons,
+                                (perf_counter() - started) * 1000, 0, restored)
     groups = list(_groups(messages, prefix, context, count))
     required = [group for group in groups if group.protected]
     protected = sum(group.tokens for group in required)
@@ -259,8 +277,18 @@ def select_context(
         if writes:
             reasons["lossless_projection"] += 1
     view = [message for index in sorted(selected) for message in selected[index]]
+    restored = 0
+    if context.retained_source:
+        from mana_agent.coding.working_context import restore_retained_source
+
+        view, restored = restore_retained_source(
+            view, retained_rows=context.retained_source, focus_paths=tuple(context.relevant_paths),
+            budget_chars=context.restore_budget_chars,
+        )
+        if restored:
+            reasons["restored_retained_source"] += restored
     after = fixed_tokens + sum(map(count, view))
     source_cache_hits = sum(bool(row.get("cache_hit") or row.get("reused"))
-                            for group in groups for row in group.observations)
+                            for group in groups for row in group.observations) + restored
     return ContextSelection(view, before, after, budget, len(required), retained_optional,
                             dict(reasons), (perf_counter() - started) * 1000, artifact_writes, source_cache_hits)

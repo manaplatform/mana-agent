@@ -318,6 +318,130 @@ def retrieve_coding_context(operation, selection: CodingContextSelection) -> dic
             "next_offset": min(end, len(raw)), "has_more": end < len(raw)}
 
 
+def restore_retained_source(messages, *, retained_rows, focus_paths=(), budget_chars=12_000):
+    """Restore omitted authorized source into the selected model context.
+
+    Runtime storage can still hold exact ranges after compression. Restore the
+    minimum decision-critical text instead of asking the model to recover it.
+    """
+    if not retained_rows:
+        return messages, 0
+    restored = 0
+    remaining = max(0, int(budget_chars))
+    updated = []
+    priority = [path for path in focus_paths if path]
+    for message in messages:
+        content = getattr(message, "content", None)
+        if not isinstance(content, str) or remaining <= 0:
+            updated.append(message)
+            continue
+        try:
+            payload = json.loads(content)
+        except (TypeError, ValueError):
+            updated.append(message)
+            continue
+        if not isinstance(payload, dict):
+            updated.append(message)
+            continue
+        changed = False
+        rows = []
+        if isinstance(payload.get("source_evidence"), dict) or payload.get("path"):
+            rows.append(payload)
+        if isinstance(payload.get("files"), list):
+            rows.extend(row for row in payload["files"] if isinstance(row, dict))
+        for row in rows:
+            path = (row.get("source_evidence") or {}).get("path") or row.get("path")
+            omitted = row.get("omitted_ranges") or []
+            missing_content = not isinstance(row.get("content"), str) or row.get("context_truncated")
+            if not path or not (missing_content or omitted or payload.get("reused") and "content" not in row):
+                continue
+            if priority and path not in priority and not any(path.startswith(item + "/") for item in priority):
+                if restored:
+                    continue
+            candidates = [item for item in retained_rows if item.get("path") == path and isinstance(item.get("content"), str)]
+            if not candidates:
+                continue
+            start = row.get("start_line") or min(item.get("start_line") or 1 for item in candidates)
+            end = row.get("end_line") or max(item.get("end_line") or 0 for item in candidates)
+            lines = {}
+            digest = row.get("sha256") or (row.get("source_evidence") or {}).get("sha256")
+            for item in candidates:
+                if digest and item.get("sha256") and item["sha256"] != digest:
+                    continue
+                first, last = item.get("start_line"), item.get("end_line")
+                if type(first) is not int or type(last) is not int:
+                    continue
+                retained = item["content"].splitlines(keepends=True)
+                for number in range(first, last + 1):
+                    offset = number - first
+                    if 0 <= offset < len(retained):
+                        lines[number] = retained[offset]
+            if type(start) is not int or type(end) is not int or any(number not in lines for number in range(start, end + 1) if end >= start):
+                continue
+            text = "".join(lines[number] for number in range(start, end + 1)) if end >= start else ""
+            if len(text) > remaining:
+                text = text[:remaining]
+                row["truncated"] = True
+                row["coverage"] = "incomplete"
+            else:
+                row.pop("omitted_ranges", None)
+                row.pop("source_preview", None)
+                row.pop("context_truncated", None)
+                row["complete"] = row.get("complete") or (start == 1 and end == (row.get("total_lines") or end))
+                row["coverage"] = "file" if row.get("complete") else "range"
+            row["content"] = text
+            row["restored_from_retained"] = True
+            remaining -= len(text)
+            restored += 1
+            changed = True
+        if payload.get("reused") and "content" not in payload and payload.get("path"):
+            path = payload["path"]
+            candidates = [item for item in retained_rows if item.get("path") == path]
+            if candidates and isinstance(candidates[-1].get("content"), str):
+                payload["content"] = candidates[-1]["content"][:remaining]
+                payload["restored_from_retained"] = True
+                payload.pop("summary", None)
+                remaining -= len(payload["content"])
+                restored += 1
+                changed = True
+        if changed:
+            updated.append(message.model_copy(update={"content": json.dumps(payload, ensure_ascii=False)}))
+        else:
+            updated.append(message)
+    return updated, restored
+
+
+def coverage_observation(progress, execution_state, coverage=None) -> dict:
+    """Compact supervision facts about source coverage and cross-tool repetition."""
+    files = list(dict.fromkeys([*progress.edit_sources, *progress.relevant_paths]))
+    ranges = {path: progress.edit_ranges.get(path) or progress.ranges.get(path) or [] for path in files[-12:]}
+    reused = 0
+    missing = 0
+    snapshot = coverage.snapshot() if coverage is not None and hasattr(coverage, "snapshot") else {}
+    reused = int(snapshot.get("reused_lines") or 0)
+    for row in snapshot.get("files") or ():
+        covered = {(start, end) for start, end in row.get("ranges") or ()}
+        observed = {(span[0], span[1]) for span in ranges.get(row.get("path"), ()) if len(span) >= 2}
+        missing += max(0, len(observed - covered))
+    return {
+        "unique_files_observed": len(files),
+        "current_exact_source_ranges": ranges,
+        "duplicate_source_requests": int(getattr(progress, "duplicate_observations", 0) or 0),
+        "cross_tool_equivalent_requests": int(getattr(progress, "cross_tool_equivalent_requests", 0) or 0),
+        "source_coverage_gained": sum(len(spans) for spans in ranges.values()),
+        "reused_source_lines": reused,
+        "missing_source_lines": missing,
+        "time_since_actionable_source": progress.first_actionable_source_at,
+        "model_requests_since_last_mutation": int(getattr(progress, "decisions_without_outcome", 0) or 0),
+        "previous_edit_readiness_directives": list(getattr(progress, "previous_directives", ()) or ())[-4:],
+        "unresolved_implementation_questions": [
+            row.get("assessment", {}).get("reason") for row in getattr(progress, "recent", ())[-6:]
+            if not row.get("positive")
+        ],
+        "changed_files": list(getattr(execution_state, "changed_files", ()) or ()),
+    }
+
+
 def implementation_readiness(progress, execution_state) -> str:
     """Describe current scoped observations without certifying an edit or granting access."""
     fields = []

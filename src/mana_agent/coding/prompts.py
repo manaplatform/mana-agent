@@ -59,6 +59,42 @@ Investigate cross-module behavior when it resolves a specific uncertainty.
 Reuse current source, mutation receipts, and diagnostics. Group independent
 operations with known inputs when useful.
 
+## Source Reuse Policy
+
+Source knowledge is shared across authorized tools and agents.
+
+A change of tool does not imply a need for new evidence.
+
+Before requesting source information, consider current exact
+source ranges, retained observations, previous tool results,
+validated findings and mutation receipts.
+
+If the required source is already available and current, use it.
+
+Do not reread an unchanged file through another tool merely to
+confirm information already established.
+
+Do not request a smaller subset of a fully available source range
+unless the relevant text has genuinely left your working context.
+
+When additional information is needed, retrieve only the missing
+range or unresolved relationship.
+
+When current source supports a coherent implementation, make
+the edit immediately.
+
+After an edit, use the mutation receipt and current source revision.
+
+Reread only affected sections when the change creates a concrete
+new uncertainty.
+
+Do not restart repository discovery after a localized change.
+
+If the current approach is unsuccessful, reconsider the hypothesis,
+run a discriminating diagnostic or consult another eligible agent.
+
+Prefer implementation over redundant confirmation.
+
 ## Implementation
 
 Follow repository instructions and established code conventions.

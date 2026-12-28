@@ -255,6 +255,36 @@ def _rows(value) -> list[dict]:
     return [row for row in value[:_ROWS_LIMIT] if isinstance(row, dict)] if isinstance(value, list) else []
 
 
+def _shell_source_request(args: dict, result: dict) -> tuple[str, int, int] | None:
+    command = args.get("argv") or args.get("command") or args.get("cmd") or args.get("script")
+    if isinstance(command, list):
+        tokens = [str(item) for item in command]
+    elif isinstance(command, str):
+        tokens = command.split()
+    else:
+        nested = args.get("action") if isinstance(args.get("action"), dict) else {}
+        raw = nested.get("commands") or args.get("commands")
+        tokens = str(raw[0]).split() if isinstance(raw, list) and raw else []
+    if not tokens:
+        return None
+    executable = tokens[0].rsplit("/", 1)[-1]
+    if executable == "git" and len(tokens) >= 2 and tokens[1] in {"diff", "show", "log"}:
+        return None
+    if executable not in {"cat", "head", "tail", "nl"}:
+        return None
+    paths = [token for token in tokens[1:] if not token.startswith("-") and "." in token]
+    if len(paths) != 1:
+        return None
+    path = _path(paths[0])
+    if not path:
+        return None
+    start, end = 1, 0
+    output = result.get("stdout") or result.get("output") or ""
+    if isinstance(output, str) and output:
+        end = max(1, len(output.splitlines()))
+    return path, start, end
+
+
 @dataclass
 class AdaptiveProgress:
     """Assess settled native receipts. Dispatch, authority and task outcomes belong to their existing owners."""
@@ -279,6 +309,9 @@ class AdaptiveProgress:
     decisions_without_outcome: int = 0
     inspection_streak: int = 0
     duplicate_observations: int = 0
+    cross_tool_equivalent_requests: int = 0
+    reused_source_lines: int = 0
+    recent_source_tools: list[str] = field(default_factory=list)
     failed_attempts: int = 0
     first_actionable_source_at: str = ""
     last_outcome_at: str = ""
@@ -340,6 +373,7 @@ class AdaptiveProgress:
         self.checks = dict(list(self.checks.items())[-_RECENT_LIMIT:])
         self.recent = self.recent[-_RECENT_LIMIT:]
         self.previous_directives = list(self.previous_directives)[-8:]
+        self.recent_source_tools = list(self.recent_source_tools)[-8:]
 
     def invalidate(self, paths=(), *, goal_changed=False):
         """Clear stall deductions after the host reconciles source or objective drift."""
@@ -434,6 +468,11 @@ class AdaptiveProgress:
         self.inspection_streak = self.inspection_streak + 1 if inspecting else 0
         if inspecting and not target_located and "information" not in signals:
             self.duplicate_observations += 1
+            tools = [tool for tool in self.recent_source_tools[-4:] if tool]
+            if len(set(tools)) > 1 or any(
+                    getattr(item, "reason", "") in {"equivalent_repository_evidence", "reused_result",
+                                                    "cross_tool_equivalent_source"} for item in settled):
+                self.cross_tool_equivalent_requests += 1
         if any(not item.meaningful and item.classification != ProgressKind.EXTERNAL_BLOCKER for item in settled):
             if any(getattr(item, "reason", "") in {"observed_check_diagnostic", "mutation_failed"}
                    or "fail" in str(getattr(item, "reason", "")) for item in settled):
@@ -491,6 +530,14 @@ class AdaptiveProgress:
         self.versions[path] = versions
         if len(self.versions) > _HISTORY_LIMIT:
             self.versions.pop(next(iter(self.versions)))
+
+    def _source_already_covered(self, path, start, end, result) -> bool:
+        spans = self.edit_ranges.get(path) or []
+        if not spans:
+            return False
+        if end <= 0:
+            return bool(spans)
+        return any(left <= start and right >= end for left, right in spans) or bool(result.get("reused"))
 
     def _range_novel(self, key, start, end):
         spans = self.ranges.pop(key, [])
@@ -769,13 +816,33 @@ class AdaptiveProgress:
             return ProgressAssessment(ProgressKind.EXTERNAL_BLOCKER, reason, confidence=1.0,
                                       uncertainty=("continuation_depends_on_execution_authority_or_environment",))
         current_retained = name == "context_read_artifact" and result.get("freshness") == "current"
+        covered_rows = list(exact_source_rows(name if name != "investigate_repository" else name, result))
+        if covered_rows and all(row.get("reused") or row.get("reused_source_lines") for row in covered_rows):
+            self.reused_source_lines += sum(int(row.get("reused_source_lines") or 0) for row in covered_rows)
+            previous = self.recent_source_tools[-2] if len(self.recent_source_tools) >= 2 else ""
+            if previous and previous != name:
+                return _ineffective(ProgressKind.REPETITIVE_ACTION, "cross_tool_equivalent_source",
+                                    repetition=("cross_tool_equivalent_source",))
         if (result.get("reused") and not current_retained) or reason in {"repeated_search", "unchanged_failed_check"}:
             return _ineffective(ProgressKind.REPETITIVE_ACTION, reason or "reused_result",
                                 repetition=("prior_outcome_reused",))
+        if name in SHELL_TOOL_NAMES:
+            inspected = _shell_source_request(args, result)
+            if inspected and self._source_already_covered(inspected[0], inspected[1], inspected[2], result):
+                return _ineffective(ProgressKind.REPETITIVE_ACTION, "cross_tool_equivalent_source",
+                                    repetition=("cross_tool_equivalent_source",))
         if name == ISOLATED_CHECK_TOOL and result.get("verification_progress_digest"):
             return self._verification(args, result, reason)
         if result.get("inspection_matches") and name in SHELL_TOOL_NAMES:
-            return self._evidence("repo_search", {}, {"matches": result["inspection_matches"]}, goal, targets)
+            assessment = self._evidence("repo_search", {}, {"matches": result["inspection_matches"]}, goal, targets)
+            if assessment.ineffective or assessment.reason in {"equivalent_repository_evidence", "reused_result"}:
+                return _ineffective(ProgressKind.REPETITIVE_ACTION, "cross_tool_equivalent_source",
+                                    repetition=("cross_tool_equivalent_source",))
+            previous = self.recent_source_tools[-2] if len(self.recent_source_tools) >= 2 else ""
+            if previous in {"repo_search", "repo_batch_search", "batch_search_files"} and not assessment.meaningful:
+                return _ineffective(ProgressKind.REPETITIVE_ACTION, "cross_tool_equivalent_source",
+                                    repetition=("cross_tool_equivalent_source",))
+            return assessment
         goal_paths = {_path(path) for path in _SOURCE_LOCATION.findall(goal)} - {""}
         anchors = targets | goal_paths | set(self.relevant_paths) | set(self.diagnostic_paths)
         if result.get("mutations"):
@@ -823,6 +890,8 @@ class AdaptiveProgress:
     def assess(self, name: str, args: dict, result: dict, *, goal: str, targets: set[str],
                engineering: bool = False) -> ProgressAssessment:
         self.last_action = name
+        if name in REPOSITORY_EVIDENCE_TOOLS or name in SHELL_TOOL_NAMES:
+            self.recent_source_tools = [*self.recent_source_tools[-7:], name]
         goal_version = canonical_digest(goal)
         if self.goal_version and self.goal_version != goal_version:
             self.invalidate(goal_changed=True)

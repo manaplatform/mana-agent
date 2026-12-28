@@ -947,6 +947,15 @@ class ModeWorkflow:
             "source_revisions": source_versions,
             "known_targets": list(edit_sources)[-8:] if isinstance(edit_sources, dict) else list(progress.get("relevant_paths") or [])[-8:],
             "exact_source_ranges": progress.get("edit_ranges") or {},
+            "source_coverage": observation.get("source_coverage") or {
+                "unique_files_observed": observation.get("observed_source_count") or len(source_versions),
+                "current_exact_source_ranges": progress.get("edit_ranges") or {},
+                "duplicate_source_requests": progress.get("duplicate_observations") or 0,
+                "cross_tool_equivalent_requests": progress.get("cross_tool_equivalent_requests") or 0,
+                "reused_source_lines": progress.get("reused_source_lines") or 0,
+                "model_requests_since_last_mutation": progress.get("decisions_without_outcome") or 0,
+                "previous_edit_readiness_directives": list(progress.get("previous_directives") or [])[-4:],
+            },
             "recent_searches_and_reads": [
                 row.get("tool") for row in evidence.get("executed_operations", [])[-12:]
                 if row.get("tool") in {"read_file", "repo_search", "list_files", "find_symbols",
@@ -977,8 +986,11 @@ class ModeWorkflow:
                 "CHECK_ONE_FACT states the missing fact and how the answer changes the proposed patch. "
                 "BLOCKED identifies a concrete unavailable prerequisite or required user decision. "
                 "Give a specific objective, target, reason and summary. Never reply with an option letter "
-                "such as CONTINUE: C or CONTINUE: A. Inspect implementation_readiness. When the assigned edit "
-                "is supported, issue START_EDIT now. Otherwise name the single missing fact. Never repeat a survey."
+                "such as CONTINUE: C or CONTINUE: A. Inspect implementation_readiness and source_coverage. "
+                "When current source already supports the assigned edit, issue START_EDIT with a specific "
+                "target and implementation objective. If Coding requested equivalent information through "
+                "another tool, do not ask for another survey. Otherwise name the single missing fact. "
+                "Never repeat a survey."
             ),
         }.get(point, "Describe the goal or constraint that should guide the Coder.")
         messages = [

@@ -22,7 +22,9 @@ consultation APIs were unused.
 Broadcast uses a sparse subscription index, a workspace SQLite outbox, and
 task-scoped delivery. Consultation extends DecisionRoom and is offered on
 the native loop, including before a final no-progress result. Shared reads
-reuse identical revision-bound observations across eligible lanes.
+reuse identical revision-bound observations across eligible lanes. Source
+coverage is shared by path, revision, digest and authorization rather than by
+tool name.
 
 ## Do not reintroduce
 

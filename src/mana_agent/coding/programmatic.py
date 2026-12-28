@@ -200,6 +200,7 @@ class ToolExecutionDispatcher:
         self._completed_searches: dict[tuple, str] = {}
         self._current_search_results: dict[str, tuple[tuple, dict[str, Any]]] = {}
         self._search_lock = threading.Lock()
+        self._coverage_cursor = 0
         self.runner = None
         self.tool_contracts: dict[str, ToolContract] = {}
         self.allowed_tools: frozenset[str] | None = None
@@ -330,8 +331,8 @@ class ToolExecutionDispatcher:
             self._completed_searches.clear()
             self._current_search_results.clear()
         try:
-            from mana_agent.coding.read_share import cache_for
-            cache_for(str(self.repo_root)).invalidate(worktree=str(self.repo_root))
+            from mana_agent.coding.read_share import invalidate_worktree
+            invalidate_worktree(str(self.repo_root))
         except Exception:
             pass
 
@@ -461,16 +462,19 @@ class ToolExecutionDispatcher:
             if count_admitted and callable(charge):
                 charge()
             if policy.effect != "read_only" or _cached_source_revision:
+                if name in {"shell", "run_command", "run_script_once"}:
+                    from mana_agent.coding.scheduler import host_read_only_command
+                    if host_read_only_command(name, selected_arguments):
+                        reused_shell = self._reuse_shell_source(selected_arguments)
+                        if reused_shell is not None:
+                            return reused_shell
                 return execute_once(selected_arguments)
             if name in self.extra_tools or tool_name in self.extra_tools:
                 return execute_once(selected_arguments)
-            from mana_agent.coding.read_share import cache_for
-            shared = cache_for(str(self.repo_root))
-            share_key = shared.key(
-                name=name, arguments=selected_arguments, scope=str(selected_arguments.get("path") or "."),
-                authorization="repository_read", worktree=str(self.repo_root),
-                revision=self.scheduling_revision(name, selected_arguments) if hasattr(self, "scheduling_revision") else "",
-            )
+            if name in {"shell", "run_command", "run_script_once"}:
+                reused_shell = self._reuse_shell_source(selected_arguments)
+                if reused_shell is not None:
+                    return reused_shell
             from mana_agent.tools.repository_search import search_selection_key
 
             search_key = search_selection_key(name, selected_arguments)
@@ -519,44 +523,13 @@ class ToolExecutionDispatcher:
                                 if not any(row.get("truncated") or row.get("search_status") == "output_limited" for row in rows):
                                     self._completed_searches[semantic_key] = status
                     return result
+            if name in {"read_file", "repo_batch_read", "batch_read_files", "read_symbol",
+                        "context_read_artifact", "retrieve_repository_evidence", "find_symbols",
+                        "navigate_symbol", "call_graph"}:
+                return self._reuse_source_operation(name, selected_arguments, execute_once)
             if self.read_cache is None:
                 return execute_once(selected_arguments)
-            if count_admitted and name in {"read_file", "repo_batch_read", "batch_read_files"}:
-                return execute_once(selected_arguments)
-            if name == "read_file":
-                paths = [selected_arguments.get("path")]
-            elif name in {"repo_batch_read", "batch_read_files"}:
-                paths = [item.get("path") if isinstance(item, dict) else item
-                         for item in selected_arguments.get("files", [])]
-            else:
-                return execute_once(selected_arguments)
-            from mana_agent.tools.repository import selected_file_versions
-            from mana_agent.coding.read_share import cache_for
-
-            key = operation_fingerprint(name, selected_arguments)
-            with self._read_locks.setdefault(key, threading.Lock()):
-                version = selected_file_versions(self.repo_root, paths)
-                if version is None:
-                    return execute_once(selected_arguments)
-                shared = cache_for(str(self.repo_root))
-                share_key = shared.key(
-                    name=name, arguments=selected_arguments, scope=",".join(str(path) for path in paths if path),
-                    authorization="repository_read", worktree=str(self.repo_root),
-                    revision=str(version),
-                )
-
-                def read_once():
-                    cache_args = {"arguments": selected_arguments, "versions": version,
-                                  "source_output_bytes": self.source_output_bytes}
-                    cached = self.read_cache.get(name, cache_args)
-                    if cached is not None:
-                        return {**cached, "cache_hit": True}
-                    result = execute_once(selected_arguments)
-                    if version == selected_file_versions(self.repo_root, paths):
-                        self.read_cache.put(name, cache_args, result, set(paths))
-                    return result
-
-                return shared.reuse_or_run(share_key, read_once)
+            return execute_once(selected_arguments)
         try:
             from mana_agent.multi_agent.agents.tool_runner_agent import model_result
             from mana_agent.tool_runtime.gateway import invoke_admitted
@@ -567,6 +540,14 @@ class ToolExecutionDispatcher:
             if policy.effect == "mutation" or result.mutations:
                 self.invalidate_searches()
                 self.utility_observations.reset(mutated=True)
+            if result.mutations:
+                changed = [path for mutation in result.mutations for path in (mutation.path, mutation.old_path) if path]
+                try:
+                    from mana_agent.coding.read_share import invalidate_worktree
+                    invalidate_worktree(str(self.repo_root), None if any(
+                        mutation.status == "unknown" for mutation in result.mutations) else changed)
+                except Exception:
+                    pass
             if self.read_cache is not None and result.mutations:
                 if any(mutation.status == "unknown" for mutation in result.mutations):
                     self.read_cache.clear()
@@ -583,11 +564,13 @@ class ToolExecutionDispatcher:
                     })
             compact = getattr(self, "compact_results", False)
             observation = model_result(result, self.runner.authority, compact=compact)
-            if count_admitted and self.read_cache is not None and name != INVESTIGATE:
+            if name != INVESTIGATE:
                 from mana_agent.repository_evidence.observations import exact_source_rows
 
                 for row in exact_source_rows(name, result.result):
-                    self.read_cache.remember_source(row)
+                    if self.read_cache is not None:
+                        self.read_cache.remember_source(row)
+                    self._remember_shared_source(row, tool_name=name, observation=observation)
             if (compact and name == "repo_search" and str(arguments.get("query", "")).isidentifier()
                     and not arguments.get("regex") and len(observation.get("matches") or ()) > 1
                     and self.is_tool_allowed("find_symbols")):
@@ -611,21 +594,307 @@ class ToolExecutionDispatcher:
         """Execute a tool locally and return a JSON-serializable dict (alias for dispatch)."""
         return self.dispatch(tool_name, arguments)
 
-    def _read_source(self, path: str, *, start_line=None, end_line=None, max_chars=None) -> dict:
+    def _authorization_scope(self) -> tuple[str, ...]:
+        runner = self.runner
+        if runner is None or runner.authority.taskboard is None:
+            return ()
+        try:
+            task = runner.authority.taskboard.get_task(self.task_id)
+        except Exception:
+            return ()
+        return tuple((getattr(task, "coding_assignment", None) or {}).get("allowed_scope") or ())
+
+    def _conversation_id(self) -> str:
+        activity = getattr(getattr(self.runner, "authority", None), "activity", None)
+        return str(getattr(activity, "conversation_id", "") or "")
+
+    def _authorization_id(self) -> str:
+        from mana_agent.coding.read_share import authorization_identity
+
+        actor = ""
+        if self.runner is not None:
+            actor = str(getattr(self.runner.authority, "actor_id", "") or "")
+        return authorization_identity(
+            worktree=str(self.repo_root), sandbox=str(self.workspace.sandbox or ""),
+            scope=self._authorization_scope(), conversation_id=self._conversation_id(), actor_id="",
+        )
+
+    def _source_identity(self, path: str, *, source_view: str = "working_tree"):
+        from mana_agent.coding.read_share import SourceIdentity
+        from mana_agent.workspaces.paths import repository_id_for_path
+
+        return SourceIdentity(
+            workspace=str(self.workspace.repository_path),
+            repository=repository_id_for_path(self.workspace.repository_path),
+            worktree=str(self.repo_root), path=path, source_view=source_view,
+            authorization=self._authorization_id(), conversation_id=self._conversation_id(),
+        )
+
+    def _coverage_index(self):
+        from mana_agent.coding.read_share import coverage_for
+        return coverage_for(str(self.repo_root), self._conversation_id())
+
+    def _retained_rows(self, path: str) -> tuple[dict, ...]:
+        from mana_agent.coding.read_share import path_authorized
+
+        if not path_authorized(path, self._authorization_scope()):
+            return ()
+        rows = []
+        if self.read_cache is not None:
+            rows.extend(self.read_cache.source_ranges(path))
+        identity = self._source_identity(path)
+        rows.extend(self._coverage_index().retained_rows(identity))
+        return tuple(rows)
+
+    def _cached_snapshot(self, path: str):
+        from mana_agent.repository_evidence.observations import source_revision
+
+        if self.read_cache is not None:
+            cached = self.read_cache.get("source_snapshot", {"path": path})
+            if cached and cached.get("snapshot") is not None:
+                return cached["snapshot"]
+        try:
+            revision = source_revision(self.repo_root, path)
+        except (OSError, ValueError):
+            return None
+        return self._coverage_index().current_snapshot(self._source_identity(path), tuple(revision))
+
+    def _ingest_coverage_deltas(self) -> None:
+        from mana_agent.coding.read_share import path_authorized
+        from mana_agent.multi_agent.communication.broadcast import BroadcastScope, hub_for
+
+        activity = getattr(getattr(self.runner, "authority", None), "activity", None)
+        root_task_id = str(getattr(activity, "root_task_id", "") or self.task_id or "")
+        if not root_task_id:
+            return
+        try:
+            hub = hub_for(self.repo_root)
+            snapshot = hub.snapshot(BroadcastScope(hub.workspace_id, root_task_id), after=self._coverage_cursor)
+        except Exception:
+            return
+        self._coverage_cursor = int(snapshot.get("cursor") or self._coverage_cursor)
+        index = self._coverage_index()
+        authorization = self._authorization_id()
+        for event in snapshot.get("events") or ():
+            if event.get("event_type") != "coding.source_coverage":
+                continue
+            payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+            path = str(payload.get("path") or "")
+            if payload.get("worktree") and payload.get("worktree") != str(self.repo_root):
+                continue
+            if not path or not path_authorized(path, self._authorization_scope()):
+                continue
+            scope = str(payload.get("authorization_scope") or "")
+            if scope and scope != authorization:
+                continue
+            index.note_delta({**payload, "worktree": str(self.repo_root), "authorization_scope": authorization})
+
+    def _remember_shared_source(self, row: dict, *, tool_name: str, observation: dict | None = None) -> None:
+        from mana_agent.coding.read_share import SourceObservation, WORKING_TREE, path_authorized
+        from mana_agent.repository_evidence.observations import source_revision
+
+        stamp = row.get("source_evidence") if isinstance(row, dict) else None
+        if not isinstance(stamp, dict):
+            return
+        path = stamp.get("path") or row.get("path")
+        if not isinstance(path, str) or not path_authorized(path, self._authorization_scope()):
+            return
+        digest = stamp.get("sha256") or row.get("sha256")
+        revision = row.get("source_revision")
+        content = row.get("content")
+        start, end = stamp.get("start_line"), stamp.get("end_line")
+        if (not isinstance(digest, str) or len(digest) != 64 or not isinstance(content, str)
+                or not isinstance(revision, (list, tuple)) or len(revision) != 5):
+            return
+        try:
+            if tuple(revision) != source_revision(self.repo_root, path):
+                return
+        except (OSError, ValueError):
+            return
+        empty = row.get("complete") is True and row.get("total_lines") == 0 and content == ""
+        if empty:
+            start, end = 1, 0
+        elif type(start) is not int or type(end) is not int or start < 1 or end < start:
+            return
+        identity = self._source_identity(path, source_view=WORKING_TREE)
+        observation_id = ""
+        artifact_ref = ""
+        if isinstance(observation, dict):
+            artifact_ref = str(observation.get("artifact_ref") or "")
+            execution = observation.get("execution") if isinstance(observation.get("execution"), dict) else {}
+            observation_id = str(execution.get("operation_id") or observation.get("operation_id") or "")
+        stored = SourceObservation(
+            identity=identity, digest=digest, revision=tuple(int(value) for value in revision),
+            start_line=int(start or 1), end_line=int(end or 0), content=content,
+            complete=bool(row.get("complete")), truncated=bool(row.get("truncated")),
+            total_lines=int(row.get("total_lines") or (end or 0)),
+            producer=str(getattr(getattr(self.runner, "authority", None), "actor_id", "") or tool_name),
+            observation_id=observation_id, artifact_ref=artifact_ref,
+        )
+        index = self._coverage_index()
+        generation = index.generation
+        index.remember(stored)
+        try:
+            from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
+            operation = current_operation()
+            snapshot = operation.source_snapshots.get(path) if operation is not None else None
+            if snapshot is not None:
+                index.remember_snapshot(identity, snapshot)
+        except Exception:
+            pass
+        if index.generation != generation:
+            index.invalidate(worktree=str(self.repo_root), paths=[path])
+            return
+        symbol = stamp.get("symbol") or row.get("symbol")
+        if isinstance(symbol, str) and symbol and not empty:
+            index.remember_symbol(identity, symbol, stored.start_line, stored.end_line)
+        try:
+            from mana_agent.multi_agent.communication.broadcast import publish_board_change
+            activity = getattr(getattr(self.runner, "authority", None), "activity", None)
+            root_task_id = str(getattr(activity, "root_task_id", "") or self.task_id or "internal-coding")
+            publish_board_change(
+                root=self.repo_root, producer="coding", topic="coding",
+                event_type="coding.source_coverage", task_id=self.task_id or "internal-coding",
+                root_task_id=root_task_id,
+                payload=index.publish_delta(stored), revision=digest,
+            )
+        except Exception:
+            pass
+
+    def _reuse_source_operation(self, name: str, arguments: dict, execute_once):
+        from mana_agent.coding.read_share import cache_for, path_authorized
+        from mana_agent.repository_evidence.observations import bind_source_reuse, reset_source_reuse
+        from mana_agent.tools.repository import selected_file_versions
+
+        if name == "read_file":
+            paths = [arguments.get("path")]
+        elif name in {"repo_batch_read", "batch_read_files"}:
+            paths = [item.get("path") if isinstance(item, dict) else item for item in arguments.get("files", [])]
+        elif name == "read_symbol":
+            paths = [arguments.get("path")] if arguments.get("path") else []
+        elif name in {"find_symbols", "navigate_symbol", "call_graph", "retrieve_repository_evidence"}:
+            selected = arguments.get("paths") or ([arguments["path"]] if arguments.get("path") else [])
+            paths = [item.get("path") if isinstance(item, dict) else item for item in selected]
+        else:
+            paths = [arguments.get("path")] if arguments.get("path") else []
+        paths = [str(path) for path in paths if path]
+        if any(not path_authorized(path, self._authorization_scope()) for path in paths):
+            return execute_once(arguments)
+        self._ingest_coverage_deltas()
+        tokens = bind_source_reuse(retained=self._retained_rows, snapshot=self._cached_snapshot)
+        try:
+            if name == "context_read_artifact" and arguments.get("path"):
+                reused = self._reuse_retained_artifact(arguments)
+                if reused is not None:
+                    return reused
+            version = selected_file_versions(self.repo_root, paths) if paths else None
+            shared = cache_for(str(self.repo_root))
+            share_key = shared.key(
+                name=name, arguments=arguments, scope=",".join(paths) or ".",
+                authorization=self._authorization_id(), worktree=str(self.repo_root),
+                revision=str(version or ""), conversation_id=self._conversation_id(),
+            )
+            flight_key = (str(self.repo_root), ",".join(paths), str(version or ""), self._authorization_id())
+
+            def read_once():
+                if self.read_cache is not None and version is not None:
+                    cache_args = {"arguments": arguments, "versions": version,
+                                  "source_output_bytes": self.source_output_bytes}
+                    cached = self.read_cache.get(name, cache_args)
+                    if cached is not None:
+                        return {**cached, "cache_hit": True}
+                result = execute_once(arguments)
+                if (self.read_cache is not None and version is not None
+                        and version == selected_file_versions(self.repo_root, paths)):
+                    self.read_cache.put(name, cache_args, result, set(paths))
+                return result
+
+            def coalesced():
+                return shared.reuse_or_run(share_key, read_once)
+
+            if paths:
+                return self._coverage_index().single_flight(flight_key, coalesced)
+            return coalesced()
+        finally:
+            reset_source_reuse(tokens)
+
+    def _reuse_shell_source(self, arguments: dict) -> dict | None:
+        from mana_agent.coding.adaptive_progress import _shell_source_request
+        from mana_agent.coding.read_share import path_authorized
         from mana_agent.repository_evidence.observations import read_source
 
-        cache = self.read_cache if getattr(self, "count_admitted_tools", False) else None
-        if cache is None:
-            return read_source(self.repo_root, path, start_line=start_line, end_line=end_line, max_chars=max_chars)
+        inspected = _shell_source_request(arguments, {})
+        if inspected is None:
+            return None
+        path, start, end = inspected
+        if not path_authorized(path, self._authorization_scope()):
+            return None
+        rows = self._retained_rows(path)
+        if not rows:
+            return None
+        result = read_source(self.repo_root, path, start_line=start, end_line=end or None, retained=rows)
+        if not result.get("ok") or not result.get("reused"):
+            return None
+        return {
+            "ok": True, "stdout": result.get("content") or "", "returncode": 0,
+            "reused": True, "cache_hit": True, "path": path,
+            "start_line": result.get("start_line"), "end_line": result.get("end_line"),
+            "sha256": result.get("sha256"), "source_revision": result.get("source_revision"),
+            "source_evidence": result.get("source_evidence"),
+            "summary": "Equivalent source inspection reused retained current coverage.",
+        }
+
+    def _reuse_retained_artifact(self, arguments: dict) -> dict | None:
+        from mana_agent.repository_evidence.observations import source_revision
+
+        path = str(arguments.get("path") or "")
+        if not path:
+            return None
+        try:
+            revision = source_revision(self.repo_root, path)
+        except (OSError, ValueError):
+            return None
+        start = arguments.get("line_start") or arguments.get("start_line") or 1
+        end = arguments.get("line_end") or arguments.get("end_line")
+        rows = self._retained_rows(path)
+        if not rows:
+            return None
+        total = next((row.get("total_lines") for row in rows if type(row.get("total_lines")) is int), None)
+        if end is None:
+            end = total or max((row.get("end_line") or 0) for row in rows)
+        identity = self._source_identity(path)
+        hit = self._coverage_index().lookup(identity, int(start), int(end), revision=tuple(revision))
+        if hit is None:
+            from mana_agent.repository_evidence.observations import read_source
+            reconstructed = read_source(
+                self.repo_root, path, start_line=start, end_line=end, retained=rows,
+            )
+            if reconstructed.get("ok") and reconstructed.get("reused"):
+                hit = reconstructed
+        if hit is None:
+            return None
+        return {**hit, "freshness": "current", "reused": True,
+                "summary": "Retained current source was restored from coverage without another artifact recovery."}
+
+    def _read_source(self, path: str, *, start_line=None, end_line=None, max_chars=None) -> dict:
+        from mana_agent.repository_evidence.observations import bind_source_reuse, read_source, reset_source_reuse
+
+        cache = self.read_cache
 
         def remember(snapshot):
-            cache.put("source_snapshot", {"path": path}, {"ok": True, "snapshot": snapshot}, {path})
+            if cache is not None:
+                cache.put("source_snapshot", {"path": path}, {"ok": True, "snapshot": snapshot}, {path})
 
-        with self._read_locks.setdefault(("source", path), threading.Lock()):
-            cached = cache.get("source_snapshot", {"path": path})
-            return read_source(self.repo_root, path, start_line=start_line, end_line=end_line, max_chars=max_chars,
-                               retained=cache.source_ranges(path), snapshot=cached["snapshot"] if cached else None,
-                               remember_snapshot=remember)
+        tokens = bind_source_reuse(retained=self._retained_rows, snapshot=self._cached_snapshot)
+        try:
+            with self._read_locks.setdefault(("source", path), threading.Lock()):
+                cached = cache.get("source_snapshot", {"path": path}) if cache is not None else None
+                retained = cache.source_ranges(path) if cache is not None else ()
+                return read_source(self.repo_root, path, start_line=start_line, end_line=end_line, max_chars=max_chars,
+                                   retained=retained, snapshot=cached["snapshot"] if cached else None,
+                                   remember_snapshot=remember)
+        finally:
+            reset_source_reuse(tokens)
 
     def _execute_builtin_tool(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         from mana_agent.multi_agent.agents.tool_runner_agent import assert_tool_runner

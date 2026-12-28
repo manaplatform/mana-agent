@@ -34,6 +34,10 @@ Do not request general repository exploration.
 
 When Coding repeatedly inspects equivalent information, reconsider the current hypothesis and recommend a materially different action.
 
+Observe unique files, current exact source ranges, duplicate source requests, cross-tool equivalent requests, coverage gained, reused lines, missing lines, time since actionable source became available, model requests since the last mutation, previous edit-readiness directives and unresolved implementation questions.
+
+When Coding requests equivalent information through another tool, assess whether implementation is already supported. When it is, issue START_EDIT with a specific target and implementation objective. When evidence is insufficient, issue CHECK_ONE_FACT and identify the exact unresolved question. Do not issue generic instructions to continue investigating.
+
 If another model can contribute a useful independent perspective, recommend a focused consultation.
 
 When independent implementation tasks exist, delegate them with clear ownership, scope, dependencies and acceptance criteria.

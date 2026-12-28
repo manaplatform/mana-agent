@@ -1,6 +1,7 @@
 """Source stamps captured by registered read implementations and host ingestion."""
 
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -14,6 +15,49 @@ from mana_agent.repository_evidence.models import (
 )
 
 SOURCE_OUTPUT_BYTES = 48_000
+_retained_lookup: ContextVar[Callable[[str], tuple[dict, ...]] | None] = ContextVar(
+    "retained_source_lookup", default=None,
+)
+_snapshot_lookup: ContextVar[Callable[[str], SourceSnapshot | None] | None] = ContextVar(
+    "retained_snapshot_lookup", default=None,
+)
+
+
+def bind_source_reuse(*, retained=None, snapshot=None):
+    """Bind assignment-local retained coverage for the current admitted read."""
+    tokens = (_retained_lookup.set(retained), _snapshot_lookup.set(snapshot))
+    return tokens
+
+
+def reset_source_reuse(tokens) -> None:
+    retained_token, snapshot_token = tokens
+    _retained_lookup.reset(retained_token)
+    _snapshot_lookup.reset(snapshot_token)
+
+
+def cached_source_snapshot(root: Path, path: str) -> SourceSnapshot | None:
+    """Return a current retained snapshot without another physical source read."""
+    root = Path(root).resolve()
+    try:
+        revision = source_revision(root, path)
+    except (OSError, ValueError):
+        return None
+    lookup = _snapshot_lookup.get()
+    if lookup is not None:
+        try:
+            snapshot = lookup(path)
+        except Exception:
+            snapshot = None
+        if snapshot is not None and snapshot.matches(root, path, revision):
+            return snapshot
+    reconstructed = _reconstruct_from_retained(
+        path, _retained_for(path, ()), start_line=1, end_line=None, max_chars=None, revision=revision,
+    )
+    if (reconstructed and reconstructed.get("ok") and reconstructed.get("complete")
+            and isinstance(reconstructed.get("content"), str) and isinstance(reconstructed.get("sha256"), str)):
+        data = reconstructed["content"].encode("utf-8")
+        return SourceSnapshot(root, path, revision, data, reconstructed["sha256"])
+    return None
 
 
 @dataclass(frozen=True)
@@ -124,6 +168,115 @@ def source_snapshot(root: Path, path: str) -> SourceSnapshot:
     return SourceSnapshot(checkout, path, revision, data, sha256(data).hexdigest())
 
 
+def _retained_for(path: str, retained: tuple[dict, ...]) -> tuple[dict, ...]:
+    extra = _retained_lookup.get()
+    if extra is None:
+        return retained
+    try:
+        found = extra(path) or ()
+    except Exception:
+        found = ()
+    merged = list(retained)
+    for row in found:
+        if isinstance(row, dict) and row not in merged:
+            merged.append(row)
+    return tuple(merged)
+
+
+def _reconstruct_from_retained(path: str, retained: tuple[dict, ...], *, start_line, end_line,
+                               max_chars, revision: tuple[int, ...]) -> dict | None:
+    matching = []
+    for row in retained:
+        if not isinstance(row, dict) or row.get("path", path) != path or not isinstance(row.get("content"), str):
+            continue
+        start_value, end_value = row.get("start_line"), row.get("end_line")
+        if row.get("complete") is True and row.get("total_lines") == 0 and row.get("content") == "":
+            matching.append({**row, "start_line": 1, "end_line": 0})
+        elif type(start_value) is int and type(end_value) is int:
+            matching.append(row)
+    if not matching:
+        return None
+    revisions = {tuple(row["source_revision"]) for row in matching
+                 if isinstance(row.get("source_revision"), (list, tuple)) and len(row["source_revision"]) == 5}
+    if revisions and revision not in revisions:
+        return None
+    if not revisions:
+        return None
+    digest = next((row.get("sha256") for row in matching if isinstance(row.get("sha256"), str)), "")
+    if len(digest) != 64:
+        return None
+    total = next((row.get("total_lines") for row in matching if type(row.get("total_lines")) is int), None)
+    if total is None:
+        total = max((row["end_line"] for row in matching), default=0)
+        if not any(row.get("complete") for row in matching):
+            return None
+    if total == 0:
+        if start_line not in (None, 1) or end_line not in (None, 0, 1):
+            return None
+        source = EvidenceSource(path=path, sha256=digest, excerpt="")
+        return {"ok": True, "path": path, "content": "", "start_line": 1, "end_line": 0,
+                "total_lines": 0, "sha256": digest, "file_size_bytes": 0, "bytes_read": 0,
+                "source_revision": list(revision), "complete": True, "partial": False, "truncated": False,
+                "reused": True, "cache_hit": True, "reused_source_lines": 0, "new_source_lines": 0,
+                "source_evidence": source.model_dump(mode="json")}
+    start = max(1, int(start_line or 1))
+    end = min(int(end_line or total), total)
+    if end_line is not None and int(end_line) < start:
+        raise ValueError("Source range is reversed")
+    if start > max(1, total):
+        return {"ok": False, "path": path, "total_lines": total, "error_code": "SOURCE_RANGE_NOT_FOUND",
+                "error": f"Requested start line {start} is beyond the end of this file."}
+    covered: dict[int, str] = {}
+    retained_refs = []
+    for row in matching:
+        if row.get("sha256") != digest:
+            continue
+        first, last = max(start, row["start_line"]), min(end, row["end_line"])
+        if first > last:
+            continue
+        retained_lines = row["content"].splitlines(keepends=True)
+        if len(retained_lines) != row["end_line"] - row["start_line"] + 1:
+            continue
+        for number in range(first, last + 1):
+            covered[number] = retained_lines[number - row["start_line"]]
+        for ref in row.get("repository_evidence_refs") or ():
+            if ref not in retained_refs:
+                retained_refs.append(ref)
+    if any(number not in covered for number in range(start, end + 1)):
+        return None
+    selected_lines = []
+    remaining = max_chars
+    requested_end = end
+    for number in range(start, end + 1):
+        line = covered[number]
+        size = len(line.encode("utf-8"))
+        if remaining is not None:
+            if size > remaining:
+                break
+            remaining -= size
+        selected_lines.append(line)
+    content = "".join(selected_lines)
+    actual_end = start + len(selected_lines) - 1
+    truncated = actual_end < requested_end
+    complete = start == 1 and actual_end == total
+    source = EvidenceSource(path=path, sha256=digest,
+                            start_line=start if actual_end >= start else None,
+                            end_line=actual_end if actual_end >= start else None, excerpt=content[:12000])
+    result = {"ok": True, "path": path, "content": content, "start_line": start,
+              "end_line": actual_end, "total_lines": total, "sha256": digest,
+              "file_size_bytes": sum(len(line.encode("utf-8")) for line in covered.values()),
+              "bytes_read": len(content.encode("utf-8")), "source_revision": list(revision),
+              "complete": complete, "partial": not complete, "truncated": truncated,
+              "reused": True, "cache_hit": True, "reused_source_lines": len(selected_lines),
+              "new_source_lines": 0, "source_revalidated": True,
+              "source_evidence": source.model_dump(mode="json")}
+    if retained_refs:
+        result["reused_source_refs"] = retained_refs
+    if truncated:
+        result.update(content_truncated=True, next_start_line=actual_end + 1)
+    return result
+
+
 def read_source(root: Path, path: str, *, start_line=None, end_line=None, max_chars=None,
                 retained: tuple[dict, ...] = (), snapshot: SourceSnapshot | None = None,
                 remember_snapshot: Callable[[SourceSnapshot], None] | None = None) -> dict:
@@ -131,11 +284,30 @@ def read_source(root: Path, path: str, *, start_line=None, end_line=None, max_ch
 
     root = Path(root).resolve()
     operation = current_operation()
-    capture = operation is not None and operation.request.tool_name in FILE_EVIDENCE_READS
-    if snapshot is None and capture:
-        snapshot = operation.source_snapshots.get(path)
-    snapshot_hit = snapshot is not None and snapshot.matches(root, path, source_revision(root, path))
+    capture = operation is not None and operation.request.tool_name in FILE_EVIDENCE_READS | {
+        "read_symbol", "context_read_artifact", "retrieve_repository_evidence",
+    }
+    retained = _retained_for(path, retained)
+    if snapshot is None:
+        lookup = _snapshot_lookup.get()
+        if lookup is not None:
+            try:
+                snapshot = lookup(path)
+            except Exception:
+                snapshot = None
+        if snapshot is None and capture:
+            snapshot = operation.source_snapshots.get(path)
+    current_revision = source_revision(root, path)
+    snapshot_hit = snapshot is not None and snapshot.matches(root, path, current_revision)
     if not snapshot_hit:
+        reconstructed = _reconstruct_from_retained(
+            path, retained, start_line=start_line, end_line=end_line, max_chars=max_chars,
+            revision=current_revision,
+        )
+        if reconstructed is not None:
+            if capture and snapshot is not None:
+                operation.source_snapshots[path] = snapshot
+            return reconstructed
         snapshot = source_snapshot(root, path)
         if remember_snapshot is not None and len(snapshot.data) <= SOURCE_OUTPUT_BYTES:
             remember_snapshot(snapshot)
@@ -156,7 +328,9 @@ def read_source(root: Path, path: str, *, start_line=None, end_line=None, max_ch
     covered = {}
     retained_refs = []
     for row in retained:
-        if row["sha256"] != digest:
+        if (not isinstance(row, dict) or row.get("sha256") != digest
+                or type(row.get("start_line")) is not int or type(row.get("end_line")) is not int
+                or not isinstance(row.get("content"), str)):
             continue
         first, last = max(start, row["start_line"]), min(end, row["end_line"])
         if first > last:
@@ -245,7 +419,9 @@ def exact_source_rows(tool: str, result: dict):
                 if isinstance(child, str) and child in FILE_EVIDENCE_READS:
                     yield from exact_source_rows(child, payload)
         return
-    if tool not in FILE_EVIDENCE_READS and tool not in {"context_read_artifact", "retrieve_repository_evidence"}:
+    if tool not in FILE_EVIDENCE_READS | {
+        "context_read_artifact", "retrieve_repository_evidence", "read_symbol",
+    }:
         return
     for row in source_rows(result):
         stamp = row.get("source_evidence")

@@ -388,7 +388,8 @@ class InternalCodingEngine(CodingEngine):
                 dispatch=dispatcher.dispatch, remaining=None if usage_estimates_only else remaining_reads,
                 charge=charge_read, authorize=getattr(self, "tool_authorize", None),
                 workspace_id=lambda: dispatcher.runner.workspace_id,
-                realtime=usage_estimates_only and task.requires_repository_write)
+                realtime=usage_estimates_only and task.requires_repository_write,
+                sandbox=workspace.sandbox)
         from mana_agent.multi_agent.registry.agent_registry import AgentRegistry
         from mana_agent.multi_agent.core.types import AgentRole
         registry = getattr(self, "execution_registry", None) or AgentRegistry()
@@ -767,7 +768,9 @@ class InternalCodingEngine(CodingEngine):
         from mana_agent.human_inbox.models import canonical_digest
         from mana_agent.coding.verification_evidence import verification_evidence
         from mana_agent.coding.supervision import requires_sensitive_review
-        from mana_agent.coding.working_context import implementation_readiness, working_context_summary
+        from mana_agent.coding.working_context import (
+            coverage_observation, implementation_readiness, working_context_summary,
+        )
         from mana_agent.execution.continuation_decision import ContinuationAction
         from mana_agent.context_cost.estimator import estimate_value_tokens
         from mana_agent.context_cost.models import ContextBudgetExceeded
@@ -1001,6 +1004,19 @@ class InternalCodingEngine(CodingEngine):
                         if isinstance(payload, dict):
                             for row in exact_source_rows(restored_reads[message.tool_call_id], payload):
                                 session.dispatcher.read_cache.remember_source(row)
+                                session.dispatcher._remember_shared_source(
+                                    row, tool_name=restored_reads[message.tool_call_id], observation=payload,
+                                )
+                from mana_agent.coding.working_context import restore_retained_source
+
+                paths = []
+                for row in session.state.executed_operations:
+                    path = (row.get("arguments") or {}).get("path")
+                    if isinstance(path, str) and path not in paths:
+                        paths.append(path)
+                retained = tuple(item for path in paths[-8:] for item in session.dispatcher._retained_rows(path))
+                if retained:
+                    messages, _ = restore_retained_source(messages, retained_rows=retained, focus_paths=tuple(paths))
             if investigation:
                 messages.append(UserMessage(INVESTIGATION_REPORT_INSTRUCTION))
             elif task.context.get("coding_continuation_id"):
@@ -1489,14 +1505,34 @@ class InternalCodingEngine(CodingEngine):
                         result = {"ok": True, "reused": True, "path": result.get("path"),
                                   "repository_evidence_refs": result.get("repository_evidence_refs", []),
                                   "summary": "Identical observation already present in this assignment. Use the earlier result."}
-                    elif realtime_projection and name == "read_file" and result.get("reused"):
+                    elif realtime_projection and name in FILE_EVIDENCE_READS | {"read_symbol", "context_read_artifact"} and result.get("reused"):
+                        if not isinstance(result.get("content"), str):
+                            retained = []
+                            path = result.get("path")
+                            if path and session.dispatcher.read_cache is not None:
+                                retained = list(session.dispatcher.read_cache.source_ranges(path))
+                            if path:
+                                retained.extend(session.dispatcher._retained_rows(path))
+                            start, end = result.get("start_line") or 1, result.get("end_line")
+                            lines = {}
+                            for item in retained:
+                                first, last = item.get("start_line"), item.get("end_line")
+                                if type(first) is not int or type(last) is not int or not isinstance(item.get("content"), str):
+                                    continue
+                                chunk = item["content"].splitlines(keepends=True)
+                                for number in range(first, last + 1):
+                                    offset = number - first
+                                    if 0 <= offset < len(chunk):
+                                        lines[number] = chunk[offset]
+                            if end is None:
+                                end = max(lines) if lines else 0
+                            if lines and type(end) is int and all(number in lines for number in range(int(start), int(end) + 1)):
+                                result["content"] = "".join(lines[number] for number in range(int(start), int(end) + 1))
+                                result["restored_from_retained"] = True
                         result["summary"] = (f"Source lines {result.get('start_line')}–{result.get('end_line')} of "
                                              f"{result.get('path')} are already covered at this version. "
-                                             "Use the earlier observation and choose the next scoped action. Read source only for missing coverage.")
-                        if result.get("artifact_ref") and session.dispatcher.is_tool_allowed("context_read_artifact"):
-                            result.pop("content", None)
-                            result["summary"] += (" If the earlier text is outside context, use context_read_artifact "
-                                                  "with this path and the needed line range.")
+                                             "Use the retained source and choose the next scoped action. "
+                                             "Read only missing coverage.")
                 serialized = json.dumps(result, ensure_ascii=False)
                 if result.get("artifact_ref") and len(serialized) > 8_000:
                     from mana_agent.context_cost.compression import engineering_projection
@@ -1741,6 +1777,10 @@ class InternalCodingEngine(CodingEngine):
                     "first_actionable_source_at": progress.first_actionable_source_at,
                     "implementation_readiness": implementation_readiness(progress, session.state),
                     "exact_source_ranges": dict(progress.edit_ranges),
+                    "source_coverage": coverage_observation(
+                        progress, session.state,
+                        coverage=session.dispatcher._coverage_index() if hasattr(session.dispatcher, "_coverage_index") else None,
+                    ),
                     "source_revisions": {path: progress.edit_sources.get(path) for path in list(progress.edit_sources)[-8:]},
                     "changed_files": list(session.state.changed_files),
                     "recent_searches_and_reads": [
@@ -1913,13 +1953,19 @@ class InternalCodingEngine(CodingEngine):
                             ).artifact_id
                 else:
                     retain_context = None
+                retained_source = ()
+                if session.dispatcher.read_cache is not None:
+                    paths = list(dict.fromkeys([*progress.edit_sources, *progress.relevant_paths, *progress_targets]))
+                    retained_source = tuple(
+                        row for path in paths[-8:] for row in session.dispatcher._retained_rows(path)
+                    )
                 realtime_context = RealtimeCodingContext(
                     focus=progress_goal, relevant_paths=frozenset(progress_targets | set(progress.relevant_paths)),
                     diagnostic_paths=frozenset(progress.diagnostic_paths), source_tools=REPOSITORY_EVIDENCE_TOOLS
                     - {"context_read_artifact", INVESTIGATE, "repository_evidence_integrate"},
                     settled_call_ids=frozenset(operation["call_id"] for operation in session.state.executed_operations
                                                if operation.get("call_id")),
-                    retain=retain_context,
+                    retain=retain_context, retained_source=retained_source,
                 )
             if callable(getattr(self, "charge_model", None)):
                 self.charge_model()

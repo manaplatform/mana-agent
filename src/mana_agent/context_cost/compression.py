@@ -265,6 +265,7 @@ def _source_projection(row: dict, focus: str = "") -> dict:
     return {key: item for key, item in row.items() if key not in {"content", "source_evidence"}} | {
         "source_evidence": {key: item for key, item in row.get("source_evidence", {}).items() if key != "excerpt"},
         "source_preview": ranges, "omitted_ranges": omitted, "context_truncated": True,
+        "coverage": "incomplete", "complete": False, "partial": True,
         "trimmed_lines": [start + index for index in sorted(selected) if len(lines[index]) > 500],
     }
 

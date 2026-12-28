@@ -701,13 +701,23 @@ class OperationReadCache:
         path, digest = stamp.get("path"), stamp.get("sha256")
         first, last = stamp.get("start_line"), stamp.get("end_line")
         content = row.get("content")
-        if (not isinstance(path, str) or not path or not isinstance(digest, str) or len(digest) != 64
-                or type(first) is not int or type(last) is not int or not 0 < first <= last
+        empty = (row.get("complete") is True and row.get("total_lines") == 0 and content == ""
+                 and (first, last) in {(None, None), (1, 0), (0, 0)})
+        if not isinstance(path, str) or not path or not isinstance(digest, str) or len(digest) != 64:
+            return
+        if empty:
+            first, last = 1, 0
+        elif (type(first) is not int or type(last) is not int or not 0 < first <= last
                 or not isinstance(content, str) or len(content.splitlines()) != last - first + 1):
             return
-        self.put("source_range", {"path": path, "sha256": digest, "first": first, "last": last},
-                 {"ok": True, "path": path, "sha256": digest, "start_line": first, "end_line": last,
-                  "content": content, "repository_evidence_refs": row.get("repository_evidence_refs", [])}, {path})
+        revision = row.get("source_revision")
+        stored = {"ok": True, "path": path, "sha256": digest, "start_line": first, "end_line": last,
+                  "content": content, "repository_evidence_refs": row.get("repository_evidence_refs", []),
+                  "complete": bool(row.get("complete")), "truncated": False,
+                  "total_lines": row.get("total_lines") if type(row.get("total_lines")) is int else last}
+        if isinstance(revision, (list, tuple)) and len(revision) == 5:
+            stored["source_revision"] = list(revision)
+        self.put("source_range", {"path": path, "sha256": digest, "first": first, "last": last}, stored, {path})
 
     def source_ranges(self, path: str) -> tuple[dict[str, Any], ...]:
         """Return bounded assignment-local ranges for digest validation by the source reader."""

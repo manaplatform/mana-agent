@@ -153,6 +153,21 @@ class FileEvidenceRecord(BaseModel):
 def source_digest(root: Path, path: str) -> str | None:
     """Return the current source hash, or None when it cannot be verified."""
     try:
+        revision = source_revision(root, path)
+        from mana_agent.coding.read_share import coverage_for
+        from mana_agent.services.activity_context import current_activity_context
+
+        activity = current_activity_context()
+        conversation = str(getattr(activity, "conversation_id", "") or "")
+        index = coverage_for(str(Path(root).resolve()), conversation)
+        identity = index.identity_for_path(path, worktree=str(Path(root).resolve()))
+        if identity is not None:
+            rows = index.observations(identity, revision=tuple(revision))
+            if rows:
+                return rows[-1].digest
+        snapshot = index.current_snapshot(identity, tuple(revision)) if identity is not None else None
+        if snapshot is not None:
+            return snapshot.digest
         return source_snapshot(root, path).digest
     except (OSError, ValueError):
         return None

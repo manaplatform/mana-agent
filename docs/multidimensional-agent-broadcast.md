@@ -90,6 +90,7 @@ Broadcast notifications never grant tool authority.
 | --- | --- | --- | --- | --- | --- | --- |
 | TaskBoard | TaskBoard.save | TaskBoard / supervisor | `task.updated` | coding slots, Main | task metadata | reload TaskBoard |
 | File evidence | FileEvidenceStore.mark_stale | FileEvidenceStore | `evidence.stale` | coding slots | file sha256 | reread source |
+| Source coverage | Coding read path | SourceCoverageIndex | `coding.source_coverage` | eligible coding slots | worktree, revision, digest, authorization | invalidate on mutation |
 | Adaptive progress | native coding assignment | assignment | progress deltas | owner loop | source revision | checkpoint |
 | Verification receipts | isolated check / supervisor | supervisor | terminal receipts | Main completion review | input versions | rerun check |
 | Locks | LaneCoordinator | LaneCoordinator | lock acquired/released | scheduler | lease | supervisor fencing |

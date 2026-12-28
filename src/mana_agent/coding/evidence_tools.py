@@ -109,7 +109,7 @@ class CodingEvidenceTools:
     }
 
     def __init__(self, taskboard, task_id, root, *, dispatch, remaining, charge, authorize=None, workspace_id=None,
-                 realtime=False):
+                 realtime=False, sandbox="workspaceWrite"):
         self.taskboard = taskboard
         self.task_id = task_id
         self.root = Path(root).resolve()
@@ -119,6 +119,7 @@ class CodingEvidenceTools:
         self.authorize = authorize
         self.workspace_id = workspace_id
         self.realtime = realtime
+        self.sandbox = sandbox
         if realtime:
             self.definitions = {name: definition for name, definition in self.definitions.items() if name != INTEGRATE}
         self.lock = threading.RLock()
@@ -210,6 +211,41 @@ class CodingEvidenceTools:
             rows, pending = [], []
             for index, (key, tool, args) in enumerate(selected):
                 saved = receipts.get(key) or {}
+                if tool == "read_file":
+                    from mana_agent.coding.read_share import (
+                        authorization_identity, coverage_for, path_authorized,
+                    )
+                    from mana_agent.repository_evidence.observations import source_revision
+                    from mana_agent.services.activity_context import current_activity_context as _activity
+
+                    current = _activity()
+                    conversation = str(getattr(current, "conversation_id", "") or "")
+                    assigned_scope = tuple((task.coding_assignment or {}).get("allowed_scope") or ())
+                    authorization = authorization_identity(
+                        worktree=str(self.root), sandbox=str(self.sandbox or ""),
+                        scope=assigned_scope, conversation_id=conversation,
+                    )
+                    if path_authorized(args["path"], paths):
+                        try:
+                            revision = source_revision(self.root, args["path"])
+                            index_store = coverage_for(str(self.root), conversation)
+                            identity = index_store.identity_for_path(
+                                args["path"], worktree=str(self.root), authorization=authorization,
+                            )
+                            if identity is not None:
+                                end = args.get("end_line")
+                                start = args.get("start_line") or 1
+                                if end is None:
+                                    retained = index_store.retained_rows(identity, revision=tuple(revision))
+                                    end = next((row.get("total_lines") for row in retained
+                                                if type(row.get("total_lines")) is int), None)
+                                if type(end) is int:
+                                    hit = index_store.lookup(identity, int(start), int(end), revision=tuple(revision))
+                                    if hit is not None:
+                                        rows.append({"tool": tool, "index": index, "reused": True, "result": hit})
+                                        continue
+                        except (OSError, ValueError):
+                            pass
                 if (tool == "read_file" and saved.get("artifact_ref") and saved.get("sha256")
                         and type(saved.get("end_line")) is int and self.workspace_id is not None):
                     from mana_agent.coding.working_context import CodingContextSelection, read_retained_source

@@ -6,6 +6,18 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-28 — Reuse current authorized source across coding tools and agents.
+  Realtime reads now share revision-aware coverage, restore retained ranges
+  after context compaction, and avoid a second physical read of an unchanged
+  fully covered file. `read_symbol` reuses a current retained snapshot,
+  coverage lookup revalidates authorization, and compact coverage deltas
+  are ingested without broadcasting file content. Git root resolution is
+  cached, and read-only Git metadata is reused only inside the current
+  admitted operation. User
+  verification is
+  `python -m pytest -q tests/coding/test_source_coverage.py tests/coding/test_read_share.py tests/coding/test_tool_runner_execution.py -k 'reuse or coverage or overlap' tests/test_git_tools.py`.
+  [Cross-tool source reuse](docs/regressions/cross-tool-source-reuse.md).
+
 - 2026-12-28 — Tighten Main stall review, Coding prompts, slot ownership, and
   recovery so realtime DEBUG cannot linger on repeated reads after source is
   ready. Advisory reviews no longer terminate authorized coding, stale guidance

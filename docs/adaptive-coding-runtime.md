@@ -195,9 +195,15 @@ Independent valid calls can run in the same group. A call whose
 original result IDs.
 
 Reading a covered range in the same revision reuses the scoped source and its
-provenance without earning progress credit. The bounded assignment cache
-keeps version-checked source past the ordinary operation-cache TTL. The model
-can retrieve omitted text through `context_read_artifact`. Continued inspection
+provenance without earning progress credit. Source identity is independent of
+the tool that first observed it, so `read_file`, `read_symbol`, batch reads,
+investigation, retained artifacts and authorized shell inspection share the
+same current coverage when authorization, worktree and revision match. The
+bounded assignment cache keeps version-checked source past the ordinary
+operation-cache TTL. If compression omitted retained text, the runtime
+restores the minimum relevant authorized ranges before the next model
+request. `context_read_artifact` remains available for explicit historical or
+selector-based recovery. Continued inspection
 and passing baselines leave recovery active. A meaningful diagnostic or settled change
 clears the episode. The selected edit or check uses its existing authority
 checks, and completion requires qualifying acceptance evidence on the final

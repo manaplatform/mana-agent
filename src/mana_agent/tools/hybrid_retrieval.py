@@ -462,7 +462,12 @@ def retrieve(cache: StructuralAnalysis, selection: RetrievalSelection, *, author
                 break
             try:
                 files_examined += 1
-                data = checkout_source_bytes(root, path, min(remaining, MAX_SOURCE_BYTES))
+                from mana_agent.repository_evidence.observations import cached_source_snapshot
+
+                snapshot = cached_source_snapshot(root, path)
+                data = snapshot.data if snapshot is not None else checkout_source_bytes(
+                    root, path, min(remaining, MAX_SOURCE_BYTES),
+                )
             except (OSError, ValueError):
                 reasons.add("unreadable_binary_or_large")
                 continue
@@ -558,7 +563,12 @@ def validate_retrieval(root, result, check):
             if time.monotonic() >= validation_deadline:
                 break
             try:
-                current[path] = sha256(checkout_source_bytes(root, path)).hexdigest()
+                from mana_agent.repository_evidence.observations import cached_source_snapshot
+
+                snapshot = cached_source_snapshot(root, path)
+                current[path] = snapshot.digest if snapshot is not None else sha256(
+                    checkout_source_bytes(root, path),
+                ).hexdigest()
             except (OSError, ValueError):
                 continue
     stable_checkout = checkout_marker(root, repository_root) == marker

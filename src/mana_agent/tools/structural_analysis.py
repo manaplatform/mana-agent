@@ -560,7 +560,7 @@ def inspect_structure(root: Path, tool: str, arguments: dict, *, cache: Structur
                       scope: tuple[str, ...] | None = None, max_output_bytes: int = 48_000) -> dict:
     """Run one model-selected structural operation in an already assigned checkout."""
     from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
-    from mana_agent.repository_evidence.observations import read_source, source_snapshot
+    from mana_agent.repository_evidence.observations import cached_source_snapshot, read_source, source_snapshot
     from mana_agent.tools.repository import list_files, normalize_discovery_path, repo_search
 
     operation = current_operation()
@@ -653,7 +653,11 @@ def inspect_structure(root: Path, tool: str, arguments: dict, *, cache: Structur
                 limitations.append({"file": selected, "reason": "unsupported_language"})
             continue
         try:
-            snapshot = source_snapshot(root, selected) if tool == "read_symbol" else None
+            snapshot = None
+            if tool == "read_symbol":
+                snapshot = cached_source_snapshot(root, selected) or source_snapshot(root, selected)
+            elif tool in {"find_symbols", "navigate_symbol", "call_graph", "repository_map"}:
+                snapshot = cached_source_snapshot(root, selected)
             parsed, status = cache.analyze(selected, check, snapshot=snapshot)
         except (OSError, ValueError) as exc:
             limitations.append({"file": selected, "reason": str(exc)})
