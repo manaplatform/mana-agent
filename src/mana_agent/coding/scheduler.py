@@ -192,6 +192,10 @@ def dispatch_stopping() -> bool:
     return stop is not None and stop.is_set()
 
 
+def dispatch_cancellation() -> threading.Event | None:
+    return _DISPATCH_STOP.get()
+
+
 async def settled_thread(function, *args, **kwargs):
     """Request cooperative cancellation and retain the owner until the worker settles."""
     stop = threading.Event()

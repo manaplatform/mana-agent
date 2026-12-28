@@ -66,6 +66,7 @@ def test_completion_and_regression_comparisons_require_observed_results():
                 "purpose": "baseline", "source_versions": {}, "operation_id": "original"}
     assert not qualifies_for_completion(baseline)
     assert not qualifies_for_completion({**baseline, "purpose": "acceptance", "argv": ["echo", "passed"]})
+    assert not qualifies_for_completion({**baseline, "purpose": "acceptance", "argv": ["./app", "help"]})
     assert qualifies_for_completion({**baseline, "purpose": "acceptance"})
     failure = {**baseline, "passed": False, "exit_code": 1, "source_versions": {"app.py": "changed"}}
     assert compare_check(failure, [baseline])["status"] == "failure_after_pass"

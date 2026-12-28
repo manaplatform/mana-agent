@@ -16,6 +16,7 @@ from mana_agent.services.activity_context import activity_turn, emit_activity, r
 
 import asyncio
 from contextlib import nullcontext
+from copy import copy
 import getpass
 import inspect
 import json
@@ -1387,8 +1388,14 @@ class AgentChatGateway:
             self._dispatch_resumed_transactional_action
         )
         from mana_agent.gateway.mode_workflow import ModeWorkflow
+        from mana_agent.llm.engine import NativeLLMEngine
 
-        self.mode_workflow = ModeWorkflow(self)
+        # Turn routing rebinds the conversational clients to the execution
+        # role. Retain the Main assignment before those per-turn changes.
+        main_model = agent_decision_llm(self.get_ask_service())
+        if isinstance(main_model, NativeLLMEngine):
+            main_model = copy(main_model)
+        self.mode_workflow = ModeWorkflow(self, main_model=lambda: main_model)
         self._recover_queued_transactional_action_dispatches()
         from mana_agent.config.autonomous_config import AutonomousExecutionConfig
         from mana_agent.execution.autonomous_controller import AutonomousExecutionController

@@ -98,6 +98,7 @@ from mana_agent.tools.batch_file_ops import (
     batch_move_files,
     batch_delete_files,
 )
+from mana_agent.utils.redaction import redact_secrets
 from mana_agent.utils.text import extract_model_text
 
 
@@ -757,6 +758,9 @@ class InternalCodingEngine(CodingEngine):
         )
         from mana_agent.human_inbox.models import canonical_digest
         from mana_agent.coding.verification_evidence import verification_evidence
+        from mana_agent.coding.supervision import requires_sensitive_review
+        from mana_agent.coding.working_context import working_context_summary
+        from mana_agent.execution.continuation_decision import ContinuationAction
         from mana_agent.context_cost.estimator import estimate_value_tokens
         from mana_agent.context_cost.models import ContextBudgetExceeded
         from mana_agent.repository_evidence.observations import FILE_EVIDENCE_READS, SOURCE_OUTPUT_BYTES, source_rows
@@ -1036,6 +1040,10 @@ class InternalCodingEngine(CodingEngine):
         evidence_misses = 0
         max_evidence_misses = getattr(self, "max_no_progress_cycles", 3)
         no_progress_result_required = progress.exhausted
+        review_coding = getattr(self, "review_coding", None) if usage_estimates_only and not investigation else None
+        stale_review = bool(saved_native.get("native_progress_drift"))
+        review_stall = "" if stale_review else saved_native.get("native_main_review_stall", "")
+        inspection_rounds = 0 if stale_review else saved_native.get("native_main_inspection_rounds", 0)
         goal_context = "\n".join((task.goal, *task.requirements, *task.acceptance_criteria))
         steering_prefix = "Live guidance for this coding assignment:\n"
 
@@ -1062,6 +1070,7 @@ class InternalCodingEngine(CodingEngine):
 
         def checkpoint(*, poll=False):
             nonlocal continuation, messages, source_changes, progress_goal, steering, history_records, no_progress_result_required
+            nonlocal review_stall, inspection_rounds
             save = getattr(self, "save_native_continuation", None)
             current_records = {}
             for message in messages:
@@ -1082,6 +1091,8 @@ class InternalCodingEngine(CodingEngine):
                     "native_action_wait": action_wait,
                     "adaptive_source_changes": source_changes,
                     "adaptive_usage_estimates_only": usage_estimates_only,
+                    "native_main_review_stall": review_stall,
+                    "native_main_inspection_rounds": inspection_rounds,
                 }
             if not callable(save):
                 return False
@@ -1101,11 +1112,13 @@ class InternalCodingEngine(CodingEngine):
             if drift := refreshed.get("native_progress_drift"):
                 progress.invalidate(drift)
                 no_progress_result_required = False
+                review_stall, inspection_rounds = "", 0
             if updated_steering != steering:
                 steering = updated_steering
                 progress_goal = "\n".join((goal_context, *steering))
                 progress.invalidate(goal_changed=True)
                 no_progress_result_required = False
+                review_stall, inspection_rounds = "", 0
                 session.dispatcher.reset_repository_context()
             session.dispatcher.invalidate_searches()
             if refreshed.get("native_continuation") is None and continuation is not None:
@@ -1114,6 +1127,40 @@ class InternalCodingEngine(CodingEngine):
             if session.state.native_continuation is None:
                 continuation = None
             return True
+
+        async def review_selected_action(calls):
+            selected = []
+            paths = set()
+            for call in calls:
+                if call.get("inspection_rejection"):
+                    continue
+                name, args = call["name"], call.get("args") or {}
+                policy = session.dispatcher.runner.authority.policies.get(name)
+                if policy is None or not requires_sensitive_review(name, args, policy):
+                    continue
+                paths.update(extract_target_paths(name, args))
+                selected.append({
+                    "call_id": call["id"], "tool": name, "effect": policy.effect,
+                    "identity": canonical_digest(args), "arguments": safe_text(
+                        json.dumps(redact_secrets(args), ensure_ascii=False), limit=4000,
+                        protected=activity.protected_text if activity else (),
+                    ),
+                })
+            if selected:
+                return await settled_thread(review_coding, "sensitive_action", {
+                    "actions": selected, "paths": sorted(paths - {"."}),
+                    "working_context": working_context_summary(progress, session.state),
+                })
+            return None
+
+        def answer_reviewed_calls(calls, decision):
+            for call in calls:
+                messages.append(ToolResultMessage(content=json.dumps({
+                    "ok": False, "executed": 0, "error_code": "MAIN_REVIEW",
+                    "decision": decision.action.value, "summary": decision.summary,
+                }, ensure_ascii=False), tool_call_id=call["id"], caller=call.get("caller")))
+            session.state.native_pending_calls = []
+            checkpoint()
 
         recovery_started: float | None = None
         recovery_result_announced = False
@@ -1133,14 +1180,24 @@ class InternalCodingEngine(CodingEngine):
                               "model_requests": session.state.native_model_requests,
                           })
 
-        def record_progress(observations):
-            nonlocal no_progress_result_required, recovery_started
+        def record_progress(observations, *, inspecting=False):
+            nonlocal no_progress_result_required, recovery_started, review_stall, inspection_rounds
             meaningful = any(item.meaningful for item in observations)
             decision = progress.advance(
                 observations, max_evidence_misses, continue_after_recovery=usage_estimates_only,
             )
+            if review_coding:
+                if inspecting and realtime_write_progress and inspection_rounds >= 0:
+                    inspection_rounds += 1
+                    if inspection_rounds >= 2 * max_evidence_misses and progress.actionable_source(workspace.worktree_path):
+                        review_stall = "extended_inspection_with_current_source"
+                elif meaningful and not inspecting:
+                    inspection_rounds = 0
+                    review_stall = ""
+                if decision == "replan":
+                    review_stall = "settled_actions_did_not_advance_the_assignment"
             if usage_estimates_only and progress.recovery_episode and decision == "replan":
-                return recovery_instruction if realtime_write_progress else None
+                return recovery_instruction if realtime_write_progress and not review_coding else None
             if progress.recovery_episode and (meaningful or decision in {"replan", "exhausted"}):
                 emit_telemetry("recovery.completed", task_id=task.task_id, operation_id=progress.recovery_episode,
                                duration_seconds=time.monotonic() - recovery_started if recovery_started else None,
@@ -1183,7 +1240,7 @@ class InternalCodingEngine(CodingEngine):
                               operation_id=f"coding-no-progress-{task.task_id}-{turn}",
                               metadata={"reason_code": "CODING_NO_PROGRESS", "cycles": progress.cycles,
                                         "last_tool": progress.last_action})
-                return detail
+                return detail if not review_coding else None
             return None
 
         def assess_result(name, arguments, result, call_id):
@@ -1257,6 +1314,7 @@ class InternalCodingEngine(CodingEngine):
             observations = []
             inspection_stall = ""
             last_result_index = None
+            inspecting = True
             for index, call in indexed_calls:
                 message = messages[index]
                 try:
@@ -1267,6 +1325,7 @@ class InternalCodingEngine(CodingEngine):
                     continue
                 last_result_index = index
                 name, arguments = call["name"], call.get("args") or {}
+                inspecting &= name in REPOSITORY_EVIDENCE_TOOLS
                 observed, result = assess_result(name, arguments, result, message.tool_call_id)
                 # Retain useful findings and baseline receipts while the next edit or diagnostic is unresolved.
                 if stall := inspection_stall_reason(name, arguments, result, observed):
@@ -1316,8 +1375,6 @@ class InternalCodingEngine(CodingEngine):
                         serialized = candidate
                 messages[index] = message.model_copy(update={"content": serialized})
             if realtime_projection and last_result_index is not None:
-                from mana_agent.coding.working_context import working_context_summary
-
                 context_summary = working_context_summary(progress, session.state)
                 update = {}
                 if context_summary != last_working_summary:
@@ -1342,7 +1399,7 @@ class InternalCodingEngine(CodingEngine):
             ):
                 observations = [ProgressAssessment(ProgressKind.NO_NEW_INFORMATION,
                                                    inspection_stall, ineffective=True)]
-            if notice := record_progress(observations):
+            if notice := record_progress(observations, inspecting=inspecting and last_result_index is not None):
                 last = messages[-1]
                 if isinstance(last, ToolResultMessage) and isinstance(result := json.loads(last.content), dict):
                     messages[-1] = last.model_copy(update={
@@ -1434,6 +1491,21 @@ class InternalCodingEngine(CodingEngine):
         while usage_estimates_only or turn < max_turns:
             if cancel_ev.is_set():
                 raise asyncio.CancelledError()
+            if review_coding and review_stall:
+                decision = await settled_thread(review_coding, "stalled", {
+                    "reason": review_stall,
+                    "recent_findings": [row["assessment"]["reason"] for row in progress.recent[-8:]],
+                    "recovery_attempt": progress.recovery_attempt,
+                    "inspection_rounds": inspection_rounds,
+                    "working_context": working_context_summary(progress, session.state),
+                })
+                if review_stall == "extended_inspection_with_current_source":
+                    inspection_rounds = -1
+                review_stall = ""
+                messages.append(UserMessage(f"Main coding review ({decision.action.value}): {decision.summary}"))
+                checkpoint()
+                if outcome := decision.terminal_coding_result():
+                    return json.dumps(outcome, ensure_ascii=False)
             if adaptive_mode and no_progress_result_required and not recovery_result_announced:
                 messages.append(UserMessage(recovery_result_instruction))
                 recovery_result_announced = True
@@ -1468,8 +1540,6 @@ class InternalCodingEngine(CodingEngine):
                     write_budget = AdaptiveWriteBudget(remaining, max_turns - turn, tool_reserve)
                     definitions = [entry for entry in definitions if write_budget.allows(entry["function"]["name"])]
                 if not realtime_projection:
-                    from mana_agent.coding.working_context import working_context_summary
-
                     instruction = " ".join(part for part in
                                            ((write_budget.instruction() if write_budget else ""),
                                             working_context_summary(progress, session.state)) if part)
@@ -1765,6 +1835,21 @@ class InternalCodingEngine(CodingEngine):
                         if (outcome.disposition == "complete" and not task.requires_repository_write
                                 and not any(row.get("ok") for row in session.state.executed_operations)):
                             raise ValueError("Complete the diagnosis using an observed tool result.")
+                        if review_coding and outcome.disposition == "complete":
+                            decision = await settled_thread(review_coding, "completion", {
+                                "proposal": outcome.model_dump(mode="json"),
+                                "changed_files": list(session.state.changed_files),
+                                "working_context": working_context_summary(progress, session.state),
+                            })
+                            if decision.action is not ContinuationAction.FINALIZE:
+                                messages.append(getattr(response, "message", None) or AssistantMessage(
+                                    content="", tool_calls=tool_calls,
+                                ))
+                                answer_reviewed_calls(tool_calls, decision)
+                                if terminal := decision.terminal_coding_result():
+                                    return json.dumps(terminal, ensure_ascii=False)
+                                turn += 1
+                                continue
                         return outcome.model_dump_json()
                     except ValueError as exc:
                         terminal_rejections += 1
@@ -1945,6 +2030,14 @@ class InternalCodingEngine(CodingEngine):
                         if notice := record_progress([observed]):
                             messages.append(UserMessage(notice))
                         checkpoint()
+                    turn += 1
+                    continue
+            if review_coding:
+                decision = await review_selected_action(tool_calls)
+                if decision is not None and decision.action is not ContinuationAction.CONTINUE:
+                    answer_reviewed_calls(tool_calls, decision)
+                    if terminal := decision.terminal_coding_result():
+                        return json.dumps(terminal, ensure_ascii=False)
                     turn += 1
                     continue
             if inspection_rejections:

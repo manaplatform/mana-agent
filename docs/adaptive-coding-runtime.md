@@ -10,6 +10,37 @@ Execution Supervisor fences the attempt and confirms completion. Explicit PLAN
 retains its exact-revision approval boundary. External Codex, explicit Batch,
 and existing staged tasks keep their staged execution contracts.
 
+### Main review
+
+In realtime Internal AUTO and DEBUG, Main reviews the validated mission
+before the Coder starts. The Main role uses its configured model assignment
+and makes a separate decision even when both roles use the same model.
+The Coder chooses tools and implementation details. ToolRunner validates
+and executes authorized calls and records their results.
+
+Main reviews settled stalls, extended inspection after current source is
+available, sensitive tool proposals, and proposed completion. Ordinary tool
+calls proceed without a supervisory model round trip. Review covers destructive
+file operations, Git writes, external effects, and unclassified commands before
+dispatch. The existing authorization and exact human approval still govern
+execution. An approved action resumes through its original scoped receipt.
+
+Main receives the task goal, recent operation outcomes, source versions,
+and check receipts. It can ask the Coder to continue or replan, request
+material user input, report a blocker, or accept a completion proposal.
+Main can return a completion proposal to the same Coder with a correlated
+tool result. The gateway independently verifies current source and acceptance
+receipts before recording success. Help and version commands do not qualify
+as acceptance receipts.
+
+Review decisions record the Main model, parent and child attempts, and the
+observed state on the existing task. If a required review fails or the
+checkout or task changes during review, the assignment retains its settled
+checkpoint. Resume it in the owning chat after the reported condition is
+resolved.
+
+### Checkpoints and verification
+
 Automatic coding recovery selects checkpoints from the current chat. To
 recover a coding workflow after restarting the terminal, open its owning
 chat using `mana-agent chat --root-dir <checkout> --session <session-id>`.

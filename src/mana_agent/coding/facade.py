@@ -287,7 +287,7 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
         for name in ("execution_registry", "tool_authorize", "execution_supervisor", "taskboard", "batch_manager", "batch_authorize",
                      "batch_authority", "batch_autonomous_config", "model", "provider", "model_configuration",
                      "charge_model", "charge_tool",
-                     "save_native_continuation", "validate_adaptive_completion", "allowed_tools",
+                     "save_native_continuation", "validate_adaptive_completion", "review_coding", "allowed_tools",
                      "adaptive_usage_estimates_only", "resume_coding_action"):
             if name in runtime:
                 setattr(engine, name, runtime[name])

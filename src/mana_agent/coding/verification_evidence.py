@@ -145,7 +145,7 @@ def qualifies_for_completion(receipt: dict, *, require_runtime: bool = False) ->
     executable, *arguments = receipt["argv"]
     name = PurePosixPath(executable.replace("\\", "/")).name.lower().removesuffix(".exe")
     return (name not in {"echo", "true", "pwd", "printf", "ls", "cat", "rg", "grep", "git"}
-            and arguments not in (["--help"], ["--version"], ["version"])
+            and arguments not in (["--help"], ["help"], ["--version"], ["version"])
             and not {"--collect-only", "--co", "--listTests", "--passWithNoTests", "--pass-with-no-tests"}.intersection(arguments))
 
 

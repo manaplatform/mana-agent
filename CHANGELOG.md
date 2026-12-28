@@ -6,6 +6,12 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-28 — Add Main model review to realtime Internal AUTO and DEBUG.
+  Review the mission, stalled work, sensitive actions, and completion using
+  the task's current checkout and receipts. Preserve Coder tool selection
+  and the existing permission checks. Exclude CLI help from acceptance
+  evidence. User-owned check is
+  `python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/coding/test_verification_diagnostics.py -k 'main_coding_review or completion_and_regression_comparisons'`.
 - 2026-12-28 — Keep ToolsManager's file-change evidence wording, require a
   checklist provider in the docs-path preview fixture, and align leftover
   coding prompt and recovery assertions with current receipts. After a write,
