@@ -20,13 +20,22 @@ discarded when resuming an exact approved operation.
 The scripted AUTO and DEBUG regression covers new ranges, repeated reads,
 and continued execution without inspection annotation fields. Independent
 siblings can settle despite a search-scope rejection. Completion still
-requires current qualifying verification. A generic passing build only
-records its own check. An improvement in scan speed requires a measurement
-of that behavior.
+requires current qualifying verification. After the repair writes `app.py`,
+earlier source ranges become historical and no longer keep the original
+line text. A generic passing build only records its own check. An
+improvement in scan speed requires a measurement of that behavior.
+
+The same recovery change left a few contract fixtures behind: ToolsManager
+still names `changed_files` or file-change evidence, queue preview still
+needs a checklist decision provider before resolving a bare docs filename,
+the native coding prompt uses the shared model-action authority, and a
+rejected mixed shell inspection still names `read_file` and
+`verify_coding_change`.
 
 **Do not reintroduce** mandatory inspection annotations or a fixed action
 sequence. Keep source and check evidence current and preserve authorization,
-dependencies, and final acceptance.
+dependencies, and final acceptance. After a write, do not require historical
+source ranges to keep the original line text.
 
 ```sh
 python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/coding/test_scoped_evidence_tools.py tests/coding/test_adaptive_progress.py tests/test_parallel_tool_scheduler.py -k 'realtime_recovery_keeps_working or recovery_inspections or recovery_restores_task_context or rejected_inspection_preserves_ordering or destructive_patch_resumes_the_exact_action or p1_e0_host_completion'
@@ -35,7 +44,7 @@ python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/coding/
 The prompt and legacy checklist cases exercise model-owned action selection.
 
 ```sh
-python -m pytest -q tests/test_prompting_builder.py tests/test_prompts_contract.py tests/test_tools_manager.py tests/test_agent_work_queue.py -k 'prompt or preview_plan'
+python -m pytest -q tests/test_prompting_builder.py tests/test_prompts_contract.py tests/test_tools_manager.py tests/test_agent_work_queue.py tests/test_coding_engine_modes.py tests/gateway/test_debug_plan_mode_contract.py -k 'prompt or preview_plan or bare_docs_filename or internal_engine_model_tool_calling_loop or recovers_from_shell_inspection or realtime_recovery_keeps_working'
 ```
 
 For a live comparison, start each NetPeek run from the same clean fixture

@@ -782,7 +782,8 @@ def test_adaptive_coding_recovers_from_shell_inspection_and_checks_build(mode_ga
             if turn == 5:
                 assert outputs["3-0"]["content"] == "before\n"
                 assert outputs["4-0"]["error_code"] == USE_REPOSITORY_TOOL
-                assert f"Select {ISOLATED_CHECK_TOOL} separately" in outputs["4-0"]["error"]
+                assert ISOLATED_CHECK_TOOL in outputs["4-0"]["error"]
+                assert "read_file" in outputs["4-0"]["error"]
                 assert outputs["4-1"]["executed"] == 0
             selected = selections[turn]
             assert selected and all(name in self.offered for name, _ in selected)
@@ -1337,7 +1338,7 @@ def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monk
                 receipts = {message.tool_call_id: json.loads(message.content) for message in messages
                             if message.role == "tool"}
                 assert receipts["inspection-0"]["source_evidence"]["sha256"]
-                if new_ranges:
+                if new_ranges and "edit" not in calls:
                     assert receipts["inspection-1"]["content"] == "value_2 = 2\n"
                 if call_id == "focused-search":
                     assert receipts["cached"]["reused"]

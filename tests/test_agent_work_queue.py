@@ -828,7 +828,22 @@ def test_bare_docs_filename_resolves_existing_docs_file(tmp_path: Path):
     (tmp_path / "src").mkdir()
     (tmp_path / "docs" / "08-architecture.md").write_text("# Architecture\n", encoding="utf-8")
 
-    payload = QueueManager(worker_client=object(), repo_root=tmp_path).preview_plan(
+    class _ChecklistProvider:
+        def preview_execution_checklist(self, request, *, flow_id=None, flow_context=None):
+            return {
+                "target_files": ["src/08-architecture.md"],
+                "requires_edit": True,
+                "prechecklist": {
+                    "objective": request,
+                    "requires_edit": True,
+                    "target_files": ["src/08-architecture.md"],
+                    "steps": [],
+                },
+            }
+
+    manager = QueueManager(worker_client=object(), repo_root=tmp_path)
+    manager.attach_decision_provider(_ChecklistProvider())
+    payload = manager.preview_plan(
         request="analyze src architecture and update 08-architecture.md",
         requires_edit=True,
         target_files=["src/08-architecture.md"],

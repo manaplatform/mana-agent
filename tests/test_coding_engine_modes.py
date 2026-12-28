@@ -343,6 +343,7 @@ def test_internal_engine_model_tool_calling_loop_and_events(tmp_path: Path) -> N
     from mana_agent.llm.messages import AssistantMessage
     from mana_agent.coding.live_events import coding_event_scope
     from mana_agent.coding.prompts import INTERNAL_CODING_SYSTEM_INSTRUCTION
+    from mana_agent.prompting.layers import MODEL_ACTION_AUTHORITY
 
     events: list[AgentEvent] = []
 
@@ -389,7 +390,7 @@ def test_internal_engine_model_tool_calling_loop_and_events(tmp_path: Path) -> N
     )
 
     assert "# Mana-Agent — Internal Coding Engine" in engine.system_instruction
-    assert "Choose the most useful available action based on the user's goal," in engine.system_instruction
+    assert MODEL_ACTION_AUTHORITY in engine.system_instruction
     assert "Follow repository instructions" in engine.system_instruction
 
     task = CodingTask(

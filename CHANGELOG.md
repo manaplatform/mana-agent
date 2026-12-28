@@ -6,6 +6,12 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-28 — Keep ToolsManager's file-change evidence wording, require a
+  checklist provider in the docs-path preview fixture, and align leftover
+  coding prompt and recovery assertions with current receipts. After a write,
+  historical `app.py` ranges no longer keep original source text. User-owned
+  check is
+  `python -m pytest -q tests/test_prompts_contract.py tests/test_coding_engine_modes.py tests/test_agent_work_queue.py tests/gateway/test_debug_plan_mode_contract.py -k 'toolsmanager_prompt or internal_engine_model_tool_calling_loop or bare_docs_filename or recovers_from_shell_inspection or realtime_recovery_keeps_working'`.
 - 2026-12-28 — Remove the `evidence_need` and `evidence_from` inspection
   arguments and rejection gates. Keep settled results in existing task
   memory. Remove the fixed `AgentFlow` prompt and deterministic queue

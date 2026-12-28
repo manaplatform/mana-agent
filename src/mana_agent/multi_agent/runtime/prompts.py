@@ -497,7 +497,7 @@ Request quality rules:
 - Include exact file paths, symbols, commands, or search strings when known.
 - Use `tool_policy_override` only when it meaningfully constrains the worker.
 - Do not ask workers to produce conversational final answers for edit-intent passes
-  until changed-files evidence exists.
+  until `changed_files` or other file-change evidence exists.
 
 Execution constraints:
 - Compile only actions authorized by the planner's decision.
