@@ -6,6 +6,22 @@ still enter through `AgentChatGateway`, lane admission, and the realtime
 Internal AUTO/DEBUG loop. External Codex keeps its inner loop. PLAN stays
 staged.
 
+## Main supervision and dispatch
+
+Mission review runs alongside the original coder. A late split is accepted
+only before mutation at a settled boundary. A local edit can finish without
+starting more coders. For split work each job has one owner. Disjoint jobs
+may overlap while overlapping file scopes wait in admission order.
+The native supervisor still checks sensitive operations and completion.
+
+Stalled reviews use START_EDIT, CHECK_ONE_FACT or BLOCKED with a target,
+objective, reason and summary. Only mission reviews may split the task.
+Re-evaluate when a relevant target arrives during recovery. Peer replies
+are delivered between decisions. Use wait_for_first only if no useful work
+can continue in parallel. A selected peer is routed under its own role.
+The tool interpreter uses a scoped settled receipt. Actual executions
+remain with ToolRunner. Slots are capacity, not guaranteed simultaneous calls.
+
 ## Defaults and activation
 
 All three features are off by default:
@@ -15,6 +31,17 @@ MANA_ADAPTIVE_MULTI_AGENT_ENABLED = false
 MANA_AGENT_CONSULTATION_ENABLED = false
 MANA_AGENT_BROADCAST_ENABLED = false
 ```
+
+To opt into 1/4/8 with the current providers, run in the project environment.
+This saves three toggles and the two slot counts. Restart the gateway.
+Check selected models and provider spending limits before using live inference.
+
+```bash
+python -c 'from mana_agent.config.agent_broadcast import configure_team_profile; print(configure_team_profile(enabled=True))'
+```
+
+Pass enabled=False to disable all three features. The saved counts remain.
+Restore prior custom counts separately if needed.
 
 A concrete 1/4/8 profile:
 
@@ -72,14 +99,17 @@ revision cursor. Expired history rebuilds from current state.
 Scripted, no paid inference:
 
 ```bash
-python -m pytest -q tests/evals/test_broadcast_comparison.py tests/gateway/test_multidimensional_broadcast.py
+python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k main_coding_review
+python -m pytest -q tests/multi_agent/test_consultation.py tests/gateway/test_multidimensional_broadcast.py tests/coding/test_adaptive_progress.py
+python -m pytest -q -s tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_multidimensional_broadcast.py tests/evals/test_broadcast_comparison.py -k measured_gateway
 ```
 
-Compare four modes on the same frozen fixtures: baseline, features disabled,
-adaptive without consultation, and full adaptive. Record solved/unresolved
-counts, model calls, consultation calls, and shared-read reuse. Do not infer
-a live speedup from fewer calls alone. Live trials need separate provider
-authorization.
+The comparison prints per-case measurements for disabled, adaptive and full
+profiles. It uses scripted offline providers and real gateway execution. First
+observed edit includes time to the next model callback. A historical baseline
+requires running the same harness in a separate checkout at the reference SHA.
+Compare outcomes, call counts and unresolved cases. Measure real provider
+latency separately on an authorized run. No live speedup has been established.
 
 ## Rollback
 

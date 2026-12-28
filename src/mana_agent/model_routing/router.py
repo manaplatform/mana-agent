@@ -168,6 +168,8 @@ class ModelRouter:
 
         for idx, profile in enumerate(updated_profiles):
             check_runtime_startup()
+            if request.model_constraint and request.model_constraint != profile.model_id:
+                continue
             if request.provider_constraint and request.provider_constraint != profile.provider:
                 continue
             desc = getattr(profile, "capability_descriptor", None)
@@ -659,6 +661,8 @@ class ModelRouter:
 
     def _reject(self, profile: ModelProfile, request: RoutingRequest, resource: RoutingResourceScore) -> list[str]:
         reasons: list[str] = []
+        if request.model_constraint and request.model_constraint != profile.model_id:
+            reasons.append("The assigned slot requires a different model")
         if request.provider_constraint and request.provider_constraint != profile.provider:
             reasons.append("The existing routing assignment is bound to a different provider")
         if not profile.available:

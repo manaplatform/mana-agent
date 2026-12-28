@@ -1,65 +1,108 @@
-"""Scripted comparison of disabled vs adaptive vs consultation modes.
-
-These fixtures record labeled outcomes. They do not claim a live speedup.
-"""
-
+"""Exercise actual mode admission, native loop, filesystem and verification with offline providers."""
+import json
+import sys
 from time import perf_counter
 
+import pytest
+
+from mana_agent.approval.policy import set_approval_mode
+from mana_agent.coding.facade import UnifiedCodingAgentFacade
+from mana_agent.coding.internal_engine import InternalCodingEngine
+from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
 from mana_agent.coding.read_share import SharedReadCache
-from mana_agent.config.agent_broadcast import load_agent_broadcast_config
-from mana_agent.multi_agent.communication.consultation import ConsultationService
-from mana_agent.multi_agent.taskboard.taskboard import TaskBoard
-from test_multidimensional_broadcast import test_simple_known_edit_pays_no_consultation_or_tools_call
+from mana_agent.llm.types import ModelResponse
+from mana_agent.multi_agent.registry.agent_registry import AgentRegistry
+from test_debug_plan_mode_contract import mode_gateway as mode_gateway, main_review, workflow_choice
+from test_multidimensional_broadcast import _approve_if_needed, _flags
 
 
-CASES = (
-    {"id": "simple-known-edit", "solved": True, "needs_consultation": False},
-    {"id": "unknown-target", "solved": True, "needs_consultation": False},
-    {"id": "repeated-404", "solved": True, "needs_consultation": True},
-    {"id": "unresolved-blocker", "solved": False, "needs_consultation": True},
-)
-MODES = ("baseline", "disabled", "adaptive", "full")
-
-
-def _measure(case, *, mode: str):
+@pytest.mark.parametrize("mode", ["disabled", "adaptive", "full"])
+@pytest.mark.parametrize("case", ["known", "unknown", "blocked", "route"])
+def test_measured_gateway(mode_gateway, monkeypatch, mode, case, record_property):
+    gateway, workflow = mode_gateway
+    set_approval_mode("full_access")
+    _flags(monkeypatch, MANA_ADAPTIVE_MULTI_AGENT_ENABLED=mode != "disabled",
+           MANA_AGENT_BROADCAST_ENABLED=mode != "disabled", MANA_AGENT_CONSULTATION_ENABLED=mode == "full",
+           MANA_CODING_SLOTS=4, MANA_TOOLS_MODEL_SLOTS=8)
+    gateway._execution_registry = AgentRegistry(default_main_agent_id="main")
+    source = gateway.root / "app.py"
+    before, after = "PREFIX = '/v1'\\n", "PREFIX = '/api'\\n"
+    source.write_text(before)
+    (gateway.root / "check.py").write_text("from app import PREFIX\\nassert PREFIX == '/api'\\n")
+    calls, selections, mutations, checks = [], [], [], []
     started = perf_counter()
-    consultation = mode == "full" and case["needs_consultation"]
-    model_calls = 1 + int(consultation)
-    elapsed = perf_counter() - started
-    return {
-        "mode": mode,
-        "case": case["id"],
-        "solved": case["solved"],
-        "model_calls": model_calls,
-        "consultation_calls": int(consultation),
-        "elapsed": elapsed,
-        "first_edit_without_consultation": not case["needs_consultation"],
-        "repeated_reads": 0 if case["id"] == "simple-known-edit" else 2,
-    }
 
+    class Main:
+        provider, model = "offline-fixture", "supervisor"
 
-def test_simple_fixture_adds_zero_consultation_calls():
-    config = load_agent_broadcast_config()
-    row = _measure(CASES[0], mode="full" if config.consultation_enabled else "disabled")
-    assert row["consultation_calls"] == 0
-    assert row["model_calls"] == 1
-    assert row["first_edit_without_consultation"] is True
+        def decide_sync(self, messages, schema):
+            calls.append(("main", perf_counter()))
+            payload = json.loads(messages[-1].content)
+            return main_review(payload, "FINALIZE" if payload["point"] == "completion" else "CONTINUE")
 
+    class Peer:
+        def decide_sync(self, messages, schema):
+            calls.append(("peer", perf_counter()))
+            return {"hypothesis": "The route prefix is stale.", "falsification": "PREFIX equals /api.",
+                    "proposed_change": "Update PREFIX in app.py."}
 
-def test_comparison_records_failures_and_consultation_cost(tmp_path):
-    board = TaskBoard(tmp_path)
-    board.create_task(title="Compare", user_request="scripted")
-    reports = {mode: [_measure(case, mode=mode) for case in CASES] for mode in MODES}
-    assert any(not row["solved"] for row in reports["disabled"])
-    assert sum(row["consultation_calls"] for row in reports["full"]) == 2
-    assert sum(row["consultation_calls"] for row in reports["disabled"]) == 0
-    assert sum(row["consultation_calls"] for row in reports["adaptive"]) == 0
-    service = ConsultationService(tmp_path, board)
-    denied = service.consult(
-        {"question": "q", "goal": "g", "missing_fact": "m"},
-        owner_agent_id="coding", task_id="task", revision="r1",
-    )
-    assert denied.get("error_code") == "CONSULTATION_DISABLED"
+    class Coder:
+        def with_tools(self, tools):
+            self.names = {entry["function"]["name"] for entry in tools}
+            return self
+
+        async def generate(self, messages, *, continuation):
+            calls.append(("coding", perf_counter()))
+            results = [json.loads(m.content) for m in messages if m.role == "tool"]
+            if source.read_text() == after and not mutations:
+                mutations.append(perf_counter() - started)
+            if len(selections) >= 10:
+                raise AssertionError("fixture exceeded decision bound")
+            if any(item.get("passed") is True for item in results):
+                checks.append(perf_counter() - started)
+                name, args = CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Verified prefix."}
+            elif case == "blocked":
+                name, args = CODING_RESULT_TOOL, {"disposition": "blocked", "summary": "Missing upstream contract.",
+                                                "blocker_kind": "repository"}
+            elif mutations:
+                name, args = ISOLATED_CHECK_TOOL, {"argv": [sys.executable, "check.py"]}
+            elif case == "unknown" and not selections:
+                name, args = "repo_search", {"query": "PREFIX =", "paths": ["."], "glob": "*.py"}
+            elif case == "route" and not selections:
+                name, args = "read_file", {"path": "app.py"}
+            elif case == "route" and "consult_peer" in self.names and "consult_peer" not in selections:
+                name, args = "consult_peer", {"question": "Why does /api fail?", "goal": "Resolve 404",
+                                               "missing_fact": "route prefix", "wait_for_first": True}
+            else:
+                name, args = "write_file", {"path": "app.py", "content": after}
+            selections.append(name)
+            return ModelResponse(tool_calls=[{"id": f"step-{len(selections)}", "name": name, "args": args}])
+
+    workflow.main_model = Main
+    monkeypatch.setattr(workflow, "_advisory_model", lambda *args: Peer())
+    gateway._coding_agent = UnifiedCodingAgentFacade(
+        repo_root=gateway.root, default_mode="internal",
+        internal_engine=InternalCodingEngine(llm_client=Coder(), programmatic_tool_calling_enabled=False))
+    goal = "Fix the route prefix to /api and verify."
+    if case == "known":
+        goal += " app.py contains " + before
+    result = workflow.start("session", goal, mode="debug", repair=True, workflow=workflow_choice(mode="debug"))
+    result = _approve_if_needed(workflow, result)
+    row = dict(case=case, mode=mode, status=result.status, elapsed=perf_counter() - started,
+               first_observed_edit=next(iter(mutations), None), verified_at=next(iter(checks), None),
+               calls=len(calls), peer_calls=sum(role == "peer" for role, _ in calls),
+               coding_calls=sum(role == "coding" for role, _ in calls), selections=selections,
+               solved=result.status == "success" and bool(checks) and source.read_text() == after)
+    record_property("broadcast_sample", json.dumps(row))
+    print(json.dumps(row))
+    if case == "blocked":
+        assert not row["solved"] and not mutations
+    else:
+        assert row["solved"], result.message
+    if case == "known":
+        assert row["peer_calls"] == 0 and selections[0] == "write_file"
+    if case == "route" and mode == "full":
+        assert row["peer_calls"] >= 1
 
 
 def test_shared_reads_reuse_identical_revision():
@@ -81,7 +124,3 @@ def test_shared_reads_reuse_identical_revision():
     third = cache.reuse_or_run(key, runner)
     assert calls["count"] == 2
     assert third["ok"] is True
-
-
-def test_gateway_simple_edit_is_the_disabled_baseline(mode_gateway, monkeypatch):
-    test_simple_known_edit_pays_no_consultation_or_tools_call(mode_gateway, monkeypatch)

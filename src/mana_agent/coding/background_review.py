@@ -15,7 +15,7 @@ from threading import RLock
 from typing import Any, Callable
 import logging
 
-from mana_agent.coding.supervision import CodingReviewDecision
+from mana_agent.coding.supervision import CodingReviewDecision, StallReviewDecision
 
 logger = logging.getLogger(__name__)
 
@@ -184,7 +184,13 @@ class BackgroundCodingReview:
             raw = payload.get("decision")
             if not isinstance(raw, dict):
                 continue
-            decision = CodingReviewDecision.model_validate(raw)
+            if point == "stalled" and "directive" not in raw:
+                continue
+            schema = StallReviewDecision if point == "stalled" else CodingReviewDecision
+            decision = schema.model_validate(raw)
+            # Only deliver results belonging to this live assignment instance.
+            if self.settled(point) != decision:
+                continue
             with self._lock:
                 if decision.review_id in self._delivered:
                     continue

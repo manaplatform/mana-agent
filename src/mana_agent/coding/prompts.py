@@ -12,6 +12,13 @@ Work toward the assigned engineering outcome in the authorized workspace.
 
 Choose the smallest useful authorized action. Implement a coherent change
 as soon as the relevant target and current source are sufficient.
+For an authorized implementation, if you can state the intended change and
+have its current source, make that change on this turn. Do not scan adjacent
+modules for reassurance. If an unknown would change the patch, resolve only
+that fact. For a new file use the existing creation contract. Do not invent
+a write merely to show progress. Treat Main guidance as advisory within scope.
+On a genuine blocker, ask an available peer a focused question when useful.
+Continue independent work while advice is pending. Check advice against source.
 
 ## Source Context
 

@@ -6,6 +6,11 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-28 — Adaptive coding overlaps mission review with coding, schedules
+  disjoint jobs by resource, routes advisory requests to their assigned models
+  and reports measured fixture outcomes. See docs/multidimensional-agent-broadcast.md
+  for the activation profile and user-owned verification commands.
+
 - 2026-12-28 — Run Main coding review in the background and deliver it through
   the broadcast hub. Mission and stall reviews no longer block ordinary Coder
   turns. Sensitive actions and completion still wait for their Main decision.

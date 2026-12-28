@@ -319,6 +319,7 @@ class RoutingRequest:
     allow_learned_selection: bool = False
     explicit_model: bool = False
     provider_constraint: str = ""
+    model_constraint: str = ""
 
     def __post_init__(self) -> None:
         if not self.role.strip() or not self.task_description.strip() or not self.task_type.strip():

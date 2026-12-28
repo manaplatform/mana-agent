@@ -392,7 +392,10 @@ class InternalCodingEngine(CodingEngine):
         from mana_agent.multi_agent.registry.agent_registry import AgentRegistry
         from mana_agent.multi_agent.core.types import AgentRole
         registry = getattr(self, "execution_registry", None) or AgentRegistry()
-        coding_owner = registry.find_by_role(AgentRole.CODING)
+        actor_id = getattr(self, "coding_actor_id", "")
+        coding_owner = registry.agents.get(actor_id) if actor_id else registry.find_by_role(AgentRole.CODING)
+        if not coding_owner or coding_owner.role != AgentRole.CODING:
+            raise PermissionError("No live Coding owner for this assignment")
         if self.taskboard is not None:
             self.taskboard.assign(task_id, coding_owner.agent_id)
         runner = dispatcher.bind_runtime(registry=registry, actor_id=coding_owner.agent_id,
@@ -802,6 +805,8 @@ class InternalCodingEngine(CodingEngine):
             ANALYZE_TOOL_OUTPUT, CONSULT_PEER_TOOL, load_agent_broadcast_config,
         )
         profile = load_agent_broadcast_config()
+        profile_config = profile
+        tool_limit = min(profile.executor_workers, profile.max_concurrent_tools) if profile.adaptive_multi_agent_enabled else None
         hidden = set()
         if not profile.consultation_enabled:
             hidden.add(CONSULT_PEER_TOOL)
@@ -914,7 +919,7 @@ class InternalCodingEngine(CodingEngine):
             f"{CODING_RESULT_TOOL} by itself as a direct call to finish, ask for clarification, or report a blocker."
         )
         recovery_result_instruction = (
-            f"The only offered tool is {CODING_RESULT_TOOL}. Call it once, by itself. "
+            f"Report the outcome through {CODING_RESULT_TOOL} by itself. If offered, you may consult a peer first. "
             "Include a summary. Use disposition 'blocked' with the concrete blocker if the work is incomplete, "
             "or 'clarify' if a user decision is required. A 'complete' result requires current verification."
         )
@@ -1231,7 +1236,11 @@ class InternalCodingEngine(CodingEngine):
                 for row in progress.recent[-8:]
                 if not row["positive"] or row["assessment"]["classification"] == "INVESTIGATION_PROGRESS"
             ))[-4:]
-            if progress.recovery_cycles == 0:
+            if progress.edit_sources and not session.state.changed_files:
+                direction = ("If these ranges establish the requested change, apply the smallest scoped edit now. "
+                             "Otherwise resolve only the missing fact that would alter that edit. "
+                             "If blocked by competing explanations, ask an eligible peer or run a focused diagnostic.")
+            elif progress.recovery_cycles == 0:
                 direction = ("Use the retained source to choose a scoped change or focused diagnostic when supported. "
                              "If a missing fact changes that decision, investigate that fact.")
             else:
@@ -1257,7 +1266,14 @@ class InternalCodingEngine(CodingEngine):
                     progress.recovery_episode = ""
                     recovery_started = None
                     review_stall = ""
+                if outcome:
+                    review_stall = ""
+                if target_located and not outcome and progress.recovering and review_coding:
+                    review_stall = "current_target_context_changed"
                 if decision != "replan":
+                    if target_located and not outcome:
+                        return ("Current target source arrived. If it supports the requested behavior, edit now. "
+                                "Otherwise resolve only the fact that would change the patch.")
                     return None
                 if not progress.recovery_episode:
                     progress.recovery_episode = "coding-recovery-" + uuid.uuid4().hex
@@ -1267,8 +1283,6 @@ class InternalCodingEngine(CodingEngine):
                                    reason_code="no_engineering_progress")
                     emit_telemetry("progress.stalled", task_id=task.task_id, operation_id=progress.recovery_episode,
                                    reason_code="no_engineering_progress", engine="internal")
-                    if review_coding:
-                        review_stall = "settled_decisions_without_engineering_outcome"
                     emit_activity("coding.progress", title="Coding progress review",
                                   summary="Recent decisions did not produce an edit, new diagnostic, or verification outcome.",
                                   status="warning", task_id=task.task_id, backend=self.name,
@@ -1278,6 +1292,8 @@ class InternalCodingEngine(CodingEngine):
                     emit_telemetry("recovery.started", task_id=task.task_id, operation_id=progress.recovery_episode,
                                    recovery_strategy="native_replan", recovery_attempt=progress.recovery_attempt,
                                    reason_code="continued_engineering_stall")
+                if review_coding:
+                    review_stall = "settled_decisions_without_engineering_outcome"
                 return engineering_feedback()
             meaningful = any(item.meaningful for item in observations)
             decision = progress.advance(observations, max_evidence_misses, continue_after_recovery=usage_estimates_only)
@@ -1581,18 +1597,29 @@ class InternalCodingEngine(CodingEngine):
             return review_coding if callable(getattr(review_coding, "drain", None)) else None
 
         last_advisory = {"decision": None}
+        review_snapshot = None
+        previous_directive = ""
+
+        def source_key():
+            return canonical_digest([progress_goal, progress.edit_sources, progress.edit_ranges,
+                                     session.state.changed_files, progress.recovery_episode])
 
         async def apply_ready_reviews():
-            nonlocal review_stall
+            nonlocal review_stall, previous_directive
             coordinator = background_review()
             if coordinator is None:
                 return None
             applied = False
             last_advisory["decision"] = None
             for point, decision in coordinator.drain():
+                if point == "stalled" and review_snapshot != source_key():
+                    if progress.recovering and not session.state.changed_files:
+                        review_stall = "current_target_context_changed"
+                    continue
                 last_advisory["decision"] = decision
                 applied = True
-                if (point == "mission" and getattr(decision, "independent_assignments", ())
+                if (point == "mission" and not decision.terminal_coding_result() and not source_changes
+                        and not action_wait and getattr(decision, "independent_assignments", ())
                         and not session.state.changed_files):
                     from mana_agent.config.agent_broadcast import load_agent_broadcast_config
                     if (load_agent_broadcast_config().adaptive_multi_agent_enabled
@@ -1605,9 +1632,10 @@ class InternalCodingEngine(CodingEngine):
                             "summary": "Delegating independent coding assignments.",
                             "blocker_kind": "repository",
                         }, ensure_ascii=False)
-                messages.append(UserMessage(f"Main coding review ({decision.action.value}): {decision.summary}"))
+                guidance = decision.guidance() if point == "stalled" else decision.summary
                 if point == "stalled":
-                    review_stall = ""
+                    previous_directive = guidance[:1000]
+                messages.append(UserMessage(f"Main coding review ({decision.action.value}): {guidance}"))
                 if outcome := decision.terminal_coding_result():
                     return json.dumps(outcome, ensure_ascii=False)
             if applied:
@@ -1617,26 +1645,41 @@ class InternalCodingEngine(CodingEngine):
         while usage_estimates_only or turn < max_turns:
             if cancel_ev.is_set():
                 raise asyncio.CancelledError()
+            inbox = getattr(self, "advisory_inbox", None)
+            if inbox is not None:
+                for reply in inbox.drain():
+                    messages.append(UserMessage("Advisory peer observation only. Check current source before use. "
+                                                + json.dumps(reply, ensure_ascii=False)))
+            if realtime_write_progress:
+                actionable_source = progress.actionable_source(workspace.worktree_path, scope=scope)
+            if applied := await apply_ready_reviews():
+                return applied
             if review_coding and review_stall:
                 observation = {
                     "reason": review_stall,
                     "recent_findings": [row["assessment"]["reason"] for row in progress.recent[-8:]],
                     "recovery_attempt": progress.recovery_attempt,
                     "inspection_rounds": progress.inspection_streak,
+                    "previous_directive": previous_directive,
+                    "decisions_since_outcome": progress.decisions_without_outcome,
+                    "implementation_readiness": implementation_readiness(progress, session.state),
+                    "write_allowed": bool(realtime_write_progress),
                     "working_context": working_context_summary(progress, session.state),
                 }
                 if coordinator := background_review():
                     if not coordinator.in_flight("stalled"):
+                        review_snapshot = source_key()
+                        observation["source_key"] = review_snapshot
                         coordinator.start("stalled", observation)
+                        review_stall = ""
                 else:
                     decision = await settled_thread(review_coding, "stalled", observation)
                     review_stall = ""
-                    messages.append(UserMessage(f"Main coding review ({decision.action.value}): {decision.summary}"))
+                    guidance = decision.guidance() if hasattr(decision, "guidance") else decision.summary
+                    messages.append(UserMessage(f"Main coding review ({decision.action.value}): {guidance}"))
                     checkpoint()
                     if outcome := decision.terminal_coding_result():
                         return json.dumps(outcome, ensure_ascii=False)
-            if applied := await apply_ready_reviews():
-                return applied
             if adaptive_mode and no_progress_result_required and not recovery_result_announced:
                 messages.append(UserMessage(recovery_result_instruction))
                 recovery_result_announced = True
@@ -1649,14 +1692,12 @@ class InternalCodingEngine(CodingEngine):
             if adaptive_mode:
                 definitions = tool_defs
                 if realtime_write_progress:
-                    actionable_source = progress.actionable_source(workspace.worktree_path, scope=scope)
                     readiness = implementation_readiness(progress, session.state)
                     if readiness != last_readiness:
                         messages.append(UserMessage("Implementation readiness:\n" + (
                             readiness or "No current implementation context is retained.")))
                         last_readiness = readiness
-                    from mana_agent.config.agent_broadcast import CONSULT_PEER_TOOL, load_agent_broadcast_config
-                    if load_agent_broadcast_config().consultation_enabled:
+                    if profile_config.consultation_enabled:
                         from mana_agent.multi_agent.communication.consultation import consultation_signals
                         signals = consultation_signals(progress)
                         rendered = ", ".join(signals)
@@ -1881,9 +1922,18 @@ class InternalCodingEngine(CodingEngine):
                 # The response was based on older source. Ask for a fresh selection before dispatch.
                 turn += 1
                 continue
+            # A split may have arrived while the first provider request was outstanding.
+            # Settle delegation before admitting a new batch, never replay hosted operations.
+            if (realtime_write_progress and not session.state.changed_files
+                    and not getattr(response, "protocol_pending", False)
+                    and not getattr(response, "protocol_events", ())
+                    and (coordinator := background_review())
+                    and coordinator.settled("mission") is not None):
+                if applied := await apply_ready_reviews():
+                    return applied
             raw_tool_calls = getattr(response, "tool_calls", None) or []
             if adaptive_mode and no_progress_result_required and any(
-                call.get("name") != CODING_RESULT_TOOL for call in raw_tool_calls
+                call.get("name") not in offered_names for call in raw_tool_calls
             ):
                 request_selection_correction("TOOL_NOT_OFFERED", recovery_result_instruction,
                                              [(call.get("name", ""), {}) for call in raw_tool_calls])
@@ -2336,7 +2386,7 @@ class InternalCodingEngine(CodingEngine):
                     utility=utility_scores or None,
                     ready_policy=DEFAULT_READY_POLICY,
                     awaiting_approval=_awaiting_action_approval if approval_group else None,
-                    concurrency_limit=None if self.parallel_scheduling_enabled else 1,
+                    concurrency_limit=tool_limit if self.parallel_scheduling_enabled else 1,
                 )
                 emit_telemetry(
                     "scheduling.graph",

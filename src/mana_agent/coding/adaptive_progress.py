@@ -426,8 +426,8 @@ class AdaptiveProgress:
         self.decisions_without_outcome += 1
         self.inspection_streak = self.inspection_streak + 1 if inspecting else 0
         if self.recovering:
-            # Leave tool choice open and space out reminders for a persistent episode.
-            interval = max_cycles * min(8, 2 ** min(3, self.recovery_cycles))
+            # Keep review cadence bounded regardless of the age of the episode.
+            interval = max(1, max_cycles)
             if self.cycles + interval <= self.decisions_without_outcome:
                 self.cycles = self.decisions_without_outcome
                 self.recovery_cycles += 1
@@ -436,7 +436,8 @@ class AdaptiveProgress:
             return None
         self.cycles += 1
         fast_stall = self.cycles >= max_cycles and all(item.ineffective for item in settled)
-        if fast_stall or self.decisions_without_outcome >= 2 * max_cycles:
+        retained_target = bool(self.edit_sources) and self.inspection_streak >= 2
+        if fast_stall or retained_target or self.decisions_without_outcome >= 2 * max_cycles:
             self.recovering = True
             self.cycles = self.decisions_without_outcome
             self.recovery_attempt += 1

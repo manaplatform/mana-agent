@@ -151,4 +151,35 @@ def test_unrelated_rewrite_cannot_count_as_progress():
     progress.inspection_streak = 2
     progress.decisions_without_outcome = 2
     signals = consultation_signals(progress)
-    assert "repeated equivalent reads" in signals
+    assert "consecutive inspections" in signals
+    assert "repeated equivalent reads" not in signals
+
+
+def test_background_peers_overlap_and_return_first_useful_reply(tmp_path, monkeypatch):
+    from threading import Barrier, Event
+    _enable(monkeypatch)
+    board = TaskBoard(tmp_path)
+    task = board.create_task(title="Edit", user_request="fix 404")
+    registry = AgentRegistry()
+    owner = registry.find_by_role(AgentRole.CODING)
+    both = Barrier(2, timeout=4)
+    release = Event()
+
+    def solve(request, peer):
+        both.wait()
+        assert release.wait(4)
+        return ConsultationReply(request.request_id, peer, "Check prefix", (), "Align prefix", "200",
+                                 "Prefix already matches", "none", "low", revision=request.revision)
+
+    service = ConsultationService(tmp_path, board, registry=registry, peer_solver=solve)
+    try:
+        pending = service.schedule({"question": "Why 404?", "goal": "fix", "missing_fact": "prefix"},
+                                   owner_agent_id=owner.agent_id, task_id=task.task_id, revision="v1")
+        assert pending["pending"] and not list(service.drain())
+        release.set()
+        next(iter(service._pending.values())).result(timeout=6)
+        assert next(service.drain())["advice"]["hypothesis"] == "Check prefix"
+        assert not list(service.drain())
+    finally:
+        release.set()
+        service.shutdown()

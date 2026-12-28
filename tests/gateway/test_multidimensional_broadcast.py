@@ -244,6 +244,7 @@ def test_consultation_changes_the_next_action_on_repeated_404(mode_gateway, monk
     (gateway.root / "check.py").write_text("from app import route\nassert route() == '/api/items'\n")
     operations = []
     peer_calls = []
+    gateway._execution_registry = AgentRegistry(default_main_agent_id="main")
 
     class Main:
         provider = "offline-fixture"
@@ -252,6 +253,7 @@ def test_consultation_changes_the_next_action_on_repeated_404(mode_gateway, monk
         def decide_sync(self, messages, schema):
             title = schema.get("title") if isinstance(schema, dict) else getattr(schema, "__name__", "")
             if title == "ConsultationReply":
+                assert isinstance(self, Peer)
                 peer_calls.append(messages[-1].content)
                 return {
                     "hypothesis": "Compare the registered route prefix with the requested URL.",
@@ -264,6 +266,15 @@ def test_consultation_changes_the_next_action_on_repeated_404(mode_gateway, monk
                 }
             proposal = json.loads(messages[-1].content)
             return main_review(proposal, "FINALIZE" if proposal["point"] == "completion" else "CONTINUE")
+
+    class Peer(Main):
+        model = "independent-reviewer"
+
+    def resolve_peer(role, slot_id, child_id):
+        assert role != AgentRole.MAIN
+        return Peer()
+
+    monkeypatch.setattr(workflow, "_advisory_model", resolve_peer)
 
     class Coder:
         def with_tools(self, tools):
@@ -288,6 +299,7 @@ def test_consultation_changes_the_next_action_on_repeated_404(mode_gateway, monk
                 }
             elif reads >= 2:
                 name, arguments = "consult_peer", {
+                    "wait_for_first": True,
                     "question": "Why does the endpoint test return 404?",
                     "goal": "Make route() return /api/items",
                     "missing_fact": "effective route prefix",
@@ -326,6 +338,8 @@ def test_four_independent_assignments_use_coding_slots(mode_gateway, monkeypatch
     operations = []
     lock = Lock()
     active = {"now": 0, "max": 0}
+    from threading import Event
+    two_running = Event()
 
     class Main:
         provider = "offline-fixture"
@@ -351,6 +365,14 @@ def test_four_independent_assignments_use_coding_slots(mode_gateway, monkeypatch
                 active["max"] = max(active["max"], active["now"])
             try:
                 text = "\n".join(str(getattr(m, "content", "")) for m in messages)
+                if "Update four independent modules." in text:
+                    with lock:
+                        operations.append(("list_files", {}))
+                        key = f"initial-{len(operations)}"
+                    return ModelResponse(tool_calls=[{"id": key, "name": "list_files", "args": {"path": "."}}])
+                if active["now"] >= 2:
+                    two_running.set()
+                assert two_running.wait(5), "disjoint jobs never overlapped"
                 target = next(letter for letter in "abcd" if f"{letter}.py" in text)
                 receipts = [json.loads(m.content) for m in messages if getattr(m, "role", "") == "tool"]
                 edited = any(name == "write_file" and args.get("path") == f"{target}.py" for name, args in operations)
@@ -383,8 +405,63 @@ def test_four_independent_assignments_use_coding_slots(mode_gateway, monkeypatch
     result = _approve_if_needed(workflow, result)
     assert result.status == "success", result.message
     children = [row.decomposition_local_id for row in workflow.board.list_tasks(parent_task_id=result.data["task_id"])]
+    assert active["max"] >= 2
     assert sum(1 for item in children if str(item).startswith("adaptive-coding-")) == 4
     assert all((gateway.root / f"{letter}.py").read_text() == "VALUE = 2\n" for letter in "abcd")
+
+
+@pytest.mark.parametrize("summary", ["A", "C", "       C       "])
+def test_stall_rejects_option_letters_and_misplaced_assignments(summary):
+    from pydantic import ValidationError
+    from mana_agent.coding.supervision import StallReviewDecision
+    good = dict(review_id="id", action="CONTINUE", questions=[], target="api/routes.py",
+                directive="START_EDIT", objective="Align the prefix with the public API.",
+                reason="The registered path is missing the prefix.", summary="Correct the registered prefix.")
+    assert "api/routes.py" in StallReviewDecision.model_validate(good).guidance()
+    with pytest.raises(ValidationError):
+        StallReviewDecision.model_validate({**good, "summary": summary})
+    with pytest.raises(ValidationError):
+        StallReviewDecision.model_validate({**good, "independent_assignments": [
+            {"local_id": "a", "goal": "Read unrelated source"}]})
+
+
+def test_team_profile_preserves_other_preferences(monkeypatch):
+    from mana_agent.config.agent_broadcast import configure_team_profile
+    values = _flags(monkeypatch)
+    monkeypatch.setattr("mana_agent.config.user_config.save_user_config",
+                        lambda patch, *, merge: values.update(patch))
+    active = configure_team_profile(enabled=True)
+    assert active["logical_coding_slots"] == 4 and active["logical_tools_slots"] == 8
+    assert active["broadcast_enabled"] and active["consultation_enabled"]
+    assert not configure_team_profile(enabled=False)["adaptive_multi_agent_enabled"]
+    assert values["MANA_MODEL_MAIN"] == "main"
+
+
+def test_one_conflict_leaves_other_slots_available(monkeypatch):
+    from threading import Event
+    _flags(monkeypatch, MANA_ADAPTIVE_MULTI_AGENT_ENABLED=True, MANA_CODING_SLOTS=4)
+    pool = CodingPool(AgentRegistry())
+    first, independent, finished = Event(), Event(), Event()
+
+    def a():
+        first.set()
+        assert independent.wait(3)
+        finished.set()
+        return "a"
+
+    def b():
+        assert finished.is_set()
+        return "b"
+
+    def c():
+        assert first.wait(3)
+        independent.set()
+        return "c"
+
+    scopes = {"a": ["a.py"], "b": ["a.py"], "c": ["c.py"], "d": ["d.py"]}
+    jobs = [("a", a), ("b", b), ("c", c), ("d", lambda: "d")]
+    assert pool.run_independent(jobs, scopes=scopes) == {key: key for key in scopes}
+    assert all(not slot.busy_task_id for slot in pool.capacity.coding)
 
 
 def test_same_file_assignments_serialize():

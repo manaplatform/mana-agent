@@ -82,7 +82,7 @@ def coding_with_main_review(mode_gateway, monkeypatch):
 
         def decide_sync(self, messages, schema):
             proposal = json.loads(messages[-1].content)
-            assert schema.__name__ == "CodingReviewDecision"
+            assert schema.__name__ == ("StallReviewDecision" if proposal["point"] == "stalled" else "CodingReviewDecision")
             reviews.append(proposal)
             return reviewer(proposal)
 
@@ -118,7 +118,11 @@ def coding_with_main_review(mode_gateway, monkeypatch):
 
 
 def main_review(proposal, action, summary="Continue within the assigned goal"):
-    return {"review_id": proposal["review_id"], "action": action, "summary": summary, "questions": []}
+    result = {"review_id": proposal["review_id"], "action": action, "summary": summary, "questions": []}
+    if proposal["point"] == "stalled":
+        result.update(directive="START_EDIT" if proposal["observations"]["write_allowed"] else "CHECK_ONE_FACT",
+                      target="app.py", objective="Resolve the handler mismatch", reason="The retained handler is current")
+    return result
 
 
 @pytest.mark.parametrize("mode", ["auto", "debug"])
@@ -225,6 +229,52 @@ def test_main_coding_review_escalates_settled_stall(coding_with_main_review):
     assert [review["point"] for review in reviews] == ["mission", "stalled", "completion"]
 
 
+def test_main_coding_review_refreshes_after_source_arrival(coding_with_main_review, monkeypatch):
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+    gateway, _, configure, reviews, _ = coding_with_main_review
+    gateway._autonomous_controller.config = AutonomousExecutionConfig(max_no_progress_cycles=1)
+    from mana_agent.coding.background_review import BackgroundCodingReview
+    early, ready = Event(), Event()
+    original_start = BackgroundCodingReview.start
+
+    def start(self, point, observation):
+        future = original_start(self, point, observation)
+        if point == "stalled":
+            future.result(timeout=5)  # deterministic delivery ordering in this fixture only
+        return future
+
+    monkeypatch.setattr(BackgroundCodingReview, "start", start)
+    guidance = []
+
+    def review(proposal):
+        if proposal["point"] != "stalled":
+            return main_review(proposal, "FINALIZE" if proposal["point"] == "completion" else "CONTINUE")
+        result = main_review(proposal, "REPLAN", "Correct the app.py handler.")
+        if "app.py:" in proposal["observations"]["implementation_readiness"]:
+            ready.set()
+        else:
+            result.update(directive="CHECK_ONE_FACT", objective="Locate the handler in app.py")
+            early.set()
+        return result
+
+    def observe(name, messages):
+        if name == "read_file":
+            assert early.wait(3)
+        elif name == "write_file":
+            assert ready.wait(3)
+        guidance.extend(str(m.content) for m in messages if "START_EDIT [app.py]" in str(m.content))
+
+    scan = ("list_files", {"path": "."})
+    finish = (CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Fixed and checked."})
+    result = configure([scan, scan, ("read_file", {"path": "app.py"}),
+                        ("write_file", {"path": "app.py", "content": "fixed\\n"}),
+                        (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}), finish, finish],
+                       review, observe_history=observe, mode="debug")
+    assert result.status == "success", result.message
+    assert sum(item["point"] == "stalled" for item in reviews) >= 2
+    assert guidance
+
+
 def test_main_coding_review_resumes_from_settled_receipts(coding_with_main_review):
     from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
 
@@ -253,7 +303,10 @@ def test_main_coding_review_resumes_from_settled_receipts(coding_with_main_revie
     assert reviews[-1]["checks"] == reviews[-2]["checks"]
 
 
-def test_main_coding_review_runs_in_background_and_broadcast(coding_with_main_review):
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_main_coding_review_runs_in_background_and_broadcast(coding_with_main_review, monkeypatch, adaptive):
+    monkeypatch.setattr("mana_agent.config.agent_broadcast.get_setting",
+                        lambda name, default=None: adaptive if name == "MANA_ADAPTIVE_MULTI_AGENT_ENABLED" else default)
     from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
     from mana_agent.multi_agent.communication.broadcast import BroadcastScope, hub_for
 

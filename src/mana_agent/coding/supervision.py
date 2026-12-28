@@ -53,6 +53,30 @@ class CodingReviewDecision(StrictModel):
         return None
 
 
+class StallReviewDecision(CodingReviewDecision):
+    """The stalled response cannot hide advice inside delegation records."""
+
+    directive: Literal["START_EDIT", "CHECK_ONE_FACT", "BLOCKED"]
+    target: str = Field(min_length=1, max_length=300, pattern=r"\S")
+    objective: str = Field(min_length=8, max_length=600)
+    reason: str = Field(min_length=8, max_length=600)
+    summary: str = Field(min_length=8, max_length=1200)
+    independent_assignments: tuple[IndependentAssignment, ...] = Field(default=(), max_length=0)
+
+    @model_validator(mode="after")
+    def check_directive(self):
+        for value in (self.summary, self.objective, self.reason):
+            if len(value.strip()) < 8 or len(set(value.strip().casefold())) < 3:
+                raise ValueError("Give a concrete engineering objective and decision rationale")
+        blocked = self.action in {ContinuationAction.BLOCKED, ContinuationAction.WAIT_FOR_USER}
+        if blocked != (self.directive == "BLOCKED") or self.action is ContinuationAction.FINALIZE:
+            raise ValueError("Stall directive does not agree with continuation action")
+        return self
+
+    def guidance(self) -> str:
+        return f"{self.directive} [{self.target}] {self.objective} — {self.reason}. {self.summary}"
+
+
 def requires_sensitive_review(name: str, arguments: dict, policy: OperationPolicy) -> bool:
     """Use registered effects and the host's action classifiers."""
     if name in {"git", "git_generic"}:

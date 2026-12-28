@@ -286,7 +286,7 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
         engine.extra_tools.update(runtime.get("registered_tools", {}))
         for name in ("execution_registry", "tool_authorize", "execution_supervisor", "taskboard", "batch_manager", "batch_authorize",
                      "batch_authority", "batch_autonomous_config", "model", "provider", "model_configuration",
-                     "charge_model", "charge_tool",
+                     "charge_model", "charge_tool", "coding_actor_id", "advisory_inbox",
                      "save_native_continuation", "validate_adaptive_completion", "review_coding", "allowed_tools",
                      "adaptive_usage_estimates_only", "resume_coding_action"):
             if name in runtime:

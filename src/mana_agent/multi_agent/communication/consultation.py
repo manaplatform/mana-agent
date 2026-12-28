@@ -6,7 +6,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
-from threading import RLock
+from threading import Event, RLock
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from typing import Any, Callable
 from uuid import uuid4
 import json
@@ -27,9 +29,9 @@ def _utc_now() -> datetime:
 def consultation_signals(progress) -> list[str]:
     notes = []
     if getattr(progress, "inspection_streak", 0) >= 2:
-        notes.append("repeated equivalent reads")
+        notes.append("consecutive inspections")
     if getattr(progress, "decisions_without_outcome", 0) >= 2:
-        notes.append("no new actionable information")
+        notes.append("no settled engineering outcome yet")
     recent = getattr(progress, "recent", []) or []
     reasons = [str((row.get("assessment") or {}).get("reason") or "") for row in recent[-6:]]
     if any("conflict" in reason for reason in reasons):
@@ -64,6 +66,7 @@ class ConsultationRequest:
     deadline: datetime
     status: str = "open"
     replies: list[dict[str, Any]] = field(default_factory=list)
+    stop: Event = field(default_factory=Event, repr=False)
 
 
 @dataclass
@@ -97,6 +100,44 @@ class ConsultationService:
         self._by_fingerprint: dict[str, str] = {}
         self._peer_counts: dict[str, int] = {}
         self._records: list[dict[str, Any]] = []
+        self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mana-advice")
+        self._pending = {}
+        self._closed = False
+
+    def schedule(self, arguments, *, owner_agent_id, task_id, revision):
+        """Submit once and deliver at a safe Coder boundary."""
+        key = (task_id, revision, blocker_fingerprint(
+            goal=arguments.get("goal", ""), failure=arguments.get("observed_failure", ""),
+            revision=revision, missing_fact=arguments.get("missing_fact", "")))
+        with self._lock:
+            if self._closed:
+                return {"ok": False, "error_code": "CONSULTATION_CLOSED"}
+            if key not in self._pending:
+                if len(self._pending) >= 2:
+                    return {"ok": False, "error_code": "CONSULTATION_BUSY", "continue_locally": True}
+                self._pending[key] = self._executor.submit(
+                    copy_context().run, self.consult, dict(arguments), owner_agent_id=owner_agent_id,
+                    task_id=task_id, revision=revision)
+        return {"ok": True, "pending": True, "advisory": True, "counts_as_progress": False,
+                "continue_locally": True, "counts_as_verification": False}
+
+    def drain(self):
+        with self._lock:
+            ready = [(key, self._pending.pop(key)) for key in list(self._pending) if self._pending[key].done()]
+        for key, future in ready:
+            if self._closed or (hasattr(self, "current_revision") and self.current_revision() != key[1]):
+                continue
+            try:
+                yield future.result()
+            except Exception:
+                yield {"advisory": True, "status": "unavailable", "continue_locally": True}
+
+    def shutdown(self):
+        with self._lock:
+            self._closed = True
+            for request in self._open.values():
+                request.stop.set()
+        self._executor.shutdown(wait=False, cancel_futures=True)
 
     def signals(self, progress) -> list[str]:
         return consultation_signals(progress)
@@ -109,6 +150,8 @@ class ConsultationService:
                     "error": "Peer consultation is disabled for this run."}
         request = self._build_request(arguments, owner_agent_id=owner_agent_id, task_id=task_id, revision=revision)
         with self._lock:
+            if self._closed:
+                return {"ok": False, "error_code": "CONSULTATION_CLOSED"}
             existing_id = self._by_fingerprint.get(request.fingerprint)
             if existing_id and existing_id in self._open:
                 existing = self._open[existing_id]
@@ -119,6 +162,8 @@ class ConsultationService:
                 return {"ok": False, "error_code": "CONSULTATION_PEER_LIMIT",
                         "error": "This blocker already used the configured peer limit.",
                         "continue_locally": True}
+            request.peers = request.peers[:config.consultation_peers - used]
+            self._peer_counts[request.fingerprint] = used + len(request.peers)
             self._open[request.request_id] = request
             self._by_fingerprint[request.fingerprint] = request.request_id
         discussion = self.room.open_discussion(
@@ -134,22 +179,32 @@ class ConsultationService:
         )
         self._publish(request, "consultation.requested")
         replies = []
-        for peer in request.peers:
-            if self.clock() > request.deadline:
-                break
-            reply = self._invite(request, peer)
-            if reply is None:
-                continue
-            validated = self._validate_reply(request, reply)
-            if validated is None:
-                continue
-            replies.append(validated)
-            request.replies.append(validated)
-            self._peer_counts[request.fingerprint] = self._peer_counts.get(request.fingerprint, 0) + 1
-            break  # deliver the first useful reply; a second opinion is a later model choice
+        if request.peers and not request.stop.is_set():
+            pool = ThreadPoolExecutor(max_workers=len(request.peers), thread_name_prefix="mana-peer")
+            futures = {pool.submit(copy_context().run, self._invite, request, peer): peer for peer in request.peers}
+            try:
+                remaining = max(0.0, (request.deadline - self.clock()).total_seconds())
+                for future in as_completed(futures, timeout=remaining):
+                    if request.stop.is_set() or self.clock() >= request.deadline:
+                        break
+                    reply = future.result()
+                    if not reply or reply.peer_agent_id != futures[future] or reply.insufficient_evidence:
+                        continue
+                    validated = self._validate_reply(request, reply)
+                    if validated is not None:
+                        replies.append(validated)
+                        request.replies.append(validated)
+                        break
+            except TimeoutError:
+                pass
+            finally:
+                request.stop.set()
+                pool.shutdown(wait=False, cancel_futures=True)
+        if self._closed:
+            return {"ok": False, "error_code": "CONSULTATION_CLOSED"}
         request.status = "answered" if replies else "unanswered"
         if not replies:
-            request.status = "timeout" if self.clock() > request.deadline else "no_peer"
+            request.status = "timeout" if self.clock() >= request.deadline else "no_peer"
             self.close(request.request_id, reason=request.status)
             return {"ok": True, "advice": None, "continue_locally": True,
                     "status": request.status, "signals_are_advisory": True,
@@ -162,6 +217,7 @@ class ConsultationService:
             request = self._open.get(request_id)
             if request is None:
                 return
+            request.stop.set()
             request.status = reason
             self._records.append({"request_id": request_id, "reason": reason,
                                   "fingerprint": request.fingerprint, "replies": list(request.replies)})
@@ -191,14 +247,14 @@ class ConsultationService:
             raise PermissionError("Peer consultation cannot recurse")
         if not question or not missing or not goal:
             raise ValueError("Consultation requires a question, goal, and missing fact")
-        fingerprint = str(arguments.get("blocker_fingerprint") or "") or blocker_fingerprint(
+        fingerprint = blocker_fingerprint(
             goal=goal, failure=failure, revision=revision, missing_fact=missing)
         peers = tuple(self._eligible_peers(owner_agent_id, arguments.get("peer_agent_id")))
         remaining = config.consultation_deadline_seconds
         parent_remaining = arguments.get("remaining_budget_seconds")
         if parent_remaining is not None:
             try:
-                remaining = max(5, min(remaining, int(parent_remaining)))
+                remaining = max(0, min(remaining, int(parent_remaining)))
             except (TypeError, ValueError):
                 remaining = config.consultation_deadline_seconds
         deadline = self.clock() + timedelta(seconds=remaining)
@@ -216,27 +272,27 @@ class ConsultationService:
             ruled_out=tuple(str(item) for item in (arguments.get("ruled_out") or ()) if str(item).strip()),
             missing_fact=missing,
             requested_outcome=str(arguments.get("requested_outcome") or ""),
-            peers=peers[:1],
+            peers=peers[:config.consultation_peers],
             deadline=deadline,
         )
 
     def _eligible_peers(self, owner_agent_id: str, requested: Any) -> list[str]:
         if self.registry is None:
-            return [str(requested)] if requested else []
+            return []
         peers = []
         requested_id = str(requested or "").strip()
         for agent_id, node in self.registry.agents.items():
-            if agent_id == owner_agent_id:
+            if agent_id == owner_agent_id or getattr(node.state, "value", "") == "done":
                 continue
             role = getattr(node.role, "value", str(node.role))
-            if role not in {"coding", "reviewer", "research", "verifier", "main"}:
+            if role not in {"coding", "reviewer", "research", "verifier"}:
                 continue
             if requested_id and agent_id != requested_id:
                 continue
             peers.append(agent_id)
         if requested_id and requested_id not in peers:
             raise PermissionError("Requested peer is not an eligible live agent")
-        return peers
+        return sorted(peers, key=lambda identity: self.registry.agents[identity].role.value != "coding")
 
     def _invite(self, request: ConsultationRequest, peer: str) -> ConsultationReply | None:
         if self.peer_solver is None:
@@ -320,7 +376,7 @@ class ConsultationService:
 def consultation_registration() -> ToolRegistration:
     return ToolRegistration(
         name=CONSULT_PEER_TOOL,
-        description=("Ask one eligible peer a precise question about a concrete blocker. "
+        description=("Ask eligible peers about one blocker. Replies arrive asynchronously. Continue independent work. Set wait_for_first only when no independent action remains. "
                      "Advice is read-only and never authorizes a mutation or verification."),
         provider="coding", category="consultation", capability="context",
         effect="read_only", repository=False, lane_capabilities=("context",),
@@ -338,6 +394,7 @@ def consultation_registration() -> ToolRegistration:
                 "evidence_refs": {"type": "array", "items": {"type": "string"}},
                 "ruled_out": {"type": "array", "items": {"type": "string"}},
                 "peer_agent_id": {"type": "string"},
+                "wait_for_first": {"type": "boolean"},
             },
             "required": ["question", "goal", "missing_fact"],
             "additionalProperties": False,

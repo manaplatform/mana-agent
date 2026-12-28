@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from threading import RLock
 from typing import Any, Callable
@@ -53,7 +54,7 @@ class CodingPool:
                         if node.role == AgentRole.CODING and node.state != AgentState.DONE]
         needed = self.config.effective_coding_slots()
         while len(coding_nodes) < needed:
-            node = self.registry.create_subagent(AgentRole.CODING, main.agent_id, ["repository_write", "repository_read"])
+            node = self.registry.create_subagent(AgentRole.CODING, main.agent_id, list(coding_nodes[0].capabilities) if coding_nodes else [])
             coding_nodes.append(node)
         assignments = {item.slot_id: item for item in self.config.slot_assignments()}
         self.capacity.coding = [
@@ -68,10 +69,10 @@ class CodingPool:
             for index in range(1, self.config.effective_tools_slots() + 1)
         ]
 
-    def claim(self, task_id: str) -> CodingSlot | None:
+    def claim(self, task_id: str, *, agent_id: str | None = None) -> CodingSlot | None:
         with self._lock:
             for slot in self.capacity.coding:
-                if not slot.busy_task_id:
+                if not slot.busy_task_id and (not agent_id or slot.agent_id == agent_id):
                     slot.busy_task_id = task_id
                     return slot
         return None
@@ -97,34 +98,51 @@ class CodingPool:
             "logical_slots": len(self.capacity.coding) + len(self.capacity.tools) + 1,
         }
 
-    def run_independent(self, jobs: list[tuple[str, Callable[[], Any]]]) -> dict[str, Any]:
+    def run_independent(self, jobs, *, scopes=None, assigned=None) -> dict[str, Any]:
+        """Reserve exactly once at dispatch. Earlier conflicting jobs have precedence."""
+        from mana_agent.coding.scheduler import repository_scopes_overlap
+
+        pending = dict(jobs)
+        if len(pending) != len(jobs):
+            raise ValueError("Duplicate coding job identity")
+        scopes = scopes or {}
+        assigned = assigned or {}
+        def conflicts(a, b):
+            if assigned.get(a) and assigned.get(a) == assigned.get(b):
+                return True
+            return bool(scopes) and repository_scopes_overlap(scopes.get(a) or ["."], scopes.get(b) or ["."])
+
         limit = min(len(jobs), self.config.effective_coding_slots(), self.config.max_concurrent_model_calls)
-        results: dict[str, Any] = {}
-        if limit <= 1:
-            for task_id, work in jobs:
-                slot = self.claim(task_id)
-                try:
-                    results[task_id] = work()
-                finally:
-                    if slot is not None:
+        if not limit:
+            return {}
+        results, running = {}, {}
+        with ThreadPoolExecutor(max_workers=limit) as executor:
+            while pending or running:
+                for task_id in list(pending):
+                    if len(running) >= limit:
+                        break
+                    earlier = list(pending)[:list(pending).index(task_id)]
+                    if any(conflicts(task_id, other) for other in [*running.values(), *earlier]):
+                        continue
+                    slot = self.claim(task_id, agent_id=assigned.get(task_id))
+                    if slot is None:
+                        continue
+                    try:
+                        running[executor.submit(copy_context().run, pending.pop(task_id))] = task_id
+                    except BaseException:
                         self.release(task_id)
-            return results
-        with ThreadPoolExecutor(max_workers=limit) as pool:
-            futures = {}
-            for task_id, work in jobs:
-                slot = self.claim(task_id)
-                if slot is None:
-                    results[task_id] = {"ok": False, "error": "no coding slot available"}
-                    continue
-                futures[pool.submit(work)] = task_id
-            for future in as_completed(futures):
-                task_id = futures[future]
-                try:
-                    results[task_id] = future.result()
-                except Exception as exc:
-                    results[task_id] = {"ok": False, "error": str(exc)}
-                finally:
-                    self.release(task_id)
+                        raise
+                if not running:
+                    raise RuntimeError("No eligible coding owner for queued assignments")
+                completed, _ = wait(running, return_when=FIRST_COMPLETED)
+                for future in completed:
+                    task_id = running.pop(future)
+                    try:
+                        results[task_id] = future.result()
+                    except Exception as exc:
+                        results[task_id] = {"ok": False, "error": str(exc)}
+                    finally:
+                        self.release(task_id)
         return results
 
 

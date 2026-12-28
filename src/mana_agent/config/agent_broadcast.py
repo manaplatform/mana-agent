@@ -162,6 +162,21 @@ def load_agent_broadcast_config(settings: Any | None = None) -> AgentBroadcastCo
     )
 
 
+def configure_team_profile(*, enabled: bool) -> dict[str, Any]:
+    """Explicit activation only. Preserve provider, credentials and unrelated preferences."""
+    from mana_agent.config.user_config import save_user_config, validate_config_values
+
+    values = {
+        "MANA_ADAPTIVE_MULTI_AGENT_ENABLED": enabled,
+        "MANA_AGENT_CONSULTATION_ENABLED": enabled,
+        "MANA_AGENT_BROADCAST_ENABLED": enabled,
+    }
+    if enabled:
+        values.update(MANA_CODING_SLOTS=4, MANA_TOOLS_MODEL_SLOTS=8)
+    save_user_config(validate_config_values(values), merge=True)
+    return load_agent_broadcast_config().status()
+
+
 def feature_enabled(name: str, settings: Any | None = None) -> bool:
     config = load_agent_broadcast_config(settings)
     return {
