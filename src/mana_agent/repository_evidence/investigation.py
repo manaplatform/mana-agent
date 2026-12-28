@@ -9,7 +9,9 @@ from mana_agent.repository_evidence.models import (
     EvidenceCandidate, EvidenceProvenance, EvidenceQuery, EvidenceRef, EvidenceSource,
     InvestigationCitation, InvestigationResult,
 )
-from mana_agent.repository_evidence.tasks import assignment_for, is_shallow_investigation
+from mana_agent.repository_evidence.tasks import (
+    assignment_for, investigation_assignment_matches, is_shallow_investigation,
+)
 
 
 def _citation_excerpt(
@@ -137,7 +139,8 @@ def execute_investigation(*, taskboard, task_id, coding_agent, decision_id, vali
         + json.dumps({"assignment": assignment.model_dump(mode="json"), "evidence": context,
                       "result_schema": investigation_result_schema(assignment)}, ensure_ascii=False)
     )
-    if taskboard.get_task(task_id).row_version != assignment.task_version:
+    current = taskboard.get_task(task_id)
+    if current.row_version != assignment.task_version and not investigation_assignment_matches(current, assignment):
         raise PermissionError("The investigation assignment changed before dispatch")
     worker = coding_agent.for_assignment(root=root)
     try:

@@ -3,6 +3,28 @@
 Status: implementation on the feature branch with uncommitted follow-up changes.
 Verification status is recorded with each regression.
 
+## Investigation reuse treated an evidence update as a new assignment
+
+On 2026-12-29, `test_investigation_matches_multiline_code_citation` completed
+the first investigation, then failed the reuse dispatch with
+`PermissionError: The investigation assignment changed before dispatch`.
+The first run stored a coding assignment and later wrote evidence
+requirements, which incremented `row_version`. `assignment_for` returned the
+stored assignment with the admission `task_version`, and the pre-dispatch
+check required those versions to stay equal.
+
+Reuse now compares objective, scope, task kind, layout, and requirement
+identities. Evidence and progress updates may advance `row_version` without
+revoking the admitted assignment. A changed objective, scope, or stored
+assignment still fails closed before dispatch.
+
+**Do not reintroduce** a pre-dispatch fence that treats every `row_version`
+bump as an investigation assignment change.
+
+User-owned check:
+`venv/bin/python -m pytest -q tests/coding/test_investigation_engines.py -k 'investigation_matches_multiline or reuse_survives_evidence_version'`.
+
+
 ## Empty batch reads returned success with zero files
 
 On 2026-12-27, DEBUG task `task_20261227_000016` against NetPeek repeatedly

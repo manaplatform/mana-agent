@@ -6,6 +6,18 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-29 — Keep reused investigation assignments dispatchable after
+  evidence updates, and make checkout verification observe same-size source
+  repairs. Investigation reuse no longer treats a progress `row_version`
+  bump as a new assignment when objective, scope, kind, and requirement
+  identities are unchanged. Checkout checks compile against current source
+  through a dedicated bytecode prefix, so a same-second rewrite of equal
+  length cannot keep a failed check alive. ToolRunner also reads the live
+  activity context at bind time. User verification is
+  `venv/bin/python -m pytest -q tests/coding/test_investigation_engines.py tests/coding/test_checkout_verification_bytecode.py tests/gateway/test_coding_loop_replay.py`.
+  [Repository evidence](docs/regressions/repository-evidence-orchestration.md),
+  [adaptive coding](docs/regressions/unified-adaptive-coding.md).
+
 - 2026-12-29 — Finish the remaining Main-review and discovery regressions
   from the AUTO/DEBUG loop. A stall review now starts as soon as the settled
   reads stall, so Main guidance can reach the Coder before the next mutation.

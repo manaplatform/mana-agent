@@ -116,6 +116,18 @@ User-owned verification:
 python -m pytest -q "tests/gateway/test_coding_loop_replay.py::test_feedback_responsive_coding_replay[recovery]"
 ```
 
+## Failing-test replay kept a repaired check on stale bytecode
+
+On 2026-12-29, `test_feedback_responsive_coding_replay[failing-test]`
+sometimes wrote the correct `app.py` repair and then repeated the same
+failed check until the fixture turn cap. The first failed check left
+timestamp bytecode for a same-size source file. Checkout verification now
+compiles through a dedicated bytecode prefix. See
+[adaptive coding](unified-adaptive-coding.md#checkout-verification-reused-stale-bytecode-after-a-same-size-repair).
+
+**Do not reintroduce** a DEBUG repair loop whose focused check can import a
+previous same-size revision from `__pycache__`.
+
 ## Stall guidance arrived after the Coder had already moved on
 
 On 2026-12-29, Main stall-review fixtures failed even though the stall was

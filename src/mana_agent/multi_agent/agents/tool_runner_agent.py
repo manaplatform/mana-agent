@@ -43,7 +43,7 @@ from mana_agent.multi_agent.tools.tool_result import (
     ToolOperationResult,
 )
 from mana_agent.repository_evidence.tasks import is_shallow_investigation
-from mana_agent.services.activity_context import activity_scope, current_activity_context
+from mana_agent.services.activity_context import activity_scope
 
 logger = logging.getLogger(__name__)
 _LOCKS = LockTable()
@@ -140,6 +140,8 @@ def bind_tool_authority(*, registry, actor_id: str, task_id: str, workspace: Wor
         raise ExecutionAuthorityError("ToolRunner is not registered under the assigned specialist")
     if worker is None:
         worker = registry.register(AgentRole.TOOL_WORKER, parent_agent_id=actor_id)
+    from mana_agent.services.activity_context import current_activity_context
+
     context = current_activity_context()
     if context is not None and context.task_id and context.task_id != task_id:
         raise ExecutionAuthorityError("Tool task does not match the admitted execution")

@@ -856,6 +856,28 @@ venv/bin/python -m pytest -q tests/coding/test_tool_runner_execution.py tests/te
 venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'adaptive_checkout_build or adaptive_coding_edits_and_repairs'
 ```
 
+### Checkout verification reused stale bytecode after a same-size repair
+
+On 2026-12-29, `test_feedback_responsive_coding_replay[failing-test]`
+sometimes repaired `app.py` from `value + 4` to `value + 2` and then kept
+failing `check.py`. Both revisions have the same file size. CPython
+timestamp bytecode keeps a `.pyc` when the source rewrite stays in the same
+mtime second, so the second check imported the failed implementation. Later
+identical checks were rejected as an unchanged failed source, and the
+offline fixture exhausted its turn budget. Pytest summarized that blocked
+reply as `Changed `app.py``.
+
+Checkout verification now runs with `PYTHONDONTWRITEBYTECODE=1` and a
+dedicated `PYTHONPYCACHEPREFIX`, so each check compiles the current source.
+The failed-check receipt and unchanged-source rejection stay in place.
+
+**Do not reintroduce** checkout verification that imports repository modules
+through the checkout `__pycache__` after a same-size repair.
+
+```sh
+venv/bin/python -m pytest -q tests/coding/test_checkout_verification_bytecode.py "tests/gateway/test_coding_loop_replay.py::test_feedback_responsive_coding_replay[failing-test]"
+```
+
 ### Failed checkout checks during successful repairs
 
 After checkout verification became a supervised command, AUTO and DEBUG could

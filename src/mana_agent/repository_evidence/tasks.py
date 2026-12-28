@@ -114,6 +114,29 @@ def assignment_for(board, task_id, *, backend, decision_id, plan_digest="", cons
     raise RuntimeError("Coding assignment could not be stored")
 
 
+def investigation_assignment_matches(task, assignment: CodingAssignment) -> bool:
+    """Return whether a reused investigation assignment still matches the live task."""
+    stored = getattr(task, "coding_assignment", None)
+    if not stored:
+        return False
+    admitted = CodingAssignment.model_validate(stored)
+    requirement_ids = [item.model_dump(mode="json", exclude={"evidence"}) for item in assignment.requirements]
+    if (admitted.task_id != assignment.task_id or admitted.objective != assignment.objective
+            or admitted.task_kind != assignment.task_kind or admitted.backend != assignment.backend
+            or admitted.allowed_scope != assignment.allowed_scope or admitted.layout_only != assignment.layout_only
+            or [item.model_dump(mode="json", exclude={"evidence"}) for item in admitted.requirements] != requirement_ids):
+        return False
+    scope = tuple(getattr(task, "investigation_scope", None) or getattr(task, "files_to_inspect", None) or ())
+    live_requirements = [EvidenceRequirement.model_validate(item).model_dump(mode="json", exclude={"evidence"})
+                         for item in getattr(task, "evidence_requirements", ())]
+    return (assignment.task_id == getattr(task, "task_id", assignment.task_id)
+            and assignment.objective == task.user_request
+            and assignment.task_kind == task.task_kind
+            and assignment.allowed_scope == scope
+            and assignment.layout_only == is_shallow_investigation(task)
+            and requirement_ids == live_requirements)
+
+
 def validate_assignment(board, task_id, *, expected=None):
     """Reject semantic steering changes without treating progress as new authority."""
     if not hasattr(board, "store"):

@@ -4336,6 +4336,15 @@ def validate_step_patch(root: Path, step: PlanStep, patch: str) -> list[tuple[st
     return operations
 
 
+def checkout_verification_environment() -> dict[str, str]:
+    """Keep checkout checks on current source instead of timestamp bytecode."""
+    import tempfile
+
+    prefix = Path(tempfile.gettempdir()) / "mana-checkout-verify-pycache"
+    prefix.mkdir(parents=True, exist_ok=True)
+    return {"PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": str(prefix)}
+
+
 async def run_checkout_verification(root: Path, command: AdaptiveVerificationCommand, *, task_id: str,
                                     approval_id: str = "") -> dict:
     from mana_agent.coding.programmatic import execute_coding_shell_action
@@ -4378,7 +4387,7 @@ async def run_checkout_verification(root: Path, command: AdaptiveVerificationCom
                     "expected_failure_observed": diagnostic_pass}
 
         adapter = ShellActionAdapter(
-            argv=list(argv), cwd=cwd, environment={}, expected_outputs=[],
+            argv=list(argv), cwd=cwd, environment=checkout_verification_environment(), expected_outputs=[],
             parent_task_id=task_id, actor="user", originating_agent="internal_coding",
             policy_context={"tool": ISOLATED_CHECK_TOOL}, allow_command_result_verification=True,
             idempotency_key=f"checkout-verification:{task_id}:{operation.request.operation_attempt_id}:{index}",

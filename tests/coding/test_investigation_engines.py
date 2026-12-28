@@ -374,6 +374,74 @@ def test_investigation_matches_multiline_code_citation(tmp_path, monkeypatch, in
     db.close()
 
 
+def test_investigation_reuse_survives_evidence_version_bump_but_not_objective_change(tmp_path, monkeypatch):
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "mana-home"))
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/app.py").write_text("value = 1\n")
+    db = WorkspaceDatabase("engine-test-reuse-version", db_path=tmp_path / "state.db")
+    knowledge = RepositoryEvidenceBoard(db=db, repository_id="repo", root=tmp_path)
+    task = TaskBoardItem(
+        task_id="task", parent_task_id=None, root_task_id="task", title="Inspect source",
+        user_request="Inspect source", normalized_goal="Inspect source",
+        status=TaskStatus.NEW, priority=100, risk_level=RiskLevel.LOW,
+        primary_repository_id="repo", task_kind="investigation", investigation_scope=["src"],
+        evidence_requirements=[EvidenceRequirement(
+            requirement_id="value", objective="Find value",
+            acceptable_classifications=("inferred",), acceptance_criteria=("Cite value",)
+        ).model_dump(mode="json")],
+    )
+
+    class Board:
+        store = SimpleNamespace(root=tmp_path)
+        def get_task(self, _):
+            return task
+        def evidence_board(self, **_):
+            return knowledge
+        def update_task(self, _, **values):
+            values.pop("expected_version", None)
+            for key, value in values.items():
+                setattr(task, key, value)
+            task.row_version += 1
+            return task
+
+    monkeypatch.setattr("mana_agent.services.activity_context.emit_activity", lambda *args, **kwargs: None)
+    monkeypatch.setattr("mana_agent.services.activity_context.current_activity_context", lambda: SimpleNamespace(
+        task_id="task", attempt_id="attempt", attempt_generation=1, protected_text=(), publication=nullcontext
+    ))
+    citation = {"path": "src/app.py", "source_kind": "file", "start_line": 1, "end_line": 1}
+
+    class Worker:
+        def generate(self, prompt, **arguments):
+            return {"status": "completed", "investigation_result": {
+                "findings": [{
+                    "category": "code_behavior", "statement": "Value is one",
+                    "classification": "inferred", "sources": [citation], "supporting_evidence": [],
+                    "confidence": 0.9,
+                }],
+                "requirement_bindings": {"value": [0]},
+            }}
+        def close(self):
+            pass
+
+    engine = SimpleNamespace(active_engine_mode="internal", for_assignment=lambda **_: Worker())
+    def validate(selected):
+        result = read_source(tmp_path, selected.path, start_line=selected.start_line, end_line=selected.end_line)
+        result["repository_evidence_refs"] = []
+        return result
+
+    first = execute_investigation(taskboard=Board(), task_id="task", coding_agent=engine,
+        decision_id="decision", validate_source=validate)
+    assert first["missing_evidence"] == []
+    reused = execute_investigation(taskboard=Board(), task_id="task", coding_agent=engine,
+        decision_id="decision-reuse", validate_source=validate)
+    assert reused["missing_evidence"] == []
+    task.user_request = "Inspect a different objective"
+    with pytest.raises(PermissionError, match="investigation assignment changed before dispatch"):
+        execute_investigation(taskboard=Board(), task_id="task", coding_agent=engine,
+            decision_id="decision-changed", validate_source=validate)
+    db.close()
+
+
 def test_investigation_wire_schema_keeps_source_versions_host_owned():
     from mana_agent.repository_evidence.models import InvestigationCitation
 
