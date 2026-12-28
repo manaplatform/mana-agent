@@ -9,9 +9,15 @@ from mana_agent.spirit.registry import default_spirit_ref
 
 
 class AgentRegistry:
-    def __init__(self, *, max_depth: int = 5, max_active_agents: int = 16, default_main_agent_id: str | None = None) -> None:
+    def __init__(self, *, max_depth: int = 5, max_active_agents: int | None = None, default_main_agent_id: str | None = None) -> None:
         self._default_main_agent_id = default_main_agent_id
         self.max_depth = max_depth
+        if max_active_agents is None:
+            try:
+                from mana_agent.config.agent_broadcast import load_agent_broadcast_config
+                max_active_agents = load_agent_broadcast_config().registry_capacity()
+            except Exception:
+                max_active_agents = 16
         self.max_active_agents = max_active_agents
         self.agents: dict[str, AgentNode] = {}
         self._bootstrapping_defaults = False
@@ -107,6 +113,9 @@ class AgentRegistry:
             if node.role == role:
                 return node
         raise AgentRegistryError(f"agent role not registered: {role.value}")
+
+    def find_all_by_role(self, role: AgentRole) -> list[AgentNode]:
+        return [node for node in self.agents.values() if node.role == role]
 
     def hierarchy(self) -> dict[str, list[str]]:
         tree: dict[str, list[str]] = {}

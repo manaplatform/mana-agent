@@ -289,6 +289,18 @@ _OVERRIDABLE_FIELDS = frozenset({
 
 def configured_lane_contracts(overrides: Mapping[str, Any] | None = None) -> dict[LaneId, LaneContract]:
     contracts = default_lane_contracts()
+    try:
+        from mana_agent.config.agent_broadcast import load_agent_broadcast_config
+        profile = load_agent_broadcast_config()
+        if profile.adaptive_multi_agent_enabled:
+            coding = contracts[LaneId.CODING]
+            contracts[LaneId.CODING] = replace(
+                coding,
+                max_concurrent_jobs=max(coding.max_concurrent_jobs, profile.effective_coding_slots()),
+                max_subagents=max(coding.max_subagents, profile.effective_coding_slots()),
+            ).validate()
+    except Exception:
+        pass
     for raw_lane, raw_values in (overrides or {}).items():
         try:
             lane_id = LaneId(str(raw_lane))

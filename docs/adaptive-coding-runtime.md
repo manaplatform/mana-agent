@@ -4,7 +4,10 @@
 
 After the gateway validates an AUTO or DEBUG decision, realtime Internal
 Coding receives one Coding-lane assignment. The native loop chooses its tools
-from the authority of that assignment. It can read, edit, run a diagnostic,
+from the authority of that assignment. When adaptive multi-agent execution is
+enabled and Main names independent assignments, the same owner can run up to
+four Coding slots. Consultation and Tools-model analysis remain optional
+model selections. It can read, edit, run a diagnostic,
 or verify immediately. TaskBoard retains progress and tool receipts, and the
 Execution Supervisor fences the attempt and confirms completion. Explicit PLAN
 retains its exact-revision approval boundary. External Codex, explicit Batch,

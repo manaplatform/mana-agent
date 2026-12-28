@@ -45,6 +45,13 @@ mutation, ambiguous, or higher-risk requests open a `DecisionRoom`, where
 HeadDecisionAgent records the selected route, rationale summary, risks,
 assumptions, rejected options, assigned agents, and verification needs.
 
+Production CLI, TUI, and Desktop AUTO/DEBUG turns stay on `AgentChatGateway`.
+The gateway does not start a second MainAgent lifecycle. Optional adaptive
+multi-agent execution can address up to four Coding slots and eight advisory
+Tools model slots. Peer consultation is a model-selected, read-only operation.
+Board updates can publish through the shared broadcast interface. See
+[Multidimensional agent broadcast](multidimensional-agent-broadcast.md).
+
 ## Queue And Tools
 
 CodingAgent submits selected operations to ToolRunner. Internal sequential,

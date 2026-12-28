@@ -111,6 +111,7 @@ class CodexCodingAgentShim:
     """Preserve the frontend coding-agent API with Codex as sole executor."""
 
     supports_gateway_task_identity = True
+    active_engine_mode = "external"
 
     @staticmethod
     def _log_worker_event(event: Any) -> None:
@@ -455,6 +456,8 @@ class CodexCodingAgentShim:
             if requires_repository_write:
                 raise PermissionError("A patch proposal requires the read-only Codex sandbox")
             auth_key = f"{auth_key}:{turn_id}"
+        if repository_investigation and turn_id:
+            auth_key = f"{auth_key}:{turn_id}"
         if coding_continuation_id:
             auth_key = f"{auth_key}:{coding_continuation_id}"
         effective_source = dispatch_source or ("mutation_recovery" if _mutation_recovery else "execute_turn")
@@ -586,6 +589,7 @@ class CodexCodingAgentShim:
                     is_recovery=is_recovery,
                     coding_continuation_id=coding_continuation_id,
                     repository_investigation=repository_investigation,
+                    **({"publish_terminal": False} if effective_source == "mode_workflow_inspection" else {}),
                     **({"execution_runtime": execution_runtime} if execution_runtime else {}),
                     **({"mode_proposal": mode_proposal} if mode_proposal else {}),
                     **({"proposal_root": proposal_root} if proposal_root is not None else {}),
@@ -692,6 +696,7 @@ class CodexCodingAgentShim:
         repository_investigation: dict | None = None,
         proposal_root: Path | None = None,
         execution_runtime: dict | None = None,
+        publish_terminal: bool = True,
     ) -> dict[str, Any]:
         # A gateway lane is the durable execution and accounting owner. The
         # connector must not manufacture a second task identity after routing:
@@ -1037,7 +1042,7 @@ class CodexCodingAgentShim:
             },
         )
         # Emit a single terminal user-facing event (never mid-turn drafts).
-        if result.debugging_report is None:
+        if publish_terminal and result.debugging_report is None:
             self._emit_terminal_result(payload, task_id=task_id, model=str(self.codex_settings.model or ""))
         return payload
 

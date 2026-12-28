@@ -38,7 +38,11 @@ axes:
 Realtime Internal AUTO and DEBUG use one supervised coding assignment. Its
 model can move between discovery, edits, diagnostics and verification after
 each settled tool group. Explicit PLAN and staged policies use their existing
-approval workflow.
+approval workflow. Optional adaptive multi-agent execution can delegate
+independent work to additional Coding slots; a clear local edit still uses
+one coding owner. Board snapshots remain authoritative in TaskBoard, file
+evidence, locks, and verification receipts. The broadcast interface publishes
+scoped deltas and never authorizes execution.
 
 ### Demand-driven Internal Coding
 

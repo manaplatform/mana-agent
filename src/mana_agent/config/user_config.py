@@ -93,6 +93,17 @@ DEFAULT_USER_CONFIG: dict[str, Any] = {
     "OPENAI_BATCH_RETRY_FAILED_REQUESTS": True,
     "OPENAI_BATCH_COST_OPTIMIZATION": True,
     "MANA_ADAPTIVE_ROUTING_ENABLED": True,
+    "MANA_ADAPTIVE_MULTI_AGENT_ENABLED": False,
+    "MANA_AGENT_CONSULTATION_ENABLED": False,
+    "MANA_AGENT_BROADCAST_ENABLED": False,
+    "MANA_CODING_SLOTS": 1,
+    "MANA_TOOLS_MODEL_SLOTS": 0,
+    "MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS": 4,
+    "MANA_AGENT_MAX_CONCURRENT_TOOLS": 8,
+    "MANA_CONSULTATION_MAX_ROUNDS": 1,
+    "MANA_CONSULTATION_MAX_PEERS": 2,
+    "MANA_CONSULTATION_DEADLINE_SECONDS": 60,
+    "MANA_AGENT_SLOT_OVERRIDES": {},
     "MANA_MODEL_PROFILES": [],
     "MANA_MODEL_CAPABILITY_OVERRIDES": [],
     "MANA_CAPABILITY_PROBE_PERMISSIONS": {},
@@ -494,6 +505,17 @@ FIELD_NAME_BY_ENV: dict[str, str] = {
     "OPENAI_BATCH_RETRY_FAILED_REQUESTS": "openai_batch_retry_failed_requests",
     "OPENAI_BATCH_COST_OPTIMIZATION": "openai_batch_cost_optimization",
     "MANA_ADAPTIVE_ROUTING_ENABLED": "mana_adaptive_routing_enabled",
+    "MANA_ADAPTIVE_MULTI_AGENT_ENABLED": "mana_adaptive_multi_agent_enabled",
+    "MANA_AGENT_CONSULTATION_ENABLED": "mana_agent_consultation_enabled",
+    "MANA_AGENT_BROADCAST_ENABLED": "mana_agent_broadcast_enabled",
+    "MANA_CODING_SLOTS": "mana_coding_slots",
+    "MANA_TOOLS_MODEL_SLOTS": "mana_tools_model_slots",
+    "MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS": "mana_agent_max_concurrent_model_calls",
+    "MANA_AGENT_MAX_CONCURRENT_TOOLS": "mana_agent_max_concurrent_tools",
+    "MANA_CONSULTATION_MAX_ROUNDS": "mana_consultation_max_rounds",
+    "MANA_CONSULTATION_MAX_PEERS": "mana_consultation_max_peers",
+    "MANA_CONSULTATION_DEADLINE_SECONDS": "mana_consultation_deadline_seconds",
+    "MANA_AGENT_SLOT_OVERRIDES": "mana_agent_slot_overrides",
     "MANA_MODEL_PROFILES": "mana_model_profiles",
     "MANA_MODEL_CAPABILITY_OVERRIDES": "mana_model_capability_overrides",
     "MANA_CAPABILITY_PROBE_PERMISSIONS": "mana_capability_probe_permissions",
@@ -839,6 +861,17 @@ CONFIG_WRITE_ORDER = [
     "MANA_LANE_PROVIDER_LIMITS",
     "MANA_LANE_SESSION_TOKEN_BUDGET",
     "MANA_LANE_GLOBAL_TOKEN_BUDGET",
+    "MANA_ADAPTIVE_MULTI_AGENT_ENABLED",
+    "MANA_AGENT_CONSULTATION_ENABLED",
+    "MANA_AGENT_BROADCAST_ENABLED",
+    "MANA_CODING_SLOTS",
+    "MANA_TOOLS_MODEL_SLOTS",
+    "MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS",
+    "MANA_AGENT_MAX_CONCURRENT_TOOLS",
+    "MANA_CONSULTATION_MAX_ROUNDS",
+    "MANA_CONSULTATION_MAX_PEERS",
+    "MANA_CONSULTATION_DEADLINE_SECONDS",
+    "MANA_AGENT_SLOT_OVERRIDES",
 ]
 
 
@@ -1461,11 +1494,21 @@ def validate_config_values(values: dict[str, Any]) -> dict[str, Any]:
         "MANA_MEMORY_TIMEOUT_SECONDS",
         "MANA_WEB_SEARCH_MAX_RESULTS",
         "MANA_LANE_GLOBAL_WORKER_LIMIT",
+        "MANA_CODING_SLOTS",
+        "MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS",
+        "MANA_AGENT_MAX_CONCURRENT_TOOLS",
+        "MANA_CONSULTATION_MAX_ROUNDS",
+        "MANA_CONSULTATION_MAX_PEERS",
+        "MANA_CONSULTATION_DEADLINE_SECONDS",
     ):
         if name in cleaned:
             cleaned[name] = validate_positive_int(
                 name, cleaned[name], minimum=1, maximum=1000
             )
+    if "MANA_TOOLS_MODEL_SLOTS" in cleaned:
+        cleaned["MANA_TOOLS_MODEL_SLOTS"] = validate_positive_int(
+            "MANA_TOOLS_MODEL_SLOTS", cleaned["MANA_TOOLS_MODEL_SLOTS"], minimum=0, maximum=8
+        )
     for name in ("MANA_LANE_SESSION_TOKEN_BUDGET", "MANA_LANE_GLOBAL_TOKEN_BUDGET"):
         if name in cleaned:
             value = int(cleaned[name] or 0)
@@ -1492,6 +1535,9 @@ def validate_config_values(values: dict[str, Any]) -> dict[str, Any]:
         "MANA_WORKER_GATEWAY_ENABLED",
         "MANA_WORKER_GATEWAY_ALLOW_INSECURE_HTTP",
         "MANA_WORKER_GATEWAY_LOCAL_DEV",
+        "MANA_ADAPTIVE_MULTI_AGENT_ENABLED",
+        "MANA_AGENT_CONSULTATION_ENABLED",
+        "MANA_AGENT_BROADCAST_ENABLED",
     ):
         if name in cleaned:
             if str(cleaned[name] or "").strip():

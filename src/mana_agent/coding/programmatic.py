@@ -329,6 +329,11 @@ class ToolExecutionDispatcher:
             self._search_generation += 1
             self._completed_searches.clear()
             self._current_search_results.clear()
+        try:
+            from mana_agent.coding.read_share import cache_for
+            cache_for(str(self.repo_root)).invalidate(worktree=str(self.repo_root))
+        except Exception:
+            pass
 
     def can_use_language_server(self) -> bool:
         return bool(self.language_servers and self.workspace.sandbox == "workspaceWrite"
@@ -459,6 +464,13 @@ class ToolExecutionDispatcher:
                 return execute_once(selected_arguments)
             if name in self.extra_tools or tool_name in self.extra_tools:
                 return execute_once(selected_arguments)
+            from mana_agent.coding.read_share import cache_for
+            shared = cache_for(str(self.repo_root))
+            share_key = shared.key(
+                name=name, arguments=selected_arguments, scope=str(selected_arguments.get("path") or "."),
+                authorization="repository_read", worktree=str(self.repo_root),
+                revision=self.scheduling_revision(name, selected_arguments) if hasattr(self, "scheduling_revision") else "",
+            )
             from mana_agent.tools.repository_search import search_selection_key
 
             search_key = search_selection_key(name, selected_arguments)
@@ -519,21 +531,32 @@ class ToolExecutionDispatcher:
             else:
                 return execute_once(selected_arguments)
             from mana_agent.tools.repository import selected_file_versions
+            from mana_agent.coding.read_share import cache_for
 
             key = operation_fingerprint(name, selected_arguments)
             with self._read_locks.setdefault(key, threading.Lock()):
                 version = selected_file_versions(self.repo_root, paths)
                 if version is None:
                     return execute_once(selected_arguments)
-                cache_args = {"arguments": selected_arguments, "versions": version,
-                              "source_output_bytes": self.source_output_bytes}
-                cached = self.read_cache.get(name, cache_args)
-                if cached is not None:
-                    return {**cached, "cache_hit": True}
-                result = execute_once(selected_arguments)
-                if version == selected_file_versions(self.repo_root, paths):
-                    self.read_cache.put(name, cache_args, result, set(paths))
-                return result
+                shared = cache_for(str(self.repo_root))
+                share_key = shared.key(
+                    name=name, arguments=selected_arguments, scope=",".join(str(path) for path in paths if path),
+                    authorization="repository_read", worktree=str(self.repo_root),
+                    revision=str(version),
+                )
+
+                def read_once():
+                    cache_args = {"arguments": selected_arguments, "versions": version,
+                                  "source_output_bytes": self.source_output_bytes}
+                    cached = self.read_cache.get(name, cache_args)
+                    if cached is not None:
+                        return {**cached, "cache_hit": True}
+                    result = execute_once(selected_arguments)
+                    if version == selected_file_versions(self.repo_root, paths):
+                        self.read_cache.put(name, cache_args, result, set(paths))
+                    return result
+
+                return shared.reuse_or_run(share_key, read_once)
         try:
             from mana_agent.multi_agent.agents.tool_runner_agent import model_result
             from mana_agent.tool_runtime.gateway import invoke_admitted

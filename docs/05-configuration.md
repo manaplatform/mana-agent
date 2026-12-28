@@ -542,6 +542,27 @@ refresh metadata, or supply an override for an exact provider and model.
 See [the native engine guide](native-llm-engine.md) for the override format and
 settings-only capability probes.
 
+## Adaptive multi-agent broadcast
+
+Adaptive multi-agent execution, peer consultation, and board broadcast are
+independently reversible and off by default. Enabling
+`MANA_ADAPTIVE_MULTI_AGENT_ENABLED` raises the optional topology to 1 Main,
+4 Coding, and 8 Tools model slots without changing an unconfigured install.
+See [Multidimensional agent broadcast](multidimensional-agent-broadcast.md).
+
+```bash
+MANA_ADAPTIVE_MULTI_AGENT_ENABLED=false
+MANA_AGENT_CONSULTATION_ENABLED=false
+MANA_AGENT_BROADCAST_ENABLED=false
+MANA_CODING_SLOTS=1
+MANA_TOOLS_MODEL_SLOTS=0
+MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS=4
+MANA_AGENT_MAX_CONCURRENT_TOOLS=8
+MANA_CONSULTATION_MAX_ROUNDS=1
+MANA_CONSULTATION_MAX_PEERS=2
+MANA_CONSULTATION_DEADLINE_SECONDS=60
+```
+
 ## Adaptive model routing
 
 Adaptive routing is enabled by default. Explicit profiles can be supplied as a JSON/TOML list in `MANA_MODEL_PROFILES`; see [Evidence-based model routing](model-routing.md) for candidate eligibility, the Main model decision, budgets, and verification.

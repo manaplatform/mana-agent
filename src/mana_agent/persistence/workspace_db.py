@@ -564,6 +564,47 @@ class WorkspaceDatabase:
                     conn.execute(statement)
                 conn.execute("INSERT INTO schema_migrations VALUES (?, ?, ?, ?)",
                              (2, _utc_now_iso(), "repository_evidence_and_operation_identity", "{}"))
+            if conn.execute("SELECT 1 FROM schema_migrations WHERE version=3").fetchone() is None:
+                for statement in (
+                    """
+                    CREATE TABLE IF NOT EXISTS broadcast_events (
+                        event_id TEXT PRIMARY KEY,
+                        workspace_id TEXT NOT NULL,
+                        root_task_id TEXT NOT NULL,
+                        sequence INTEGER NOT NULL,
+                        topic TEXT NOT NULL,
+                        event_type TEXT NOT NULL,
+                        payload TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    )
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS broadcast_outbox (
+                        event_id TEXT PRIMARY KEY,
+                        sequence INTEGER NOT NULL,
+                        payload TEXT NOT NULL,
+                        committed INTEGER NOT NULL DEFAULT 0
+                    )
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS broadcast_payloads (
+                        payload_ref TEXT PRIMARY KEY,
+                        workspace_id TEXT NOT NULL,
+                        required_grant TEXT NOT NULL DEFAULT '',
+                        payload TEXT NOT NULL
+                    )
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS broadcast_cursors (
+                        subscriber_id TEXT PRIMARY KEY,
+                        cursor INTEGER NOT NULL DEFAULT 0
+                    )
+                    """,
+                    "CREATE INDEX IF NOT EXISTS idx_broadcast_events_scope ON broadcast_events (workspace_id, root_task_id, sequence)",
+                ):
+                    conn.execute(statement)
+                conn.execute("INSERT INTO schema_migrations VALUES (?, ?, ?, ?)",
+                             (3, _utc_now_iso(), "multidimensional_broadcast_outbox", "{}"))
 
 
 _DATABASES: dict[str, WorkspaceDatabase] = {}

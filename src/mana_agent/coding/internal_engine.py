@@ -793,6 +793,17 @@ class InternalCodingEngine(CodingEngine):
         durable_approvals = bool(adaptive_write and activity and activity.defer_action_approval)
         patch_proposal = bool(task.context.get("mode_patch_proposal"))
         tool_defs = self._build_tool_definitions(session.dispatcher)
+        from mana_agent.config.agent_broadcast import (
+            ANALYZE_TOOL_OUTPUT, CONSULT_PEER_TOOL, load_agent_broadcast_config,
+        )
+        profile = load_agent_broadcast_config()
+        hidden = set()
+        if not profile.consultation_enabled:
+            hidden.add(CONSULT_PEER_TOOL)
+        if not profile.adaptive_multi_agent_enabled:
+            hidden.add(ANALYZE_TOOL_OUTPUT)
+        if hidden:
+            tool_defs = [entry for entry in tool_defs if entry.get("function", {}).get("name") not in hidden]
         if investigation:
             assignment = CodingAssignment.model_validate(investigation)
             tool_defs.append({"type": "function", "function": {
@@ -1064,6 +1075,7 @@ class InternalCodingEngine(CodingEngine):
         history_records = {}
         last_working_summary = ""
         last_readiness = None if stale_review and realtime_write_progress else ""
+        last_consultation_signals = ""
         assignment_started = time.monotonic()
         reported_milestones = {"first_successful_mutation"} if session.state.changed_files else set()
         if any(row.get("tool") == ISOLATED_CHECK_TOOL
@@ -1358,7 +1370,7 @@ class InternalCodingEngine(CodingEngine):
             return observation, result
 
         def observe_results(indexed_calls, *, pending=False):
-            nonlocal last_working_summary, last_evidence_summary, last_readiness
+            nonlocal last_working_summary, last_evidence_summary, last_readiness, last_consultation_signals
             projection_started = time.monotonic()
             observations = []
             target_located = False
@@ -1594,9 +1606,23 @@ class InternalCodingEngine(CodingEngine):
                         messages.append(UserMessage("Implementation readiness:\n" + (
                             readiness or "No current implementation context is retained.")))
                         last_readiness = readiness
+                    from mana_agent.config.agent_broadcast import CONSULT_PEER_TOOL, load_agent_broadcast_config
+                    if load_agent_broadcast_config().consultation_enabled:
+                        from mana_agent.multi_agent.communication.consultation import consultation_signals
+                        signals = consultation_signals(progress)
+                        rendered = ", ".join(signals)
+                        if rendered and rendered != last_consultation_signals:
+                            messages.append(UserMessage(
+                                "Consultation is optional. Signals: " + rendered +
+                                ". You may edit, diagnose, consult a peer, replan, or report a blocker."))
+                            last_consultation_signals = rendered
                 if no_progress_result_required or (not adaptive_write and not usage_estimates_only
                         and (remaining == 0 or max_turns - turn == 1)):
-                    definitions = [entry for entry in definitions if entry["function"]["name"] == CODING_RESULT_TOOL]
+                    keep = {CODING_RESULT_TOOL}
+                    from mana_agent.config.agent_broadcast import CONSULT_PEER_TOOL, load_agent_broadcast_config
+                    if no_progress_result_required and load_agent_broadcast_config().consultation_enabled:
+                        keep.add(CONSULT_PEER_TOOL)
+                    definitions = [entry for entry in definitions if entry["function"]["name"] in keep]
                 if not adaptive_write:
                     offered_names = {entry["function"]["name"] for entry in definitions}
                     if not usage_estimates_only:

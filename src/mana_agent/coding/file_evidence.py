@@ -447,7 +447,23 @@ class FileEvidenceStore:
             return current
         if live == current["sha256"] and current["status"] == "current":
             return current
-        return self.update(path, {"status": "stale", "sha256": current["sha256"]})
+        updated = self.update(path, {"status": "stale", "sha256": current["sha256"]})
+        try:
+            from mana_agent.multi_agent.communication.broadcast import publish_board_change
+            from mana_agent.services.activity_context import current_activity_context
+            activity = current_activity_context()
+            task_id = str(getattr(activity, "task_id", "") or "")
+            root_task_id = str(getattr(activity, "root_task_id", "") or task_id)
+            if task_id:
+                publish_board_change(
+                    root=self.root, producer="evidence", topic="invalidation", event_type="evidence.stale",
+                    task_id=task_id, root_task_id=root_task_id,
+                    payload={"path": path, "sha256": current["sha256"]},
+                    revision=str(current["sha256"]), priority="invalidation",
+                )
+        except Exception:
+            pass
+        return updated
 
 
 def evidence_needed(record: dict[str, Any] | None, digest: str) -> bool:

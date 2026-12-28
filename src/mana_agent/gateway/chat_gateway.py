@@ -1303,6 +1303,15 @@ class AgentChatGateway:
         self._coding_agent = self._stack.coding_agent
         from mana_agent.multi_agent.registry.agent_registry import AgentRegistry
         self._execution_registry = AgentRegistry(default_main_agent_id="main")
+        try:
+            from mana_agent.config.agent_broadcast import load_agent_broadcast_config
+            from mana_agent.multi_agent.runtime.coding_pool import CodingPool
+            if load_agent_broadcast_config().adaptive_multi_agent_enabled:
+                self._coding_pool = CodingPool(self._execution_registry)
+            else:
+                self._coding_pool = None
+        except Exception:
+            self._coding_pool = None
         self._tools_orchestrator = self._stack.tools_orchestrator
         self.execution_manager = self._stack.execution_manager
         self.routing_authority = self._stack.routing_authority

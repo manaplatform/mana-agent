@@ -315,6 +315,15 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
                     id="coding-backend-hint",
                     classes="hint",
                 )
+                yield Label("Adaptive multi-agent (opt-in)", classes="section-title")
+                yield Switch(value=bool(values.get("MANA_ADAPTIVE_MULTI_AGENT_ENABLED")), id="adaptive-multi-agent")
+                yield Switch(value=bool(values.get("MANA_AGENT_CONSULTATION_ENABLED")), id="agent-consultation")
+                yield Switch(value=bool(values.get("MANA_AGENT_BROADCAST_ENABLED")), id="agent-broadcast")
+                yield Static(
+                    "Leave these off for the current default concurrency. Enable the 1/4/8 topology only after reviewing the operator runbook.",
+                    id="adaptive-multi-agent-hint",
+                    classes="hint",
+                )
             with TabPane("Memory", id="memory"):
                 yield Label("Memory mode", classes="section-title")
                 yield Select(
@@ -742,6 +751,11 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
                 "MANA_MEMORY_PROVIDER": "mana" if str(self.query_one("#memory-mode", Select).value) == "internal" else str(self.query_one("#memory-provider", Select).value),
                 "MANA_MEMORY_FALLBACK_TO_INTERNAL": False,
                 "MANA_CODING_BACKEND": str(self.query_one("#coding-backend", Select).value),
+                "MANA_ADAPTIVE_MULTI_AGENT_ENABLED": bool(self.query_one("#adaptive-multi-agent", Switch).value),
+                "MANA_AGENT_CONSULTATION_ENABLED": bool(self.query_one("#agent-consultation", Switch).value),
+                "MANA_AGENT_BROADCAST_ENABLED": bool(self.query_one("#agent-broadcast", Switch).value),
+                "MANA_CODING_SLOTS": 4 if bool(self.query_one("#adaptive-multi-agent", Switch).value) else 1,
+                "MANA_TOOLS_MODEL_SLOTS": 8 if bool(self.query_one("#adaptive-multi-agent", Switch).value) else 0,
                 "MANA_CODEX_ENABLED": True,
                 "MANA_INTERNAL_CODING_ENABLED": True,
                 "MEM0_ORG_ID": self.query_one("#mem0-org-id", Input).value.strip(),

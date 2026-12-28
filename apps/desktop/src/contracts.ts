@@ -46,6 +46,7 @@ export type ProjectView = 'evidence' | 'memory' | 'automations' | 'observability
 export type RuntimePreferences = {
   activity: 'minimal' | 'normal' | 'verbose'; provider: string; model: string; coding_model: string; fast_model: string
   adaptive_routing: boolean; lane_workers: number; engine: 'internal' | 'external'; tool_limit: number;
+  adaptive_multi_agent: boolean; consultation: boolean; broadcast: boolean; coding_slots: number; tools_slots: number;
   approval: Permission; memory_timeout: number; log_retention: number
 }
 export type ComputerSettings = {

@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from repository_investigation_fixture import evidence_call, inspection, investigation
+from repository_investigation_fixture import codex_inspection_report, evidence_call, inspection, investigation
 from mana_agent.agent.mode import CodingWorkflowDecision, ModePhase, PlanRevision, PlanStep
 from mana_agent.agent.plan_service import EvidenceRequest, PlanService
 from mana_agent.config.autonomous_config import AutonomousExecutionConfig
@@ -2160,6 +2160,49 @@ def mode_gateway(tmp_path):
     return gateway, workflow
 
 
+@pytest.mark.parametrize("outcome", ["completed", "backend_error", "outside_scope"])
+def test_external_debug_dispatches_read_only_inspection_without_native_fallback(mode_gateway, monkeypatch, outcome):
+    gateway, workflow = mode_gateway
+    (gateway.root / "helper.py").write_text("second source\n")
+    model = Decisions(inspection("app.py"), inspection("helper.py"), {
+        "action": "diagnose", "reason": "The checked source explains the behavior",
+        "root_cause": "The handler reads the second source", "cause_evidence": ["evidence-2"],
+    })
+    calls = []
+
+    def inspect_with_codex(_prompt, **kwargs):
+        calls.append(kwargs)
+        assignment = kwargs["repository_investigation"]
+        assert kwargs["execution_mode"] == "read_only"
+        assert kwargs["gateway_task_id"] == assignment["task_id"]
+        assert kwargs["turn_id"] == assignment["decision_id"]
+        assert assignment["backend"] == "external"
+        if outcome == "backend_error":
+            return {"status": "failed", "errors": ["Codex unavailable"]}
+        path = "helper.py" if outcome == "outside_scope" else assignment["allowed_scope"][0]
+        return {"status": "completed", "investigation_result": codex_inspection_report(path)}
+
+    gateway._coding_agent = SimpleNamespace(active_engine_mode="external", generate=inspect_with_codex)
+    monkeypatch.setattr(PlanService, "inspect", lambda *_: pytest.fail("Native inspection would bypass Codex"))
+    result = workflow.start("session", "Explain the handler's current behavior", mode="debug", llm=model,
+                            workflow=workflow_choice(mode="debug", effect="read"))
+
+    task = workflow.board.get_task(result.data["task_id"])
+    assert task.mode_workflow["inspection_backend"] == "external"
+    if outcome == "completed":
+        assert result.status == "success", result.message
+        assert len(calls) == 2
+        assert calls[0]["turn_id"] != calls[1]["turn_id"]
+        assert [row["result"]["path"] for row in task.mode_workflow["evidence"]] == ["app.py", "helper.py"]
+    else:
+        assert task.mode_workflow["phase"] == "blocked"
+        assert len(calls) == 1
+        assert not task.mode_workflow["evidence"]
+        assert ("Codex unavailable" if outcome == "backend_error" else "outside the selected inspection scope") in result.message
+    assert not workflow.board.list_tasks(parent_task_id=task.task_id)
+    assert (gateway.root / "app.py").read_bytes() == b"before\n"
+
+
 @pytest.mark.parametrize("backend", ["internal", "external"])
 @pytest.mark.parametrize("initial_evidence", ["none", "inspect", "investigate"])
 def test_auto_records_internal_plan_before_applying_and_verifying(mode_gateway, monkeypatch, backend, initial_evidence):
@@ -2168,6 +2211,8 @@ def test_auto_records_internal_plan_before_applying_and_verifying(mode_gateway, 
     inspect = initial_evidence == "inspect"
     if not investigate:
         budget = 4 if inspect else 3
+        if inspect and backend == "external":
+            budget += 1
         gateway._autonomous_controller.config = AutonomousExecutionConfig(max_model_turns=budget, max_tool_calls=budget)
     initial = {"none": [], "inspect": [inspection("app.py")],
                "investigate": [investigation("app.py", paths=["app.py"])]}
@@ -2176,6 +2221,12 @@ def test_auto_records_internal_plan_before_applying_and_verifying(mode_gateway, 
 
     def propose(_prompt, **kwargs):
         task = next(row for row in workflow.board.list_tasks() if row.mode_workflow.get("mode") == "auto")
+        if kwargs.get("repository_investigation"):
+            assert backend == "external"
+            assert task.mode_workflow["phase"] == "active"
+            assert kwargs["execution_mode"] == "read_only"
+            assert kwargs["gateway_task_id"] == task.task_id
+            return {"status": "completed", "investigation_result": codex_inspection_report("app.py")}
         assert task.mode_workflow["plan"]["draft"]["steps"][0]["step_id"] == "fix"
         assert task.mode_workflow["phase"] == "executing"
         assert task.owning_lane == "coding"
@@ -2489,6 +2540,12 @@ def test_auto_uses_the_required_worktree_and_preserves_dirty_primary_checkout(mo
     )
 
     def propose(_prompt, **kwargs):
+        if assignment := kwargs.get("repository_investigation"):
+            assert kwargs["execution_mode"] == "read_only"
+            root = Path(assignment["source_view"])
+            assert root != gateway.root
+            assert (root / "app.py").read_text() == "before\n"
+            return {"status": "completed", "investigation_result": codex_inspection_report("app.py")}
         worktree = Path(kwargs["coding_mode_root"])
         assert worktree != gateway.root
         assert (worktree / "app.py").read_text() == "before\n"

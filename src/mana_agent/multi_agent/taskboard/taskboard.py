@@ -1145,6 +1145,18 @@ class TaskBoard:
                     notification["attempt_generation"] = context.attempt_generation
                 with context.publication() if context else nullcontext():
                     get_execution_event_hub().publish(notification, authoritative=True)
+                try:
+                    from mana_agent.multi_agent.communication.broadcast import publish_board_change
+                    publish_board_change(
+                        root=self.store.root if hasattr(self.store, "root") else ".",
+                        producer="taskboard", topic="task", event_type="task.updated",
+                        task_id=notification["task_id"],
+                        root_task_id=notification.get("root_task_id") or notification["task_id"],
+                        payload={"status": notification.get("status"), "summary": notification.get("summary")},
+                        revision=str(notification.get("metadata") or {}),
+                    )
+                except Exception:
+                    logger.debug("TaskBoard broadcast projection unavailable", exc_info=True)
             except Exception:
                 # TaskBoard remains authoritative even if the view is unavailable.
                 logger.debug("TaskBoard activity projection unavailable", exc_info=True)

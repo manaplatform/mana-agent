@@ -1665,7 +1665,10 @@ def coding_tool_registrations() -> list[ToolRegistration]:
         ),
     ]
 
-
+    from mana_agent.multi_agent.communication.consultation import (
+        consultation_registration, tools_analysis_registration,
+    )
+    contracts.extend((consultation_registration(), tools_analysis_registration()))
     return contracts
 
 

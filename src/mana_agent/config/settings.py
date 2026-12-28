@@ -310,6 +310,31 @@ class Settings(BaseSettings):
     mana_routing_multi_agent_enabled: bool = Field(
         default=False, alias="MANA_ROUTING_MULTI_AGENT_ENABLED"
     )
+    mana_adaptive_multi_agent_enabled: bool = Field(
+        default=False, alias="MANA_ADAPTIVE_MULTI_AGENT_ENABLED"
+    )
+    mana_agent_consultation_enabled: bool = Field(
+        default=False, alias="MANA_AGENT_CONSULTATION_ENABLED"
+    )
+    mana_agent_broadcast_enabled: bool = Field(
+        default=False, alias="MANA_AGENT_BROADCAST_ENABLED"
+    )
+    mana_coding_slots: int = Field(default=1, alias="MANA_CODING_SLOTS")
+    mana_tools_model_slots: int = Field(default=0, alias="MANA_TOOLS_MODEL_SLOTS")
+    mana_agent_max_concurrent_model_calls: int = Field(
+        default=4, alias="MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS"
+    )
+    mana_agent_max_concurrent_tools: int = Field(
+        default=8, alias="MANA_AGENT_MAX_CONCURRENT_TOOLS"
+    )
+    mana_consultation_max_rounds: int = Field(default=1, alias="MANA_CONSULTATION_MAX_ROUNDS")
+    mana_consultation_max_peers: int = Field(default=2, alias="MANA_CONSULTATION_MAX_PEERS")
+    mana_consultation_deadline_seconds: int = Field(
+        default=60, alias="MANA_CONSULTATION_DEADLINE_SECONDS"
+    )
+    mana_agent_slot_overrides: dict[str, Any] | str = Field(
+        default_factory=dict, alias="MANA_AGENT_SLOT_OVERRIDES"
+    )
     mana_routing_parallel_enabled: bool = Field(
         default=False, alias="MANA_ROUTING_PARALLEL_ENABLED"
     )

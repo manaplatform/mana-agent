@@ -32,6 +32,14 @@ def report_call(*references):
     })
 
 
+def codex_inspection_report(path):
+    return {"findings": [{
+        "category": "behavior", "statement": "The first line shows the existing value.",
+        "classification": "inferred", "confidence": 0.9,
+        "sources": [{"path": path, "source_kind": "file", "start_line": 1, "end_line": 1}],
+    }]}
+
+
 class FileInvestigator:
     investigation_path = "app.py"
 

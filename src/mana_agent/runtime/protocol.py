@@ -40,6 +40,11 @@ class RuntimePreferences(Parameters):
     fast_model: str = Field(max_length=250)
     adaptive_routing: bool
     lane_workers: int = Field(ge=1, le=50)
+    adaptive_multi_agent: bool = False
+    consultation: bool = False
+    broadcast: bool = False
+    coding_slots: int = Field(default=1, ge=1, le=4)
+    tools_slots: int = Field(default=0, ge=0, le=8)
     engine: Literal["internal", "external"]
     tool_limit: int = Field(ge=1, le=200)
     approval: Literal["default", "auto_approve_safe", "full_access"]

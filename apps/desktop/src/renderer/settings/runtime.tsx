@@ -296,6 +296,25 @@ export function RuntimeFields({ section, editor, providers, providerError, retry
           </Row>
           <NumberField id="settings-worker-limit" label="Concurrent worker limit" value={draft.lane_workers}
             min={1} max={50} set={(value) => set('lane_workers', value)} />
+          <Row label="Adaptive multi-agent" htmlFor="settings-adaptive-multi-agent"
+            description="Enable the optional 1 Main, 4 Coding, and 8 Tools topology. Simple edits stay on one coding owner.">
+            <input id="settings-adaptive-multi-agent" type="checkbox" role="switch"
+              checked={draft.adaptive_multi_agent} onChange={(event) => set('adaptive_multi_agent', event.target.checked)} />
+          </Row>
+          <Row label="Peer consultation" htmlFor="settings-consultation"
+            description="Allow a coding owner to ask one eligible peer about a concrete blocker.">
+            <input id="settings-consultation" type="checkbox" role="switch"
+              checked={draft.consultation} onChange={(event) => set('consultation', event.target.checked)} />
+          </Row>
+          <Row label="Board broadcast" htmlFor="settings-broadcast"
+            description="Publish scoped board updates through the shared broadcast interface.">
+            <input id="settings-broadcast" type="checkbox" role="switch"
+              checked={draft.broadcast} onChange={(event) => set('broadcast', event.target.checked)} />
+          </Row>
+          <NumberField id="settings-coding-slots" label="Coding slots" value={draft.coding_slots}
+            min={1} max={4} set={(value) => set('coding_slots', value)} />
+          <NumberField id="settings-tools-slots" label="Tools model slots" value={draft.tools_slots}
+            min={0} max={8} set={(value) => set('tools_slots', value)} />
         </Section>
         <Section title="Coding engine">
           <Row label="Backend" htmlFor="settings-engine">

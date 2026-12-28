@@ -22,11 +22,19 @@ class CodingReviewError(RuntimeError):
     """The assignment cannot advance past a required Main decision."""
 
 
+class IndependentAssignment(StrictModel):
+    local_id: str = Field(min_length=1, max_length=64)
+    goal: str = Field(min_length=1, max_length=2000)
+    files: tuple[str, ...] = ()
+    acceptance_criteria: tuple[str, ...] = ()
+
+
 class CodingReviewDecision(StrictModel):
     review_id: str = Field(min_length=1)
     action: ContinuationAction
     summary: str = Field(pattern=r"\S", max_length=1200)
     questions: tuple[Question, ...] = Field(max_length=8)
+    independent_assignments: tuple[IndependentAssignment, ...] = Field(default=(), max_length=4)
 
     @model_validator(mode="after")
     def check_questions(self):

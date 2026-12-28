@@ -6,6 +6,19 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-28 — Use the configured Codex engine for fresh repository inspection
+  in staged AUTO and DEBUG. Verify Codex citations against the assigned checkout
+  and retain the existing patch approvals and verification. User verification is
+  `python -m pytest -q tests/gateway/test_codex_session_lifecycle.py tests/gateway/test_debug_plan_mode_contract.py -k 'codex or external_debug or auto_records_internal_plan or auto_uses_the_required_worktree'`.
+  [Incident and dispatch contract](docs/20-codex-integration.md#staged-auto-and-debug-inspection).
+
+- 2026-12-28 — Add opt-in multidimensional agent broadcast, a 1+4+8 slot
+  topology, and model-selectable peer consultation on the realtime Internal
+  AUTO and DEBUG path. Simple known edits keep one coding owner and pay no
+  extra consultation or Tools inference. Adaptive execution, consultation,
+  and broadcast stay independently reversible. User verification is
+  `python -m pytest -q tests/multi_agent/test_broadcast.py tests/multi_agent/test_consultation.py tests/gateway/test_multidimensional_broadcast.py tests/evals/test_broadcast_comparison.py tests/coding/test_read_share.py`.
+  [Operator runbook](docs/multidimensional-agent-broadcast.md).
 - 2026-12-28 — Give realtime Internal AUTO and DEBUG current exact source
   coverage and track engineering outcomes separately from investigation.
   Preserve recovery across repeated inspection and surface the relevant

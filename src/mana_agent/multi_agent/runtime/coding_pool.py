@@ -1,0 +1,168 @@
+"""Addressable coding slots and advisory Tools model slots for one run."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from threading import RLock
+from typing import Any, Callable
+
+from mana_agent.config.agent_broadcast import load_agent_broadcast_config
+from mana_agent.multi_agent.core.types import AgentRole, AgentState
+from mana_agent.multi_agent.registry.agent_registry import AgentRegistry
+
+
+@dataclass
+class CodingSlot:
+    slot_id: str
+    agent_id: str
+    model: str
+    busy_task_id: str = ""
+    affinity_workers: tuple[str, ...] = ()
+
+
+@dataclass
+class ToolsSlot:
+    slot_id: str
+    model: str
+    advisory_only: bool = True
+
+
+@dataclass
+class RunCapacity:
+    coding: list[CodingSlot] = field(default_factory=list)
+    tools: list[ToolsSlot] = field(default_factory=list)
+    executor_workers: int = 8
+    active_model_calls: int = 0
+    active_tools: int = 0
+
+
+class CodingPool:
+    """Fair slot assignment. Supervisor leases remain authoritative."""
+
+    def __init__(self, registry: AgentRegistry) -> None:
+        self.registry = registry
+        self.config = load_agent_broadcast_config()
+        self._lock = RLock()
+        self.capacity = RunCapacity(executor_workers=self.config.executor_workers)
+        self._ensure_slots()
+
+    def _ensure_slots(self) -> None:
+        main = self.registry.find_by_role(AgentRole.MAIN)
+        coding_nodes = [node for node in self.registry.agents.values()
+                        if node.role == AgentRole.CODING and node.state != AgentState.DONE]
+        needed = self.config.effective_coding_slots()
+        while len(coding_nodes) < needed:
+            node = self.registry.create_subagent(AgentRole.CODING, main.agent_id, ["repository_write", "repository_read"])
+            coding_nodes.append(node)
+        assignments = {item.slot_id: item for item in self.config.slot_assignments()}
+        self.capacity.coding = [
+            CodingSlot(slot_id=f"coding-{index}", agent_id=node.agent_id,
+                       model=(assignments.get(f"coding-{index}").model if assignments.get(f"coding-{index}") else ""),
+                       affinity_workers=(f"worker-{(index * 2) - 1}", f"worker-{index * 2}"))
+            for index, node in enumerate(coding_nodes[:needed], start=1)
+        ]
+        self.capacity.tools = [
+            ToolsSlot(slot_id=f"tools-{index}",
+                      model=(assignments.get(f"tools-{index}").model if assignments.get(f"tools-{index}") else ""))
+            for index in range(1, self.config.effective_tools_slots() + 1)
+        ]
+
+    def claim(self, task_id: str) -> CodingSlot | None:
+        with self._lock:
+            for slot in self.capacity.coding:
+                if not slot.busy_task_id:
+                    slot.busy_task_id = task_id
+                    return slot
+        return None
+
+    def release(self, task_id: str) -> None:
+        with self._lock:
+            for slot in self.capacity.coding:
+                if slot.busy_task_id == task_id:
+                    slot.busy_task_id = ""
+
+    def reassign_unclaimed(self, task_id: str, *, lease_held: bool) -> CodingSlot | None:
+        if lease_held:
+            return None
+        return self.claim(task_id)
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "coding_slots": [slot.__dict__ for slot in self.capacity.coding],
+            "tools_slots": [slot.__dict__ for slot in self.capacity.tools],
+            "executor_workers": self.capacity.executor_workers,
+            "active_model_calls": self.capacity.active_model_calls,
+            "active_tools": self.capacity.active_tools,
+            "logical_slots": len(self.capacity.coding) + len(self.capacity.tools) + 1,
+        }
+
+    def run_independent(self, jobs: list[tuple[str, Callable[[], Any]]]) -> dict[str, Any]:
+        limit = min(len(jobs), self.config.effective_coding_slots(), self.config.max_concurrent_model_calls)
+        results: dict[str, Any] = {}
+        if limit <= 1:
+            for task_id, work in jobs:
+                slot = self.claim(task_id)
+                try:
+                    results[task_id] = work()
+                finally:
+                    if slot is not None:
+                        self.release(task_id)
+            return results
+        with ThreadPoolExecutor(max_workers=limit) as pool:
+            futures = {}
+            for task_id, work in jobs:
+                slot = self.claim(task_id)
+                if slot is None:
+                    results[task_id] = {"ok": False, "error": "no coding slot available"}
+                    continue
+                futures[pool.submit(work)] = task_id
+            for future in as_completed(futures):
+                task_id = futures[future]
+                try:
+                    results[task_id] = future.result()
+                except Exception as exc:
+                    results[task_id] = {"ok": False, "error": str(exc)}
+                finally:
+                    self.release(task_id)
+        return results
+
+
+def analyze_tool_output(arguments: dict[str, Any], *, receipt: dict[str, Any] | None = None,
+                        analyzer: Callable[[str, dict[str, Any] | None], dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Advisory interpretation. Never executes a command or mutates state."""
+    config = load_agent_broadcast_config()
+    if not config.adaptive_multi_agent_enabled or config.effective_tools_slots() <= 0:
+        return {"ok": False, "error_code": "TOOLS_SLOTS_DISABLED",
+                "error": "Tools model slots are not enabled.", "advisory": True}
+    question = str(arguments.get("question") or "").strip()
+    if not question:
+        return {"ok": False, "error": "A question is required.", "advisory": True}
+    slot_id = str(arguments.get("slot_id") or "tools-1")
+    allowed = {f"tools-{index}" for index in range(1, config.effective_tools_slots() + 1)}
+    if slot_id not in allowed:
+        return {"ok": False, "error_code": "TOOLS_SLOT_INELIGIBLE",
+                "error": f"Tools slot {slot_id} is not configured.", "advisory": True, "executed": False}
+    summary = ""
+    if isinstance(receipt, dict):
+        summary = str(receipt.get("summary") or receipt.get("error") or receipt.get("ok"))
+    interpretation = summary or "No settled receipt was attached."
+    proposed = ""
+    if analyzer is not None:
+        try:
+            advice = analyzer(question, receipt) or {}
+            interpretation = str(advice.get("interpretation") or interpretation)
+            proposed = str(advice.get("proposed_next_operation") or "")
+        except Exception as exc:
+            return {"ok": False, "advisory": True, "executed": False, "error": str(exc),
+                    "counts_as_progress": False}
+    return {
+        "ok": True,
+        "advisory": True,
+        "executed": False,
+        "slot_id": slot_id,
+        "interpretation": interpretation,
+        "proposed_next_operation": proposed,
+        "counts_as_progress": False,
+        "counts_as_verification": False,
+    }

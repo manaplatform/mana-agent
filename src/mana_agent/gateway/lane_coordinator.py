@@ -338,7 +338,7 @@ class LaneCoordinator:
         self._waiters: list[dict[str, Any]] = []
         self._wait_sequence = 0
         self._claiming_waiters: dict[str, tuple[LaneId, float]] = {}
-        self._synchronous_steps: dict[str, str] = {}
+        self._synchronous_steps: dict[str, set[str]] = {}
         supervisor_config = ExecutionSupervisorConfig.from_settings(Settings())
         self.execution_supervisor = execution_supervisor or ExecutionSupervisor(
             supervisor_config,
@@ -670,7 +670,7 @@ class LaneCoordinator:
         selected_priority = priority or contract.default_priority
         with self._condition:
             reuses_parent = bool(parent_task_id and taskboard_task_id
-                                 and self._synchronous_steps.get(parent_task_id) == taskboard_task_id)
+                                 and taskboard_task_id in (self._synchronous_steps.get(parent_task_id) or ()))
             self._wait_sequence += 1
             waiter = {
                 "waiter_id": f"wait_{uuid.uuid4().hex}",
@@ -2918,7 +2918,7 @@ class LaneCoordinator:
             and item.state != LaneTaskState.VERIFYING
         ]
         active_ids = {item.task_id for item in active}
-        suspended = {parent for parent, child in self._synchronous_steps.items() if child in active_ids}
+        suspended = {parent for parent, children in self._synchronous_steps.items() if children & active_ids}
         return [item for item in active if item.task_id not in suspended]
 
     @contextmanager
@@ -2930,15 +2930,20 @@ class LaneCoordinator:
             return
         with self._condition:
             child = self.taskboard.get_task(child_id)
+            children = self._synchronous_steps.get(task_id) or set()
             if (parent.state != LaneTaskState.RUNNING or child.parent_task_id != task_id
-                    or task_id in self._synchronous_steps):
+                    or child_id in children):
                 raise LaneCapacityError("Only a running coordinator can lend its worker to its current step")
-            self._synchronous_steps[task_id] = child_id
+            self._synchronous_steps.setdefault(task_id, set()).add(child_id)
         try:
             yield
         finally:
             with self._condition:
-                self._synchronous_steps.pop(task_id, None)
+                remaining = self._synchronous_steps.get(task_id)
+                if remaining is not None:
+                    remaining.discard(child_id)
+                    if not remaining:
+                        self._synchronous_steps.pop(task_id, None)
                 self._condition.notify_all()
 
     def _ordered_waiters_locked(self) -> list[dict[str, Any]]:

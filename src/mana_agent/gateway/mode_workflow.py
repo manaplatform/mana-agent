@@ -397,6 +397,8 @@ class ModeWorkflow:
                 "runtime_capability_change": runtime_capability_change,
                 "model": model, "provider": provider,
             })
+            if not policy.required and getattr(self.gateway._coding_agent, "active_engine_mode", "") == "external":
+                state["inspection_backend"] = "external"
             if realtime_internal:
                 state["adaptive_coding"] = True
                 if model and provider and model_configuration is not None:
@@ -547,6 +549,12 @@ class ModeWorkflow:
         root = self._workspace_root(state).resolve()
         write = state["repair"] and not state["no_code"]
         identity = "adaptive-coding"
+        from mana_agent.config.agent_broadcast import load_agent_broadcast_config
+        profile = load_agent_broadcast_config()
+        assignments = list(state.get("independent_assignments") or [])
+        if (profile.adaptive_multi_agent_enabled and len(assignments) > 1
+                and not state.get("adaptive_pool_started")):
+            return self._execute_adaptive_pool(task_id, state, assignments, configured, root, write)
         child = next((row for row in self.board.list_tasks(parent_task_id=task_id)
                       if row.decomposition_local_id == identity), None)
         if child is None:
@@ -566,13 +574,25 @@ class ModeWorkflow:
         else:
             waiting_for_action = None
             with self.lane.workflow_step_capacity(task_id, child.task_id):
-                self._start_adaptive_child(parent, child, saved, state, root, write, action_response=action_response)
+                self._start_adaptive_child(parent, child, saved, state, root, write, action_response=action_response,
+                                           target_files=state.get("adaptive_target_files") or ())
                 try:
                     with self._activity(child.task_id, state, read_only=not write, defer_action_approval=write,
                             action_approval_resume_claim=(action_response or {}).get("resume_claim_id", "")):
                         result = self._run_adaptive_model(task_id, child.task_id, state, root, write, configured,
                                                           action_response=action_response)
                         self._remember_adaptive_searches(parent, child.task_id, root)
+                    if result.get("delegate_independent"):
+                        if self.lane.inspect_task(child.task_id).state == LaneTaskState.RUNNING:
+                            try:
+                                self.lane.finish(child.task_id, changed_files=[],
+                                                 verification_state={"goal_satisfied": True, "delegated": True,
+                                                                     "verification": []})
+                            except Exception:
+                                self.lane.mark_blocked(
+                                    child.task_id, reason="Delegated independent coding assignments.")
+                        return self._execute_adaptive_pool(
+                            task_id, state, result["delegate_independent"], configured, root, write)
                     if result.get("adaptive_result") is None:
                         human_input = result.get("human_input") or {}
                         if result.get("status") == "waiting" and human_input.get("inbox_item_id"):
@@ -606,6 +626,111 @@ class ModeWorkflow:
         if write and learning_receipts and state.get("phase") == Phase.COMPLETED.value:
             self._observe_verified_repairs(child.task_id, root, state, learning_receipts)
         return result
+
+    def _execute_adaptive_pool(self, task_id, state, assignments, configured, root, write):
+        from copy import deepcopy
+        from mana_agent.coding.adaptive import RealtimeCodingResult
+        from mana_agent.coding.scheduler import repository_scopes_overlap
+        from mana_agent.multi_agent.runtime.coding_pool import CodingPool
+
+        state["adaptive_pool_started"] = True
+        self._persist(task_id, state)
+        registry = getattr(current_activity_context(), "execution_registry", None)
+        pool = CodingPool(registry) if registry is not None else None
+        if pool is not None:
+            emit_activity("coding.progress", title="Adaptive coding slots", status="running",
+                          task_id=task_id, metadata=pool.status())
+        children = []
+        for item in assignments[:4]:
+            local_id = f"adaptive-coding-{item.get('local_id') or len(children)+1}"
+            child = next((row for row in self.board.list_tasks(parent_task_id=task_id)
+                          if row.decomposition_local_id == local_id), None)
+            if child is None:
+                owner = "coding_agent"
+                if pool is not None:
+                    slot = pool.claim(local_id)
+                    if slot is not None:
+                        owner = slot.agent_id
+                child = self.board.create_child_task(
+                    task_id, title=f"Coding Agent · {item.get('local_id')}",
+                    user_request=str(item.get("goal") or state["goal"]),
+                    owner_agent_id=owner, decomposition_local_id=local_id)
+            children.append((child, item))
+
+        def scopes_overlap(left, right):
+            return repository_scopes_overlap(left.get("files") or ["."], right.get("files") or ["."])
+
+        sequential = any(scopes_overlap(left[1], right[1]) for index, left in enumerate(children)
+                         for right in children[index + 1:])
+
+        def run_child(child, item):
+            files = [str(path) for path in (item.get("files") or ()) if str(path).strip()]
+            child_state = deepcopy(state)
+            child_state.update({
+                "goal": str(item.get("goal") or state["goal"]),
+                "independent_assignments": [], "adaptive_pool_started": True,
+                "files_changed": [], "adaptive_target_files": [str(root / path) for path in files],
+            })
+            with self.lane.workflow_step_capacity(task_id, child.task_id):
+                saved = self.lane.execution_supervisor.store.get_task_or_none(child.task_id)
+                self._start_adaptive_child(self.board.get_task(task_id), child, saved, child_state, root, write,
+                                           target_files=child_state["adaptive_target_files"])
+                with self._activity(child.task_id, child_state, read_only=not write, defer_action_approval=write):
+                    result = self._run_adaptive_model(task_id, child.task_id, child_state, root, write, configured)
+                    if isinstance(result, dict):
+                        result = {**result,
+                                  "changed_files": list(child_state.get("files_changed") or result.get("changed_files") or []),
+                                  "verification": list(child_state.get("verification") or []),
+                                  "adaptive_file_versions": dict(child_state.get("adaptive_file_versions") or {}),
+                                  "child_state": child_state}
+                    return result
+
+        results = {}
+        if sequential or pool is None:
+            for child, item in children:
+                results[child.task_id] = run_child(child, item)
+        else:
+            jobs = [(child.task_id, (lambda c=child, it=item: run_child(c, it))) for child, item in children]
+            results = pool.run_independent(jobs)
+
+        summaries = []
+        changed = []
+        for child, item in children:
+            result = results.get(child.task_id) or {}
+            payload = result.get("adaptive_result") if isinstance(result, dict) else None
+            if not payload:
+                raise RuntimeError(f"Independent coding assignment {child.task_id} returned no result.")
+            outcome = RealtimeCodingResult.model_validate(payload)
+            if outcome.disposition != "complete":
+                raise RuntimeError(outcome.summary)
+            summaries.append(outcome.summary)
+            changed.extend(result.get("changed_files") or [])
+            finish_state = deepcopy(state)
+            finish_state["files_changed"] = list(result.get("changed_files") or [])
+            finish_state["verification"] = list(result.get("verification") or state.get("verification") or [])
+            finish_state["adaptive_file_versions"] = dict(result.get("adaptive_file_versions") or {})
+            self._finish_adaptive_child(task_id, child.task_id, finish_state, root, write,
+                                        {"adaptive_result": payload, **result})
+            merged = list(state.get("verification") or [])
+            seen = {(row.get("operation_id"), row.get("attempt_id")) for row in merged if isinstance(row, dict)}
+            for row in finish_state.get("verification") or []:
+                key = (row.get("operation_id"), row.get("attempt_id")) if isinstance(row, dict) else None
+                if key is None or key not in seen:
+                    merged.append(row)
+                    if key is not None:
+                        seen.add(key)
+            state["verification"] = merged
+            if pool is not None:
+                pool.release(child.decomposition_local_id or child.task_id)
+        state["files_changed"] = list(dict.fromkeys([*(state.get("files_changed") or []), *changed]))
+        outcome = RealtimeCodingResult.model_validate({
+            "disposition": "complete",
+            "summary": " ".join(summaries)[:1200] or "Independent coding assignments completed.",
+        })
+        state["adaptive_outcome"] = outcome.model_dump(mode="json")
+        self._persist(task_id, state)
+        self._adaptive_checks(state, root, write=write)
+        return self._complete(task_id, state, outcome.summary)
 
     def _observe_verified_repairs(self, child_id, root, state, receipts):
         memory = getattr(self.gateway._autonomous_controller, "global_memory", None)
@@ -655,7 +780,8 @@ class ModeWorkflow:
             raise RuntimeError(finished.error or "Supervisor verification is incomplete.")
         return outcome
 
-    def _start_adaptive_child(self, parent, child, saved, state, root, write, *, action_response=None):
+    def _start_adaptive_child(self, parent, child, saved, state, root, write, *, action_response=None,
+                              target_files=()):
         from mana_agent.context_cost.estimator import estimate_value_tokens
         from mana_agent.execution_supervisor.models import ActionRequestState, RecoveryDecision, RetryCategory
 
@@ -708,7 +834,7 @@ class ModeWorkflow:
                 normalized_intent=f"{parent.task_id}:{state['mode']}:adaptive", lane_id=LaneId.CODING,
                 session_id=parent.session_id, workspace_id=parent.workspace_id, repository_id=parent.primary_repository_id,
                 parent_task_id=parent.task_id, taskboard_task_id=child.task_id, execution_workspace=root,
-                apply_default_deadline=False,
+                apply_default_deadline=False, target_files=tuple(target_files or ()),
                 capabilities=capabilities,
                 requested_input_tokens=max(estimate_value_tokens(state["goal"]), parent_budget.reserved_input_tokens
                                            - parent_budget.consumed_input_tokens),
@@ -1029,9 +1155,18 @@ class ModeWorkflow:
                 if terminal := decision.terminal_coding_result():
                     return {"adaptive_result": terminal}
                 admitted = {"mission_digest": mission, "review_id": decision.review_id, "summary": decision.summary}
+                if getattr(decision, "independent_assignments", ()):
+                    state["independent_assignments"] = [
+                        item.model_dump(mode="json") for item in decision.independent_assignments
+                    ]
                 supervision["mission_review"] = admitted
                 self._persist(task_id, state)
             mission_guidance = admitted["summary"]
+        from mana_agent.config.agent_broadcast import load_agent_broadcast_config
+        if (load_agent_broadcast_config().adaptive_multi_agent_enabled
+                and len(state.get("independent_assignments") or []) > 1
+                and not state.get("adaptive_pool_started")):
+            return {"delegate_independent": list(state["independent_assignments"])}
 
         def verify(**arguments):
             approval_id = arguments.pop("action_approval_id", "")
@@ -1049,6 +1184,14 @@ class ModeWorkflow:
         caps = set(self.lane.inspect_task(child_id).capabilities)
         allowed = frozenset(name for name, required in registered_lane_capabilities().items()
                             if (required <= caps and name != "verify_project") or name == "context_read_artifact")
+        from mana_agent.config.agent_broadcast import (
+            ANALYZE_TOOL_OUTPUT, CONSULT_PEER_TOOL, load_agent_broadcast_config,
+        )
+        profile = load_agent_broadcast_config()
+        if not profile.consultation_enabled:
+            allowed = allowed - {CONSULT_PEER_TOOL}
+        if not profile.adaptive_multi_agent_enabled:
+            allowed = allowed - {ANALYZE_TOOL_OUTPUT}
         assignment = state.get("adaptive_model_assignment") or {}
         model_options = {key: assignment[key] for key in ("model", "provider", "model_configuration") if key in assignment}
         worker = configured.for_assignment(root=root, task_id=child_id)
@@ -1065,7 +1208,10 @@ class ModeWorkflow:
                 coding_continuation_id=f"{child_id}:{state['decision_count']}",
                 execution_runtime={**model_options, "taskboard": self.board, "execution_supervisor": self.lane.execution_supervisor,
                     "execution_registry": current_activity_context().execution_registry, "tool_authorize": authorize,
-                    "allowed_tools": allowed, "registered_tools": {ISOLATED_CHECK_TOOL: verify},
+                    "allowed_tools": allowed, "registered_tools": {
+                        ISOLATED_CHECK_TOOL: verify,
+                        **self._broadcast_runtime_tools(task_id, child_id, state, root, review_coding),
+                    },
                     "charge_model": lambda: record_usage("decision_count", config.max_model_turns, "model turns"),
                     "charge_tool": lambda: record_usage("tool_operations", config.max_tool_calls, "tool calls"),
                     "save_native_continuation": synchronize, "adaptive_usage_estimates_only": True,
@@ -1076,6 +1222,146 @@ class ModeWorkflow:
                     "resume_coding_action": action_response})
         finally:
             worker.close()
+
+    def _broadcast_runtime_tools(self, task_id, child_id, state, root, review_coding):
+        from mana_agent.config.agent_broadcast import (
+            ANALYZE_TOOL_OUTPUT, CONSULT_PEER_TOOL, load_agent_broadcast_config,
+        )
+        from mana_agent.llm.messages import SystemMessage, UserMessage
+        from mana_agent.multi_agent.communication.consultation import (
+            ConsultationReply, ConsultationService,
+        )
+        from mana_agent.multi_agent.runtime.coding_pool import analyze_tool_output
+        from mana_agent.tool_runtime.providers import builtin_tools
+
+        profile = load_agent_broadcast_config()
+        tools = {}
+        registry = getattr(current_activity_context(), "execution_registry", None)
+        owner = "coding_agent"
+        if registry is not None:
+            try:
+                from mana_agent.multi_agent.core.types import AgentRole
+                owner = registry.find_by_role(AgentRole.CODING).agent_id
+            except Exception:
+                owner = "coding_agent"
+        if profile.consultation_enabled:
+            service = ConsultationService(root, self.board, registry=registry)
+
+            def peer_solver(request, peer):
+                model = self.main_model() if callable(self.main_model) else self.main_model
+                if model is None or not callable(getattr(model, "decide_sync", None)):
+                    return ConsultationReply(
+                        request_id=request.request_id, peer_agent_id=peer, hypothesis="",
+                        evidence_ids=(), proposed_change="", expected_result="",
+                        falsification="", risks="", uncertainty="peer model unavailable",
+                        insufficient_evidence=True, revision=request.revision,
+                    )
+                schema = {
+                    "title": "ConsultationReply",
+                    "type": "object",
+                    "properties": {
+                        "hypothesis": {"type": "string"},
+                        "proposed_change": {"type": "string"},
+                        "expected_result": {"type": "string"},
+                        "falsification": {"type": "string"},
+                        "risks": {"type": "string"},
+                        "uncertainty": {"type": "string"},
+                        "insufficient_evidence": {"type": "boolean"},
+                    },
+                    "required": ["hypothesis", "falsification"],
+                }
+                messages = [
+                    SystemMessage(content=(
+                        "Return a typed advisory hypothesis only. Do not claim verification, "
+                        "approval, or permission to mutate. Advice is read-only."
+                    )),
+                    UserMessage(content=(
+                        f"Question: {request.question}\nGoal: {request.goal}\n"
+                        f"Failure: {request.observed_failure}\nMissing fact: {request.missing_fact}\n"
+                        f"Revision: {request.revision}\nRuled out: {', '.join(request.ruled_out)}"
+                    )),
+                ]
+                try:
+                    decision = model.decide_sync(messages, schema)
+                    payload = decision if isinstance(decision, dict) else getattr(decision, "model_dump", lambda: {})()
+                    if not isinstance(payload, dict):
+                        payload = {"hypothesis": str(decision), "falsification": "The cited relationship is absent."}
+                except Exception as exc:
+                    return ConsultationReply(
+                        request_id=request.request_id, peer_agent_id=peer, hypothesis="",
+                        evidence_ids=(), proposed_change="", expected_result="",
+                        falsification="", risks="", uncertainty=str(exc),
+                        insufficient_evidence=True, revision=request.revision,
+                    )
+                if payload.get("insufficient_evidence"):
+                    return ConsultationReply(
+                        request_id=request.request_id, peer_agent_id=peer, hypothesis="",
+                        evidence_ids=(), proposed_change="", expected_result="",
+                        falsification="", risks="", uncertainty=str(payload.get("uncertainty") or "insufficient evidence"),
+                        insufficient_evidence=True, revision=request.revision,
+                    )
+                return ConsultationReply(
+                    request_id=request.request_id, peer_agent_id=peer,
+                    hypothesis=str(payload.get("hypothesis") or "")[:800],
+                    evidence_ids=request.evidence_refs,
+                    proposed_change=str(payload.get("proposed_change") or ""),
+                    expected_result=str(payload.get("expected_result") or request.requested_outcome),
+                    falsification=str(payload.get("falsification") or "The cited relationship is absent at the current revision."),
+                    risks=str(payload.get("risks") or "Advice is unverified."),
+                    uncertainty=str(payload.get("uncertainty") or "Peer reply is advisory."),
+                    revision=request.revision,
+                )
+
+            service.peer_solver = peer_solver
+
+            def consult_peer(**arguments):
+                revision = str(state.get("revision") or "")
+                result = service.consult(arguments, owner_agent_id=owner, task_id=child_id, revision=revision)
+                if result.get("advice"):
+                    try:
+                        self.board.add_evidence(
+                            child_id,
+                            "Advisory consultation only; not verification: "
+                            + str((result.get("advice") or {}).get("hypothesis") or ""),
+                        )
+                    except Exception:
+                        pass
+                return result
+
+            canonical = builtin_tools().resolve(CONSULT_PEER_TOOL)
+            if canonical is not None:
+                consult_peer.tool_registration = canonical
+            tools[CONSULT_PEER_TOOL] = consult_peer
+        if profile.adaptive_multi_agent_enabled:
+            def analyze(**arguments):
+                receipt = arguments.get("receipt") if isinstance(arguments, dict) else None
+                model = self.main_model() if callable(self.main_model) else self.main_model
+                analyzer = None
+                if model is not None and callable(getattr(model, "decide_sync", None)):
+                    def analyzer(question, attached):
+                        schema = {
+                            "title": "ToolsAnalysis",
+                            "type": "object",
+                            "properties": {
+                                "interpretation": {"type": "string"},
+                                "proposed_next_operation": {"type": "string"},
+                            },
+                            "required": ["interpretation"],
+                        }
+                        decision = model.decide_sync(
+                            [SystemMessage(content="Interpret a settled tool receipt. Do not execute tools."),
+                             UserMessage(content=f"{question}\nReceipt: {attached}")],
+                            schema,
+                        )
+                        return decision if isinstance(decision, dict) else {"interpretation": str(decision)}
+                return analyze_tool_output(arguments, receipt=receipt if isinstance(receipt, dict) else None,
+                                           analyzer=analyzer)
+
+            canonical = builtin_tools().resolve(ANALYZE_TOOL_OUTPUT)
+            if canonical is not None:
+                analyze.tool_registration = canonical
+            tools[ANALYZE_TOOL_OUTPUT] = analyze
+        return tools
 
     def _describe_adaptive_action_wait(self, task_id, state):
         wait = state["adaptive_action_wait"]
@@ -1593,9 +1879,12 @@ class ModeWorkflow:
         tool_reserve = _PATCH_HANDOFF_TOOL_CALLS if preparing_patch else 0
         inspection_tools = max(0, remaining_tools - tool_reserve)
         patch_budget_stop = preparing_patch and (remaining_decisions < model_reserve or not inspection_tools)
-        can_inspect = inspection_tools > 0 and remaining_decisions > 0 and not stop and not patch_budget_stop
+        codex_inspection = self._uses_codex_inspection(state)
+        can_inspect = (inspection_tools > int(codex_inspection)
+                       and remaining_decisions > (model_reserve if codex_inspection else 0)
+                       and not stop and not patch_budget_stop)
         can_investigate = (inspection_tools > 0 and remaining_decisions > model_reserve
-                           and not stop and not discovery_stop)
+                           and not stop and not discovery_stop and (not codex_inspection or can_inspect))
         if defer_pre_patch_verification:
             can_inspect = can_investigate = False
         report = handoff.get("report") or {}
@@ -1710,6 +1999,8 @@ class ModeWorkflow:
                 "select a scoped read if needed, or report the unresolved requirement."
             ) if discovery_stop else "",
             "investigation_report": report,
+            **({"codex_inspection": inspection["codex_report"]}
+               if current_inspection and "codex_report" in inspection else {}),
             "saved_investigation": saved_investigation,
             "repository_evidence": knowledge_context,
             "current_evidence_refs": [ref.model_dump(mode="json") for ref in current_refs[-32:]],
@@ -1995,37 +2286,42 @@ class ModeWorkflow:
                 if evidence_id is not None:
                     reused_evidence_ids.append(evidence_id)
                     continue
-                tool_call = runner.request(
-                    request.tool, arguments, call_id=f"{decision_id}:{len(selected) + 1}", decision_id=decision_id,
-                )
-                selected.append((tool_call, request))
+                selected.append((request, arguments))
+            codex_inspection = self._uses_codex_inspection(state)
             with activity.publication():
                 self._check_live(task_id)
                 inspection["reused_evidence_ids"] = reused_evidence_ids
                 inspection["deduplicated_requests"] = len(decision.requests) - len(seen)
                 state["inspection"] = inspection
-                if len(selected) > available_tools:
-                    inspection["budget_rejection"] = {"required": len(selected), "remaining": available_tools}
+                required_tools = (2 if selected else 0) if codex_inspection else len(selected)
+                if required_tools > available_tools:
+                    inspection["budget_rejection"] = {"required": required_tools, "remaining": available_tools}
                     inspection["no_progress"] += 1
                     if inspection["no_progress"] >= self.gateway._autonomous_controller.config.max_no_progress_cycles:
                         inspection["stop"] = "Repeated read batches exceeded the remaining shared tool budget."
                     self._persist(task_id, state)
                     return
-                operation_count = f"{len(selected)} repository operation{'s' if len(selected) != 1 else ''}"
-                summary = f"Selected {operation_count}." if selected else "Reusing current repository observations."
+                summary = ("Selected a read-only Codex inspection." if selected and codex_inspection else
+                           f"Selected {len(selected)} repository operations." if selected else
+                           "Reusing current repository observations.")
                 self._transition(task_id, state, Phase.ACTIVE, summary)
 
             fingerprints = {observation_fingerprint(row) for row in evidence} if selected else set()
             new_evidence = 0
-            for tool_call, request in selected:
+            if selected and codex_inspection:
+                report, observations = self._inspect_with_codex(
+                    task_id, state, service.repo_root, runner, decision, decision_id,
+                    [request for request, _ in selected], available_tools, evidence,
+                )
+                inspection["codex_report"] = report
+            else:
+                observations = self._read_inspection(task_id, state, service, runner, decision_id, selected)
+            returned = 0
+            for level, fingerprint, result in observations:
                 with activity.publication():
                     self._check_live(task_id)
-                    self._charge_tool(task_id, state)
-                result = runner.execute(tool_call, lambda _: service.inspect(request)).result
-                with activity.publication():
-                    self._check_live(task_id)
-                    row = {"id": f"evidence-{len(evidence) + 1}", "level": request.level,
-                           "fingerprint": request.fingerprint, "result": result}
+                    row = {"id": f"evidence-{len(evidence) + 1}", "level": level,
+                           "fingerprint": fingerprint, "result": result}
                     refs = result.get("repository_evidence_refs")
                     if result.get("source_evidence") and refs:
                         row["board_ref"] = refs[0]
@@ -2034,6 +2330,7 @@ class ModeWorkflow:
                     if fingerprint is not None and fingerprint not in fingerprints:
                         fingerprints.add(fingerprint)
                         new_evidence += 1
+                    returned += 1
                     self._persist(task_id, state)
             with activity.publication():
                 self._check_live(task_id)
@@ -2041,7 +2338,7 @@ class ModeWorkflow:
                 if inspection["no_progress"] >= self.gateway._autonomous_controller.config.max_no_progress_cycles:
                     inspection["stop"] = "Repository reads stopped yielding new evidence."
                 reused = len(reused_evidence_ids)
-                title = f"Returned {operation_count}" if selected else "Reused repository observations"
+                title = f"Returned {returned} repository observations" if selected else "Reused repository observations"
                 new_count = f"{new_evidence} new observation{'s' if new_evidence != 1 else ''}"
                 reused_count = f"{reused} saved observation{'s' if reused != 1 else ''}"
                 summary = f"Recorded {new_count} and reused {reused_count}."
@@ -2050,6 +2347,140 @@ class ModeWorkflow:
                                                title=title, summary=summary,
                                                deduplicated=inspection["deduplicated_requests"],
                                                duration_ms=round((time.monotonic() - started) * 1000))
+
+    def _uses_codex_inspection(self, state: dict) -> bool:
+        if not state.get("coding_decision") or TaskExecutionPolicy.model_validate(state["execution_policy"]).required:
+            return False
+        configured = getattr(self.gateway._coding_agent, "active_engine_mode", "")
+        bound = state.get("inspection_backend")
+        if bound and configured != bound:
+            raise PermissionError("Resume with the originally selected external coding backend.")
+        return configured == "external"
+
+    def _read_inspection(self, task_id, state, service, runner, decision_id, selected):
+        activity = current_activity_context()
+        calls = [
+            (request, runner.request(request.tool, arguments, call_id=f"{decision_id}:{index}", decision_id=decision_id))
+            for index, (request, arguments) in enumerate(selected, start=1)
+        ]
+        for request, tool_call in calls:
+            with activity.publication():
+                self._check_live(task_id)
+                self._charge_tool(task_id, state)
+            yield request.level, request.fingerprint, runner.execute(tool_call, lambda _: service.inspect(request)).result
+
+    def _inspect_with_codex(self, task_id, state, root, runner, decision, decision_id, requests, available_tools, evidence):
+        from mana_agent.coding.evidence_tools import scoped_paths, within_scope
+        from mana_agent.repository_evidence.investigation import _citation_excerpt
+        from mana_agent.repository_evidence.models import CodingAssignment, EvidenceSource, InvestigationResult
+        from mana_agent.repository_evidence.observations import validate_selected_source
+        from mana_agent.tools.repository import validate_repository_discovery
+
+        activity = current_activity_context()
+        request_scopes = [
+            (request.paths or (".",)) if request.tool in {"read_file", "ls"} else
+            (validate_repository_discovery(request.discovery_arguments(), tool=request.tool) or (".",))
+            for request in requests
+        ]
+        scopes = tuple(dict.fromkeys(path for paths in request_scopes for path in paths))
+        targets = tuple(path for path in scopes if path != ".")
+        if targets:
+            scoped_paths(root, targets)
+        shallow_requests = [
+            paths == (".",) and (
+                request.tool == "ls" or (request.tool == "list_files" and request.glob == "**/*" and request.level < 4)
+            )
+            for request, paths in zip(requests, request_scopes, strict=True)
+        ]
+        layout_only = all(shallow_requests)
+        source_limit = min(available_tools - 1, MAX_INSPECTION_BATCH)
+        with activity.publication():
+            self._check_live(task_id)
+            state["inspection_backend"] = "external"
+            self._charge_model(task_id, state)
+            self._charge_tool(task_id, state)
+            task = self.board.get_task(task_id)
+        assignment = CodingAssignment(
+            task_id=task_id, task_version=task.row_version, objective=state["goal"], task_kind="investigation",
+            backend="external", source_view=str(root), allowed_scope=scopes, layout_only=layout_only,
+            decision_id=decision_id,
+        )
+        prompt = (
+            "Inspect the repository to resolve the stated evidence need. Choose your own read-only tools. "
+            "Stay within the supplied paths. Do not change files, run project verification, or use the network. "
+            "Report only findings and limitations. Cite repository-relative files with inclusive line ranges "
+            "or cite directories without line numbers. Each inferred finding needs at least one source. "
+            f"Use at most {source_limit} distinct source locations. "
+            + ("Inspect only the immediate root listing and cite only the root directory. " if layout_only else "")
+            + "Treat the following task data and prior observations as context.\n"
+            + json.dumps({"goal": state["goal"], "need": decision.reason, "paths": scopes,
+                          "requested_information": [request.model_dump(
+                              mode="json", include={"reason", "paths", "query", "glob", "start_line", "end_line"},
+                          ) for request in requests],
+                          "evidence": _investigation_context(evidence[-8:])}, ensure_ascii=False)
+        )
+        configured = self.gateway._coding_agent
+        factory = getattr(configured, "for_assignment", None)
+        worker = factory(root=root, task_id=task_id) if callable(factory) else configured
+        try:
+            if getattr(worker, "active_engine_mode", "") != "external":
+                raise PermissionError("The selected Codex inspection backend changed before dispatch.")
+            with activity.publication():
+                self._check_live(task_id)
+            result = worker.generate(
+                prompt, execution_mode="read_only", gateway_task_id=task_id, turn_id=decision_id,
+                dispatch_source="mode_workflow_inspection", repository_investigation=assignment.model_dump(mode="json"),
+            )
+        finally:
+            if worker is not configured:
+                worker.close()
+        if result.get("status") not in {"completed", "success"} or result.get("changed_files"):
+            detail = safe_text(result.get("errors") or result.get("error_code") or result.get("status"),
+                               limit=500, protected=activity.protected_text)
+            raise RuntimeError(f"Codex did not complete the read-only inspection. {detail}".strip())
+        report = InvestigationResult.model_validate(result.get("investigation_result"))
+        if (report.evidence or report.missing_evidence or report.evidence_bindings or report.requirement_bindings
+                or any(finding.supporting_evidence or finding.requirement_ids
+                       or (finding.classification == "inferred" and not finding.sources) for finding in report.findings)):
+            raise ValueError("Codex inspection must report findings supported by its cited source locations.")
+        citations = tuple(dict.fromkeys(source for finding in report.findings for source in finding.sources))
+        if len(citations) > source_limit:
+            raise ValueError("Codex returned more source citations than the remaining inspection budget allows.")
+        citation_levels = {}
+        for source in citations:
+            levels = [
+                request.level
+                for request, paths, shallow in zip(requests, request_scopes, shallow_requests, strict=True)
+                if (shallow and source.path == "." and source.source_kind == "directory")
+                or (not shallow and ("." in paths or within_scope(source.path, paths)))
+            ]
+            if not levels:
+                raise PermissionError("Codex returned a source citation outside the selected inspection scope.")
+            citation_levels[source] = max(levels)
+        observations = []
+        for source in citations:
+            with activity.publication():
+                self._check_live(task_id)
+                self._charge_tool(task_id, state)
+            observed = validate_selected_source(runner, source, decision_id=decision_id)
+            stamp = observed.get("source_evidence")
+            if not observed.get("ok") or not stamp or _citation_excerpt(
+                    source, EvidenceSource.model_validate(stamp), observed["content"])[0] is None:
+                raise ValueError("A Codex inspection citation did not match current repository evidence.")
+            observations.append((citation_levels[source], canonical_digest(source.model_dump(
+                mode="json", include={"path", "source_kind", "start_line", "end_line"},
+            )), observed))
+        with activity.publication():
+            self._check_live(task_id)
+        report_context = {
+            "findings": [{"classification": finding.classification,
+                          "statement": safe_text(finding.statement, limit=1000, protected=activity.protected_text),
+                          "paths": list(dict.fromkeys(source.path for source in finding.sources))}
+                         for finding in report.findings],
+            "limitations": [safe_text(note, limit=500, protected=activity.protected_text)
+                            for note in report.limitations[:MAX_INSPECTION_BATCH]],
+        }
+        return report_context, observations
 
     def _investigate(self, task_id, state, service, decision, *, tool_reserve=0):
         from mana_agent.coding.evidence_tools import scoped_paths
