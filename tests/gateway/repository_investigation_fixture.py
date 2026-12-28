@@ -1,5 +1,6 @@
 """Canned native responses for gateway tests that need repository evidence."""
 
+import json
 from types import SimpleNamespace
 
 from mana_agent.llm.messages import ToolCall
@@ -40,8 +41,44 @@ def codex_inspection_report(path):
     }]}
 
 
+def offline_coding_review(messages):
+    """Return a Main coding-review decision when the payload is a review request."""
+    try:
+        payload = json.loads(messages[-1].content)
+    except (TypeError, ValueError, AttributeError, IndexError):
+        return None
+    if not isinstance(payload, dict) or "review_id" not in payload or "point" not in payload:
+        return None
+    result = {
+        "review_id": payload["review_id"],
+        "action": "FINALIZE" if payload["point"] == "completion" else "CONTINUE",
+        "summary": "Continue within the assigned goal",
+        "questions": [],
+    }
+    if payload["point"] == "stalled":
+        result.update(
+            directive="START_EDIT",
+            target=str(payload.get("objective") or payload.get("goal") or "app.py")[:300] or "app.py",
+            objective="Apply the requested scoped change",
+            reason="The retained source supports the requested edit",
+        )
+    return result
+
+
+def validate_offline_decision(raw, schema):
+    if isinstance(schema, dict):
+        return raw if isinstance(raw, dict) else json.loads(getattr(raw, "content", raw))
+    if isinstance(raw, schema):
+        return raw
+    if isinstance(raw, dict):
+        return schema.model_validate(raw)
+    return schema.model_validate_json(getattr(raw, "content", raw))
+
+
 class FileInvestigator:
     investigation_path = "app.py"
+    provider = "offline-fixture"
+    model = "file-investigator"
 
     def profile(self):
         return SimpleNamespace(require=lambda *_: None, supports=lambda _: False)

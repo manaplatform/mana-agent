@@ -429,7 +429,7 @@ class ToolExecutionDispatcher:
                     # ToolRunner admits this selection and issues its own receipt.
                     cached = {key: value for key, value in _cached_result.items() if key not in {
                         "execution", "mutations", "artifact_ref", "repository_evidence_refs", "retained_detail_identity",
-                    }} | {"cache_hit": True}
+                    }} | {"cache_hit": True, "reused": True}
                     if snapshot is not None:
                         operation = current_operation()
                         if operation is not None:
@@ -564,13 +564,12 @@ class ToolExecutionDispatcher:
                     })
             compact = getattr(self, "compact_results", False)
             observation = model_result(result, self.runner.authority, compact=compact)
-            if name != INVESTIGATE:
-                from mana_agent.repository_evidence.observations import exact_source_rows
+            from mana_agent.repository_evidence.observations import exact_source_rows
 
-                for row in exact_source_rows(name, result.result):
-                    if self.read_cache is not None:
-                        self.read_cache.remember_source(row)
-                    self._remember_shared_source(row, tool_name=name, observation=observation)
+            for row in exact_source_rows(name, result.result):
+                if self.read_cache is not None:
+                    self.read_cache.remember_source(row)
+                self._remember_shared_source(row, tool_name=name, observation=observation)
             if (compact and name == "repo_search" and str(arguments.get("query", "")).isidentifier()
                     and not arguments.get("regex") and len(observation.get("matches") or ()) > 1
                     and self.is_tool_allowed("find_symbols")):
@@ -738,6 +737,9 @@ class ToolExecutionDispatcher:
             from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
             operation = current_operation()
             snapshot = operation.source_snapshots.get(path) if operation is not None else None
+            if snapshot is None and self.read_cache is not None:
+                cached = self.read_cache.get("source_snapshot", {"path": path})
+                snapshot = cached.get("snapshot") if cached else None
             if snapshot is not None:
                 index.remember_snapshot(identity, snapshot)
         except Exception:
@@ -802,7 +804,7 @@ class ToolExecutionDispatcher:
                                   "source_output_bytes": self.source_output_bytes}
                     cached = self.read_cache.get(name, cache_args)
                     if cached is not None:
-                        return {**cached, "cache_hit": True}
+                        return {**cached, "cache_hit": True, "reused": True}
                 result = execute_once(arguments)
                 if (self.read_cache is not None and version is not None
                         and version == selected_file_versions(self.repo_root, paths)):

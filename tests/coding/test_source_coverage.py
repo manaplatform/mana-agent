@@ -158,9 +158,14 @@ def test_investigation_then_direct_read_reuses_coverage(supervised_tools):
             board, child.task_id, root, dispatch=dispatcher.dispatch, remaining=None,
             charge=lambda: None, workspace_id=lambda: dispatcher.runner.workspace_id, realtime=True,
         )
-        dispatcher.bind_runtime(registry=AgentRegistry(), actor_id=AgentRegistry().find_by_role(
-            __import__("mana_agent.multi_agent.core.types", fromlist=["AgentRole"]).AgentRole.CODING
-        ).agent_id, task_id=child.task_id, taskboard=board)
+        registry = AgentRegistry()
+        dispatcher.bind_runtime(
+            registry=registry,
+            actor_id=registry.find_by_role(
+                __import__("mana_agent.multi_agent.core.types", fromlist=["AgentRole"]).AgentRole.CODING
+            ).agent_id,
+            task_id=child.task_id, taskboard=board,
+        )
         investigated = dispatcher.dispatch("investigate_repository", {
             "objective": "Inspect app.py", "paths": ["app.py"],
             "requests": [{"tool": "read_file", "path": "app.py"}],
@@ -310,7 +315,7 @@ def test_git_history_and_diff_are_distinct_from_working_tree(tmp_path):
 
 def test_truncated_source_requires_additional_coverage(tmp_path):
     (tmp_path / "app.py").write_text("one\ntwo\nthree\n")
-    first = read_source(tmp_path, "app.py", start_line=1, end_line=1, max_chars=4)
+    first = read_source(tmp_path, "app.py", max_chars=4)
     assert first["truncated"] and first["content"] == "one\n"
     rest = read_source(tmp_path, "app.py", start_line=2, end_line=3)
     assert rest["content"] == "two\nthree\n" and not rest.get("reused")

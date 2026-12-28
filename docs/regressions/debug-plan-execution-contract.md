@@ -33,6 +33,26 @@ parent write locks that conflict with child leases, or prose cleanup on exact
 patch content. Passing verification must come from executed checks, with
 coordinator authority for runtime integration.
 
+## Main review used a null Ask-agent model
+
+Gateway construction captured `agent_decision_llm()` as the Main review
+model. Dummy Ask services set `ask_agent.llm = None` while the usable model
+lived on `entry_router.llm`. The helper returned that null because the
+attribute existed. Adaptive coding then failed with “The assigned Main model
+is unavailable.” Offline entry models also lacked `provider` and `model`, so
+Main review rejected the assignment even after a usable client was found.
+
+The permanent fix skips a null Ask-agent model, falls back to the entry-router
+and QnA clients, and keeps Main review on a model with `decide_sync` plus
+provider and model identity. Do not treat a present `llm` attribute whose
+value is `None` as the assigned Main model.
+
+User-owned verification:
+
+```bash
+python -m pytest -q tests/gateway/test_chat_gateway.py -k 'coding_path or runtime_capability_feature_integration' tests/gateway/test_codex_session_lifecycle.py
+```
+
 Run `venv/bin/python -m pytest -q tests/gateway/test_entry_routing.py tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_chat_gateway.py tests/gateway/test_codex_session_lifecycle.py tests/test_codex_integration.py` for routing, supervised execution, legacy checkpoint recovery and Codex protocol fixtures. Run `node --test tests/former web client/live_chat_reducer.test.mjs` for the former web client activity reducer.
 
 The full CLI smoke suite still contains fixtures for the removed console

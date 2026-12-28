@@ -955,15 +955,16 @@ def _is_read_only_observation(tool_name: str, arguments: dict[str, Any]) -> bool
     if action is not None and not isinstance(action, dict):
         return False
     action = action or {}
-    forms = [arguments[key] for key in ("command", "cmd", "script") if key in arguments]
+    forms = [arguments[key] for key in ("argv", "command", "cmd", "script") if key in arguments]
     forms.extend(scope["commands"] for scope in (arguments, action) if "commands" in scope)
     if len(forms) != 1:
         return False
     cmd = forms[0]
     if isinstance(cmd, list):
-        if len(cmd) != 1 or not isinstance(cmd[0], str):
+        if not cmd or not all(isinstance(item, str) for item in cmd):
             return False
-        cmd = cmd[0]
+        from mana_agent.tools.shell_exec import is_plan_mode_read_only_command
+        return is_plan_mode_read_only_command(cmd)
     from mana_agent.tools.shell_exec import is_plan_mode_read_only_command
     return isinstance(cmd, str) and "\n" not in cmd and "\r" not in cmd and is_plan_mode_read_only_command(cmd)
 

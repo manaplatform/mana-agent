@@ -6,6 +6,18 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-28 — Repair the remaining source-reuse, Main-review, and fixture
+  contracts exposed by the full suite. Identical current reads now report
+  `reused`, investigation observations populate shared coverage, `read_symbol`
+  accepts the registered `query` alias and reuses the retained snapshot after
+  the read operation ends, and argv Git inspections stay read-only. Gateway Main review now uses a non-null assigned model, including
+  the entry-router fallback, and recovery keeps the engineering
+  `progress_notice`. User verification is
+  `python -m pytest -q tests/coding/test_source_coverage.py tests/coding/test_tool_runner_execution.py tests/evals/test_broadcast_comparison.py tests/execution/test_autonomous_loop_taskboard.py tests/gateway/test_chat_gateway.py tests/gateway/test_codex_session_lifecycle.py tests/gateway/test_coding_loop_replay.py tests/gateway/test_coding_performance_regressions.py`.
+  [Cross-tool source reuse](docs/regressions/cross-tool-source-reuse.md),
+  [broadcast comparison](docs/regressions/multidimensional-agent-broadcast.md),
+  [Main review assignment](docs/regressions/debug-plan-execution-contract.md).
+
 - 2026-12-28 — Accept an empty `media_request` object on a non-media entry
   route as an unused field. A coding decision no longer fails after correction
   when the model sends `{}` instead of null. A populated media operation on

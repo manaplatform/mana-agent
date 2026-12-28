@@ -34,9 +34,9 @@ def test_measured_gateway(mode_gateway, monkeypatch, mode, case, record_property
            MANA_CODING_SLOTS=4, MANA_TOOLS_MODEL_SLOTS=8)
     gateway._execution_registry = AgentRegistry(default_main_agent_id="main")
     source = gateway.root / "app.py"
-    before, after = "PREFIX = '/v1'\\n", "PREFIX = '/api'\\n"
+    before, after = "PREFIX = '/v1'\n", "PREFIX = '/api'\n"
     source.write_text(before)
-    (gateway.root / "check.py").write_text("from app import PREFIX\\nassert PREFIX == '/api'\\n")
+    (gateway.root / "check.py").write_text("from app import PREFIX\nassert PREFIX == '/api'\n")
     calls, selections, mutations, checks = [], [], [], []
     started = perf_counter()
 

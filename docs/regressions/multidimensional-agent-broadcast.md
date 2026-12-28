@@ -91,6 +91,22 @@ The comparison module now inserts `tests/gateway` before those imports.
 Do not import gateway fixture modules from another test directory without
 making that directory resolvable during collection.
 
+## Broadcast comparison fixtures wrote literal `\n`
+
+`test_measured_gateway` wrote `PREFIX = '/v1'\\n'` and a `check.py` whose
+source contained the two-character sequence backslash-n. Non-blocked cases
+could not import `PREFIX` or satisfy the isolated check, so known, unknown,
+and route comparisons failed while the blocked case still passed.
+
+The fixture now writes real newlines. Do not encode Python source files with
+literal `\n` sequences.
+
+User-owned verification:
+
+```bash
+python -m pytest -q tests/evals/test_broadcast_comparison.py
+```
+
 User-owned verification:
 
 ```bash

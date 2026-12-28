@@ -837,11 +837,11 @@ class AdaptiveProgress:
             assessment = self._evidence("repo_search", {}, {"matches": result["inspection_matches"]}, goal, targets)
             if assessment.ineffective or assessment.reason in {"equivalent_repository_evidence", "reused_result"}:
                 return _ineffective(ProgressKind.REPETITIVE_ACTION, "cross_tool_equivalent_source",
-                                    repetition=("cross_tool_equivalent_source",))
+                                    evidence=assessment.evidence, repetition=("cross_tool_equivalent_source",))
             previous = self.recent_source_tools[-2] if len(self.recent_source_tools) >= 2 else ""
             if previous in {"repo_search", "repo_batch_search", "batch_search_files"} and not assessment.meaningful:
                 return _ineffective(ProgressKind.REPETITIVE_ACTION, "cross_tool_equivalent_source",
-                                    repetition=("cross_tool_equivalent_source",))
+                                    evidence=assessment.evidence, repetition=("cross_tool_equivalent_source",))
             return assessment
         goal_paths = {_path(path) for path in _SOURCE_LOCATION.findall(goal)} - {""}
         anchors = targets | goal_paths | set(self.relevant_paths) | set(self.diagnostic_paths)

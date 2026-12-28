@@ -13,7 +13,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from repository_investigation_fixture import codex_inspection_report
+from repository_investigation_fixture import (
+    codex_inspection_report, offline_coding_review, validate_offline_decision,
+)
 from mana_agent.coding.models import AgentEvent, CodingTask, CodingTaskResult, WorkspaceContext
 from mana_agent.gateway.chat_gateway import AgentChatGateway
 from mana_agent.integrations.codex.backend import CodexCodingBackend
@@ -30,15 +32,19 @@ class _DummyAskService:
     """Minimal stand-in so gateway construction tests do not require real LLM credentials."""
 
     class _EntryModel:
+        provider = "offline-fixture"
+        model = "codex-lifecycle"
+
         def decide_sync(self, messages, schema, **kwargs):
-            raw = self.generate_sync(messages, **kwargs)
-            if isinstance(raw, schema):
-                return raw
-            if isinstance(raw, dict):
-                return schema.model_validate(raw)
-            return schema.model_validate_json(getattr(raw, "content", raw))
+            review = offline_coding_review(messages)
+            if review is not None:
+                return validate_offline_decision(review, schema)
+            return validate_offline_decision(self.generate_sync(messages, **kwargs), schema)
 
         def generate_sync(self, messages, **_kwargs):
+            review = offline_coding_review(messages)
+            if review is not None:
+                return SimpleNamespace(content=json.dumps(review))
             payload = json.loads(messages[-1].content) if messages and messages[-1].content.startswith("{") else {}
             if "recovery_candidates" in payload or (messages and "You decide whether a new user request may resume" in str(messages[0].content)):
                 return SimpleNamespace(

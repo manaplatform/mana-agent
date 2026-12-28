@@ -459,7 +459,9 @@ def test_main_agent_workflows_and_autonomous_execution(tmp_path: Path) -> None:
     class _MockRouteModel:
         def generate_sync(self, messages: Any, **_native_options) -> Any:
             text = str(messages[-1].content if hasattr(messages[-1], "content") else messages[-1])
-            if "ContinuationDecision" in str(messages) or "continuation" in text or "goal" in text:
+            joined = str(messages)
+            if ("ContinuationDecision" in joined or "authoritative semantic continuation" in joined
+                    or "continuation" in text or '"completed_steps"' in text):
                 return SimpleNamespace(
                     content=json.dumps({
                         "task_id": "task_id",

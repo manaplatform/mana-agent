@@ -1574,8 +1574,6 @@ class InternalCodingEngine(CodingEngine):
                 if readiness != last_readiness:
                     payload["implementation_readiness"] = readiness or "No current implementation context is retained."
                     last_readiness = readiness
-                if progress.recovering and payload.get("reused") and not payload.get("progress_notice"):
-                    payload["progress_notice"] = "Use the retained source. This operation returned previously observed evidence."
                 messages[last_result_index] = current.model_copy(update={"content": json.dumps(payload, ensure_ascii=False)})
             if pending and realtime_write_progress:
                 action_wait["engineering_context"] = {"target_located": target_located, "outcome": sorted(outcome)}
@@ -1591,6 +1589,12 @@ class InternalCodingEngine(CodingEngine):
                     })
                 else:
                     messages.append(UserMessage(notice))
+            elif realtime_write_progress and last_result_index is not None:
+                current = messages[last_result_index]
+                payload = json.loads(current.content)
+                if progress.recovering and payload.get("reused") and not payload.get("progress_notice"):
+                    payload["progress_notice"] = "Use the retained source. This operation returned previously observed evidence."
+                    messages[last_result_index] = current.model_copy(update={"content": json.dumps(payload, ensure_ascii=False)})
             if realtime_write_progress and last_result_index is not None:
                 emit_telemetry("coding.evidence", task_id=task.task_id, operation_id=messages[last_result_index].tool_call_id,
                                engine="internal", source_ranges_reused=reused_ranges,

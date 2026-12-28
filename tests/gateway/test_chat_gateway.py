@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from typing import Any
 import pytest   
 
-from repository_investigation_fixture import FileInvestigator, inspection
+from repository_investigation_fixture import FileInvestigator, inspection, offline_coding_review, validate_offline_decision
 
 from mana_agent.config.settings import Settings
 from mana_agent.gateway import (
@@ -104,16 +104,17 @@ class _DummyAskService:
         investigation_path = "README.md"
 
         def decide_sync(self, messages, schema, **kwargs):
+            review = offline_coding_review(messages)
+            if review is not None:
+                return validate_offline_decision(review, schema)
             if isinstance(schema, dict):
                 return _mode_decision_fixture(messages, schema, "README.md")
-            raw = self.generate_sync(messages, **kwargs)
-            if isinstance(raw, schema):
-                return raw
-            if isinstance(raw, dict):
-                return schema.model_validate(raw)
-            return schema.model_validate_json(getattr(raw, "content", raw))
+            return validate_offline_decision(self.generate_sync(messages, **kwargs), schema)
 
         def generate_sync(self, messages, **_kwargs):
+            review = offline_coding_review(messages)
+            if review is not None:
+                return SimpleNamespace(content=json.dumps(review))
             payload = json.loads(messages[-1].content)
             if "recovery_candidates" in payload or (messages and "You decide whether a new user request may resume" in str(messages[0].content)):
                 return SimpleNamespace(
@@ -2454,6 +2455,9 @@ def test_gateway_process_turn_runtime_capability_feature_integration_e2e(
         investigation_path = "src/main.py"
 
         def decide_sync(self, messages, schema, **kwargs):
+            review = offline_coding_review(messages)
+            if review is not None:
+                return validate_offline_decision(review, schema)
             if isinstance(schema, dict):
                 result = _mode_decision_fixture(messages, schema, "src/provider.py", operation="add")
                 decision = result.get("decision", {})
@@ -2470,14 +2474,12 @@ def test_gateway_process_turn_runtime_capability_feature_integration_e2e(
                         ],
                     }
                 return result
-            raw = self.generate_sync(messages, **kwargs)
-            if isinstance(raw, schema):
-                return raw
-            if isinstance(raw, dict):
-                return schema.model_validate(raw)
-            return schema.model_validate_json(getattr(raw, "content", raw))
+            return validate_offline_decision(self.generate_sync(messages, **kwargs), schema)
 
         def generate_sync(self, messages, **_kwargs):
+            review = offline_coding_review(messages)
+            if review is not None:
+                return SimpleNamespace(content=json.dumps(review))
             payload = json.loads(messages[-1].content)
             if "recovery_candidates" in payload:
                 return SimpleNamespace(

@@ -73,6 +73,9 @@ def _init_git_repo(path: Path) -> Path:
 
 class _DummyAskService:
     class _EntryModel:
+        provider = "offline-fixture"
+        model = "codex-tui"
+
         def decide_sync(self, messages, schema, **kwargs):
             raw = self.generate_sync(messages, **kwargs)
             if isinstance(raw, schema):
@@ -83,6 +86,18 @@ class _DummyAskService:
 
         def generate_sync(self, messages, **_kwargs):
             payload = json.loads(messages[-1].content) if messages and messages[-1].content.startswith("{") else {}
+            if isinstance(payload, dict) and payload.get("review_id") and payload.get("point"):
+                review = {
+                    "review_id": payload["review_id"],
+                    "action": "FINALIZE" if payload["point"] == "completion" else "CONTINUE",
+                    "summary": "Continue within the assigned goal",
+                    "questions": [],
+                }
+                if payload["point"] == "stalled":
+                    review.update(directive="START_EDIT", target="README.md",
+                                  objective="Apply the requested scoped change",
+                                  reason="The retained source supports the requested edit")
+                return SimpleNamespace(content=json.dumps(review))
             if "recovery_candidates" in payload or (messages and "You decide whether a new user request may resume" in str(messages[0].content)):
                 return SimpleNamespace(
                     content=json.dumps(

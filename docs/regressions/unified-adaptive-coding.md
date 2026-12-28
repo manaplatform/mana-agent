@@ -75,6 +75,13 @@ dependency discovery or diagnostic can still guide the model's next action.
 There is one recovery episode for a continuing stall and one initial Main
 escalation. Follow-up feedback uses the context and outcomes already observed.
 
+A later reuse path wrote `progress_notice` for retained source before the
+engineering recovery notice was attached. The recovery replay waits for
+`settled decisions since the last engineering outcome`, so a reused read
+could hide that notice. Recovery now attaches the engineering notice first
+and uses the retained-source notice only when no engineering notice was
+issued. Do not replace an engineering recovery notice with a reuse hint.
+
 The replay uses the normal Internal gateway, separate offline Main and Coder
 fixtures, exact approvals for the fixture checks, and real Python behavior
 checks in temporary workspaces. The Coder fixture chooses an edit after it

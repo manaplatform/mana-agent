@@ -152,6 +152,7 @@ class SharedReadCache:
                 result = copy.deepcopy(cached)
                 result["cache_hit"] = True
                 result["shared_read"] = True
+                result["reused"] = True
                 return result
             waiter = self._inflight.get(key)
             if waiter is None:
@@ -169,6 +170,7 @@ class SharedReadCache:
                 result = copy.deepcopy(cached)
                 result["cache_hit"] = True
                 result["shared_read"] = True
+                result["reused"] = True
                 return result
             return runner()
         try:

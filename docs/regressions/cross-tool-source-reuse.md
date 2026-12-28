@@ -69,15 +69,42 @@ content. Git history and diffs remain distinct source views.
 - Do not grant progress credit for equivalent cross-tool source requests.
 - Do not let `read_symbol` take a fresh physical snapshot when current
   retained coverage already holds the file.
+- Do not drop the retained snapshot from the coverage index after the
+  admitted read operation has ended.
 - Do not look up shared coverage without the consumer authorization identity.
 - Do not broadcast full source content in coverage deltas.
+- Do not return an identical current source cache hit without `reused`.
+- Do not skip coverage ingestion for nested `investigate_repository` reads.
+- Do not reject `read_symbol` `query` when the implementation already accepts
+  that alias.
+- Do not classify argv-form `git show` or `git diff` as mutating observations.
+- Do not treat a `max_chars` budget that consumes an entire requested line as
+  truncated coverage.
+
+## Identical cache hits omitted `reused`
+
+A second identical `read_file` of an unchanged working-tree file returned
+`cache_hit` without `reused`. Git history and diff coverage tests then treated
+the working-tree reread as a fresh observation. Nested investigation reads
+also skipped shared-coverage ingestion at the compound-tool boundary, so a
+later direct read could miss retained rows. `read_symbol` fixtures selected
+`query`, while the registered schema allowed only `symbol`. Argv Git
+inspections were classified as mutating because the read-only observer ignored
+`argv`.
+
+The permanent fix marks identical current source hits as reused, ingests
+nested investigation source rows, registers `query` on `read_symbol`, and
+classifies argv read-only commands with the same host checker used for string
+commands. After the admitted operation ends, coverage ingestion also keeps
+the snapshot already stored on the assignment read cache so a later
+`read_symbol` can reuse it.
 
 ## Verification
 
 User-owned:
 
 ```bash
-python -m pytest -q tests/coding/test_source_coverage.py tests/coding/test_read_share.py tests/coding/test_tool_runner_execution.py -k 'reuse or coverage or overlap'
+python -m pytest -q tests/coding/test_source_coverage.py tests/coding/test_read_share.py tests/coding/test_tool_runner_execution.py -k 'reuse or coverage or overlap or truncated or git_history or admitted_shell_search'
 python -m pytest -q tests/test_git_tools.py tests/coding/test_adaptive_progress.py tests/test_prompts_contract.py
 python -m pytest -q tests/gateway/test_coding_performance_regressions.py tests/gateway/test_coding_loop_replay.py
 ```
