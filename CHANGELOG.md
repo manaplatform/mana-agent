@@ -6,6 +6,14 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-28 — Stop adaptive DEBUG gateway fixtures from hanging the suite.
+  The slot-model Coder now reads once, then calls `analyze_tool_output`, and
+  both realtime DEBUG fixtures bound their turns and mock checkout
+  verification. A stuck fixture now fails instead of repeating reads or
+  checks forever. User verification is
+  `python -m pytest -q tests/gateway/test_coding_performance_regressions.py`.
+  [Adaptive DEBUG fixture hang](docs/regressions/multidimensional-agent-broadcast.md).
+
 - 2026-12-28 — Keep a Main `sensitive_action` review from aborting the coding
   task when the model returns a clarification with one choice. The question
   schema now advertises an empty choice list or two or more choices, and every

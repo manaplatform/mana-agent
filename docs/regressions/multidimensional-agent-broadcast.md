@@ -26,6 +26,34 @@ reuse identical revision-bound observations across eligible lanes. Source
 coverage is shared by path, revision, digest and authorization rather than by
 tool name.
 
+## Adaptive DEBUG fixtures hung the suite
+
+On 2026-12-28, `pytest tests/gateway/test_coding_performance_regressions.py`
+printed five passing dots and then stopped returning.
+`test_peer_and_tools_use_assigned_slot_models` offered `analyze_tool_output`,
+but its Coder kept selecting `read_file` until an advisory interpretation
+already existed. That interpretation could appear only after
+`analyze_tool_output`, so the branch that would call the Tools slot was
+unreachable. Realtime DEBUG records turn counts without capping the loop, so
+the fixture never finished. The later read-loop fixture could hang the same
+way if stall guidance never arrived, or if a live checkout check never
+returned `passed: true`.
+
+The permanent fix makes the slot-model Coder read once, then analyze, then
+edit. Both realtime DEBUG fixtures bound their model turns and mock checkout
+verification, matching the other gateway coding fixtures. A stuck fixture now
+returns a blocked coding result and fails the assertion.
+
+**Do not reintroduce** a Coder that repeats the same read while the advisory
+Tools call is still unused, an unbounded realtime DEBUG fixture loop, or a
+live checkout check in these offline gateway fixtures.
+
+User-owned verification:
+
+```bash
+python -m pytest -q tests/gateway/test_coding_performance_regressions.py
+```
+
 ## Do not reintroduce
 
 - Do not force consultation by keyword, timer, or read count.
@@ -48,6 +76,9 @@ tool name.
 - Do not ask a mission, sensitive-action, or completion review for stall
   directives or other StallReviewDecision fields. Those fields belong only
   to stalled reviews.
+- Do not leave adaptive DEBUG gateway fixtures on an unbounded read or check
+  loop, and do not require a live checkout verification for those offline
+  cases.
 
 ## Recorded DEBUG stall
 

@@ -21,6 +21,30 @@ from test_debug_plan_mode_contract import main_review, mode_gateway as mode_gate
 from test_multidimensional_broadcast import _approve_if_needed, _flags
 
 
+def _tool_results(messages):
+    results = []
+    for message in messages:
+        if getattr(message, "role", "") != "tool":
+            continue
+        try:
+            payload = json.loads(message.content)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+        if isinstance(payload, dict):
+            results.append(payload)
+    return results
+
+
+def _blocked(summary):
+    return CODING_RESULT_TOOL, {
+        "disposition": "blocked", "summary": summary, "blocker_kind": "no_progress",
+    }
+
+
+async def _pass_checkout_check(_root, _command, *, task_id, **_kwargs):
+    return {"passed": True, "exit_code": 0, "output": "focused check passed"}
+
+
 def test_four_jobs_do_not_exhaust_slots_through_double_reservation(monkeypatch):
     _flags(monkeypatch, MANA_ADAPTIVE_MULTI_AGENT_ENABLED=True, MANA_CODING_SLOTS=4)
     pool = CodingPool(AgentRegistry())
@@ -120,6 +144,7 @@ def test_peer_and_tools_use_assigned_slot_models(mode_gateway, monkeypatch):
         return Recorder(role, slot_id)
 
     monkeypatch.setattr(workflow, "_advisory_model", advisory)
+    monkeypatch.setattr("mana_agent.gateway.mode_workflow.run_checkout_verification", _pass_checkout_check)
 
     class Main:
         provider, model = "offline-fixture", "supervisor"
@@ -134,22 +159,24 @@ def test_peer_and_tools_use_assigned_slot_models(mode_gateway, monkeypatch):
             return self
 
         async def generate(self, messages, *, continuation):
-            results = [json.loads(m.content) for m in messages if getattr(m, "role", "") == "tool"]
-            if any(item.get("passed") is True for item in results):
+            self.turns = getattr(self, "turns", 0) + 1
+            results = _tool_results(messages)
+            observed = any(item.get("content") or item.get("reused") or item.get("path") == "app.py"
+                           for item in results)
+            if self.turns > 12:
+                name, args = _blocked("The slot-model fixture exceeded its bounded coding turns.")
+            elif any(item.get("passed") is True for item in results):
                 name, args = CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Verified."}
             elif (gateway.root / "app.py").read_text().startswith("PREFIX = '/api'"):
                 name, args = ISOLATED_CHECK_TOOL, {"argv": ["python", "-c", "import app; assert app.PREFIX == '/api'"]}
-            elif "analyze_tool_output" in getattr(self, "names", ()) and not any(
-                    item.get("advisory") and item.get("interpretation") for item in results):
+            elif not observed:
                 name, args = "read_file", {"path": "app.py"}
-            elif any(item.get("content") for item in results) and "analyze_tool_output" in getattr(self, "names", ()):
-                if not any(item.get("interpretation") for item in results):
-                    name, args = "analyze_tool_output", {"question": "What failed?", "slot_id": "tools-2"}
-                else:
-                    name, args = "write_file", {"path": "app.py", "content": "PREFIX = '/api'\n"}
+            elif "analyze_tool_output" in getattr(self, "names", ()) and not any(
+                    item.get("interpretation") for item in results):
+                name, args = "analyze_tool_output", {"question": "What failed?", "slot_id": "tools-2"}
             else:
                 name, args = "write_file", {"path": "app.py", "content": "PREFIX = '/api'\n"}
-            return ModelResponse(tool_calls=[{"id": f"step-{len(results)}", "name": name, "args": args}])
+            return ModelResponse(tool_calls=[{"id": f"step-{self.turns}-{len(results)}", "name": name, "args": args}])
 
     workflow.main_model = Main
     gateway._coding_agent = UnifiedCodingAgentFacade(
@@ -167,6 +194,7 @@ def test_recorded_read_loop_receives_actionable_stall_guidance(mode_gateway, mon
     gateway, workflow = mode_gateway
     set_approval_mode("full_access")
     gateway._autonomous_controller.config.max_no_progress_cycles = 1
+    monkeypatch.setattr("mana_agent.gateway.mode_workflow.run_checkout_verification", _pass_checkout_check)
     (gateway.root / "app.py").write_text("VALUE = 1\n")
     reads = {"count": 0}
     guidance = []
@@ -192,13 +220,15 @@ def test_recorded_read_loop_receives_actionable_stall_guidance(mode_gateway, mon
         async def generate(self, messages, *, continuation):
             text = "\n".join(str(getattr(m, "content", "")) for m in messages)
             guidance.extend(part for part in text.splitlines() if "START_EDIT" in part)
-            results = [json.loads(m.content) for m in messages if getattr(m, "role", "") == "tool"]
+            results = _tool_results(messages)
             if (gateway.root / "app.py").read_text() == "VALUE = 2\n" and any(row.get("passed") is True for row in results):
                 name, args = CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Updated VALUE."}
             elif (gateway.root / "app.py").read_text() == "VALUE = 2\n":
                 name, args = ISOLATED_CHECK_TOOL, {"argv": ["python", "-c", "import app; assert app.VALUE == 2"]}
             elif any("START_EDIT" in str(getattr(m, "content", "")) for m in messages):
                 name, args = "write_file", {"path": "app.py", "content": "VALUE = 2\n"}
+            elif reads["count"] >= 20:
+                name, args = _blocked("Stall guidance did not arrive before the fixture read bound.")
             else:
                 reads["count"] += 1
                 name, args = "read_file", {"path": "app.py"}
