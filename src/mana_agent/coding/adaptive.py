@@ -11,9 +11,7 @@ from pydantic_core import PydanticCustomError
 
 from mana_agent.agent.mode import VerificationCommand
 from mana_agent.agent.plan_service import Question
-from mana_agent.coding.evidence_tools import (
-    EVIDENCE_LIST, EVIDENCE_QUERY, EVIDENCE_READ, FILE_EVIDENCE_TOOLS, INTEGRATE, INVESTIGATE,
-)
+from mana_agent.coding.evidence_tools import FILE_EVIDENCE_TOOLS, INTEGRATE, INVESTIGATE
 from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
 from mana_agent.coding.scheduler import OperationKind, classify_tool_operation
 from mana_agent.repository_evidence.models import RuntimeWiringEvidence
@@ -27,25 +25,13 @@ REPOSITORY_EVIDENCE_TOOLS = frozenset({
     "repository_evidence_query", "retrieve_repository_evidence", EVIDENCE_REFERENCE_TOOL, INVESTIGATE, INTEGRATE,
     *FILE_EVIDENCE_TOOLS,
 })
-SCOPED_SOURCE_TOOLS = frozenset({"ls", "list_files", "read_file", "repo_search", "find_symbols", "call_graph",
-                                  "read_symbol", "navigate_symbol", "repository_map", "retrieve_repository_evidence",
-                                  "batch_read_files", "repo_batch_read", "repo_batch_search", "batch_search_files"})
-FOCUSED_INSPECTION_TOOLS = SCOPED_SOURCE_TOOLS | {"batch_list_files", "context_read_artifact"}
 SCOPED_DISCOVERY_TOOLS = frozenset({
     "repo_search", "list_files", "find_symbols", "call_graph", "read_symbol", "navigate_symbol", "repository_map",
     "repo_batch_search", "batch_search_files", "batch_list_files", "retrieve_repository_evidence",
 })
-EVIDENCE_NEED = "evidence_need"
-EVIDENCE_NEED_MAX_LENGTH = 500
-EVIDENCE_NEED_DESCRIPTION = "Name the missing fact and the specific edit or check the answer could change."
-EVIDENCE_FROM = "evidence_from"
-EVIDENCE_FROM_DESCRIPTION = "Call ID of a settled observation listed by the current recovery guidance."
-EVIDENCE_CALL_ID_LIMIT = 256
-RECOVERY_INSPECTION_TOOLS = FOCUSED_INSPECTION_TOOLS | {
-    INVESTIGATE, "repository_evidence_query", EVIDENCE_REFERENCE_TOOL, EVIDENCE_READ, EVIDENCE_LIST, EVIDENCE_QUERY,
-    "git_status", "git_diff", "git_log", "git_branch",
-}
-RECOVERY_PROBE = "recovery_probe"  # Legacy provider history and approval arguments only.
+# Earlier checkpoints can contain these provider-side annotations. They
+# were stripped before dispatch and are not part of an exact tool approval.
+LEGACY_INSPECTION_METADATA = frozenset({"evidence_need", "evidence_from", "recovery_probe"})
 SHELL_TOOL_NAMES = frozenset({"run_command", "run_script_once", "shell"})
 USE_REPOSITORY_TOOL = "USE_REPOSITORY_TOOL"
 REPOSITORY_INSPECTION_DESCRIPTION = (
@@ -175,8 +161,7 @@ def isolated_check_follows_latest_write(operations: list[dict[str, Any]]) -> boo
 
 def validate_adaptive_group(
     calls: list[dict[str, Any]], budget: AdaptiveWriteBudget | None, offered_names: set[str],
-    *, unauthorized_names: frozenset[str] = frozenset(), require_focused_inspection: bool = False,
-    allow_partial_inspection: bool = False, recovery_observations: tuple[str, ...] = (),
+    *, unauthorized_names: frozenset[str] = frozenset(), allow_partial_inspection: bool = False,
 ) -> tuple[list[dict[str, Any]], tuple[str, str] | None, str | None]:
     from mana_agent.tools.repository import DiscoveryScopeRequired, validate_delegated_discovery
     from mana_agent.tools.repository_search import InvalidSearchPattern
@@ -203,17 +188,7 @@ def validate_adaptive_group(
             if caller.get("type") not in {None, "direct"} or caller.get("caller_id") or caller.get("call_id"):
                 return [], ("INVALID_TOOL_CALLER", "Select investigate_repository as a direct tool call."), call["id"]
         args = dict(call.get("args") or {})
-        need = args.pop(EVIDENCE_NEED, None)
-        evidence_from = None
-        if name in RECOVERY_INSPECTION_TOOLS:
-            evidence_from = args.pop(EVIDENCE_FROM, None)
-            args.pop(RECOVERY_PROBE, None)
-        if need is not None and (not isinstance(need, str) or len(need) > EVIDENCE_NEED_MAX_LENGTH):
-            rejection = "INVALID_EVIDENCE_NEED", EVIDENCE_NEED_DESCRIPTION
-            need = ""
-        else:
-            need = need.strip() if need else ""
-            rejection = validate_adaptive_tool(name, args)
+        rejection = validate_adaptive_tool(name, args)
         if not rejection and name in SCOPED_DISCOVERY_TOOLS:
             try:
                 validate_delegated_discovery(name, args)
@@ -225,24 +200,10 @@ def validate_adaptive_group(
                              "Use ls if the top-level location is unknown.")
             except (TypeError, ValueError) as exc:
                 rejection = "INVALID_SEARCH_SCOPE", f"{exc} Use ls if the top-level location is unknown."
-        if not rejection and require_focused_inspection and name in RECOVERY_INSPECTION_TOOLS:
-            if not need:
-                rejection = "FOCUSED_INSPECTION_REQUIRED", f"Supply {EVIDENCE_NEED}. {EVIDENCE_NEED_DESCRIPTION}"
-            elif recovery_observations and evidence_from not in recovery_observations:
-                available = ", ".join(recovery_observations)
-                rejection = ("RECOVERY_EVIDENCE_REQUIRED",
-                             f"Set {EVIDENCE_FROM} to a current settled call ID: {available}.")
         selected = {"id": call["id"], "name": name, "args": args, "caller": call.get("caller")}
-        if need and name in RECOVERY_INSPECTION_TOOLS:
-            selected[EVIDENCE_NEED] = need
-        if not rejection and require_focused_inspection and evidence_from in recovery_observations:
-            selected[EVIDENCE_FROM] = evidence_from
         if rejection:
             code, detail = rejection
-            if not allow_partial_inspection or code not in {
-                "INVALID_EVIDENCE_NEED", "FOCUSED_INSPECTION_REQUIRED", "SCOPED_EVIDENCE_REQUIRED",
-                "RECOVERY_EVIDENCE_REQUIRED",
-            }:
+            if not allow_partial_inspection or code != "SCOPED_EVIDENCE_REQUIRED":
                 return [], rejection, call["id"]
             selected["inspection_rejection"] = {"ok": False, "executed": 0, "error_code": code, "error": detail}
         validated.append(selected)

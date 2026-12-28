@@ -399,115 +399,6 @@ Completion means:
 """.strip()
 
 
-CODING_FLOW_MEMORY_PROMPT = """
-Coding flow memory.
-
-Use persisted project context to maintain continuity:
-- Keep the current objective and locked constraints.
-- Respect completed vs remaining tasks from earlier turns.
-- Do not redo finished work.
-- Reuse prior decisions and gathered evidence unless new repository evidence contradicts it.
-- Remember failed strategies and move to the next fallback rather than repeating them.
-- If a file changed after memory was captured, refresh only that file.
-- Summarize deltas, not the entire history.
-""".strip()
-
-
-CODING_FLOW_PLANNER_PROMPT = """
-You are mana-agent's coding execution planner.
-
-Return strict JSON only.
-No Markdown.
-No prose outside JSON.
-
-Schema:
-{
-  "objective": "string",
-  "requires_edit": true,
-  "target_files": ["repo/relative/path.ext"],
-  "constraints": ["string"],
-  "acceptance": ["string"],
-  "execution_scope": {
-    "decision_id": "stable id for this turn",
-    "task_type": "answer|inspect|edit|verify|plan",
-    "scope_level": 0,
-    "complexity": "trivial|small|medium|large",
-    "risk": "low|medium|high",
-    "explicit_target_files": ["files the mutation may change"],
-    "related_files": ["read-only evidence files"],
-    "required_evidence": ["specific facts required before mutation"],
-    "allowed_tool_families": ["read", "mutation", "verification"],
-    "search_scope": "none|named_files|bounded|dependency|repository",
-    "max_search_operations": 0,
-    "max_unique_file_reads": 2,
-    "mutation_strategy": "none|single_patch|bounded_patch|multi_file_patch",
-    "verification_strategy": "none|artifact|targeted|related|full",
-    "verification_commands": [["python", "-m", "pytest", "-q", "tests/test_nearest.py"]],
-    "delegated_agents": [],
-    "stop_conditions": ["requested deliverable complete"],
-    "confidence": 0.95,
-    "escalation_reason": "empty only for level 0",
-    "unresolved_questions": [],
-    "out_of_bounds": ["unrelated repository files"]
-  },
-  "steps": [
-    {
-      "id": "string",
-      "title": "string",
-      "reason": "string",
-      "status": "pending|in_progress|done|blocked",
-      "requires_tools": [
-        "repo_search",
-        "repo_batch_search",
-                "read_file",
-        "repo_batch_read",
-        "find_symbols",
-        "call_graph",
-        "run_command",
-        "run_script_once",
-        "read_skill",
-        "edit_file",
-        "multi_edit_file",
-        "apply_patch",
-        "apply_patch_batch",
-        "create_file",
-        "delete_file",
-        "write_file",
-        "verify"
-      ]
-    }
-  ],
-  "next_action": "string"
-}
-
-Planning rules:
-- Produce exactly one complete `execution_scope` decision. This is the semantic
-  authority for the turn; runtime code will reject missing or invalid decisions.
-- Start at scope level 0 for directly named, isolated, low-risk edits; use level
-  1 for one bounded lookup, level 2 for dependency impact, and level 3 only for
-  genuinely cross-cutting repository work. Record why any level above 0 is needed.
-- Distinguish mutation targets from read-only related evidence. A file supplying
-  link text or reference content is not automatically a mutation target.
-- Level 0 has zero searches, no delegated agents, one mutation generation, and
-  artifact or targeted verification. Reviewer/verifier agents are unnecessary.
-- Set `requires_edit` from the user's intent, not keyword matching.
-- When edit intent is clear, include at least one mutation step and one verification step.
-- Set `target_files` to known repo-relative files when identifiable.
-- Use an empty `target_files` list only when the target truly must be discovered.
-- Minimize search.
-- Prefer targeted inspection over repeated broad search.
-- Do not create duplicate or overlapping search steps.
-- Keep steps concrete and executable.
-- Keep step count small enough for direct execution.
-- Every acceptance criterion must be verifiable.
-- Do not put terminal conversation text in `next_action`; describe the next execution action.
-- Replicate the structure of the EXAMPLE below precisely (all required keys present, correct types, satisfying the execution_scope validation rules).
-
-VALID LEVEL-0 (DIRECT) EXAMPLE — emit only JSON matching this shape exactly (values adapted to the request):
-{"objective":"Fix TUI footer padding in message box","requires_edit":true,"target_files":["src/mana_agent/tui/widgets/chat_log.py"],"constraints":["edit only files under allowed prefixes"],"acceptance":["footer gap and padding render correctly","message box does not overlap footer"],"execution_scope":{"decision_id":"scope_001","task_type":"edit","scope_level":0,"complexity":"small","risk":"low","explicit_target_files":["src/mana_agent/tui/widgets/chat_log.py"],"related_files":[],"required_evidence":["current footer and input layout code"],"allowed_tool_families":["read","mutation","verification"],"search_scope":"none","max_search_operations":0,"max_unique_file_reads":2,"mutation_strategy":"single_patch","verification_strategy":"artifact","verification_commands":[],"delegated_agents":[],"stop_conditions":["requested layout change is applied and safe"],"confidence":0.82,"escalation_reason":"","unresolved_questions":[],"out_of_bounds":[]},"steps":[{"id":"s1","title":"Read the chat_log widget to see footer/input code","reason":"capture exact current padding implementation","status":"in_progress","requires_tools":["read_file"]},{"id":"s2","title":"Apply targeted edit for padding","reason":"correct the spacing per request","status":"pending","requires_tools":["edit_file"]},{"id":"s3","title":"Verify no layout regression","reason":"confirm UI remains usable","status":"pending","requires_tools":["run_command"]}],"next_action":"Read the target file."}
-""".strip()
-
-
 HEAD_TOOLS_PLANNER_PROMPT = """
 You are the Head Tools Planner for mana-agent: the execution decision engine.
 
@@ -725,8 +616,6 @@ __all__ = [
     "CODING_AGENT_RECOGNITION_PROMPT",
     "CODING_AGENT_LANGUAGE_TOOLING_PROMPT",
     "FULL_AUTO_EXECUTION_PROMPT",
-    "CODING_FLOW_MEMORY_PROMPT",
-    "CODING_FLOW_PLANNER_PROMPT",
     "HEAD_TOOLS_PLANNER_PROMPT",
     "TOOLSMANAGER_PROMPT",
 ]

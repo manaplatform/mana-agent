@@ -39,12 +39,12 @@ class MockDispatcher:
 def test_rejected_inspection_preserves_ordering_and_requires_success() -> None:
     graph = DependencyGraph.build([
         {"id": "first", "name": "read_file", "args": {"path": "first.py"}},
-        {"id": "rejected", "name": "read_file", "args": {"path": "missing.py", "after": ["first"]}},
+        {"id": "rejected", "name": "repo_search", "args": {"query": "missing", "after": ["first"]}},
         {"id": "ordered", "name": "read_file", "args": {"path": "ordered.py", "after": ["rejected"]}},
         {"id": "dependent", "name": "read_file", "args": {"path": "dependent.py", "depends_on": ["rejected"]}},
     ])
     graph.nodes["rejected"].status = "rejected"
-    graph.nodes["rejected"].result = {"ok": False, "executed": 0, "error_code": "FOCUSED_INSPECTION_REQUIRED"}
+    graph.nodes["rejected"].result = {"ok": False, "executed": 0, "error_code": "SCOPED_EVIDENCE_REQUIRED"}
     dispatcher = MockDispatcher()
     events = []
 
@@ -57,7 +57,7 @@ def test_rejected_inspection_preserves_ordering_and_requires_success() -> None:
     assert [args["path"] for _, args in dispatcher.invocations] == ["first.py", "ordered.py"]
     assert events.index(("tool.completed", "first")) < events.index(("tool.started", "ordered"))
     assert ("tool.started", "rejected") not in events
-    assert json.loads(results["rejected"]["output"])["error_code"] == "FOCUSED_INSPECTION_REQUIRED"
+    assert json.loads(results["rejected"]["output"])["error_code"] == "SCOPED_EVIDENCE_REQUIRED"
     assert json.loads(results["dependent"]["output"])["error_code"] == "DEPENDENCY_FAILED"
 
 

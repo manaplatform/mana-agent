@@ -2,7 +2,6 @@ import pytest
 
 from mana_agent.coding.adaptive_progress import AdaptiveProgress, action_identity, recovery_feedback
 from mana_agent.coding.models import ISOLATED_CHECK_TOOL
-from mana_agent.repository_evidence.observations import source_revision
 
 
 def test_realtime_recovery_renews_guidance_without_exhausting_valid_actions():
@@ -15,35 +14,16 @@ def test_realtime_recovery_renews_guidance_without_exhausting_valid_actions():
     assert not progress.recovering
 
 
-def test_recovery_evidence_restores_settled_current_observations(tmp_path):
-    path = tmp_path / "app.py"
-    path.write_text("value = 1\n")
-    revision = list(source_revision(tmp_path, "app.py"))
-    result = {"ok": True, "source_revision": revision,
-              "source_evidence": {"path": "app.py", "start_line": 1, "end_line": 1}}
-    progress = AdaptiveProgress(binding="attempt-scope")
-    progress.advance(False, 1, continue_after_recovery=True)
-    observed = progress.remember_observation("source", "read_file", result)
-    assert observed["sources"] == [{"path": "app.py", "start_line": 1, "end_line": 1, "source_revision": revision}]
-    assert progress.remember_observation("cached", "read_file", {**result, "reused": True}) is None
-    assert progress.remember_observation("pending", ISOLATED_CHECK_TOOL, {"permission_required": True}) is None
-    saved = progress.checkpoint()
+def test_recovery_restores_task_context_from_a_legacy_checkpoint():
+    progress = AdaptiveProgress(binding="attempt-scope", relevant_paths=["app.py"])
+    assert progress.advance(False, 1, continue_after_recovery=True) == "replan"
+    saved = {**progress.checkpoint(), "recovery_observations": {"prior-read": {"call_id": "prior-read"}}}
 
     restored = AdaptiveProgress.restore(saved, binding="attempt-scope")
-    assert restored.current_observations(tmp_path) == {"source": observed}
-    assert restored.advance(False, 1, continue_after_recovery=True) == "replan"
-    assert restored.current_observations(tmp_path) == {"source": observed}
-    assert not restored.current_observations(tmp_path, scope=("another.py",))
-    assert not AdaptiveProgress.restore(saved, binding="another-scope").current_observations(tmp_path)
 
-    path.write_text("value = 10\n")
-    assert not restored.current_observations(tmp_path)
-    restored.invalidate(["app.py"])
-    assert not restored.recovery_observations
-
-    del saved["recovery_observations"]
-    legacy = AdaptiveProgress.restore({**saved, "recovery_probe_required": True}, binding="attempt-scope")
-    assert legacy.recovering and not legacy.current_observations(tmp_path)
+    assert restored.recovering
+    assert restored.relevant_paths == ["app.py"]
+    assert "recovery_observations" not in restored.checkpoint()
 
 
 def test_artifact_scope_mismatch_guides_a_new_selection_without_credit():
@@ -96,8 +76,7 @@ def test_edit_ready_source_does_not_suppress_other_relevant_observations(tmp_pat
     assert progress.assess("read_file", {**args, "start_line": 2}, extra, **scope).meaningful
     assert progress.assess("read_file", {**args, "start_line": 2}, extra, **scope).ineffective
     focused = read_source(tmp_path, "handler.py", start_line=3, end_line=3)
-    needed = progress.assess("read_file", {**args, "start_line": 3}, focused,
-                             **scope, evidence_need=True)
+    needed = progress.assess("read_file", {**args, "start_line": 3}, focused, **scope)
     assert needed.meaningful
     dependency = tmp_path / "dependency.py"
     dependency.write_text("expected = 3\n")
@@ -105,7 +84,7 @@ def test_edit_ready_source_does_not_suppress_other_relevant_observations(tmp_pat
     unrelated = progress.assess("read_file", {"path": "dependency.py"}, new_source, **scope)
     assert unrelated.ineffective and not unrelated.meaningful
     hypothesis = progress.assess("read_file", {"path": "dependency.py"}, new_source,
-                                 **scope, evidence_need=True)
+                                 goal=scope["goal"], targets=targets | {"dependency.py"})
     assert hypothesis.meaningful
     resumed = AdaptiveProgress.restore(progress.checkpoint(), binding="handler-assignment")
     assert resumed.actionable_source(tmp_path)
@@ -125,9 +104,10 @@ def test_batch_search_scores_the_returned_member_against_its_selected_scope(name
            "matches": [{"file": "dependency.py", "line": 4, "text": "expected = 3"}]}
     result = {"ok": False, "results": [row]}
     assert not progress.assess(name, limits, result, **scope).meaningful
-    assert progress.assess(name, limits, result, **scope, evidence_need=True).meaningful
+    scope["targets"] = {"app.py", "dependency.py"}
+    assert progress.assess(name, limits, result, **scope).meaningful
     repeat = {"ok": True, "results": [{**row, "duration_ms": 912}]}
-    assert progress.assess(name, limits, repeat, **scope, evidence_need=True).ineffective
+    assert progress.assess(name, limits, repeat, **scope).ineffective
 
 
 def test_scoped_finding_only_advances_if_followed_by_the_relevant_observation():

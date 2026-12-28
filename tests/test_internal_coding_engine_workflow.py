@@ -206,9 +206,8 @@ def test_adaptive_coding_rejects_repeated_oversized_groups_without_dispatch(tmp_
                 return SimpleNamespace(tool_calls=[{"id": "blocked", "name": CODING_RESULT_TOOL,
                     "args": {"disposition": "blocked", "summary": "The requested group exceeds the allowance."}}])
             selections = [
-                ("read_file", {"path": "app.py", "evidence_need": "Confirm the value to edit."}),
-                ("repo_search", {"query": "before", "paths": ["app.py"],
-                                 "evidence_need": "Find other occurrences that may require the same edit."}),
+                ("read_file", {"path": "app.py"}),
+                ("repo_search", {"query": "before", "paths": ["app.py"]}),
                 ("write_file", {"path": "app.py", "content": "unexpected\n"}),
             ]
             return SimpleNamespace(tool_calls=[{"id": f"{self.turns}-{index}", "name": name, "args": args}

@@ -142,61 +142,27 @@ def test_investigation_cannot_be_called_from_hosted_program():
     assert call_id == "compound"
 
 
-def test_recovery_rejects_an_unfocused_inspection_and_keeps_other_calls():
-    edit = {"id": "edit", "name": "write_file", "args": {"path": "app.py", "content": "fixed\n"}}
-    check = {"id": "read", "name": "read_file", "args": {"path": "dependency.py", "evidence_need": "  "}}
-    offered = {"read_file", "write_file"}
+def test_recovery_inspections_use_registered_arguments_and_keep_valid_siblings():
+    read = {"id": "read", "name": "read_file", "args": {"path": "dependency.py"}}
+    search = {"id": "search", "name": "repo_search", "args": {"query": "expected"}}
+    offered = {"read_file", "repo_search"}
 
     validated, rejection, call_id = validate_adaptive_group(
-        [edit, check], None, offered, require_focused_inspection=True, allow_partial_inspection=True,
+        [read, search], None, offered, allow_partial_inspection=True,
     )
-    assert not rejection and call_id is None
+    assert rejection is None and call_id is None
+    assert validated[0]["args"] == {"path": "dependency.py"}
     assert "inspection_rejection" not in validated[0]
-    assert validated[1]["inspection_rejection"]["error_code"] == "FOCUSED_INSPECTION_REQUIRED"
+    assert validated[1]["inspection_rejection"]["error_code"] == "SCOPED_EVIDENCE_REQUIRED"
     assert validated[1]["inspection_rejection"]["executed"] == 0
 
-    check["args"]["evidence_need"] = "Confirm the input consumed by the edit in app.py."
     validated, rejection, call_id = validate_adaptive_group(
-        [check], None, offered, require_focused_inspection=True,
-    )
-    assert not rejection and call_id is None
-    assert validated[0]["args"] == {"path": "dependency.py"}
-    assert validated[0]["evidence_need"] == check["args"]["evidence_need"]
-
-    validated, rejection, call_id = validate_adaptive_group(
-        [edit, check], None, offered, unauthorized_names=frozenset({"read_file"}),
-        require_focused_inspection=True, allow_partial_inspection=True,
+        [read, search], None, offered, unauthorized_names=frozenset({"read_file"}),
+        allow_partial_inspection=True,
     )
     assert not validated
     assert rejection[0] == "TOOL_NOT_AUTHORIZED"
     assert call_id == "read"
-
-
-def test_recovery_evidence_reference_must_name_a_settled_call():
-    arguments = {"path": "dependency.py", "evidence_need": "Check who owns the default before editing app.py."}
-    call = {"id": "read", "name": "read_file", "args": arguments}
-    options = {"allow_partial_inspection": True, "require_focused_inspection": True,
-               "recovery_observations": ("prior-read",)}
-
-    calls, rejection, _ = validate_adaptive_group([call], None, {"read_file"}, **options)
-    assert rejection is None and calls[0]["inspection_rejection"]["error_code"] == "RECOVERY_EVIDENCE_REQUIRED"
-
-    arguments["evidence_from"] = "read"
-    calls, rejection, _ = validate_adaptive_group([call], None, {"read_file"}, **options)
-    assert rejection is None and calls[0]["inspection_rejection"]["error_code"] == "RECOVERY_EVIDENCE_REQUIRED"
-
-    arguments["evidence_from"] = "prior-read"
-    arguments["recovery_probe"] = {"if_confirmed": "Edit app.py", "if_disconfirmed": "Run a diagnostic."}
-    calls, rejection, _ = validate_adaptive_group([call], None, {"read_file"}, **options)
-    assert rejection is None and "inspection_rejection" not in calls[0]
-    assert calls[0]["args"] == {"path": "dependency.py"}
-    assert calls[0]["evidence_from"] == "prior-read"
-
-    del arguments["evidence_from"]
-    calls, rejection, _ = validate_adaptive_group(
-        [call], None, {"read_file"}, require_focused_inspection=True,
-    )
-    assert rejection is None and "inspection_rejection" not in calls[0]
 
 
 def test_file_evidence_tools_round_trip_and_conflict(scoped_reader, tmp_path, monkeypatch):

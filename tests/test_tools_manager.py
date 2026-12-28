@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from mana_agent.multi_agent.runtime.tool_worker_process import ToolRunResponse
 from mana_agent.multi_agent.runtime.goal_profiles import ModelDocsGoalProfile, active_goal_profile
 from mana_agent.multi_agent.runtime.agent_work_queue import QueueManager
@@ -1032,26 +1034,14 @@ def test_substantial_wrong_path_content_requires_a_new_coding_decision(tmp_path:
 
 
 
-def test_preview_plan_deterministic_materializes_todos(tmp_path: Path) -> None:
-    # With no decision provider attached, preview_plan must still produce a
-    # memory-backed checklist and connect it to the todo ledger.
-    (tmp_path / "docs").mkdir()
+def test_preview_plan_does_not_create_todos_without_a_model_decision(tmp_path: Path) -> None:
     memory = CodingMemoryService(project_root=tmp_path)
-    manager = QueueManager(
-        worker_client=_NoopWorker(),
-        repo_root=tmp_path,
-        coding_memory_service=memory,
-    )
+    manager = QueueManager(worker_client=_NoopWorker(), repo_root=tmp_path, coding_memory_service=memory)
 
-    payload = manager.preview_plan(request="create overview.md in docs")
+    with pytest.raises(RuntimeError, match="no checklist decision provider"):
+        manager.preview_plan(request="create overview.md in docs")
 
-    assert payload["prechecklist_source"] == "deterministic"
-    assert payload["requires_edit"] is True
-    assert payload["flow_id"]
-    # The plan was synced into the durable todo ledger for the flow.
-    todos = payload["todos"]
-    assert any(t["kind"] == "edit" for t in todos)
-    assert memory.list_plan_steps(payload["flow_id"]) == todos
+    assert memory.get_active_flow_id() is None
 
 
 def test_preview_plan_delegates_to_decision_provider(tmp_path: Path) -> None:

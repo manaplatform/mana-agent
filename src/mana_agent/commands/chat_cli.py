@@ -1394,8 +1394,7 @@ def chat(
             )
             if coding_agent_instance is not None and hasattr(coding_agent_instance, "set_tools_manager_orchestrator"):
                 coding_agent_instance.set_tools_manager_orchestrator(tools_manager_orchestrator)
-            # Accurate, memory-backed preview planning: route preview_plan through
-            # the coding agent's LLM planner when one is available.
+            # Only a decision provider can supply the preview.
             if coding_agent_instance is not None and hasattr(tools_manager_orchestrator, "attach_decision_provider"):
                 tools_manager_orchestrator.attach_decision_provider(coding_agent_instance)
             return tools_manager_orchestrator
@@ -1512,6 +1511,13 @@ def chat(
                 else None
             )
             preview_warning = str(preview_payload.get("prechecklist_warning", "") or "").strip()
+            if preview_checklist is None:
+                return {
+                    "answer": "Auto-execute could not start because the model supplied no execution decision.",
+                    "warnings": [preview_warning] if preview_warning else [],
+                    "changed_files": [],
+                    "terminal_reason": "model_decision_unavailable",
+                }, ""
             preview_steps = (
                 preview_checklist.get("steps", [])
                 if isinstance(preview_checklist, dict) and isinstance(preview_checklist.get("steps"), list)

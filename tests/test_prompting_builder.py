@@ -1,7 +1,5 @@
 from pathlib import Path
 
-from mana_agent.agent.flow import FLOW_ORDER, build_agent_flow
-from mana_agent.agent.selection import AgentPhase
 from mana_agent.prompting.builder import (
     PromptCache,
     build_coding_system_prompt,
@@ -16,21 +14,18 @@ from mana_agent.coding.models import CodingTask, WorkspaceContext
 from mana_agent.integrations.codex.prompt_builder import build_codex_prompt
 
 
-def test_build_agent_flow_connects_selection_context_and_verification(tmp_path: Path) -> None:
-    flow = build_agent_flow(
-        "Fix prompt builder flow in src/mana_agent/multi_agent/runtime/coding_agent.py",
-        repo_root=tmp_path,
-        candidate_files=("src/mana_agent/multi_agent/runtime/coding_agent.py",),
-    )
+def test_coding_prompt_renders_request_and_explicit_mode_without_fixed_flow(tmp_path: Path) -> None:
+    request = "Improve the speed of scan in app.py"
+    prompt = build_coding_system_prompt(base_prompt="Core Identity", request=request, repo_root=tmp_path)
+    assert request in prompt
+    assert "current_mode: model_directed" in prompt
+    assert "current_phase" not in prompt
+    assert "verification_plan:" not in prompt
 
-    assert FLOW_ORDER[0] is AgentPhase.DISCOVER
-    assert flow.context.mode == "edit"
-    assert flow.context.phase is AgentPhase.READ
-    assert flow.context.repo_root == tmp_path.resolve()
-    assert "src/mana_agent/multi_agent/runtime/coding_agent.py" in flow.context.candidate_files
-    assert "src/mana_agent/multi_agent/runtime/coding_agent.py" in flow.context.candidate_search_terms
-    assert flow.context.done_criteria
-    assert flow.verification.commands or flow.verification.notes
+    selected = build_coding_system_prompt(
+        base_prompt="Core Identity", request=request, repo_root=tmp_path, explicit_mode="debug",
+    )
+    assert "selected_mode: debug" in selected
 
 
 def test_coding_prompt_builder_composes_stable_layers(tmp_path: Path, monkeypatch) -> None:
@@ -60,7 +55,7 @@ def test_coding_prompt_builder_composes_stable_layers(tmp_path: Path, monkeypatc
         repo_root=tmp_path,
         full_auto_mode=True,
         include_edit_rules=True,
-        flow_context="Flow ID: abc123",
+        recent_summary="The previous run measured scan on the original input.",
     )
 
     assert prompt.index("Mana's Spirit (mana/1)") < prompt.index("Core Identity")
@@ -78,10 +73,9 @@ def test_coding_prompt_builder_composes_stable_layers(tmp_path: Path, monkeypatc
     assert "Project Memory Snapshot" in prompt
     assert "Known command: pytest -q" in prompt
     assert "Current Task Context" in prompt
-    assert "explicit_requirements" in prompt
-    assert "done_criteria" in prompt
+    assert "Add pytest coverage for prompt builder" in prompt
     assert "Output Contract" in prompt
-    assert "Flow ID: abc123" in prompt
+    assert "The previous run measured scan on the original input." in prompt
     assert prompt.count("Core Identity") == 1
 
 

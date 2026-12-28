@@ -6,6 +6,11 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-28 — Remove the `evidence_need` and `evidence_from` inspection
+  arguments and rejection gates. Keep settled results in existing task
+  memory. Remove the fixed `AgentFlow` prompt and deterministic queue
+  preview fallback. User-owned verification commands are documented in
+  [the unified coding regressions](docs/regressions/unified-adaptive-coding.md).
 - 2026-12-28 — Leave tool and action selection to the model in shared and
   native coding prompts. Remove prescribed action sequences and report the
   stated scope of a baseline check. User-owned check is

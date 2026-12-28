@@ -1586,40 +1586,18 @@ def test_simple_docs_edit_does_not_read_all_docs(tmp_path: Path):
         )
 
 
-def test_deterministic_preview_uses_project_level_edit_checklist(tmp_path: Path):
+def test_preview_plan_does_not_fall_back_when_the_model_fails(tmp_path: Path):
     from mana_agent.multi_agent.runtime.agent_work_queue import QueueManager
 
-    mgr = QueueManager(worker_client=object(), repo_root=tmp_path)
-    payload = mgr.preview_plan(
-        request="create src/mana_agent/commands/new_command.py",
-        requires_edit=True,
-        target_files=["src/mana_agent/commands/new_command.py"],
-    )
+    class UnavailablePlanner:
+        def preview_execution_checklist(self, request, *, flow_id=None, flow_context=None):
+            raise RuntimeError("model unavailable")
 
-    steps = payload["prechecklist"]["steps"]
-    edit = next(step for step in steps if step["id"] == "edit")
-    assert "imports, exports" in edit["title"]
-    assert "registries" in edit["title"]
-    assert "call sites" in edit["title"]
-    assert set(edit["requires_tools"]) == {
-        "edit_file",
-        "multi_edit_file",
-        "apply_patch",
-        "apply_patch_batch",
-        "write_file",
-        "create_file",
-        "delete_file",
-        "document_create",
-        "document_update",
-        "document_delete",
-    }
-    assert edit["checks"] == [
-        "target file changed/created/deleted",
-        "related imports/usages updated",
-        "integration path updated",
-        "stale references removed",
-        "verification selected and executed when possible",
-    ]
+    manager = QueueManager(worker_client=object(), repo_root=tmp_path)
+    manager.attach_decision_provider(UnavailablePlanner())
+
+    with pytest.raises(RuntimeError, match="model unavailable"):
+        manager.preview_plan(request="create src/mana_agent/commands/new_command.py", requires_edit=True)
 
 
 def test_queue_manager_blocks_edit_when_mutation_has_no_changed_files(tmp_path: Path):

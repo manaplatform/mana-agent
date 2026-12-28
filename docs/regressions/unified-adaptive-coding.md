@@ -2,69 +2,40 @@
 
 ## Realtime inspection that never reaches an edit
 
-Two December 27 NetPeek assignments reached usable source and then continued
-inspecting without choosing an edit. One repeatedly reopened no-progress
-recovery. The other kept returning fresh ranges and avoided the threshold
-entirely. Both used the supervised native engine in DEBUG.
+NetPeek attempts repeatedly inspected the repository without choosing an edit
+or a focused diagnostic. Requiring inspection metadata added repeated
+corrections. In task `000016`, the model omitted the missing-fact field on a
+batch read and a direct read. Three more calls were rejected for a missing
+or invalid predecessor reference. These rejections did not establish
+anything about scan behavior.
 
-On December 28, recovery started on a new NetPeek assignment. The model ran
-a scoped search and a passing baseline, then returned to inspection without
-selecting an edit. Both receipts were useful, and their arrival also closed
-recovery prematurely. The native loop now retains these receipts during the
-episode and still requires a stated need for additional scoped inspection.
+Realtime Internal recovery now offers the registered inspection schemas and
+retains actual task evidence. Current source ranges, scoped artifacts, and
+settled diagnostics and verification results supply working memory for the
+model. It chooses the operation after seeing that memory. Repeated reads can
+return their existing source and revision without gaining progress credit.
+Older checkpoints keep accepted tool history. Retired annotations are
+discarded when resuming an exact approved operation.
 
-In the next attempt, a `read_file` with an evidence need was rejected along
-with a sibling that omitted its need. Realtime Coding now publishes a
-correction against the specific call. Other calls follow the existing
-dependency and approval rules. Repeated inspection during recovery prompts
-the model to reconsider the next edit or diagnostic within the same episode.
+The scripted AUTO and DEBUG regression covers new ranges, repeated reads,
+and continued execution without inspection annotation fields. Independent
+siblings can settle despite a search-scope rejection. Completion still
+requires current qualifying verification. A generic passing build only
+records its own check. An improvement in scan speed requires a measurement
+of that behavior.
 
-In a later run, valid inspection calls kept succeeding even after several
-replans, while no edit or diagnostic was selected. Batch search also repeated
-invalid `patterns` arguments. Continued inspection after actionable source
-now requires concrete, distinct actions for the two possible outcomes. The
-model can select an edit or diagnostic directly while that requirement is
-active. The requirement survives resume and clears when an accepted receipt
-advances the repair or the observed checkout changes.
-
-The scripted AUTO and DEBUG regression covers both inspection patterns. It
-checks that a previously unseen range is retained, a call without a stated
-need is rejected before dispatch, and relabeling a cached read leaves recovery
-active. The mixed group checks that valid siblings keep their results, calls
-requiring a rejected read receive a dependency failure, and a search missing
-its scope receives its own correction in sequential and parallel execution.
-A scoped search and passing baseline leave recovery active, then the model
-uses a dependency read to select a distinguishing diagnostic and make and
-verify an edit in the same checkout. The first diagnostic and first edit each
-record the elapsed time and model-call count.
-
-The NetPeek incident showed that the model could supply distinct
-`recovery_probe` texts on successful inspections and still keep reading.
-The validator checked the two strings without connecting the result to the
-next tool decision. The realtime Internal loop supplies settled results to
-the model, which chooses the next operation. On recovery, the validator checks the selected
-`evidence_from` call ID against settled observations from the task, alongside
-the existing `evidence_need`. A cached reread retains its range and version.
-The model can inspect a different range or a new relationship with a focused
-need. Legacy probe metadata is ignored at dispatch so older checkpoints and
-exact approval resumes retain their original provider call history.
-
-**Do not reintroduce** hypothetical branches as a substitute for a
-settled-result reference, or grant fresh progress for relabeling a cached read.
-The validator must keep independent valid siblings and require current final
-acceptance evidence. The shared prompts must keep action selection with the
-model across tasks. A check receipt describes what the tool checked. A
-passing build or general suite does not demonstrate a measured improvement
-in the specific behavior unless the check exercised and measured it.
+**Do not reintroduce** mandatory inspection annotations or a fixed action
+sequence. Keep source and check evidence current and preserve authorization,
+dependencies, and final acceptance.
 
 ```sh
-python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/coding/test_scoped_evidence_tools.py tests/coding/test_adaptive_progress.py tests/test_parallel_tool_scheduler.py -k 'realtime_recovery_keeps_working or recovery_rejects_an_unfocused_inspection or recovery_evidence or rejected_inspection_preserves_ordering or destructive_patch_resumes_the_exact_action or p1_e0_host_completion'
+python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/coding/test_scoped_evidence_tools.py tests/coding/test_adaptive_progress.py tests/test_parallel_tool_scheduler.py -k 'realtime_recovery_keeps_working or recovery_inspections or recovery_restores_task_context or rejected_inspection_preserves_ordering or destructive_patch_resumes_the_exact_action or p1_e0_host_completion'
 ```
 
-The prompt and check-context contracts have a smaller user-owned check.
+The prompt and legacy checklist cases exercise model-owned action selection.
 
 ```sh
-python -m pytest -q tests/test_prompts_contract.py tests/test_prompting_builder.py tests/coding/test_repository_intelligence.py -k 'prompts or prompt_builder or baseline_coverage'
+python -m pytest -q tests/test_prompting_builder.py tests/test_prompts_contract.py tests/test_tools_manager.py tests/test_agent_work_queue.py -k 'prompt or preview_plan'
 ```
 
 For a live comparison, start each NetPeek run from the same clean fixture

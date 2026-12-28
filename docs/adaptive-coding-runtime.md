@@ -32,8 +32,8 @@ require source-backed runtime reachability and existing integration verification
 
 Realtime Internal coding can choose scoped reads, batch reads, text or
 symbol searches, top-level listings, Git observations, edits, and diagnostics
-from the assignment's registered tools. Direct inspection can include
-`evidence_need` to explain which decision the requested source can support.
+from the assignment's registered tools. Inspection uses the tool's registered
+arguments in normal execution and recovery.
 Read a known file or line range directly. When the location is unknown, search
 by filename, symbol, or text using literal repository-relative paths or targeted
 globs. The model can choose any currently offered action after a result. A Git
@@ -97,25 +97,21 @@ changes can accompany the same failure. A mutation can advance implementation
 while independent verification remains outstanding.
 
 The configured no-progress threshold counts consecutive groups with
-corroborated ineffective results. Once an AUTO or DEBUG write assignment has
-current source available for editing, further inspection without a stated
-evidence need still records new source. Inspection of that kind counts toward
-replanning if the group produces no other meaningful result.
+corroborated ineffective results. It requests another model decision while
+the tools remain available within their existing scope.
 
 The runtime returns observations and the registered tool definitions. The
 model chooses every next action, including whether to measure existing
 behavior, investigate a hypothesis, or edit. A baseline result states the
-criterion it exercised. When no-progress recovery starts, each further
-inspection uses `evidence_need` to identify the missing
-fact and the edit or check its answer could change. It also uses `evidence_from`
-to cite a tool call ID from the assignment's listed settled observations.
-The list carries the observed source range and version where the tool supplied
-them. File references with a recorded source revision are withdrawn when that
-revision changes. If no observation can be cited, the model can establish one
-with a focused inspection.
+criterion it exercised. Settled source ranges, source versions, diagnostics,
+and verification receipts are kept in the assignment's Working Context and
+checkpoint. The model can retrieve the corresponding scoped artifacts.
+Checkout and source changes invalidate stale observations. Progress counts
+are runtime measurements. The evidence for a decision comes from the actual
+positions, contents, changes, and check results retained for the task.
 
-A call missing a focus, valid reference or search scope receives a correction
-before dispatch. Independent valid calls can run in the same group. A call whose
+A call missing the required search scope receives a correction before dispatch.
+Independent valid calls can run in the same group. A call whose
 `depends_on` prerequisite was rejected receives a dependency failure, and
 `after` treats rejection as a settled outcome. All calls retain their
 original result IDs.

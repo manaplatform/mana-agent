@@ -198,11 +198,11 @@ Context and accepted history in its existing checkpoint. The governor records
 forecasts and usage. The Supervisor still owns leases, required verification,
 and result publication. See [Adaptive context evaluation](evals/p1-e2.md).
 
-### Prompting and flow context
+### Prompting and task memory
 
-- **`src/mana_agent/agent/flow.py`** builds an `AgentFlow` (goal + phase + verification
-  plan) that drives which parts of the workflow run.
-  See: `src/mana_agent/agent/flow.py:1-109`.
+- Task prompts carry the user request, any explicitly selected mode, and
+  available task memory. The model chooses the operation from the registered
+  tool definitions and the observed task state.
 
 - **`src/mana_agent/spirit/`** is the versioned Mana Spirit: persistent identity
   and temperament (`curious`, `bold`, `calm`). `spirit/routing.py` coordinates
@@ -462,26 +462,23 @@ The disconnected tool cards and disparate progress streams are replaced with a s
 See: `src/mana_agent/services/ask_service.py:1-448`.
 
 ### C. Coding / mutation workflows (agentic loop)
-1. **Flow building**: `build_agent_flow()` computes goal/phase/verification plan.
-   See: `src/mana_agent/agent/flow.py:1-109`.
-2. **Prompt assembly**: `prompting/builder.py` composes stable + ephemeral prompt
-   context for the coding agent.
-   See: `src/mana_agent/prompting/builder.py:1-353`.
-3. **Work queue planning/execution**:
-   - queue runner executes gated tool jobs
-   - sniffer emits additional read/edit/verify jobs on successful job completion
-   See: `src/mana_agent/multi_agent/runtime/agent_work_queue.py:1-1969`.
-4. **Mutation execution**:
-   - mutation commands compile and execute against safe repository mutation tools
-   - verification is derived from the tool execution trace
-   - missing deliverables or failed checks block the final result
-   See: `src/mana_agent/multi_agent/runtime/agent_work_queue.py` and `src/mana_agent/tools/apply_patch.py`.
+1. The gateway validates the selected workflow and opens a supervised
+   assignment. Internal AUTO and DEBUG let the model select each action.
+2. Working Context and the assignment checkpoint keep settled source,
+   changes, diagnostics, and verification results available for later
+   decisions. ToolRunner enforces each operation's scope and permission.
+3. A legacy queue preview uses the planner's decision. An unavailable
+   planner leaves the checklist empty and cannot trigger execution.
+4. Completion depends on the required current verification receipts and
+   observed changes.
+
+See [the adaptive coding runtime](adaptive-coding-runtime.md).
 
 ## Repository Layout
 
 ```text
 src/mana_agent/
-  agent/                 # flow + phase selection + verification planning
+  agent/                 # task decisions, repository investigation, and verification
   analysis/              # static analysis + chunk helpers
   commands/              # CLI/chat command surface and output format contracts
   config/                # settings, runtime config

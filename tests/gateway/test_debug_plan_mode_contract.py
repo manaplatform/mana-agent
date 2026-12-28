@@ -82,8 +82,7 @@ def test_model_can_choose_investigation_first_and_search_after_edit(mode_gateway
         ("investigate_repository", {"objective": "Read the exact line to update", "paths": ["app.py"],
                                     "requests": [{"tool": "read_file", "path": "app.py"}]}),
         ("write_file", {"path": "app.py", "content": "from dependency import SENTINEL\n"}),
-        ("repo_search", {"paths": ["dependency.py"], "query": "SENTINEL =", "evidence_need":
-                         "Locate the definition of SENTINEL for the dependency edit."}),
+        ("repo_search", {"paths": ["dependency.py"], "query": "SENTINEL ="}),
         ("read_file", {"path": "dependency.py"}),
         ("write_file", {"path": "dependency.py", "content": "SENTINEL = True\n"}),
         (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
@@ -296,16 +295,13 @@ def test_adaptive_coding_edits_and_repairs_on_one_assignment(mode_gateway, monke
                                   **({"setup_argv": [["python", "setup.py"]]} if check_has_setup else {})})
     selections = []
     if mode == "auto":
-        selections.append(("repo_search", {"query": "before", "paths": ["src"],
-            "evidence_need": "Locate the handler to edit."}))
+        selections.append(("repo_search", {"query": "before", "paths": ["src"]}))
     selections.extend([
-        ("read_file", {"path": filename, "evidence_need": "Confirm the handler body before editing it."}),
+        ("read_file", {"path": filename}),
         ("write_file", {"path": filename, "content": "first attempt\n"}),
         verify,
-        ("repo_search", {"query": "first attempt", "paths": [filename], "glob": "**/*.{py,",
-                         "evidence_need": "Find the value flagged by the typecheck."}),
-        ("repo_search", {"query": "first attempt", "paths": [filename],
-                         "evidence_need": "Locate the value flagged by the typecheck before patching it."}),
+        ("repo_search", {"query": "first attempt", "paths": [filename], "glob": "**/*.{py,"}),
+        ("repo_search", {"query": "first attempt", "paths": [filename]}),
         ("apply_patch", {"patch": f"*** Begin Patch\n*** Update File: {filename}\n@@\n-first attempt\n+fixed\n*** End Patch"}),
     ])
     if mode == "auto":
@@ -466,7 +462,7 @@ def test_adaptive_coding_reconciles_workspace_drift_before_dispatch(mode_gateway
     gateway, workflow = mode_gateway
     path = gateway.root / "app.py"
     verify = (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]})
-    read = ("read_file", {"path": "app.py", "evidence_need": "Check the file version before editing."})
+    read = ("read_file", {"path": "app.py"})
     complete = (CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Verified the current workspace."})
     selections = [
         ("write_file", {"path": "app.py", "content": "tool edit\n"}),
@@ -528,7 +524,7 @@ def test_adaptive_coding_reconciles_workspace_drift_before_dispatch(mode_gateway
 
 
 @pytest.mark.parametrize("rejected_kind", [
-    "invalid_evidence_need", "unoffered_tool", "unscoped_search", "shell_schema", "search_context",
+    "unoffered_tool", "unscoped_search", "shell_schema", "search_context",
     "batch_search_context", "malformed_chat_json",
 ])
 def test_adaptive_coding_keeps_valid_actions_after_evidence_rejection(mode_gateway, monkeypatch, rejected_kind):
@@ -547,20 +543,15 @@ def test_adaptive_coding_keeps_valid_actions_after_evidence_rejection(mode_gatew
     def call(identity, name, args):
         return {"id": identity, "name": name, "args": args}
 
-    if rejected_kind == "invalid_evidence_need":
-        rejected = [call("rejected-write", "write_file", {"path": "app.py", "content": "rejected edit"}),
-                    call("rejected-read", "read_file", {"path": "caller.py", "evidence_need": 1})]
-        expected_error = "INVALID_EVIDENCE_NEED"
-    elif rejected_kind == "unscoped_search":
-        rejected = [call("rejected-search", "repo_search", {"query": "caller",
-            "evidence_need": "Find the caller before editing app.py."})]
+    if rejected_kind == "unscoped_search":
+        rejected = [call("rejected-search", "repo_search", {"query": "caller"})]
         expected_error = "SCOPED_EVIDENCE_REQUIRED"
     else:
         rejected = []
         expected_error = "TOOL_NOT_OFFERED"
 
     selections = [
-        [call("initial-read", "read_file", {"path": "app.py", "evidence_need": "Identify the value to patch."})],
+        [call("initial-read", "read_file", {"path": "app.py"})],
         rejected,
         [call("focused-read", "read_file", {"path": "caller.py"})],
         [call("patch", "apply_patch", {"patch": patch})],
@@ -674,12 +665,12 @@ def test_adaptive_coding_corrects_shell_and_search_scope_separately(mode_gateway
     gateway._entry_router.llm = Decisions()
     (gateway.root / "src").mkdir()
     (gateway.root / "src/handler.py").write_text("before\n")
-    search = {"query": "before", "evidence_need": "Find the value to change in the handler."}
+    search = {"query": "before"}
     scoped_search = {**search, "paths": ["src"]}
     selections = [
         [("repo_search", scoped_search), ("run_script_once", {"script": "ls"})],
         [("repo_search", {**search, **search_scope})],
-        [("ls", {"evidence_need": "Locate a top-level directory for the handler search."})],
+        [("ls", {})],
         [("repo_search", scoped_search)],
         [("write_file", {"path": "src/handler.py", "content": "after\n"})],
         [(ISOLATED_CHECK_TOOL, {"argv": ["python", "src/handler.py"]})],
@@ -739,14 +730,14 @@ def test_adaptive_coding_recovers_from_shell_inspection_and_checks_build(mode_ga
     gateway, workflow = mode_gateway
     subprocess.run(["git", "init", "--quiet"], cwd=gateway.root, check=True)
     gateway._entry_router.llm = Decisions()
-    ls = ("ls", {"evidence_need": "Locate the source and build files."})
+    ls = ("ls", {})
     verify = (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]})
     edit = ("write_file", {"path": "app.py", "content": "after\n"})
     selections = [
         [("run_command", {"cmd": "ls -la && git status --short"}), ls],
         None,
         [ls, ("git_status", {})],
-        [("read_file", {"path": "app.py", "evidence_need": "Confirm the initial behavior."})],
+        [("read_file", {"path": "app.py"})],
         [("shell", {"action": {"commands": ["ls -la && python app.py"]}, "cwd": "."}), edit],
         [edit, verify],
         [(CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Repaired and checked app.py."})],
@@ -774,7 +765,7 @@ def test_adaptive_coding_recovers_from_shell_inspection_and_checks_build(mode_ga
                 assert SHELL_TOOL_NAMES <= self.offered.keys()
                 assert {"ls", "git_status", "read_file", ISOLATED_CHECK_TOOL} <= self.offered.keys()
                 assert set(self.offered["ls"]["parameters"]["properties"]) == {
-                    "evidence_need", "evidence_from", "after", "depends_on",
+                    "after", "depends_on",
                 }
             if turn == 1:
                 assert outputs["0-1"]["executed"] == 0 and outputs["0-1"]["rejected_call_id"] == "0-0"
@@ -1301,15 +1292,12 @@ def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monk
     (gateway.root / "caller.py").write_text("from dependency import expected\n")
     warnings = []
     milestones = []
-    correction_notices = []
     calls = []
 
     def activity(_event, *, title=None, **fields):
         metadata = fields.get("metadata", {})
         if metadata.get("reason_code") == "CODING_NO_PROGRESS":
             warnings.append(title)
-        if metadata.get("reason_code") == "RECOVERY_EVIDENCE_REQUIRED":
-            correction_notices.append(fields["summary"])
         if _event == "context.coding_milestone":
             milestones.append(metadata.get("phase"))
 
@@ -1320,31 +1308,24 @@ def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monk
     ]
     selections = [
         *inspection,
-        # Reframing a cached read does not resolve the stall.
-        ("cached", "read_file", {**inspection[0][2], "evidence_from": "inspection-0",
-                                "evidence_need": "Confirm the first assignment before replacing it."}),
-        ("after-cache", "read_file", inspection[-1][2]),
-        ("focused-search", "repo_search", {"query": "expected", "paths": ["dependency.py"],
-                                           "evidence_need": "Find the dependency assignment before choosing the edit.",
-                                           "evidence_from": "inspection-0"}),
+        ("cached", "read_file", inspection[0][2]),
+        ("focused-search", "repo_search", {"query": "expected", "paths": ["dependency.py"]}),
         ("baseline", ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"], "purpose": "baseline"}),
-        ("after-baseline", "read_file", inspection[-1][2]),
-        ("missing-reference", "read_file", {"path": "dependency.py", "evidence_need":
-                                             "Confirm the value this caller should consume before editing app.py."}),
-        ("focused-read", "read_file", {"path": "dependency.py", "evidence_need":
-                                       "Confirm the value this caller should consume before editing app.py.",
-                                       "evidence_from": "focused-search"}),
+        ("missing-scope", "repo_search", {"query": "expected"}),
+        ("focused-read", "read_file", {"path": "dependency.py"}),
         ("diagnostic", ISOLATED_CHECK_TOOL, {"argv": ["python", "dependency.py"], "purpose": "diagnostic",
                                            "criterion": "Distinguish a dependency load failure from the caller fallback."}),
         ("edit", "write_file", {"path": "app.py", "content": "from dependency import expected\n"}),
         ("check", ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
         ("complete", CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Verified the repair."}),
     ]
-    rejected_calls = {"inspection-2", "inspection-3", "inspection-4", "after-cache", "after-baseline"}
-
     class Model:
         def with_tools(self, tools):
             self.offered = {entry["function"]["name"] for entry in tools}
+            for entry in tools:
+                assert {"evidence_need", "evidence_from"}.isdisjoint(
+                    entry["function"]["parameters"].get("properties", {})
+                )
             return self
 
         async def generate(self, messages, *, continuation):
@@ -1355,53 +1336,35 @@ def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monk
             if index >= 2:
                 receipts = {message.tool_call_id: json.loads(message.content) for message in messages
                             if message.role == "tool"}
-                assert "evidence_need" in receipts["inspection-1"]["progress_notice"]
-                assert receipts["inspection-0"]["observation_ref"]["call_id"] == "inspection-0"
-                assert receipts["inspection-0"]["observation_ref"]["sources"][0]["sha256"]
-                assert "next_action" not in receipts["inspection-0"]
+                assert receipts["inspection-0"]["source_evidence"]["sha256"]
                 if new_ranges:
                     assert receipts["inspection-1"]["content"] == "value_2 = 2\n"
-                for rejected_id in rejected_calls.intersection(receipts):
-                    rejected = receipts[rejected_id]
-                    assert rejected["error_code"] == "FOCUSED_INSPECTION_REQUIRED" and not rejected["executed"]
                 if call_id == "focused-search":
                     assert receipts["cached"]["reused"]
                     assert receipts["cached"]["source_evidence"]["sha256"] == receipts["inspection-0"]["sha256"]
-                    assert "observation_ref" not in receipts["cached"]
+                    assert "retained source" in receipts["cached"]["progress_notice"]
                     now = started + timedelta(seconds=3)
-                if call_id == "after-baseline":
+                if call_id == "missing-scope":
                     assert receipts["focused-search"]["matches"]
-                    assert "evidence_from" in receipts["focused-search"]["progress_notice"]
                     assert receipts["baseline"]["purpose"] == "baseline" and receipts["baseline"]["passed"]
                 if call_id == "focused-read":
                     assert receipts["scoped-sibling"]["content"] == "from dependency import expected\n"
                     assert receipts["dependent"]["error_code"] == "DEPENDENCY_FAILED"
                     assert receipts["missing-scope"]["error_code"] == "SCOPED_EVIDENCE_REQUIRED"
-                    assert receipts["missing-reference"]["error_code"] == "RECOVERY_EVIDENCE_REQUIRED"
-                    assert "focused-search" in receipts["missing-reference"]["error"]
                 if call_id == "diagnostic":
-                    assert rejected_calls <= receipts.keys()
                     assert receipts["focused-read"]["content"] == "expected = True\n"
-                    assert receipts["focused-read"]["evidence_from"] == "focused-search"
                     assert "next_action" not in receipts["focused-read"]
                 if call_id == "edit":
                     assert receipts["diagnostic"]["purpose"] == "diagnostic" and receipts["diagnostic"]["passed"]
             calls.append(call_id)
             group = [{"id": call_id, "name": name, "args": args}]
-            if call_id == "after-baseline":
+            if call_id == "missing-scope":
                 group.extend([
                     {"id": "scoped-sibling", "name": "read_file", "args": {
                         "path": "caller.py", "after": [call_id],
-                        "evidence_need": "Check the existing import before editing the adapter in app.py.",
-                        "evidence_from": "focused-search",
                     }},
                     {"id": "dependent", "name": "read_file", "args": {
                         "path": "dependency.py", "depends_on": [call_id],
-                        "evidence_need": "Check the expected value after confirming the assignment in app.py.",
-                        "evidence_from": "focused-search",
-                    }},
-                    {"id": "missing-scope", "name": "repo_search", "args": {
-                        "query": "expected", "evidence_need": "Find other callers before broadening the edit.",
                     }},
                 ])
             return ModelResponse(tool_calls=group)
@@ -1426,9 +1389,6 @@ def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monk
     assert result.status == "success", result.message
     assert calls == [call_id for call_id, _, _ in selections]
     assert len(warnings) == 1
-    assert correction_notices == [
-        "The model selected an inspection without a valid reference to a settled result.",
-    ]
     assert milestones.count("first_focused_diagnostic") == 1
     assert milestones.index("first_focused_diagnostic") < milestones.index("first_source_edit")
     task_id = result.data["task_id"]
@@ -1436,11 +1396,11 @@ def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monk
     assert all(supervisor.get_task(task).deadline_at is None for task in (task_id, child.task_id))
     receipts = ToolQueueStore(workflow.board.store.db).operation_receipts(child.task_id)
     executed = {row["tool_call_id"] for row in receipts}
-    assert "scoped-sibling" in executed
-    assert (rejected_calls | {"dependent", "missing-scope", "missing-reference"}).isdisjoint(executed)
+    assert {"scoped-sibling", "focused-search", "focused-read"} <= executed
+    assert {"dependent", "missing-scope"}.isdisjoint(executed)
     saved_progress = workflow.board.get_task(task_id).mode_workflow["adaptive_continuation"]["native_adaptive_progress"]
     assert not saved_progress["recovering"] and not saved_progress["recovery_episode"]
-    assert "recovery_probe_required" not in saved_progress
+    assert "recovery_observations" not in saved_progress
     assert supervisor.get_verified_execution_result(child.task_id).is_verified
 
 
@@ -1539,7 +1499,7 @@ def test_adaptive_coding_resumes_after_a_model_wait_failure(mode_gateway, monkey
 
     (gateway.root / "caller.py").write_text("from app import handler\n")
     actions = iter([
-        ("read_file", {"path": "app.py", "evidence_need": "Confirm the body before editing."}),
+        ("read_file", {"path": "app.py"}),
         ("write_file", {"path": "app.py", "content": "fixed\n"}),
         None,
         (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
@@ -1644,7 +1604,7 @@ def test_adaptive_coding_continues_after_baseline_timeout(mode_gateway, monkeypa
 
     write = ("write_file", {"path": "app.py", "content": "fixed\n"})
     selections = iter([
-        ("read", "read_file", {"path": "app.py", "evidence_need": "Confirm the handler before editing."}),
+        ("read", "read_file", {"path": "app.py"}),
         ("first-edit", *write),
         ("second-edit", *write),
         ("check", ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
@@ -1707,7 +1667,7 @@ def test_adaptive_coding_explicit_deadline_stops_checkpointing_without_retry(mod
     monkeypatch.setattr(workflow.lane, "checkpoint", checkpoint_at_deadline)
     actions = iter([
         ("write_file", {"path": "app.py", "content": "fixed\n"}),
-        ("read_file", {"path": "app.py", "evidence_need": "Confirm the updated contents to choose a focused check."}),
+        ("read_file", {"path": "app.py"}),
     ])
 
     class Model:

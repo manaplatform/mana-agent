@@ -16,8 +16,8 @@ Prioritize meaningful progress over exhaustive investigation.
 
 The runtime maintains file evidence during source operations.
 Use verified ranges for exact edits. Read missing or changed ranges
-when they affect the next edit or check. Use evidence_need to explain a
-missing fact that the selected observation could resolve.
+when they affect the next edit or check. Retained source and settled tool
+results are the working memory for the current assignment.
 The available tools describe the operations they provide.
 
 ## Implementation
