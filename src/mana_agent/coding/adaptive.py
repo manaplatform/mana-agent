@@ -80,7 +80,8 @@ def compact_tool_schema(schema: dict) -> dict:
         compact[key] = value
     return compact
 _PATCH_TOOLS = frozenset({"apply_patch", "apply_patch_batch", "batch_apply_patches"})
-_SOURCE_INSPECTION_PROGRAMS = frozenset({"cat", "find", "grep", "egrep", "fgrep", "head", "ls", "rg", "sed", "tail", "wc"})
+ADVANCED_SEARCH_EXECUTABLES = frozenset({"rg", "grep", "egrep", "fgrep"})
+_SOURCE_INSPECTION_PROGRAMS = ADVANCED_SEARCH_EXECUTABLES | {"cat", "find", "head", "ls", "sed", "tail", "wc"}
 _POSIX_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish"})
 _WINDOWS_SHELLS = frozenset({"cmd", "powershell", "pwsh"})
 _SEARCH_FORMAT_OPTIONS = frozenset({
@@ -248,7 +249,7 @@ def validate_advanced_inspection(argv: list[str], root: Path, cwd: Path) -> list
     executable = PurePosixPath(argv[0].replace("\\", "/")).name.lower().removesuffix(".exe")
     if executable not in _SOURCE_INSPECTION_PROGRAMS:
         return argv
-    if executable not in {"rg", "grep", "egrep", "fgrep"}:
+    if executable not in ADVANCED_SEARCH_EXECUTABLES:
         raise ValueError(REPOSITORY_INSPECTION_DESCRIPTION)
     options = iter(argv[1:])
     patterns = 0

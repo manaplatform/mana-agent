@@ -27,7 +27,7 @@ from typing import Any, Sequence
 from mana_agent.coding.evidence_tools import CodingEvidenceTools, INTEGRATE, INVESTIGATE
 from mana_agent.coding.live_events import publish_coding_event
 from mana_agent.coding.models import AgentEvent, ISOLATED_CHECK_TOOL, WorkspaceContext
-from mana_agent.multi_agent.tools.tool_result import PreExecutionRejection
+from mana_agent.multi_agent.tools.tool_result import PreExecutionRejection, ReadOnlyCommandFailure
 from mana_agent.tools.contracts import ToolContract, coding_tool_contracts
 
 logger = logging.getLogger(__name__)
@@ -922,13 +922,18 @@ class ToolExecutionDispatcher:
             from mana_agent.services.activity_context import current_activity_context
             activity = current_activity_context()
             admitted_inspection = False
+            read_only_search = False
             if activity and activity.defer_action_approval and isinstance(direct_argv, list) and direct_argv:
-                from mana_agent.coding.adaptive import validate_advanced_inspection
+                from mana_agent.coding.adaptive import ADVANCED_SEARCH_EXECUTABLES, validate_advanced_inspection
                 try:
                     direct_argv = validate_advanced_inspection(direct_argv, self.repo_root, working)
                     admitted_inspection = True
                 except ValueError as exc:
                     return PreExecutionRejection(ok=False, error_code="SEARCH_SCOPE_REJECTED", error=str(exc))
+                # Only the validated bare utility names qualify. An explicit
+                # executable path can select a different program with the same name.
+                read_only_search = (direct_argv[0] in ADVANCED_SEARCH_EXECUTABLES
+                                    and not args.get("expected_outputs"))
             action_runtime = default_action_gateway(self.repo_root)
             approval_id = str(args.get("action_approval_id") or "").strip()
             current_task_id = self.task_id or "internal-coding"
@@ -956,6 +961,10 @@ class ToolExecutionDispatcher:
                 return {"ok": False, "error_code": "INVALID_APPROVAL", "error": "Approval does not match the exact command and execution context."}
             outcome = execute_coding_shell_action(action_runtime, safe_adapter, approval_id=approval_id,
                                                  wait_for_approval=getattr(self, "wait_for_approval", True))
+            returncode = outcome.get("returncode")
+            if (read_only_search and outcome.get("ok") is False and outcome.get("action_id")
+                    and type(returncode) is int and returncode > 0):
+                return ReadOnlyCommandFailure(outcome)
             if admitted_inspection and outcome.get("ok") and isinstance(outcome.get("stdout"), str):
                 from mana_agent.tools.repository_search import admitted_search_matches
 

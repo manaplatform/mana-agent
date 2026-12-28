@@ -6,6 +6,11 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-28 — Reconcile normal nonzero exits from validated direct Coding
+  searches when complete checkout observations show no mutation. Keep the
+  search failure and transactional receipt available and run the existing
+  completion checks. User-owned check is
+  `python -m pytest -q tests/coding/test_tool_runner_execution.py -k scoped_search_exit_reconciliation`.
 - 2026-12-28 — Add Main model review to realtime Internal AUTO and DEBUG.
   Review the mission, stalled work, sensitive actions, and completion using
   the task's current checkout and receipts. Preserve Coder tool selection

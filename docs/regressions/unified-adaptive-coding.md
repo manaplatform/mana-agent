@@ -858,6 +858,38 @@ python -m pytest -q tests/coding/test_tool_runner_execution.py -k 'pre_execution
 python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k adaptive_coding_edits_and_repairs
 ```
 
+### A failed direct search blocked durable completion
+
+On December 28, 2026, Coding child `task_20261228_000028` reached completion
+verification while its parent `task_20261228_000027` waited. The supervisor
+listed zero blocking children and one unresolved `run_command`. The tool
+receipt and linked transactional action both recorded `rg` exiting with code
+2 after rejecting a malformed regex. ToolRunner observed no checkout
+mutations. The search ran and returned a diagnostic, so the pre-execution
+rejection and isolated checkout check handling did not apply.
+
+The dispatcher now marks normal nonzero exits from validated direct search
+utilities with a host-only receipt. ToolRunner reconciles the supervisory
+action when the before and after checkout observations are complete and show
+no mutations. The tool and transactional action still report their failure.
+The supervisor continues to require the ordinary child, acknowledgment, and
+completion checks. Interrupted commands, explicit executable paths and
+observed writes retain their blocking behavior. Historical action records
+retain their original evidence and state. This change needs no migration.
+[Dispatcher](../../src/mana_agent/coding/programmatic.py)
+[ToolRunner](../../src/mana_agent/multi_agent/agents/tool_runner_agent.py)
+
+**Do not reintroduce** an unresolved action for this settled read-only
+failure. A nonzero exit code from an arbitrary command is insufficient to
+reconcile its effects.
+
+The regression exercises transactional execution and the supervisor's child
+and parent completion paths. The agent did not run it or replay the incident.
+
+```sh
+python -m pytest -q tests/coding/test_tool_runner_execution.py -k scoped_search_exit_reconciliation
+```
+
 ## Provider rejected shell arguments
 
 The provider returned a shell tool call that failed the closed argument schema

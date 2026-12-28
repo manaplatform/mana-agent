@@ -289,6 +289,84 @@ def test_execution_failure_without_preflight_proof_still_blocks_completion(super
     assert gate["observed_condition"]["unresolved_action_ids"] == [action.action_id]
 
 
+@pytest.mark.parametrize(("executable", "exit_code", "observation", "expected_state"), [
+    pytest.param("rg", 2, "unchanged", ActionRequestState.RECONCILED, id="invalid-pattern"),
+    pytest.param("rg", 1, "unchanged", ActionRequestState.RECONCILED, id="no-matches"),
+    pytest.param("rg", -15, "unchanged", ActionRequestState.FAILED, id="signal"),
+    pytest.param("./rg", 2, "unchanged", ActionRequestState.FAILED, id="unverified-executable"),
+    pytest.param("rg", 2, "changed", ActionRequestState.OUTCOME_UNKNOWN, id="observed-write"),
+    pytest.param("rg", 2, "incomplete", ActionRequestState.FAILED, id="incomplete-observation"),
+])
+def test_scoped_search_exit_reconciliation(supervised_tools, monkeypatch, executable, exit_code,
+                                           observation, expected_state):
+    from mana_agent.multi_agent.agents import tool_runner_agent
+    from mana_agent.transactional_actions.approvals import ApprovalRegistry
+    from mana_agent.transactional_actions.gateway import ActionGateway
+    from mana_agent.transactional_actions.models import ActionState
+    from mana_agent.transactional_actions.policy import ActionPolicy, PolicyConfig
+    from mana_agent.transactional_actions.store import ActionStore
+
+    root, supervisor, parent, child = supervised_tools
+    state = root.parent / "transactions"
+    gateway = ActionGateway(
+        store=ActionStore(state), approvals=ApprovalRegistry(state / "approvals"),
+        policy=ActionPolicy(PolicyConfig(workspace_roots=(root,), always_approve=True)),
+    )
+    pattern = "absent" if exit_code == 1 else "("
+    search_args = ["-n", "-e", pattern, "--", "app.py"]
+    original_snapshot = tool_runner_agent._snapshot
+
+    def run_search(argv, *, cwd, **_kwargs):
+        assert cwd == root.resolve()
+        assert argv == [executable, "--no-config", *search_args]
+        if observation == "changed":
+            (root / "app.py").write_text("changed during search\n", encoding="utf-8")
+        elif observation == "incomplete":
+            def incomplete_snapshot(*args, **kwargs):
+                snapshot = original_snapshot(*args, **kwargs)
+                snapshot.complete = False
+                return snapshot
+
+            monkeypatch.setattr(tool_runner_agent, "_snapshot", incomplete_snapshot)
+        return subprocess.CompletedProcess(argv, exit_code, "", "search diagnostic")
+
+    monkeypatch.setattr("mana_agent.transactional_actions.runtime.default_action_gateway", lambda _: gateway)
+    monkeypatch.setattr("mana_agent.utils.process_stream.run_streaming_process", run_search)
+    with activity_scope(replace(child, defer_action_approval=True)):
+        dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=root, task_id=child.task_id)
+        outcome = dispatcher.dispatch("run_command", {
+            "argv": [executable, *search_args],
+        }, call_id="search-exit")
+
+    assert outcome["ok"] is False
+    assert outcome["returncode"] == exit_code
+    assert outcome["stderr"] == "search diagnostic"
+    command = gateway.store.get_action(outcome["action_id"])
+    assert command.state is ActionState.FAILED
+    assert command.execution_result["returncode"] == exit_code
+    action, = supervisor.store.actions_for_task(child.task_id)
+    assert action.request_state is expected_state
+    assert action.verification_state["status"] == "failed"
+
+    child_result = supervisor.submit_result(
+        child.task_id, attempt_id=child.attempt_id, lease_token=child.lease_token, payload={},
+    )
+    if expected_state is ActionRequestState.RECONCILED:
+        assert action.verification_state["transactional_action_id"] == command.action_id
+        assert action.verification_state["exit_code"] == exit_code
+        assert child_result.state is ExecutionState.COMPLETED
+        parent_result = supervisor.submit_result(
+            parent.task_id, attempt_id=parent.attempt_id, lease_token=parent.lease_token, payload={},
+        )
+        assert parent_result.state is ExecutionState.COMPLETED
+        ack = supervisor.store.get_acknowledgement(child_result.result_id)
+        assert ack is not None and ack.consumer_execution_id == parent.task_id
+    else:
+        assert child_result.state is ExecutionState.COMPLETED_PENDING_VERIFICATION
+        gate, = supervisor.store.artifact_manifest(child.task_id)["verification"]["checks"]
+        assert gate["observed_condition"]["unresolved_action_ids"] == [action.action_id]
+
+
 def test_command_output_streams_before_exit_with_separate_channels(tmp_path, monkeypatch):
     import mana_agent.coding.live_events as live
     events = []
