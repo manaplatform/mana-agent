@@ -15,7 +15,9 @@ may overlap while overlapping file scopes wait in admission order.
 The native supervisor still checks sensitive operations and completion.
 
 Stalled reviews use START_EDIT, CHECK_ONE_FACT or BLOCKED with a target,
-objective, reason and summary. Only mission reviews may split the task.
+objective, reason and summary. Mission reviews keep the CodingReviewDecision
+fields and do not return those stall directives. Only mission reviews may
+split the task.
 Re-evaluate when a relevant target arrives during recovery. Peer replies
 are delivered between decisions. Use wait_for_first only if no useful work
 can continue in parallel. A selected peer is routed under its own role.
@@ -131,4 +133,5 @@ peer advice as verification. Do not add a consultation, Tools inference, or
 coordinator round trip to a simple known edit. Do not block ordinary Coder
 turns on mission or stall review; publish those decisions on the broadcast
 hub and consume them at the next loop boundary. Keep sensitive-action and
-completion reviews as gates before the irreversible or terminal step.
+completion reviews as gates before the irreversible or terminal step. Do not
+ask a mission review for stall directives or other StallReviewDecision fields.

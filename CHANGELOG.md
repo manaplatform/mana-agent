@@ -6,6 +6,13 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-28 — Keep Main mission review on the CodingReviewDecision schema.
+  Stall directives stay on stalled reviews only, mission reviews may use one
+  bounded repair, and invalid decisions report the failed schema fields.
+  User verification is
+  `python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_multidimensional_broadcast.py -k 'main_coding_review or mission_review_rejects_stall_fields'`.
+  [Adaptive coding runtime](docs/adaptive-coding-runtime.md#main-review).
+
 - 2026-12-28 — Adaptive coding overlaps mission review with coding, schedules
   disjoint jobs by resource, routes advisory requests to their assigned models
   and reports measured fixture outcomes. See docs/multidimensional-agent-broadcast.md

@@ -51,6 +51,13 @@ the checkout they observed. If a required review fails or the checkout or task
 changes during a gated review, the assignment retains its settled checkpoint.
 Resume it in the owning chat after the reported condition is resolved.
 
+Each review point uses its own decision contract. Mission, sensitive-action,
+and completion reviews use `CodingReviewDecision`. Stall reviews use
+`StallReviewDecision` and the START_EDIT, CHECK_ONE_FACT, or BLOCKED
+directive. Mission instructions do not ask for stall fields. Native Main
+mission and stall reviews may use one bounded schema repair. An invalid
+decision still fails closed and names the rejected schema fields.
+
 ### Implementation readiness and stalled inspection
 
 Realtime Internal AUTO and DEBUG give the Coder a compact observation of

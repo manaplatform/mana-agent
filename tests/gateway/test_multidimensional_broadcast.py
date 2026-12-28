@@ -425,6 +425,20 @@ def test_stall_rejects_option_letters_and_misplaced_assignments(summary):
             {"local_id": "a", "goal": "Read unrelated source"}]})
 
 
+def test_mission_review_rejects_stall_fields():
+    from pydantic import ValidationError
+    from mana_agent.coding.supervision import CodingReviewDecision
+    mission = dict(review_id="id", action="CONTINUE", questions=[],
+                   summary="Keep the original coder on the local change.")
+    assert CodingReviewDecision.model_validate(mission).independent_assignments == ()
+    with pytest.raises(ValidationError, match="directive"):
+        CodingReviewDecision.model_validate({
+            **mission, "directive": "START_EDIT", "target": "app.py",
+            "objective": "Apply the requested handler change.",
+            "reason": "The current handler does not match the goal.",
+        })
+
+
 def test_team_profile_preserves_other_preferences(monkeypatch):
     from mana_agent.config.agent_broadcast import configure_team_profile
     values = _flags(monkeypatch)

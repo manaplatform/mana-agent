@@ -82,7 +82,16 @@ def coding_with_main_review(mode_gateway, monkeypatch):
 
         def decide_sync(self, messages, schema):
             proposal = json.loads(messages[-1].content)
+            prompt = str(getattr(messages[0], "content", ""))
             assert schema.__name__ == ("StallReviewDecision" if proposal["point"] == "stalled" else "CodingReviewDecision")
+            if proposal["point"] == "stalled":
+                assert "Select exactly one directive" in prompt
+            else:
+                assert "Select exactly one directive" not in prompt
+                assert "START_EDIT" not in prompt
+            if proposal["point"] == "mission":
+                assert "This is a mission review" in prompt
+                assert "Do not include stalled-review fields" in prompt
             reviews.append(proposal)
             return reviewer(proposal)
 
@@ -273,6 +282,36 @@ def test_main_coding_review_refreshes_after_source_arrival(coding_with_main_revi
     assert result.status == "success", result.message
     assert sum(item["point"] == "stalled" for item in reviews) >= 2
     assert guidance
+
+
+def test_main_coding_review_rejects_stall_fields_on_mission(coding_with_main_review):
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+
+    gateway, _, configure, reviews, _ = coding_with_main_review
+    mission_seen = Event()
+
+    def decide(proposal):
+        decision = main_review(proposal, "CONTINUE")
+        if proposal["point"] == "mission":
+            decision.update(directive="START_EDIT", target="app.py",
+                            objective="Apply the requested handler change.",
+                            reason="The current handler does not match the goal.")
+            mission_seen.set()
+        return decision
+
+    def observe_history(name, messages):
+        assert mission_seen.wait(2)
+        assert reviews and reviews[0]["point"] == "mission"
+
+    result = configure([
+        ("write_file", {"path": "app.py", "content": "fixed\n"}),
+        (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
+        (CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Fixed and checked."}),
+    ], decide, observe_history=observe_history)
+    assert result.status == "error"
+    assert "Main could not make a valid mission decision (ValidationError)" in result.message
+    assert "extra forbidden" in result.message
+    assert reviews and reviews[0]["point"] == "mission"
 
 
 def test_main_coding_review_resumes_from_settled_receipts(coding_with_main_review):

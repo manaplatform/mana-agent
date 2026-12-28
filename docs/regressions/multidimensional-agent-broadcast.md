@@ -37,6 +37,29 @@ reuse identical revision-bound observations across eligible lanes.
   decision is settled.
 - Do not deliver Main review only through an in-process return; publish
   `review.requested` and `review.decided` on the broadcast hub.
+- Do not ask a mission, sensitive-action, or completion review for stall
+  directives or other StallReviewDecision fields. Those fields belong only
+  to stalled reviews.
+
+## Mission review rejected stall fields
+
+A live AUTO turn failed with `Main could not make a valid mission decision
+(ValidationError)` after Main returned a mission payload. The shared review
+prompt asked every point for a stall directive, target, objective, and
+reason. Mission validation uses `CodingReviewDecision`, which forbids extra
+fields, so a stall-shaped mission reply could not be accepted. Stall review
+on the same turn succeeded because it used `StallReviewDecision`.
+
+The permanent fix keeps point-specific instructions, leaves stall fields on
+stalled reviews only, allows one bounded native repair for mission and stall
+reviews, and reports the failed schema fields without accepting an invalid
+mission decision.
+
+User-owned verification:
+
+```bash
+python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_multidimensional_broadcast.py -k 'main_coding_review or mission_review_rejects_stall_fields'
+```
 
 ## Verification
 
