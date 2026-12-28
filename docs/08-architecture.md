@@ -42,7 +42,9 @@ approval workflow. Optional adaptive multi-agent execution can delegate
 independent work to additional Coding slots; a clear local edit still uses
 one coding owner. Board snapshots remain authoritative in TaskBoard, file
 evidence, locks, and verification receipts. The broadcast interface publishes
-scoped deltas and never authorizes execution.
+scoped deltas and never authorizes execution. Main coding review runs on a
+background worker and delivers requested and decided events through that
+interface.
 
 ### Demand-driven Internal Coding
 

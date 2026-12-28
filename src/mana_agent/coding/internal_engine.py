@@ -329,6 +329,7 @@ class InternalCodingEngine(CodingEngine):
         return tool_schemas
 
     async def execute(self, task: CodingTask, workspace: WorkspaceContext) -> CodingTaskResult:
+        self._delegate_independent = None
         task_id = task.task_id
         t_created = task.task_created_at or _utc_now()
         t_scheduled = _utc_now()
@@ -465,7 +466,11 @@ class InternalCodingEngine(CodingEngine):
                 else:
                     final_summary = await self._run_direct_tool_workflow(task, workspace, session, cancel_ev)
 
-                if task.context.get("adaptive_mode"):
+                if getattr(self, "_delegate_independent", None):
+                    final_summary = "Delegating independent coding assignments."
+                    adaptive_result = None
+                    status = "completed"
+                elif task.context.get("adaptive_mode"):
                     from mana_agent.coding.adaptive import AdaptiveCodingResult, RealtimeCodingResult
                     result_model = RealtimeCodingResult if not session.enforce_tool_limit else AdaptiveCodingResult
                     outcome = result_model.model_validate_json(final_summary)
@@ -1572,22 +1577,66 @@ class InternalCodingEngine(CodingEngine):
             checkpoint()
 
         realtime_bindings = {}
+        def background_review():
+            return review_coding if callable(getattr(review_coding, "drain", None)) else None
+
+        last_advisory = {"decision": None}
+
+        async def apply_ready_reviews():
+            nonlocal review_stall
+            coordinator = background_review()
+            if coordinator is None:
+                return None
+            applied = False
+            last_advisory["decision"] = None
+            for point, decision in coordinator.drain():
+                last_advisory["decision"] = decision
+                applied = True
+                if (point == "mission" and getattr(decision, "independent_assignments", ())
+                        and not session.state.changed_files):
+                    from mana_agent.config.agent_broadcast import load_agent_broadcast_config
+                    if (load_agent_broadcast_config().adaptive_multi_agent_enabled
+                            and len(decision.independent_assignments) > 1):
+                        self._delegate_independent = [
+                            item.model_dump(mode="json") for item in decision.independent_assignments
+                        ]
+                        return json.dumps({
+                            "disposition": "blocked",
+                            "summary": "Delegating independent coding assignments.",
+                            "blocker_kind": "repository",
+                        }, ensure_ascii=False)
+                messages.append(UserMessage(f"Main coding review ({decision.action.value}): {decision.summary}"))
+                if point == "stalled":
+                    review_stall = ""
+                if outcome := decision.terminal_coding_result():
+                    return json.dumps(outcome, ensure_ascii=False)
+            if applied:
+                checkpoint()
+            return None
+
         while usage_estimates_only or turn < max_turns:
             if cancel_ev.is_set():
                 raise asyncio.CancelledError()
             if review_coding and review_stall:
-                decision = await settled_thread(review_coding, "stalled", {
+                observation = {
                     "reason": review_stall,
                     "recent_findings": [row["assessment"]["reason"] for row in progress.recent[-8:]],
                     "recovery_attempt": progress.recovery_attempt,
                     "inspection_rounds": progress.inspection_streak,
                     "working_context": working_context_summary(progress, session.state),
-                })
-                review_stall = ""
-                messages.append(UserMessage(f"Main coding review ({decision.action.value}): {decision.summary}"))
-                checkpoint()
-                if outcome := decision.terminal_coding_result():
-                    return json.dumps(outcome, ensure_ascii=False)
+                }
+                if coordinator := background_review():
+                    if not coordinator.in_flight("stalled"):
+                        coordinator.start("stalled", observation)
+                else:
+                    decision = await settled_thread(review_coding, "stalled", observation)
+                    review_stall = ""
+                    messages.append(UserMessage(f"Main coding review ({decision.action.value}): {decision.summary}"))
+                    checkpoint()
+                    if outcome := decision.terminal_coding_result():
+                        return json.dumps(outcome, ensure_ascii=False)
+            if applied := await apply_ready_reviews():
+                return applied
             if adaptive_mode and no_progress_result_required and not recovery_result_announced:
                 messages.append(UserMessage(recovery_result_instruction))
                 recovery_result_announced = True
@@ -1940,6 +1989,20 @@ class InternalCodingEngine(CodingEngine):
                                 and not any(row.get("ok") for row in session.state.executed_operations)):
                             raise ValueError("Complete the diagnosis using an observed tool result.")
                         if review_coding and outcome.disposition == "complete":
+                            if coordinator := background_review():
+                                await settled_thread(coordinator.wait_advisory)
+                                before_review = len(messages)
+                                if applied := await apply_ready_reviews():
+                                    return applied
+                                advisory = last_advisory["decision"]
+                                if (len(messages) > before_review and advisory is not None
+                                        and advisory.action is not ContinuationAction.CONTINUE):
+                                    messages.append(getattr(response, "message", None) or AssistantMessage(
+                                        content="", tool_calls=tool_calls,
+                                    ))
+                                    answer_reviewed_calls(tool_calls, advisory)
+                                    turn += 1
+                                    continue
                             decision = await settled_thread(review_coding, "completion", {
                                 "proposal": outcome.model_dump(mode="json"),
                                 "changed_files": list(session.state.changed_files),

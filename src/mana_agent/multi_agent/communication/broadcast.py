@@ -531,3 +531,35 @@ def publish_board_change(*, root: str | Path, producer: str, topic: str, event_t
     except Exception:
         logger.debug("Board broadcast publish skipped", exc_info=True)
         return None
+
+
+def publish_review(*, root: str | Path, task_id: str, root_task_id: str, event_type: str,
+                   payload: dict[str, Any], causation_id: str = "") -> BroadcastEvent | None:
+    """Publish a Main coding review event on the broadcast hub.
+
+    Review delivery is a control-plane signal for the coding assignment. It
+    uses the hub even when optional board-delta broadcast is disabled.
+    """
+    try:
+        hub = hub_for(root)
+        event = BroadcastEvent(
+            event_id=f"evt-{uuid4().hex}",
+            producer="control",
+            task_id=task_id,
+            attempt_id="",
+            scope=BroadcastScope(hub.workspace_id, root_task_id or task_id, assignment_id=task_id),
+            sequence=0,
+            topic="review",
+            event_type=event_type,
+            correlation_id=root_task_id or task_id,
+            causation_id=causation_id or task_id,
+            priority="default",
+            revision="",
+            payload_ref="",
+            payload=payload,
+            delivery="broadcast",
+        )
+        return hub.publish(event)
+    except Exception:
+        logger.debug("Main review broadcast publish skipped", exc_info=True)
+        return None

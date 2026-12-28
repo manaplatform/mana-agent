@@ -15,18 +15,26 @@ and existing staged tasks keep their staged execution contracts.
 
 ### Main review
 
-In realtime Internal AUTO and DEBUG, Main reviews the validated mission
-before the Coder starts. The Main role uses its configured model assignment
-and makes a separate decision even when both roles use the same model.
-The Coder chooses tools and implementation details. ToolRunner validates
-and executes authorized calls and records their results.
+In realtime Internal AUTO and DEBUG, Main reviews the validated mission on a
+background worker and publishes `review.requested` and `review.decided` on the
+broadcast hub. The Coder starts ordinary work without waiting for that mission
+decision. The Main role uses its configured model assignment and makes a
+separate decision even when both roles use the same model. The Coder chooses
+tools and implementation details. ToolRunner validates and executes authorized
+calls and records their results.
 
 Main reviews settled stalls, extended inspection after current source is
-available, sensitive tool proposals, and proposed completion. Ordinary tool
-calls proceed without a supervisory model round trip. Review covers destructive
-file operations, Git writes, external effects, and unclassified commands before
-dispatch. The existing authorization and exact human approval still govern
-execution. An approved action resumes through its original scoped receipt.
+available, sensitive tool proposals, and proposed completion. Stall review also
+runs in the background; the Coder consumes the settled decision from broadcast
+at the next loop boundary. Ordinary tool calls proceed without a supervisory
+model round trip. Review covers destructive file operations, Git writes,
+external effects, and unclassified commands before dispatch. Those sensitive
+actions and completion proposals still wait for their own Main decision before
+the gated step. The existing authorization and exact human approval still
+govern execution. An approved action resumes through its original scoped
+receipt. When adaptive multi-agent execution is enabled, the assignment waits
+for the background mission decision before dispatching independent Coding
+slots.
 
 Main receives the task goal, recent operation outcomes, source versions,
 and check receipts. It can ask the Coder to continue or replan, request
@@ -37,10 +45,11 @@ receipts before recording success. Help and version commands do not qualify
 as acceptance receipts.
 
 Review decisions record the Main model, parent and child attempts, and the
-observed state on the existing task. If a required review fails or the
-checkout or task changes during review, the assignment retains its settled
-checkpoint. Resume it in the owning chat after the reported condition is
-resolved.
+observed state on the existing task. Mission and stall reviews may settle after
+the Coder has continued; sensitive-action and completion reviews still fence
+the checkout they observed. If a required review fails or the checkout or task
+changes during a gated review, the assignment retains its settled checkpoint.
+Resume it in the owning chat after the reported condition is resolved.
 
 ### Implementation readiness and stalled inspection
 

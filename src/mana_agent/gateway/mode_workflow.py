@@ -21,6 +21,7 @@ import sqlite3
 import shlex
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import RLock
 import time
 from typing import Any, TYPE_CHECKING
 
@@ -170,6 +171,7 @@ class ModeWorkflow:
     def __init__(self, gateway, *, main_model=None):
         self.gateway = gateway
         self.main_model = main_model
+        self._state_lock = RLock()
 
     @property
     def lane(self):
@@ -232,6 +234,10 @@ class ModeWorkflow:
         return None
 
     def _persist(self, task_id: str, state: dict) -> None:
+        with self._state_lock:
+            self._persist_locked(task_id, state)
+
+    def _persist_locked(self, task_id: str, state: dict) -> None:
         if state.get("schema_version", 1) < 2:
             from mana_agent.repository_evidence.observations import source_rows, source_stamps
 
@@ -881,6 +887,7 @@ class ModeWorkflow:
         checkout = self._checkout_identity(root) if (root / ".git").exists() else ""
         source_versions = versions()
         supervision = state["main_supervision"]
+        advisory = point in {"mission", "stalled"}
         operations = [{key: row[key] for key in ("call_id", "tool", "ok") if key in row}
                       for row in evidence.get("executed_operations", [])[-8:]]
         checks = [{key: row[key] for key in (
@@ -917,8 +924,13 @@ class ModeWorkflow:
         with self._activity(task_id, state, read_only=True):
             with current_activity_context().publication():
                 guard()
-                supervision["pending"] = {"review_id": review_id, "point": point, "attempts": attempts}
-                self._persist(task_id, state)
+                with self._state_lock:
+                    pending_reviews = supervision.setdefault("pending_reviews", {})
+                    if prior_pending := supervision.get("pending"):
+                        pending_reviews.setdefault(prior_pending["review_id"], prior_pending)
+                    pending_reviews[review_id] = {"review_id": review_id, "point": point, "attempts": attempts}
+                    supervision["pending"] = pending_reviews[review_id]
+                    self._persist_locked(task_id, state)
             emit_activity("coding.progress", title="Main coding review", status="running",
                           operation_id=review_id, metadata={**metadata, "reason_code": "MAIN_REVIEW_STARTED"})
             try:
@@ -948,22 +960,34 @@ class ModeWorkflow:
                 live = guard()
                 current = self.board.get_task(task_id).mode_workflow
                 stop = dispatch_cancellation()
+                pending_reviews = current["main_supervision"].get("pending_reviews") or {}
+                pending_ok = (
+                    review_id in pending_reviews
+                    or current["main_supervision"].get("pending", {}).get("review_id") == review_id
+                )
+                source_changed = actual_checkout != checkout or actual_versions != source_versions
                 if ([(record.attempt_id, record.attempt_generation) for record in live] != attempts
-                        or current.get("revision") != revision or actual_checkout != checkout
-                        or actual_versions != source_versions
+                        or current.get("revision") != revision
+                        or (source_changed and not advisory)
                         or (stop is not None and stop.is_set())
-                        or current["main_supervision"].get("pending", {}).get("review_id") != review_id):
+                        or not pending_ok):
                     raise CodingReviewError("Coding changed during the Main review. Resume from the current checkpoint.")
-                decisions.append({
-                    "review_id": review_id, "point": point, "attempts": attempts, "revision": revision,
-                    "checkout": checkout, "source_digest": canonical_digest(source_versions),
-                    "operation_ids": [row["call_id"] for row in operations if row.get("call_id")],
-                    "verification_ids": [row["operation_id"] for row in checks if row.get("operation_id")],
-                    "decision": serialized,
-                })
-                supervision["decisions"] = decisions[-32:]
-                supervision.pop("pending")
-                self._persist(task_id, state)
+                with self._state_lock:
+                    decisions.append({
+                        "review_id": review_id, "point": point, "attempts": attempts, "revision": revision,
+                        "checkout": checkout, "source_digest": canonical_digest(source_versions),
+                        "operation_ids": [row["call_id"] for row in operations if row.get("call_id")],
+                        "verification_ids": [row["operation_id"] for row in checks if row.get("operation_id")],
+                        "decision": serialized,
+                    })
+                    supervision["decisions"] = decisions[-32:]
+                    live_pending = supervision.setdefault("pending_reviews", {})
+                    live_pending.pop(review_id, None)
+                    if supervision.get("pending", {}).get("review_id") == review_id:
+                        supervision.pop("pending", None)
+                        if live_pending:
+                            supervision["pending"] = next(iter(live_pending.values()))
+                    self._persist_locked(task_id, state)
             emit_activity("coding.progress", title="Main coding review decided", status="success",
                           summary=decision.action.value, operation_id=review_id,
                           metadata={**metadata, "reason_code": "MAIN_REVIEW_DECIDED",
@@ -1027,10 +1051,16 @@ class ModeWorkflow:
                     raise CodingReviewError("New user guidance arrived during coding review. Resume with the latest request.")
                 return parent_attempt, child_attempt
 
-            def review_coding(point, observation):
-                return self._review_adaptive_coding(
+            from mana_agent.coding.background_review import BackgroundCodingReview
+
+            parent_task = self.board.get_task(task_id)
+            review_coding = BackgroundCodingReview(
+                lambda point, observation: self._review_adaptive_coding(
                     task_id, child_id, state, root, model, review_guard, point, observation,
-                )
+                ),
+                root=root, task_id=task_id, coding_task_id=child_id,
+                root_task_id=parent_task.root_task_id or task_id,
+            )
 
         def record_usage(counter, estimate, unit):
             with current_activity_context().publication():
@@ -1148,24 +1178,34 @@ class ModeWorkflow:
 
         mission_guidance = ""
         if review_coding:
+            from mana_agent.config.agent_broadcast import load_agent_broadcast_config
             mission = canonical_digest([state["coding_decision"], state["goal"], state["constraints"], state["revision"]])
             admitted = supervision.get("mission_review") or {}
             if admitted.get("mission_digest") != mission:
-                decision = review_coding("mission", {"routing_decision": state["coding_decision"]})
-                if terminal := decision.terminal_coding_result():
-                    return {"adaptive_result": terminal}
-                admitted = {"mission_digest": mission, "review_id": decision.review_id, "summary": decision.summary}
-                if getattr(decision, "independent_assignments", ()):
-                    state["independent_assignments"] = [
-                        item.model_dump(mode="json") for item in decision.independent_assignments
-                    ]
-                supervision["mission_review"] = admitted
-                self._persist(task_id, state)
-            mission_guidance = admitted["summary"]
+                observation = {"routing_decision": state["coding_decision"]}
+                review_coding.start("mission", observation)
+                # Adaptive dispatch needs the mission split before Coding slots start.
+                # Ordinary assignments keep coding while the mission review settles.
+                if load_agent_broadcast_config().adaptive_multi_agent_enabled:
+                    decision = review_coding.wait("mission", observation)
+                    if terminal := decision.terminal_coding_result():
+                        review_coding.close()
+                        return {"adaptive_result": terminal}
+                    admitted = {"mission_digest": mission, "review_id": decision.review_id, "summary": decision.summary}
+                    if getattr(decision, "independent_assignments", ()):
+                        state["independent_assignments"] = [
+                            item.model_dump(mode="json") for item in decision.independent_assignments
+                        ]
+                    supervision["mission_review"] = admitted
+                    self._persist(task_id, state)
+            if admitted:
+                mission_guidance = admitted.get("summary", "")
         from mana_agent.config.agent_broadcast import load_agent_broadcast_config
         if (load_agent_broadcast_config().adaptive_multi_agent_enabled
                 and len(state.get("independent_assignments") or []) > 1
                 and not state.get("adaptive_pool_started")):
+            if review_coding:
+                review_coding.close()
             return {"delegate_independent": list(state["independent_assignments"])}
 
         def verify(**arguments):
@@ -1196,7 +1236,7 @@ class ModeWorkflow:
         model_options = {key: assignment[key] for key in ("model", "provider", "model_configuration") if key in assignment}
         worker = configured.for_assignment(root=root, task_id=child_id)
         try:
-            return worker.generate(state["goal"], gateway_task_id=child_id, adaptive_mode=state["mode"],
+            result = worker.generate(state["goal"], gateway_task_id=child_id, adaptive_mode=state["mode"],
                 execution_mode=state["mode"] if write else "read_only",
                 runtime_capability_change=state.get("runtime_capability_change", False),
                 coding_requirements=state["coding_decision"]["verification_requirements"],
@@ -1220,8 +1260,36 @@ class ModeWorkflow:
                     "review_coding": review_coding,
                     "max_no_progress_cycles": config.max_no_progress_cycles,
                     "resume_coding_action": action_response})
+            if review_coding:
+                review_coding.wait_advisory()
+                if decision := review_coding.settled("mission"):
+                    mission = canonical_digest([
+                        state["coding_decision"], state["goal"], state["constraints"], state["revision"],
+                    ])
+                    if (supervision.get("mission_review") or {}).get("mission_digest") != mission:
+                        if (terminal := decision.terminal_coding_result()) and result.get("status") != "waiting" and (
+                                result.get("adaptive_result") or {}).get("disposition") != "complete":
+                            return {"adaptive_result": terminal}
+                        if getattr(decision, "independent_assignments", ()):
+                            state["independent_assignments"] = [
+                                item.model_dump(mode="json") for item in decision.independent_assignments
+                            ]
+                        supervision["mission_review"] = {
+                            "mission_digest": mission, "review_id": decision.review_id,
+                            "summary": decision.summary,
+                        }
+                        self._persist(task_id, state)
+            if (result.get("delegate_independent") is None
+                    and load_agent_broadcast_config().adaptive_multi_agent_enabled
+                    and len(state.get("independent_assignments") or []) > 1
+                    and not state.get("files_changed")
+                    and not state.get("adaptive_pool_started")):
+                result = {**result, "delegate_independent": list(state["independent_assignments"])}
+            return result
         finally:
             worker.close()
+            if review_coding:
+                review_coding.close()
 
     def _broadcast_runtime_tools(self, task_id, child_id, state, root, review_coding):
         from mana_agent.config.agent_broadcast import (

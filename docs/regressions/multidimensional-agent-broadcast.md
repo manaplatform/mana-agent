@@ -32,6 +32,11 @@ reuse identical revision-bound observations across eligible lanes.
 - Do not treat advice, relayed messages, or repeated equivalent reads as
   progress or verification.
 - Do not enable the 1/4/8 topology as an unqualified default.
+- Do not run Main mission or stall review as a synchronous Coder barrier.
+- Do not execute a sensitive action or accept completion before that review
+  decision is settled.
+- Do not deliver Main review only through an in-process return; publish
+  `review.requested` and `review.decided` on the broadcast hub.
 
 ## Verification
 
@@ -39,6 +44,7 @@ User-owned:
 
 ```bash
 python -m pytest -q tests/multi_agent/test_broadcast.py tests/multi_agent/test_consultation.py tests/gateway/test_multidimensional_broadcast.py tests/evals/test_broadcast_comparison.py tests/coding/test_read_share.py
+python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k main_coding_review
 python -m pytest -q tests/test_multi_agent_core.py tests/coding/test_adaptive_progress.py tests/coding/test_file_evidence.py tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_coding_loop_replay.py tests/gateway/test_multi_task_orchestration.py tests/gateway/test_lane_coordinator.py tests/persistence/test_workspace_migration.py tests/runtime/test_desktop_settings_and_stream.py
 ```
 

@@ -62,6 +62,7 @@ Broadcast notifications never grant tool authority.
 | Memory | verified repair observer | scoped memory | none as authority | later assignments | source digest | invalidate stale |
 | Queues | ToolRunner | admitted owner | operation receipts | coding loop | attempt id | reconcile receipts |
 | Control | supervisor / user | supervisor | cancellation, permission | all scoped subscribers | attempt generation | settle in-flight work |
+| Main coding review | Main / control | coding assignment | `review.requested`, `review.decided` | Coder, Main | review id | drain broadcast snapshot |
 
 Authoritative stores stay in place. Consumers take a scoped snapshot plus a
 revision cursor. Expired history rebuilds from current state.
@@ -97,4 +98,7 @@ Adaptive execution and consultation can be disabled independently.
 Do not start a second MainAgent lifecycle on the gateway path. Do not spend
 the 24-message discussion budget on machine progress events. Do not treat
 peer advice as verification. Do not add a consultation, Tools inference, or
-coordinator round trip to a simple known edit.
+coordinator round trip to a simple known edit. Do not block ordinary Coder
+turns on mission or stall review; publish those decisions on the broadcast
+hub and consume them at the next loop boundary. Keep sensitive-action and
+completion reviews as gates before the irreversible or terminal step.

@@ -130,7 +130,6 @@ def test_main_coding_review_returns_completion_to_the_same_coder(coding_with_mai
 
     def decide(proposal):
         if proposal["point"] == "mission":
-            assert not calls
             return main_review(proposal, "CONTINUE")
         assert proposal["point"] == "completion"
         assert proposal["checks"][-1]["passed"] is True
@@ -208,17 +207,21 @@ def test_main_coding_review_escalates_settled_stall(coding_with_main_review):
             return main_review(proposal, "REPLAN", "The read is already available. Verify the revised behavior.")
         return main_review(proposal, "FINALIZE" if proposal["point"] == "completion" else "CONTINUE")
 
+    seen = {"replan": False}
+
     def observe_history(name, messages):
-        if name == "write_file":
-            assert "Main coding review (REPLAN)" in messages[-1].content
+        if any("Main coding review (REPLAN)" in str(getattr(message, "content", "")) for message in messages):
+            seen["replan"] = True
 
     read = ("read_file", {"path": "app.py"})
+    complete = (CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Fixed and checked."})
     result = configure([
         read, read, ("write_file", {"path": "app.py", "content": "fixed\n"}),
         (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
-        (CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Fixed and checked."}),
+        complete, complete,
     ], decide, observe_history=observe_history)
     assert result.status == "success", result.message
+    assert seen["replan"]
     assert [review["point"] for review in reviews] == ["mission", "stalled", "completion"]
 
 
@@ -248,6 +251,40 @@ def test_main_coding_review_resumes_from_settled_receipts(coding_with_main_revie
                                                CODING_RESULT_TOOL, CODING_RESULT_TOOL]
     assert reviews[-1]["review_id"] != reviews[-2]["review_id"]
     assert reviews[-1]["checks"] == reviews[-2]["checks"]
+
+
+def test_main_coding_review_runs_in_background_and_broadcast(coding_with_main_review):
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+    from mana_agent.multi_agent.communication.broadcast import BroadcastScope, hub_for
+
+    gateway, workflow, configure, reviews, calls = coding_with_main_review
+    coder_started = Event()
+    release_mission = Event()
+
+    def decide(proposal):
+        if proposal["point"] == "mission":
+            assert coder_started.wait(2), "Coder should start while Main mission review is in flight"
+            assert release_mission.wait(2)
+            return main_review(proposal, "CONTINUE")
+        return main_review(proposal, "FINALIZE" if proposal["point"] == "completion" else "CONTINUE")
+
+    def observe_history(name, messages):
+        coder_started.set()
+        release_mission.set()
+
+    result = configure([
+        ("write_file", {"path": "app.py", "content": "fixed\n"}),
+        (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
+        (CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Fixed and checked."}),
+    ], decide, observe_history=observe_history)
+    assert result.status == "success", result.message
+    assert calls and reviews[0]["point"] == "mission"
+    parent = workflow.board.get_task(result.data["task_id"])
+    hub = hub_for(gateway.root)
+    events = hub.snapshot(BroadcastScope(hub.workspace_id, parent.root_task_id or parent.task_id))["events"]
+    review_events = [event for event in events if event.get("topic") == "review"]
+    assert {event["event_type"] for event in review_events} >= {"review.requested", "review.decided"}
+    assert any(event.get("payload", {}).get("point") == "mission" for event in review_events)
 
 
 @pytest.mark.parametrize("mode", ["auto", "debug"])

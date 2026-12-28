@@ -6,6 +6,13 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-28 — Run Main coding review in the background and deliver it through
+  the broadcast hub. Mission and stall reviews no longer block ordinary Coder
+  turns. Sensitive actions and completion still wait for their Main decision.
+  User verification is
+  `python -m pytest -q tests/coding/test_background_review.py tests/gateway/test_debug_plan_mode_contract.py -k 'background_review or main_coding_review'`.
+  [Adaptive coding runtime](docs/adaptive-coding-runtime.md#main-review).
+
 - 2026-12-28 — Use the configured Codex engine for fresh repository inspection
   in staged AUTO and DEBUG. Verify Codex citations against the assigned checkout
   and retain the existing patch approvals and verification. User verification is

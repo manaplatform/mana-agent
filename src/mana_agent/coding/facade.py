@@ -419,6 +419,8 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
             "flow_id": self._active_flow_id,
             "workspace_path": str(workspace.worktree_path),
             "adaptive_result": res.adaptive_result,
+            **({"delegate_independent": engine._delegate_independent}
+               if getattr(engine, "_delegate_independent", None) else {}),
         }
 
 

@@ -93,6 +93,8 @@ concurrency. Every child returns to the same typed entry-routing authority and
 then enters its selected specialist lane; the parent never claims child tools or
 capabilities. QueueManager, lane capacity, workspace/repository/file locks,
 permission approvals, cancellation, budgets, and verification remain in force.
+Main coding review runs in the background and publishes requested and decided
+events on the broadcast hub.
 
 Independent read-only children may overlap. Dependencies wait for successful
 prerequisites, mutations remain lock-serialized, and capability failures or
