@@ -80,6 +80,32 @@ content. Git history and diffs remain distinct source views.
 - Do not classify argv-form `git show` or `git diff` as mutating observations.
 - Do not treat a `max_chars` budget that consumes an entire requested line as
   truncated coverage.
+- Do not skip checkout snapshots for argv `rg` or `grep` search exits.
+- Do not create a broadcast hub, register a repository, or walk the checkout
+  while ingesting coverage for a localized read.
+- Do not drop the engineering `progress_notice` when a recovering reused read
+  also needs retained-source guidance.
+
+## Scoped search exits and localized coverage ingest
+
+Argv `rg` and `grep` stayed classified as read-only, so ToolRunner skipped
+before-and-after snapshots. Invalid patterns, no-match exits, and unexpected
+writes then settled as `FAILED` instead of `RECONCILED` or `OUTCOME_UNKNOWN`.
+Coverage ingest also called `hub_for()`, which registered the repository and
+walked `.` during a localized `read_file`.
+
+The permanent fix keeps Git inspections snapshot-free, still observes scoped
+search commands, and ingests coverage only from an already created hub.
+Identical recovering reads attach retained-source guidance without replacing
+the engineering notice.
+
+User-owned verification:
+
+```bash
+python -m pytest -q tests/coding/test_tool_runner_execution.py -k scoped_search_exit_reconciliation
+python -m pytest -q tests/test_intent_driven_discovery.py -k 'localized_read or sudo_feature'
+python -m pytest -q tests/coding/test_source_coverage.py::test_investigation_then_direct_read_reuses_coverage
+```
 
 ## Identical cache hits omitted `reused`
 
@@ -104,7 +130,7 @@ the snapshot already stored on the assignment read cache so a later
 User-owned:
 
 ```bash
-python -m pytest -q tests/coding/test_source_coverage.py tests/coding/test_read_share.py tests/coding/test_tool_runner_execution.py -k 'reuse or coverage or overlap or truncated or git_history or admitted_shell_search'
+python -m pytest -q tests/coding/test_source_coverage.py tests/coding/test_read_share.py tests/coding/test_tool_runner_execution.py -k 'reuse or coverage or overlap or truncated or git_history or admitted_shell_search or scoped_search_exit'
 python -m pytest -q tests/test_git_tools.py tests/coding/test_adaptive_progress.py tests/test_prompts_contract.py
 python -m pytest -q tests/gateway/test_coding_performance_regressions.py tests/gateway/test_coding_loop_replay.py
 ```

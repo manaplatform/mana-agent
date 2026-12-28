@@ -660,14 +660,18 @@ class ToolExecutionDispatcher:
 
     def _ingest_coverage_deltas(self) -> None:
         from mana_agent.coding.read_share import path_authorized
-        from mana_agent.multi_agent.communication.broadcast import BroadcastScope, hub_for
+        from mana_agent.multi_agent.communication.broadcast import BroadcastScope, existing_hub
 
         activity = getattr(getattr(self.runner, "authority", None), "activity", None)
         root_task_id = str(getattr(activity, "root_task_id", "") or self.task_id or "")
         if not root_task_id:
             return
         try:
-            hub = hub_for(self.repo_root)
+            # Coverage ingest must not register a repository or walk the checkout.
+            # Localized reads stay on the selected file unless a hub already exists.
+            hub = existing_hub(self.repo_root)
+            if hub is None:
+                return
             snapshot = hub.snapshot(BroadcastScope(hub.workspace_id, root_task_id), after=self._coverage_cursor)
         except Exception:
             return

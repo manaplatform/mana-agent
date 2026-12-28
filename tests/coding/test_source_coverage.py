@@ -144,27 +144,26 @@ def test_investigation_then_direct_read_reuses_coverage(supervised_tools):
     child = replace(child, repository_id="repo")
     with activity_scope(child):
         dispatcher = _dispatcher(root, child)
+        from mana_agent.coding.evidence_tools import CodingEvidenceTools
+        from mana_agent.multi_agent.core.types import AgentRole
+        from mana_agent.multi_agent.registry.agent_registry import AgentRegistry
+
+        registry = AgentRegistry()
+        actor_id = registry.find_by_role(AgentRole.CODING).agent_id
         board = SimpleNamespace(
             get_task=lambda task_id: SimpleNamespace(
                 coding_assignment={"allowed_scope": ()}, forbidden_tools=(), allowed_tools=(),
                 mode_workflow={}, primary_repository_id="repo", session_id="chat",
+                owner_agent_id=actor_id, assigned_agent_ids=[actor_id], assigned_subagent_ids=[],
             ),
             update_task=lambda task_id, **kwargs: None,
         )
-        from mana_agent.coding.evidence_tools import CodingEvidenceTools
-        from mana_agent.multi_agent.registry.agent_registry import AgentRegistry
-
         dispatcher.evidence_tools = CodingEvidenceTools(
             board, child.task_id, root, dispatch=dispatcher.dispatch, remaining=None,
             charge=lambda: None, workspace_id=lambda: dispatcher.runner.workspace_id, realtime=True,
         )
-        registry = AgentRegistry()
         dispatcher.bind_runtime(
-            registry=registry,
-            actor_id=registry.find_by_role(
-                __import__("mana_agent.multi_agent.core.types", fromlist=["AgentRole"]).AgentRole.CODING
-            ).agent_id,
-            task_id=child.task_id, taskboard=board,
+            registry=registry, actor_id=actor_id, task_id=child.task_id, taskboard=board,
         )
         investigated = dispatcher.dispatch("investigate_repository", {
             "objective": "Inspect app.py", "paths": ["app.py"],

@@ -660,7 +660,10 @@ class ToolRunnerAgent:
         from mana_agent.execution_supervisor.models import ActionRequestState, SideEffectClassification
         request, context = operation.request, self.authority.activity
         observe_mutations = policy.effect == "mutation" or (
-            policy.effect == "command" and not _is_read_only_observation(request.tool_name, request.arguments)
+            policy.effect == "command" and (
+                not _is_read_only_observation(request.tool_name, request.arguments)
+                or _is_read_only_search_command(request.tool_name, request.arguments)
+            )
         )
         root = Path(request.workspace_root)
         source_candidates = policy.repository and policy.effect == "command" and (root / ".git").exists()
@@ -967,6 +970,33 @@ def _is_read_only_observation(tool_name: str, arguments: dict[str, Any]) -> bool
         return is_plan_mode_read_only_command(cmd)
     from mana_agent.tools.shell_exec import is_plan_mode_read_only_command
     return isinstance(cmd, str) and "\n" not in cmd and "\r" not in cmd and is_plan_mode_read_only_command(cmd)
+
+
+def _is_read_only_search_command(tool_name: str, arguments: dict[str, Any]) -> bool:
+    """Scoped search stays read-only, but checkout observation is still required.
+
+    Invalid patterns, no-match exits, and unexpected writes during `rg`/`grep`
+    are reconciled from before/after snapshots. Git inspections do not need
+    that search-exit settlement.
+    """
+    if not _is_read_only_observation(tool_name, arguments):
+        return False
+    action = arguments.get("action") if isinstance(arguments.get("action"), dict) else {}
+    forms = [arguments[key] for key in ("argv", "command", "cmd", "script") if key in arguments]
+    forms.extend(scope["commands"] for scope in (arguments, action) if "commands" in scope)
+    if len(forms) != 1:
+        return False
+    cmd = forms[0]
+    if isinstance(cmd, str):
+        tokens = cmd.split()
+    elif isinstance(cmd, list):
+        tokens = cmd
+    else:
+        return False
+    if not tokens or not isinstance(tokens[0], str):
+        return False
+    from mana_agent.coding.adaptive import ADVANCED_SEARCH_EXECUTABLES
+    return tokens[0] in ADVANCED_SEARCH_EXECUTABLES
 
 
 @dataclass(frozen=True)

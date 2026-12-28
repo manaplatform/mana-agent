@@ -135,8 +135,10 @@ selection or authorized expansion.
   a scoped glob. A failed search may inform a separate model decision.
 - Never treat cached observations or a search rationale as write permission.
   Reuse file evidence only in its permitted checkout and at its observed version.
-- Never collect mutation snapshots around a strictly read-only command solely
-  because it uses the command transport.
+- Never collect mutation snapshots around a strictly read-only Git inspection
+  solely because it uses the command transport. Scoped `rg`/`grep` exits still
+  snapshot the checkout so invalid patterns, no-match exits, and unexpected
+  writes can settle.
 - Never hide the scope ceiling and evidence IDs from the decision model or
   invent observations to satisfy an expansion gate.
 - Never present a recursive checkout glob as the default for a scoped search.
@@ -145,6 +147,25 @@ selection or authorized expansion.
   arguments before checking their scope or comparing them for duplicates.
 - Never require repository-wide scope to list only top-level files. A broad
   filter alone does not authorize recursive traversal.
+- Never register a repository or walk the checkout from coverage ingest on a
+  localized read. Ingest only from a hub that already exists.
+
+## Localized reads walked the checkout during coverage ingest
+
+A known-path `read_file` and the sudo discovery fixture recorded extra root
+walks `['.', '.', '.']`. Each admitted read ingested coverage through
+`hub_for()`, and the first hub registration scanned the repository for
+language, framework, and component signals. The selected file was still read,
+but the walk violated localized discovery.
+
+Coverage ingest now uses an existing hub only. A localized read does not
+create a hub or register the worktree.
+
+User-owned verification:
+
+```bash
+python -m pytest -q tests/test_intent_driven_discovery.py -k 'localized_read or sudo_feature'
+```
 
 ## Verification
 

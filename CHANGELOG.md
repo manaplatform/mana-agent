@@ -6,6 +6,19 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-28 — Restore coding-owner resolution, scoped-search settlement, and
+  localized discovery after the assigned-owner and source-reuse changes.
+  TaskBoard placeholders such as `coding_agent` and `lane:coding` resolve to
+  the live Coding owner, argv `rg`/`grep` exits still snapshot the checkout,
+  mission reviews stay fail-closed, coverage ingest no longer registers or
+  walks the worktree, and identical recovering reads keep both the engineering
+  notice and retained-source guidance. User verification is
+  `python -m pytest -q tests/coding/test_source_coverage.py tests/coding/test_tool_runner_execution.py tests/gateway/test_chat_gateway.py tests/gateway/test_codex_session_lifecycle.py tests/gateway/test_coding_loop_replay.py tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_entry_routing.py tests/gateway/test_multi_task_orchestration.py tests/gateway/test_multidimensional_broadcast.py tests/test_coding_tool_system.py tests/test_intent_driven_discovery.py tests/test_internal_coding_engine_workflow.py`.
+  [Debug and Plan contracts](docs/regressions/debug-plan-execution-contract.md),
+  [source reuse](docs/regressions/cross-tool-source-reuse.md),
+  [intent-driven discovery](docs/regressions/intent-driven-repository-discovery.md),
+  [broadcast](docs/regressions/multidimensional-agent-broadcast.md).
+
 - 2026-12-28 — Stop adaptive DEBUG gateway fixtures from hanging the suite.
   The slot-model Coder now reads once, then calls `analyze_tool_output`, and
   both realtime DEBUG fixtures bound their turns and mock checkout

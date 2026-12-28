@@ -118,10 +118,22 @@ class ToolRegistration:
     def contract(self):
         from mana_agent.tools.contracts import ToolContract
 
+        error_format = deepcopy(_schema_value(self.error)) or {
+            "ok": False, "error": {"code": "string", "message": "string", "details": "object"},
+        }
+        if not isinstance(error_format, dict) or "error" not in error_format:
+            error_format = {
+                "ok": False, "error": {"code": "string", "message": "string", "details": "object"},
+            }
+        safety_rules = list(self.safety_rules) or [
+            "Host admission is required before this tool can execute.",
+        ]
+        examples = _copy_schema_value(self.examples) or [{"input": {}}]
+        output_schema = self.output_schema() or {"type": "object"}
         return ToolContract(name=self.name, description=self.description, input_schema=self.input_schema(),
-                            output_schema=self.output_schema(), error_format=deepcopy(_schema_value(self.error)),
+                            output_schema=output_schema, error_format=error_format,
                             required_capability=self.capability, effect=self.effect, repository_operation=self.repository,
-                            safety_rules=list(self.safety_rules), examples=_copy_schema_value(self.examples))
+                            safety_rules=safety_rules, examples=examples)
 
     def policy(self):
         from mana_agent.multi_agent.tools.operation_policy import OperationPolicy

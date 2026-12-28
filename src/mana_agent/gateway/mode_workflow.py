@@ -914,7 +914,7 @@ class ModeWorkflow:
         checkout = self._checkout_identity(root) if (root / ".git").exists() else ""
         source_versions = versions()
         supervision = state["main_supervision"]
-        advisory = point in {"mission", "stalled"}
+        advisory = point == "stalled"
         operations = [{key: row[key] for key in ("call_id", "tool", "ok") if key in row}
                       for row in evidence.get("executed_operations", [])[-8:]]
         checks = [{key: row[key] for key in (
@@ -2431,7 +2431,7 @@ class ModeWorkflow:
         execution = self.lane.inspect_task(task_id)
         registry = activity.execution_registry or AgentRegistry(default_main_agent_id="main")
         task = self.board.get_task(task_id)
-        actor = registry.resolve_coding_owner(task.owner_agent_id if task.owner_agent_id != "coding_agent" else "")
+        actor = registry.resolve_coding_owner(task.owner_agent_id)
         schemas = {
             name: schema for name, schema in read_tool_schemas().items()
             if name not in task.forbidden_tools

@@ -155,8 +155,8 @@ def test_simple_known_edit_pays_no_consultation_or_tools_call(mode_gateway, monk
 
         async def generate(self, messages, *, continuation):
             receipts = {m.tool_call_id: json.loads(m.content) for m in messages if m.role == "tool"}
-            edited = any(name == "write_file" for _, name, _ in operations)
-            checked = any(name == ISOLATED_CHECK_TOOL for _, name, _ in operations)
+            edited = any(name == "write_file" for name, _ in operations)
+            checked = any(name == ISOLATED_CHECK_TOOL for name, _ in operations)
             if any(row.get("passed") is True for row in receipts.values()):
                 name, arguments = CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Verified."}
             elif edited and not checked:
@@ -207,9 +207,9 @@ def test_unknown_target_can_discover_then_edit(mode_gateway, monkeypatch):
 
         async def generate(self, messages, *, continuation):
             receipts = {m.tool_call_id: json.loads(m.content) for m in messages if m.role == "tool"}
-            searched = any(name == "repo_search" for _, name, _ in operations)
-            edited = any(name == "write_file" for _, name, _ in operations)
-            checked = any(name == ISOLATED_CHECK_TOOL for _, name, _ in operations)
+            searched = any(name == "repo_search" for name, _ in operations)
+            edited = any(name == "write_file" for name, _ in operations)
+            checked = any(name == ISOLATED_CHECK_TOOL for name, _ in operations)
             if any(row.get("passed") is True for row in receipts.values()):
                 name, arguments = CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Verified."}
             elif edited and not checked:
@@ -501,11 +501,14 @@ def test_consult_peer_binds_the_canonical_registration():
 
     consult_peer.tool_registration = builtin_tools().resolve("consult_peer") or consultation_registration()
     from pathlib import Path
+    registry = AgentRegistry()
     dispatcher = ToolExecutionDispatcher(
-        WorkspaceContext(repository_path=Path("."), worktree_path=Path(".")),
+        WorkspaceContext(repository_path=Path("."), worktree_path=Path("."), allow_in_place_write=True),
         extra_tools={"consult_peer": consult_peer},
     )
-    dispatcher.bind_runtime(registry=AgentRegistry(), actor_id="coding", task_id="task-1")
+    dispatcher.bind_runtime(
+        registry=registry, actor_id=registry.find_by_role(AgentRole.CODING).agent_id, task_id="task-1",
+    )
     assert "consult_peer" in dispatcher.tool_contracts
 
 
@@ -538,8 +541,8 @@ def test_disabled_consultation_is_not_offered(mode_gateway, monkeypatch):
         repo_root=gateway.root, default_mode="internal",
         internal_engine=InternalCodingEngine(llm_client=Coder(), programmatic_tool_calling_enabled=False),
     )
-    workflow.start("session", "Inspect app.py", mode="auto", repair=False,
-                   workflow=workflow_choice(effect="read"))
+    workflow.start("session", "Inspect app.py", mode="debug", repair=False,
+                   workflow=workflow_choice(mode="debug", effect="read"))
     assert offered
     assert all("consult_peer" not in names for names in offered)
 

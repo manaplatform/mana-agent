@@ -60,6 +60,31 @@ User-owned verification:
 venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'question_schema or single_choice_sensitive or decision_repair or fences_a_destructive'
 ```
 
+## Coding owner placeholders blocked AUTO and DEBUG
+
+On 2026-12-28, gateway AUTO and DEBUG turns failed with `No live Coding owner
+for this assignment` or `mode_blocked`. Lane tasks are stored with
+`owner_agent_id` values such as `lane:coding` and coding children start as
+`coding_agent`. Assigned-owner resolution treated those placeholders as real
+Coding identities, so `_repository_reader` and the native engine could not
+bind a live owner. Offline `mode_gateway` fixtures also omitted
+`_execution_registry`, so the activity context had no registry to resolve.
+
+The permanent fix maps empty, `coding`, `coding_agent`, and `lane:*`
+placeholders to the registry's live Coding owner, keeps a missing owner ID
+fail-closed, binds the engine to the activity registry when present, and
+gives `mode_gateway` the same execution registry production uses. Mission
+review failures stay fail-closed; only stall reviews remain advisory.
+
+Do not treat TaskBoard or lane placeholders as Coding agent IDs, and do not
+swallow a failed Main mission review as advisory guidance.
+
+User-owned verification:
+
+```bash
+python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_chat_gateway.py tests/gateway/test_codex_session_lifecycle.py tests/gateway/test_entry_routing.py tests/gateway/test_coding_performance_regressions.py -k 'coding_owner or coding_path or process_turn or debug or auto'
+```
+
 ## Main review used a null Ask-agent model
 
 Gateway construction captured `agent_decision_llm()` as the Main review

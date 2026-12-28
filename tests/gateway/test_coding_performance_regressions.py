@@ -80,6 +80,9 @@ def test_coding_owners_retain_distinct_identities(monkeypatch):
     assert registry.resolve_coding_owner(owners[2]).agent_id != primary.agent_id or owners[2] == primary.agent_id
     with pytest.raises(Exception):
         registry.resolve_coding_owner("missing-coding-owner")
+    assert registry.resolve_coding_owner("coding_agent").role == AgentRole.CODING
+    assert registry.resolve_coding_owner("lane:coding").role == AgentRole.CODING
+    assert registry.resolve_coding_owner("").agent_id == primary.agent_id
 
 
 def test_repeated_inspection_cannot_indefinitely_defer_recovery():

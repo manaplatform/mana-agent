@@ -25,6 +25,7 @@ from mana_agent.gateway.mode_workflow import ModeWorkflow, validate_step_patch
 from mana_agent.human_inbox import default_human_inbox_service
 from mana_agent.human_inbox.models import InboxStatus, ResponseOperation
 from mana_agent.llm.types import ModelResponse
+from mana_agent.multi_agent.registry.agent_registry import AgentRegistry
 
 
 def draft(path="app.py"):
@@ -2389,6 +2390,7 @@ def mode_gateway(tmp_path):
         human_inbox_service=default_human_inbox_service(branch_controller=lane),
         _entry_router=SimpleNamespace(llm=None), _coding_agent=None,
         _event_sink=None, _append_session_message=lambda *a, **kw: None,
+        _execution_registry=AgentRegistry(default_main_agent_id="main"),
     )
     workflow = ModeWorkflow(gateway)
 

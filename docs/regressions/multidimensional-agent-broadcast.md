@@ -79,6 +79,29 @@ python -m pytest -q tests/gateway/test_coding_performance_regressions.py
 - Do not leave adaptive DEBUG gateway fixtures on an unbounded read or check
   loop, and do not require a live checkout verification for those offline
   cases.
+- Do not treat `coding_agent` or `lane:coding` as a live Coding registry ID.
+- Do not construct a coding `WorkspaceContext` for an in-place checkout
+  without `allow_in_place_write=True`.
+- Do not start an AUTO workflow with `requested_effect="read"`.
+
+## Broadcast fixtures lost the Coding owner and assignment version
+
+Simple known-edit and consultation fixtures failed after assigned-owner
+resolution became strict. `consult_peer` built a `WorkspaceContext` for `.`
+without in-place write permission. Disabled consultation started AUTO with a
+read effect, which `CodingWorkflowDecision` rejects. Four independent
+assignments raced `assignment_for()` and raised `Task changed before the
+selected update`.
+
+The fixtures now use a real Coding actor, an in-place workspace, and a DEBUG
+read workflow. `assignment_for()` retries a version conflict and reuses an
+assignment another writer already stored.
+
+User-owned verification:
+
+```bash
+python -m pytest -q tests/gateway/test_multidimensional_broadcast.py
+```
 
 ## Recorded DEBUG stall
 

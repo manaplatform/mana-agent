@@ -117,7 +117,8 @@ def _evidence_result_fingerprint(result: Any) -> str | None:
                 "backend", "duration_ms", "returncode", "summary", "unavailable_executables",
                 "index", "query", "glob", "regex", "pattern", "artifact_ref", "files_parsed", "cache_hits", "backends",
                 "navigation_hint", "working_context", "reused_source_lines", "new_source_lines",
-                "reused_source_refs", "source_revalidated",
+                "reused_source_refs", "source_revalidated", "shared_read", "restored_from_retained",
+                "reused_source",
             }}
         if isinstance(value, list):
             return [stable(item) for item in value]
@@ -392,7 +393,11 @@ class InternalCodingEngine(CodingEngine):
                 sandbox=workspace.sandbox)
         from mana_agent.multi_agent.registry.agent_registry import AgentRegistry
         from mana_agent.multi_agent.core.types import AgentRole
-        registry = getattr(self, "execution_registry", None) or AgentRegistry()
+        from mana_agent.services.activity_context import current_activity_context
+        activity = current_activity_context()
+        registry = (getattr(self, "execution_registry", None)
+                    or getattr(activity, "execution_registry", None)
+                    or AgentRegistry())
         actor_id = getattr(self, "coding_actor_id", "")
         coding_owner = registry.resolve_coding_owner(actor_id)
         if not coding_owner or coding_owner.role != AgentRole.CODING:
@@ -1318,7 +1323,7 @@ class InternalCodingEngine(CodingEngine):
                 if progress.previous_directives and str(progress.previous_directives[-1]).startswith("START_EDIT") and inspecting and not outcome:
                     review_stall = "investigation_continued_after_edit_guidance"
                 if decision != "replan":
-                    if target_located and not outcome:
+                    if progress.recovering and target_located and not outcome:
                         return ("Current target source arrived. If it supports the requested behavior, edit now. "
                                 "Otherwise resolve only the fact that would change the patch.")
                     return None
@@ -1499,9 +1504,7 @@ class InternalCodingEngine(CodingEngine):
                     reused = sum(bool(row.get("reused") or row.get("reused_source_lines"))
                                  for row in exact_source_rows(name, result)) if realtime_write_progress else 0
                     reused_ranges += reused
-                    reused_source = bool(reused)
-                    if (fingerprint and progress.already_displayed(fingerprint) and not observed.meaningful
-                            and not reused_source):
+                    if fingerprint and progress.already_displayed(fingerprint) and not observed.meaningful:
                         result = {"ok": True, "reused": True, "path": result.get("path"),
                                   "repository_evidence_refs": result.get("repository_evidence_refs", []),
                                   "summary": "Identical observation already present in this assignment. Use the earlier result."}
@@ -1579,22 +1582,24 @@ class InternalCodingEngine(CodingEngine):
                 action_wait["engineering_context"] = {"target_located": target_located, "outcome": sorted(outcome)}
                 return
             recovery_started_at = time.monotonic()
-            if notice := record_progress(observations, inspecting=inspecting and last_result_index is not None,
-                                         target_located=target_located, outcome=outcome):
-                if last_result_index is not None:
-                    last = messages[last_result_index]
-                    result = json.loads(last.content)
+            notice = record_progress(observations, inspecting=inspecting and last_result_index is not None,
+                                     target_located=target_located, outcome=outcome)
+            if last_result_index is not None:
+                last = messages[last_result_index]
+                result = json.loads(last.content)
+                retained = ""
+                if realtime_write_progress and progress.recovering and result.get("reused"):
+                    retained = "Use the retained source. This operation returned previously observed evidence."
+                if notice and retained and retained not in notice:
+                    notice = f"{notice} {retained}"
+                elif retained and not notice:
+                    notice = retained
+                if notice:
                     messages[last_result_index] = last.model_copy(update={
                         "content": json.dumps({**result, "progress_notice": notice}, ensure_ascii=False),
                     })
-                else:
-                    messages.append(UserMessage(notice))
-            elif realtime_write_progress and last_result_index is not None:
-                current = messages[last_result_index]
-                payload = json.loads(current.content)
-                if progress.recovering and payload.get("reused") and not payload.get("progress_notice"):
-                    payload["progress_notice"] = "Use the retained source. This operation returned previously observed evidence."
-                    messages[last_result_index] = current.model_copy(update={"content": json.dumps(payload, ensure_ascii=False)})
+            elif notice:
+                messages.append(UserMessage(notice))
             if realtime_write_progress and last_result_index is not None:
                 emit_telemetry("coding.evidence", task_id=task.task_id, operation_id=messages[last_result_index].tool_call_id,
                                engine="internal", source_ranges_reused=reused_ranges,

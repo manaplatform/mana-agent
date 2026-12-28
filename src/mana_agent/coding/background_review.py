@@ -19,7 +19,8 @@ from mana_agent.coding.supervision import CodingReviewDecision, StallReviewDecis
 
 logger = logging.getLogger(__name__)
 
-ADVISORY_POINTS = frozenset({"mission", "stalled"})
+BACKGROUND_POINTS = frozenset({"mission", "stalled"})
+ADVISORY_POINTS = frozenset({"stalled"})
 
 
 class BackgroundCodingReview:
@@ -57,7 +58,7 @@ class BackgroundCodingReview:
             existing = self._futures.get(key)
             if existing is not None:
                 return existing
-            if point in ADVISORY_POINTS and any(
+            if point in BACKGROUND_POINTS and any(
                     self._points.get(item) == point and not future.done()
                     for item, future in self._futures.items()):
                 self._queued[point] = observation
@@ -87,7 +88,7 @@ class BackgroundCodingReview:
         with self._lock:
             pending = [
                 future for key, future in self._futures.items()
-                if self._points.get(key) in ADVISORY_POINTS and not future.done()
+                if self._points.get(key) in BACKGROUND_POINTS and not future.done()
             ]
         for future in pending:
             future.result()
@@ -100,10 +101,12 @@ class BackgroundCodingReview:
             seen = {decision.review_id for _, decision in ready}
             for key, future in self._futures.items():
                 point = self._points.get(key, "")
-                if point not in ADVISORY_POINTS or not future.done() or future.cancelled():
+                if point not in BACKGROUND_POINTS or not future.done() or future.cancelled():
                     continue
                 if future.exception() is not None:
-                    continue
+                    if point in ADVISORY_POINTS:
+                        continue
+                    future.result()
                 decision = future.result()
                 if decision.review_id in self._delivered or decision.review_id in seen:
                     continue

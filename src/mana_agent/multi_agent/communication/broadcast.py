@@ -489,6 +489,12 @@ _HUBS: dict[str, BroadcastHub] = {}
 _HUBS_LOCK = RLock()
 
 
+def existing_hub(root: str | Path = ".") -> BroadcastHub | None:
+    key = str(Path(root).resolve())
+    with _HUBS_LOCK:
+        return _HUBS.get(key)
+
+
 def hub_for(root: str | Path = ".") -> BroadcastHub:
     key = str(Path(root).resolve())
     with _HUBS_LOCK:

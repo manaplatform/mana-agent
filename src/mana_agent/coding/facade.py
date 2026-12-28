@@ -291,6 +291,8 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
                      "adaptive_usage_estimates_only", "resume_coding_action"):
             if name in runtime:
                 setattr(engine, name, runtime[name])
+        if not getattr(engine, "execution_registry", None):
+            engine.coding_actor_id = ""
         engine.max_tool_calls = max(0, min(engine.max_tool_calls, int(runtime.get("remaining_tool_calls", engine.max_tool_calls))))
         engine.max_model_turns = int(runtime.get("remaining_model_turns", 120))
         if "max_no_progress_cycles" in runtime:
