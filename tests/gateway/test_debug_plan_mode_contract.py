@@ -129,8 +129,12 @@ def coding_with_main_review(mode_gateway, monkeypatch):
 def main_review(proposal, action, summary="Continue within the assigned goal"):
     result = {"review_id": proposal["review_id"], "action": action, "summary": summary, "questions": []}
     if proposal["point"] == "stalled":
-        result.update(directive="START_EDIT" if proposal["observations"]["write_allowed"] else "CHECK_ONE_FACT",
-                      target="app.py", objective="Resolve the handler mismatch", reason="The retained handler is current")
+        write_allowed = proposal["observations"].get("write_allowed", True)
+        result.update(directive="START_EDIT" if write_allowed else "CHECK_ONE_FACT",
+                      target="app.py", objective="Resolve the handler mismatch",
+                      reason="The retained handler is current")
+        if not write_allowed:
+            result["missing_fact"] = "Which handler currently serves the failing route?"
     return result
 
 
@@ -262,7 +266,8 @@ def test_main_coding_review_refreshes_after_source_arrival(coding_with_main_revi
         if "app.py:" in proposal["observations"]["implementation_readiness"]:
             ready.set()
         else:
-            result.update(directive="CHECK_ONE_FACT", objective="Locate the handler in app.py")
+            result.update(directive="CHECK_ONE_FACT", objective="Locate the handler in app.py",
+                          missing_fact="Where is the failing handler defined in app.py?")
             early.set()
         return result
 

@@ -393,7 +393,7 @@ class InternalCodingEngine(CodingEngine):
         from mana_agent.multi_agent.core.types import AgentRole
         registry = getattr(self, "execution_registry", None) or AgentRegistry()
         actor_id = getattr(self, "coding_actor_id", "")
-        coding_owner = registry.agents.get(actor_id) if actor_id else registry.find_by_role(AgentRole.CODING)
+        coding_owner = registry.resolve_coding_owner(actor_id)
         if not coding_owner or coding_owner.role != AgentRole.CODING:
             raise PermissionError("No live Coding owner for this assignment")
         if self.taskboard is not None:
@@ -930,9 +930,11 @@ class InternalCodingEngine(CodingEngine):
         elif adaptive_mode:
             context_parts.append(
                 f"User mode: {adaptive_mode.upper()}. Start with the next useful authorized action. "
-                "Use repository evidence when it helps. You can read, search, edit, or run a diagnostic without "
-                "a plan or evidence handoff. Group independent scoped operations in one response when their inputs are known. "
-                "Reuse current findings and read only missing source. A failed check is input to your next repair. "
+                "If the target and current source are sufficient, edit immediately. "
+                "Search only when the implementation location is unknown. Read only missing source that affects the next decision. "
+                "You can read, search, edit, consult, or run a diagnostic without a plan or evidence handoff. "
+                "Group independent scoped operations in one response when their inputs are known. "
+                "Reuse current findings and do not re-read unchanged source. A failed check is input to your next repair. "
                 f"Use {ISOLATED_CHECK_TOOL} for focused verification. {action_instruction} "
                 "Clarify only when a material user decision is required."
             )
@@ -1209,7 +1211,23 @@ class InternalCodingEngine(CodingEngine):
                               "phase": phase, "tool_name": tool,
                               "duration_ms": round((time.monotonic() - assignment_started) * 1000),
                               "model_requests": session.state.native_model_requests,
+                              "model_wait_ms": session.state.native_model_wait_ms,
                           })
+            event = {
+                "first_focused_diagnostic": "coding.target_located",
+                "first_source_edit": "coding.mutation_applied",
+                "first_useful_operation": "coding.edit_started",
+            }.get(phase)
+            if event:
+                try:
+                    from mana_agent.multi_agent.communication.broadcast import publish_board_change
+                    publish_board_change(
+                        root=workspace.worktree_path, producer="coding", topic="coding",
+                        event_type=event, task_id=task.task_id, root_task_id=task.task_id,
+                        payload={"tool": tool, "phase": phase},
+                    )
+                except Exception:
+                    pass
 
         def engineering_outcomes(name, arguments, result, observation):
             if name == ISOLATED_CHECK_TOOL and observation.classification is ProgressKind.REGRESSION:
@@ -1266,10 +1284,23 @@ class InternalCodingEngine(CodingEngine):
                     progress.recovery_episode = ""
                     recovery_started = None
                     review_stall = ""
+                    try:
+                        from mana_agent.multi_agent.communication.broadcast import publish_board_change
+                        publish_board_change(
+                            root=workspace.worktree_path, producer="coding", topic="coding",
+                            event_type="coding.recovered", task_id=task.task_id, root_task_id=task.task_id,
+                            payload={"recovery_attempt": progress.recovery_attempt},
+                        )
+                    except Exception:
+                        pass
                 if outcome:
                     review_stall = ""
-                if target_located and not outcome and progress.recovering and review_coding:
+                if target_located and not outcome and review_coding:
                     review_stall = "current_target_context_changed"
+                if "diagnostic" in outcome and review_coding:
+                    review_stall = "material_diagnostic_available"
+                if progress.previous_directives and str(progress.previous_directives[-1]).startswith("START_EDIT") and inspecting and not outcome:
+                    review_stall = "investigation_continued_after_edit_guidance"
                 if decision != "replan":
                     if target_located and not outcome:
                         return ("Current target source arrived. If it supports the requested behavior, edit now. "
@@ -1283,11 +1314,20 @@ class InternalCodingEngine(CodingEngine):
                                    reason_code="no_engineering_progress")
                     emit_telemetry("progress.stalled", task_id=task.task_id, operation_id=progress.recovery_episode,
                                    reason_code="no_engineering_progress", engine="internal")
-                    emit_activity("coding.progress", title="Coding progress review",
+                    emit_activity("coding.progress", title="Coding stalled without an engineering outcome",
                                   summary="Recent decisions did not produce an edit, new diagnostic, or verification outcome.",
                                   status="warning", task_id=task.task_id, backend=self.name,
                                   operation_id=progress.recovery_episode,
                                   metadata={"reason_code": "CODING_NO_PROGRESS", "last_tool": progress.last_action})
+                    try:
+                        from mana_agent.multi_agent.communication.broadcast import publish_board_change
+                        publish_board_change(
+                            root=workspace.worktree_path, producer="coding", topic="coding",
+                            event_type="coding.stalled", task_id=task.task_id, root_task_id=task.task_id,
+                            payload={"reason": "no_engineering_progress"},
+                        )
+                    except Exception:
+                        pass
                 else:
                     emit_telemetry("recovery.started", task_id=task.task_id, operation_id=progress.recovery_episode,
                                    recovery_strategy="native_replan", recovery_attempt=progress.recovery_attempt,
@@ -1374,6 +1414,17 @@ class InternalCodingEngine(CodingEngine):
                 if (realtime_write_progress and name == ISOLATED_CHECK_TOOL and arguments.get("criterion")
                         and result.get("purpose", arguments.get("purpose")) == "diagnostic"):
                     coding_milestone("first_focused_diagnostic", name)
+            if name == ISOLATED_CHECK_TOOL and "passed" in result:
+                try:
+                    from mana_agent.multi_agent.communication.broadcast import publish_board_change
+                    publish_board_change(
+                        root=workspace.worktree_path, producer="verification", topic="verification",
+                        event_type="verification.passed" if result.get("passed") is True else "verification.failed",
+                        task_id=task.task_id, root_task_id=task.task_id,
+                        payload={"passed": bool(result.get("passed")), "tool": name},
+                    )
+                except Exception:
+                    pass
             if name == INVESTIGATE and result.get("observations"):
                 emit_telemetry("coding.investigation", task_id=task.task_id, operation_id=operation,
                                engine="internal", investigation_calls=1)
@@ -1611,7 +1662,11 @@ class InternalCodingEngine(CodingEngine):
                 return None
             applied = False
             last_advisory["decision"] = None
-            for point, decision in coordinator.drain():
+            try:
+                drained = coordinator.drain()
+            except Exception:
+                drained = []
+            for point, decision in drained:
                 if point == "stalled" and review_snapshot != source_key():
                     if progress.recovering and not session.state.changed_files:
                         review_stall = "current_target_context_changed"
@@ -1635,11 +1690,26 @@ class InternalCodingEngine(CodingEngine):
                 guidance = decision.guidance() if point == "stalled" else decision.summary
                 if point == "stalled":
                     previous_directive = guidance[:1000]
+                    progress.previous_directives.append(previous_directive)
+                    try:
+                        from mana_agent.multi_agent.communication.broadcast import publish_board_change
+                        publish_board_change(
+                            root=workspace.worktree_path, producer="supervision", topic="review",
+                            event_type="supervision.directive", task_id=task.task_id,
+                            root_task_id=task.task_id, payload={"directive": getattr(decision, "directive", ""),
+                                                                "target": getattr(decision, "target", ""),
+                                                                "review_id": decision.review_id},
+                        )
+                    except Exception:
+                        pass
                 messages.append(UserMessage(f"Main coding review ({decision.action.value}): {guidance}"))
                 if outcome := decision.terminal_coding_result():
                     return json.dumps(outcome, ensure_ascii=False)
             if applied:
                 checkpoint()
+            elif (progress.recovering and review_coding and not review_stall
+                  and coordinator is not None and not coordinator.in_flight("stalled")):
+                review_stall = "advisory_review_unavailable"
             return None
 
         while usage_estimates_only or turn < max_turns:
@@ -1657,14 +1727,32 @@ class InternalCodingEngine(CodingEngine):
             if review_coding and review_stall:
                 observation = {
                     "reason": review_stall,
+                    "objective": progress_goal,
+                    "acceptance_criteria": list(task.acceptance_criteria),
                     "recent_findings": [row["assessment"]["reason"] for row in progress.recent[-8:]],
                     "recovery_attempt": progress.recovery_attempt,
                     "inspection_rounds": progress.inspection_streak,
+                    "duplicate_observations": progress.duplicate_observations,
+                    "failed_attempts": progress.failed_attempts,
                     "previous_directive": previous_directive,
+                    "previous_directives": list(progress.previous_directives),
                     "decisions_since_outcome": progress.decisions_without_outcome,
+                    "first_edit_selected": first_edit_selected,
+                    "first_actionable_source_at": progress.first_actionable_source_at,
                     "implementation_readiness": implementation_readiness(progress, session.state),
+                    "exact_source_ranges": dict(progress.edit_ranges),
+                    "source_revisions": {path: progress.edit_sources.get(path) for path in list(progress.edit_sources)[-8:]},
+                    "changed_files": list(session.state.changed_files),
+                    "recent_searches_and_reads": [
+                        row.get("tool") for row in session.state.executed_operations[-12:]
+                    ],
                     "write_allowed": bool(realtime_write_progress),
                     "working_context": working_context_summary(progress, session.state),
+                    "verification_status": (session.state.verification_results[-1] if session.state.verification_results else {}),
+                    "peer_capacity": {
+                        "consultation_enabled": bool(getattr(self, "advisory_inbox", None)),
+                    },
+                    "paths": list(progress.edit_sources)[-8:],
                 }
                 if coordinator := background_review():
                     if not coordinator.in_flight("stalled"):
@@ -1697,6 +1785,20 @@ class InternalCodingEngine(CodingEngine):
                         messages.append(UserMessage("Implementation readiness:\n" + (
                             readiness or "No current implementation context is retained.")))
                         last_readiness = readiness
+                        if progress.edit_sources and not session.state.changed_files:
+                            emit_activity("coding.progress", title="Implementation readiness available",
+                                          summary=readiness[:240], status="running", task_id=task.task_id,
+                                          metadata={"reason_code": "CODING_EDIT_READY"})
+                            try:
+                                from mana_agent.multi_agent.communication.broadcast import publish_board_change
+                                publish_board_change(
+                                    root=workspace.worktree_path, producer="coding", topic="coding",
+                                    event_type="coding.edit_ready", task_id=task.task_id,
+                                    root_task_id=task.task_id,
+                                    payload={"paths": list(progress.edit_sources)[-8:]},
+                                )
+                            except Exception:
+                                pass
                     if profile_config.consultation_enabled:
                         from mana_agent.multi_agent.communication.consultation import consultation_signals
                         signals = consultation_signals(progress)
@@ -2168,7 +2270,8 @@ class InternalCodingEngine(CodingEngine):
                     emit_telemetry("coding.first_edit", task_id=task.task_id, operation_id=first_edit["id"],
                                    engine="internal", tool_name=first_edit["name"],
                                    model_requests_before_first_edit=session.state.native_model_requests,
-                                   time_to_first_edit_ms=round((time.monotonic() - assignment_started) * 1000))
+                                   time_to_first_edit_ms=round((time.monotonic() - assignment_started) * 1000),
+                                   model_wait_ms=session.state.native_model_wait_ms)
             session.dispatcher.source_output_bytes = SOURCE_OUTPUT_BYTES
             if isinstance(model_with_tools, NativeLLMEngine) and any(
                 call.get("name") in REPOSITORY_EVIDENCE_TOOLS for call in tool_calls

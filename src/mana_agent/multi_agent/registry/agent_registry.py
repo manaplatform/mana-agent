@@ -114,6 +114,16 @@ class AgentRegistry:
                 return node
         raise AgentRegistryError(f"agent role not registered: {role.value}")
 
+    def resolve_coding_owner(self, actor_id: str = "") -> AgentNode:
+        """Return the assigned Coding owner. Extra coding slots must not steal the first node."""
+        identity = str(actor_id or "").strip()
+        if identity:
+            node = self.agents.get(identity)
+            if node is None or node.role != AgentRole.CODING or node.state == AgentState.DONE:
+                raise AgentRegistryError("No live Coding owner for this assignment")
+            return node
+        return self.find_by_role(AgentRole.CODING)
+
     def find_all_by_role(self, role: AgentRole) -> list[AgentNode]:
         return [node for node in self.agents.values() if node.role == role]
 

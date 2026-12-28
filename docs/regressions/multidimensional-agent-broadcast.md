@@ -37,9 +37,24 @@ reuse identical revision-bound observations across eligible lanes.
   decision is settled.
 - Do not deliver Main review only through an in-process return; publish
   `review.requested` and `review.decided` on the broadcast hub.
+- Do not accept CONTINUE: C, CONTINUE: A, or other generic stall summaries.
+- Do not persist advisory Main guidance after the observed source revision
+  changes, and do not let that stale guidance override a newer mutation.
+- Do not resolve concurrent Coding work through the first AgentRole.CODING
+  registry node when an assignment already has an owner.
+- Do not route a selected peer or Tools slot through Main's model.
 - Do not ask a mission, sensitive-action, or completion review for stall
   directives or other StallReviewDecision fields. Those fields belong only
   to stalled reviews.
+
+## Recorded DEBUG stall
+
+A recorded DEBUG run spent most of its time in Coding inference, issued
+repeated reads, and accepted generic Main CONTINUE summaries without an
+edit. The current contract requires an actionable stall directive, exposes
+implementation readiness when exact source is retained, and re-reviews when
+that source arrives. Reproduce the read-loop guard with
+`tests/gateway/test_coding_performance_regressions.py::test_recorded_read_loop_receives_actionable_stall_guidance`.
 
 ## Mission review rejected stall fields
 
@@ -66,7 +81,7 @@ python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/gateway
 User-owned:
 
 ```bash
-python -m pytest -q tests/multi_agent/test_broadcast.py tests/multi_agent/test_consultation.py tests/gateway/test_multidimensional_broadcast.py tests/evals/test_broadcast_comparison.py tests/coding/test_read_share.py
+python -m pytest -q tests/multi_agent/test_broadcast.py tests/multi_agent/test_consultation.py tests/gateway/test_multidimensional_broadcast.py tests/gateway/test_coding_performance_regressions.py tests/evals/test_broadcast_comparison.py tests/coding/test_read_share.py
 python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k main_coding_review
 python -m pytest -q tests/test_multi_agent_core.py tests/coding/test_adaptive_progress.py tests/coding/test_file_evidence.py tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_coding_loop_replay.py tests/gateway/test_multi_task_orchestration.py tests/gateway/test_lane_coordinator.py tests/persistence/test_workspace_migration.py tests/runtime/test_desktop_settings_and_stream.py
 ```

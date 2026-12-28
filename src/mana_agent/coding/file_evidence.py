@@ -461,6 +461,12 @@ class FileEvidenceStore:
                     payload={"path": path, "sha256": current["sha256"]},
                     revision=str(current["sha256"]), priority="invalidation",
                 )
+                publish_board_change(
+                    root=self.root, producer="evidence", topic="invalidation", event_type="evidence.invalidated",
+                    task_id=task_id, root_task_id=root_task_id,
+                    payload={"path": path, "sha256": current["sha256"]},
+                    revision=str(current["sha256"]), priority="invalidation",
+                )
         except Exception:
             pass
         return updated
@@ -555,6 +561,19 @@ def ensure_evidence(
         store._publish(relative, target, record)
         if metrics is not None:
             metrics["evidence_refreshed"] = True
+        try:
+            from mana_agent.multi_agent.communication.broadcast import publish_board_change
+            from mana_agent.services.activity_context import current_activity_context
+            activity = current_activity_context()
+            task_id = str(getattr(activity, "task_id", "") or "")
+            if task_id:
+                publish_board_change(
+                    root=store.root, producer="evidence", topic="evidence", event_type="evidence.validated",
+                    task_id=task_id, root_task_id=str(getattr(activity, "root_task_id", "") or task_id),
+                    payload={"path": relative, "sha256": digest}, revision=str(digest),
+                )
+        except Exception:
+            pass
         return record
 
 

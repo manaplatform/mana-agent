@@ -410,7 +410,8 @@ def test_four_independent_assignments_use_coding_slots(mode_gateway, monkeypatch
     assert all((gateway.root / f"{letter}.py").read_text() == "VALUE = 2\n" for letter in "abcd")
 
 
-@pytest.mark.parametrize("summary", ["A", "C", "       C       "])
+@pytest.mark.parametrize("summary", ["A", "C", "       C       ", "CONTINUE: C", "CONTINUE: A",
+                                     "Continue working", "Keep investigating", "Gather more evidence"])
 def test_stall_rejects_option_letters_and_misplaced_assignments(summary):
     from pydantic import ValidationError
     from mana_agent.coding.supervision import StallReviewDecision
@@ -423,6 +424,11 @@ def test_stall_rejects_option_letters_and_misplaced_assignments(summary):
     with pytest.raises(ValidationError):
         StallReviewDecision.model_validate({**good, "independent_assignments": [
             {"local_id": "a", "goal": "Read unrelated source"}]})
+    fact = StallReviewDecision.model_validate({
+        **good, "directive": "CHECK_ONE_FACT", "missing_fact": "Which prefix does the public route register?",
+        "summary": "Need the registered prefix before editing.",
+    })
+    assert "CHECK_ONE_FACT" in fact.guidance()
 
 
 def test_mission_review_rejects_stall_fields():

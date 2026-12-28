@@ -242,7 +242,7 @@ def _coding_measurements(value):
             fields[key] = value[key]
     for key in ("evidence_lookup_ms", "evidence_refresh_ms", "time_to_first_edit_ms",
                 "time_to_first_successful_mutation_ms", "evidence_processing_ms", "recovery_processing_ms",
-                "host_context_ms"):
+                "host_context_ms", "model_wait_ms", "tool_execution_ms"):
         if (measurement := _number(value.get(key))) is not None:
             fields[key] = measurement
     for key in ("evidence_files_reused", "evidence_files_refreshed", "redundant_reads_avoided",

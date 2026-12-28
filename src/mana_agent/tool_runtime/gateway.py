@@ -266,7 +266,8 @@ def execute_host_operation(*, root: Path, task_id: str, tool_name: str, argument
     if not identity or item is None or effect and effect != item.effect:
         raise ToolAdmissionError("EXECUTION_AUTHORITY_REQUIRED", "Legacy operation requires a registered tool and an assigned task")
     registry = getattr(context, "execution_registry", None) or AgentRegistry()
-    actor = registry.find_by_role(AgentRole.CODING)
+    actor_id = str(getattr(context, "coding_actor_id", "") or getattr(context, "actor_id", "") or "")
+    actor = registry.resolve_coding_owner(actor_id)
     board = getattr(context, "taskboard", None)
     if board is not None:
         board.assign(identity, actor.agent_id)

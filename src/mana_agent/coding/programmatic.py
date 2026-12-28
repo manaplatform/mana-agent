@@ -140,7 +140,7 @@ class ToolExecutionDispatcher:
         from mana_agent.services.activity_context import current_activity_context
         context = current_activity_context()
         registry = getattr(context, "execution_registry", None) or AgentRegistry()
-        owner = registry.find_by_role(AgentRole.CODING)
+        owner = registry.resolve_coding_owner(str(getattr(context, "coding_actor_id", "") or ""))
         board = getattr(context, "taskboard", None)
         if board is not None:
             board.assign(task_id, owner.agent_id)

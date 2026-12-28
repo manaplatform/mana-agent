@@ -278,6 +278,11 @@ class AdaptiveProgress:
     decision_counts: dict[str, int] = field(default_factory=dict)
     decisions_without_outcome: int = 0
     inspection_streak: int = 0
+    duplicate_observations: int = 0
+    failed_attempts: int = 0
+    first_actionable_source_at: str = ""
+    last_outcome_at: str = ""
+    previous_directives: list[str] = field(default_factory=list)
     checks: dict[str, dict] = field(default_factory=dict)
     recent: list[dict] = field(default_factory=list)
     recovery_context: dict = field(default_factory=dict)
@@ -334,6 +339,7 @@ class AdaptiveProgress:
                             if path in self.edit_sources}
         self.checks = dict(list(self.checks.items())[-_RECENT_LIMIT:])
         self.recent = self.recent[-_RECENT_LIMIT:]
+        self.previous_directives = list(self.previous_directives)[-8:]
 
     def invalidate(self, paths=(), *, goal_changed=False):
         """Clear stall deductions after the host reconciles source or objective drift."""
@@ -422,9 +428,18 @@ class AdaptiveProgress:
             self.decision_counts[signal] = self.decision_counts.get(signal, 0) + 1
         if outcome:
             self.decisions_without_outcome = self.inspection_streak = 0
+            self.last_outcome_at = str(self.decision_counts.get("settled", 0))
             return self.advance(True, max_cycles, continue_after_recovery=True)
         self.decisions_without_outcome += 1
         self.inspection_streak = self.inspection_streak + 1 if inspecting else 0
+        if inspecting and not target_located and "information" not in signals:
+            self.duplicate_observations += 1
+        if any(not item.meaningful and item.classification != ProgressKind.EXTERNAL_BLOCKER for item in settled):
+            if any(getattr(item, "reason", "") in {"observed_check_diagnostic", "mutation_failed"}
+                   or "fail" in str(getattr(item, "reason", "")) for item in settled):
+                self.failed_attempts += 1
+        if target_located and not self.first_actionable_source_at:
+            self.first_actionable_source_at = str(self.decision_counts.get("settled", 0))
         if self.recovering:
             # Keep review cadence bounded regardless of the age of the episode.
             interval = max(1, max_cycles)

@@ -321,13 +321,17 @@ def retrieve_coding_context(operation, selection: CodingContextSelection) -> dic
 def implementation_readiness(progress, execution_state) -> str:
     """Describe current scoped observations without certifying an edit or granting access."""
     fields = []
+    targets = list(progress.edit_sources)[-4:] or list(progress.relevant_paths)[-4:]
+    if targets:
+        fields.append("Known target: " + ", ".join(path[:160] for path in targets) + ".")
+    source_fields = []
     for path in list(progress.edit_sources)[-4:]:
         spans = progress.edit_ranges.get(path, ())[-3:]
         if spans:
             covered = ", ".join("empty file" if start == 0 else f"lines {start}–{end}" for start, end in spans)
-            fields.append(f"{path[:160]}: {covered} at the current revision")
-    if fields:
-        fields = ["Current exact source: " + "; ".join(fields) + "."]
+            source_fields.append(f"{path[:160]}: {covered} at the current revision")
+    if source_fields:
+        fields.append("Current exact source: " + "; ".join(source_fields) + ".")
     elif progress.relevant_paths:
         fields.append("Located targets: " + ", ".join(path[:160] for path in progress.relevant_paths[-4:]) +
                       ". No current exact range is retained for these targets.")
@@ -341,11 +345,15 @@ def implementation_readiness(progress, execution_state) -> str:
             fields.append(f"Latest failed check observed: {detail}")
         else:
             fields.append("The latest settled check failed. Its receipt contains the observed output.")
+        fields.append("Remaining decision-critical uncertainty: the failed check still needs a focused repair.")
+    elif progress.edit_sources and not execution_state.changed_files:
+        fields.append("Current source is retained. Edit if it establishes the requested behavior; otherwise resolve only the missing fact that would change the patch.")
     if execution_state.changed_files:
         files = ", ".join(path[:160] for path in execution_state.changed_files[-4:])
         fields.append(f"Recorded changes: {files}.")
         if not verification_evidence(execution_state.verification_results, [])[1]:
             fields.append("Current acceptance verification is outstanding.")
+            fields.append("Missing verification: a current check of the changed behavior.")
     elif fields:
         fields.append("No source mutation has been applied.")
     return " ".join(fields)

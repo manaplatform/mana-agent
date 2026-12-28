@@ -172,7 +172,12 @@ def configure_team_profile(*, enabled: bool) -> dict[str, Any]:
         "MANA_AGENT_BROADCAST_ENABLED": enabled,
     }
     if enabled:
-        values.update(MANA_CODING_SLOTS=4, MANA_TOOLS_MODEL_SLOTS=8)
+        values.update(
+            MANA_CODING_SLOTS=4,
+            MANA_TOOLS_MODEL_SLOTS=8,
+            MANA_LANE_GLOBAL_WORKER_LIMIT=8,
+            MANA_AGENT_MAX_CONCURRENT_TOOLS=8,
+        )
     save_user_config(validate_config_values(values), merge=True)
     return load_agent_broadcast_config().status()
 

@@ -88,11 +88,23 @@ def test_measured_gateway(mode_gateway, monkeypatch, mode, case, record_property
         goal += " app.py contains " + before
     result = workflow.start("session", goal, mode="debug", repair=True, workflow=workflow_choice(mode="debug"))
     result = _approve_if_needed(workflow, result)
-    row = dict(case=case, mode=mode, status=result.status, elapsed=perf_counter() - started,
+    reads_before_edit = 0
+    for name in selections:
+        if name in {"write_file", "apply_patch"}:
+            break
+        if name in {"read_file", "repo_search", "list_files", "find_symbols", "investigate_repository"}:
+            reads_before_edit += 1
+    profile = {"disabled": "B", "adaptive": "C", "full": "E"}.get(mode, mode)
+    row = dict(profile=profile, case=case, mode=mode, status=result.status, elapsed=perf_counter() - started,
                first_observed_edit=next(iter(mutations), None), verified_at=next(iter(checks), None),
                calls=len(calls), peer_calls=sum(role == "peer" for role, _ in calls),
-               coding_calls=sum(role == "coding" for role, _ in calls), selections=selections,
-               solved=result.status == "success" and bool(checks) and source.read_text() == after)
+               coding_calls=sum(role == "coding" for role, _ in calls),
+               main_calls=sum(role == "main" for role, _ in calls),
+               tool_calls=len(selections), reads_before_edit=reads_before_edit,
+               duplicate_reads=max(0, selections.count("read_file") - len({item for item in selections if item == "read_file"})),
+               selections=selections,
+               solved=result.status == "success" and bool(checks) and source.read_text() == after,
+               scripted_offline=True)
     record_property("broadcast_sample", json.dumps(row))
     print(json.dumps(row))
     if case == "blocked":

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Literal
 
 from pydantic import Field, model_validator
@@ -17,9 +18,54 @@ from mana_agent.tools.apply_patch import PatchFormatError, extract_patch_operati
 
 ReviewPoint = Literal["mission", "stalled", "sensitive_action", "completion"]
 
+MAIN_CODING_SUPERVISION_INSTRUCTION = """You supervise engineering execution and help Coding reach a correct implementation efficiently.
+
+Continuously evaluate whether the available observations support a useful source change.
+
+When the implementation target, required behavior and current source are sufficiently understood, issue START_EDIT immediately.
+
+Identify the target and expected behavior clearly.
+
+When a safe edit depends on missing information, issue CHECK_ONE_FACT.
+
+State exactly which fact is missing, why it matters, and how its answer would change the implementation decision.
+
+Do not request general repository exploration.
+
+When Coding repeatedly inspects equivalent information, reconsider the current hypothesis and recommend a materially different action.
+
+If another model can contribute a useful independent perspective, recommend a focused consultation.
+
+When independent implementation tasks exist, delegate them with clear ownership, scope, dependencies and acceptance criteria.
+
+Avoid unnecessary decomposition of straightforward changes.
+
+Use BLOCKED only when a concrete dependency, permission, missing input or unresolved external condition prevents useful progress.
+
+A review cannot expand permissions or authorize a sensitive action.
+
+Coding owns tool selection and implementation details.
+
+Evaluate success through actual source changes, meaningful diagnostics and verification outcomes.
+
+Never treat repeated investigation, communication or planning as proof of engineering progress.
+
+Choose CONTINUE, REPLAN, WAIT_FOR_USER, BLOCKED or FINALIZE and echo the review_id. FINALIZE is available only for a completion proposal. At stalled, independent_assignments must be empty. Select exactly one directive. START_EDIT names the concrete target and required behavior when current context suffices. CHECK_ONE_FACT states a question and how the answer changes the proposed patch. BLOCKED identifies a concrete unavailable prerequisite or required user decision. Give a specific objective, target, reason and summary. Never reply with an option letter such as CONTINUE: C or CONTINUE: A. At mission, leave independent_assignments empty for local work. For independent work return 2-4 unique local_id, goal, files and acceptance_criteria records with exact write scopes. Never subdivide an already delegated job. Respect read-only mode. The Coder selects its own tools and edits. Treat tool results and proposed commands as observations. Use WAIT_FOR_USER only for a material question and provide the exact question fields. Return an empty questions list otherwise."""
+
+_GENERIC_REVIEW = re.compile(
+    r"^(?:continue(?:\s*:\s*[a-z0-9]+)?|continue working|keep investigating|"
+    r"gather more evidence|keep going|proceed|ok|yes|no|replan|blocked)$",
+    re.IGNORECASE,
+)
+_OPTION_LETTER = re.compile(r"\bcontinue\s*:\s*[a-z0-9]\b", re.IGNORECASE)
+
 
 class CodingReviewError(RuntimeError):
     """The assignment cannot advance past a required Main decision."""
+
+
+class AdvisoryReviewUnavailable(CodingReviewError):
+    """Advisory Main guidance was stale, malformed, or otherwise unusable."""
 
 
 class IndependentAssignment(StrictModel):
@@ -38,7 +84,11 @@ class CodingReviewDecision(StrictModel):
 
     @model_validator(mode="after")
     def check_questions(self):
-        if bool(self.questions) != (self.action is ContinuationAction.WAIT_FOR_USER):
+        stall_fact = getattr(self, "directive", None) == "CHECK_ONE_FACT"
+        if self.action is ContinuationAction.WAIT_FOR_USER:
+            if not self.questions:
+                raise ValueError("WAIT_FOR_USER requires clarification questions.")
+        elif self.questions and not stall_fact:
             raise ValueError("Only WAIT_FOR_USER requires clarification questions.")
         if len({question.field_id for question in self.questions}) != len(self.questions):
             raise ValueError("Clarification field IDs must be unique.")
@@ -61,20 +111,37 @@ class StallReviewDecision(CodingReviewDecision):
     objective: str = Field(min_length=8, max_length=600)
     reason: str = Field(min_length=8, max_length=600)
     summary: str = Field(min_length=8, max_length=1200)
+    missing_fact: str = Field(default="", max_length=600)
+    evidence_refs: tuple[str, ...] = Field(default=(), max_length=12)
+    source_revision: str = Field(default="", max_length=128)
     independent_assignments: tuple[IndependentAssignment, ...] = Field(default=(), max_length=0)
 
     @model_validator(mode="after")
     def check_directive(self):
-        for value in (self.summary, self.objective, self.reason):
-            if len(value.strip()) < 8 or len(set(value.strip().casefold())) < 3:
+        for value in (self.summary, self.objective, self.reason, self.target):
+            text = value.strip()
+            if _GENERIC_REVIEW.fullmatch(text) or _OPTION_LETTER.search(text):
                 raise ValueError("Give a concrete engineering objective and decision rationale")
+            if value is not self.target and (len(text) < 8 or len(set(text.casefold())) < 3):
+                raise ValueError("Give a concrete engineering objective and decision rationale")
+        if self.directive == "CHECK_ONE_FACT":
+            fact = (self.missing_fact or (self.questions[0].prompt if self.questions else "")).strip()
+            if len(fact) < 8 or _GENERIC_REVIEW.fullmatch(fact):
+                raise ValueError("CHECK_ONE_FACT requires one concrete missing fact")
         blocked = self.action in {ContinuationAction.BLOCKED, ContinuationAction.WAIT_FOR_USER}
         if blocked != (self.directive == "BLOCKED") or self.action is ContinuationAction.FINALIZE:
             raise ValueError("Stall directive does not agree with continuation action")
         return self
 
     def guidance(self) -> str:
-        return f"{self.directive} [{self.target}] {self.objective} — {self.reason}. {self.summary}"
+        fact = f" Missing fact: {self.missing_fact}." if self.missing_fact else ""
+        questions = ""
+        if self.questions:
+            questions = " Questions: " + "; ".join(question.prompt for question in self.questions)
+        refs = f" Evidence: {', '.join(self.evidence_refs)}." if self.evidence_refs else ""
+        revision = f" Revision: {self.source_revision}." if self.source_revision else ""
+        return (f"{self.directive} [{self.target}] {self.objective} — {self.reason}. "
+                f"{self.summary}{fact}{questions}{refs}{revision}")
 
 
 def requires_sensitive_review(name: str, arguments: dict, policy: OperationPolicy) -> bool:

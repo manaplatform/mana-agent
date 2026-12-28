@@ -45,6 +45,7 @@ class BackgroundCodingReview:
         self._points: dict[str, str] = {}
         self._observations: dict[str, dict] = {}
         self._delivered: set[str] = set()
+        self._queued: dict[str, dict] = {}
         self._cursor = 0
         self._closed = False
 
@@ -56,6 +57,13 @@ class BackgroundCodingReview:
             existing = self._futures.get(key)
             if existing is not None:
                 return existing
+            if point in ADVISORY_POINTS and any(
+                    self._points.get(item) == point and not future.done()
+                    for item, future in self._futures.items()):
+                self._queued[point] = observation
+                latest = self._latest(point)
+                if latest is not None:
+                    return latest
             context = copy_context()
             future = self._executor.submit(context.run, self._run, point, observation, key)
             self._futures[key] = future
@@ -86,6 +94,7 @@ class BackgroundCodingReview:
 
     def drain(self) -> list[tuple[str, CodingReviewDecision]]:
         self._collect_done()
+        self._start_queued()
         ready = self._ingest_broadcast()
         with self._lock:
             seen = {decision.review_id for _, decision in ready}
@@ -141,7 +150,18 @@ class BackgroundCodingReview:
             "coding_task_id": self.coding_task_id,
             "task_id": self.task_id,
         })
-        decision = self._review(point, observation)
+        try:
+            decision = self._review(point, observation)
+        except Exception:
+            if point in ADVISORY_POINTS:
+                logger.debug("Advisory Main review did not produce usable guidance", exc_info=True)
+                self._publish("review.unavailable", {
+                    "point": point,
+                    "coding_task_id": self.coding_task_id,
+                    "task_id": self.task_id,
+                })
+                raise
+            raise
         self._publish("review.decided", {
             "point": point,
             "coding_task_id": self.coding_task_id,
@@ -156,11 +176,21 @@ class BackgroundCodingReview:
     def _collect_done(self) -> None:
         with self._lock:
             failed = [
-                future for future in self._futures.values()
+                (key, future) for key, future in self._futures.items()
                 if future.done() and not future.cancelled() and future.exception() is not None
             ]
-        for future in failed:
+        for key, future in failed:
+            if self._points.get(key) in ADVISORY_POINTS:
+                continue
             future.result()
+
+    def _start_queued(self) -> None:
+        with self._lock:
+            queued = dict(self._queued)
+            self._queued.clear()
+        for point, observation in queued.items():
+            if not self.in_flight(point):
+                self.start(point, observation)
 
     def _ingest_broadcast(self) -> list[tuple[str, CodingReviewDecision]]:
         try:

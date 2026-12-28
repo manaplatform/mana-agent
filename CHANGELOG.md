@@ -6,6 +6,14 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-28 — Tighten Main stall review, Coding prompts, slot ownership, and
+  recovery so realtime DEBUG cannot linger on repeated reads after source is
+  ready. Advisory reviews no longer terminate authorized coding, stale guidance
+  cannot override a newer mutation, and consult/Tools calls bind to the selected
+  slot model. User verification is
+  `python -m pytest -q tests/gateway/test_coding_performance_regressions.py tests/gateway/test_multidimensional_broadcast.py tests/gateway/test_debug_plan_mode_contract.py -k 'main_coding_review or stall or four_jobs or recorded_read' tests/evals/test_broadcast_comparison.py`.
+  [Broadcast runbook](docs/multidimensional-agent-broadcast.md).
+
 - 2026-12-28 — Keep Main mission review on the CodingReviewDecision schema.
   Stall directives stay on stalled reviews only, mission reviews may use one
   bounded repair, and invalid decisions report the failed schema fields.

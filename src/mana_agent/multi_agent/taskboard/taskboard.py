@@ -948,6 +948,16 @@ class TaskBoard:
         task.updated_at = utc_now()
         self._record("task.assigned", {"task_id": task_id, "agent_id": agent_id})
         self.save()
+        try:
+            from mana_agent.multi_agent.communication.broadcast import publish_board_change
+            publish_board_change(
+                root=self.store.root if hasattr(self.store, "root") else ".",
+                producer="taskboard", topic="task", event_type="task.assigned",
+                task_id=task_id, root_task_id=task.root_task_id or task_id,
+                payload={"agent_id": agent_id},
+            )
+        except Exception:
+            pass
 
     def assign_subagent(self, task_id: str, subagent_id: str) -> None:
         task = self.get_task(task_id)

@@ -6,6 +6,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextvars import copy_context
 from dataclasses import dataclass, field
 from threading import RLock
+from time import sleep
 from typing import Any, Callable
 
 from mana_agent.config.agent_broadcast import load_agent_broadcast_config
@@ -88,6 +89,14 @@ class CodingPool:
             return None
         return self.claim(task_id)
 
+    def slot_for_agent(self, agent_id: str) -> CodingSlot | None:
+        with self._lock:
+            return next((slot for slot in self.capacity.coding if slot.agent_id == agent_id), None)
+
+    def slot_for_task(self, task_id: str) -> CodingSlot | None:
+        with self._lock:
+            return next((slot for slot in self.capacity.coding if slot.busy_task_id == task_id), None)
+
     def status(self) -> dict[str, Any]:
         return {
             "coding_slots": [slot.__dict__ for slot in self.capacity.coding],
@@ -116,33 +125,56 @@ class CodingPool:
         if not limit:
             return {}
         results, running = {}, {}
+        idle_rounds = 0
         with ThreadPoolExecutor(max_workers=limit) as executor:
-            while pending or running:
-                for task_id in list(pending):
-                    if len(running) >= limit:
+            try:
+                while pending or running:
+                    for task_id in list(pending):
+                        if len(running) >= limit:
+                            break
+                        earlier = list(pending)[:list(pending).index(task_id)]
+                        if any(conflicts(task_id, other) for other in [*running.values(), *earlier]):
+                            continue
+                        preferred = assigned.get(task_id)
+                        slot = self.claim(task_id, agent_id=preferred)
+                        if slot is None and not preferred:
+                            slot = self.reassign_unclaimed(task_id, lease_held=False)
+                        if slot is None:
+                            continue
+                        try:
+                            with self._lock:
+                                self.capacity.active_model_calls += 1
+                            running[executor.submit(copy_context().run, pending.pop(task_id))] = task_id
+                        except BaseException:
+                            self.release(task_id)
+                            with self._lock:
+                                self.capacity.active_model_calls = max(0, self.capacity.active_model_calls - 1)
+                            raise
+                    if not running:
+                        if pending:
+                            idle_rounds += 1
+                            if idle_rounds > 500:
+                                raise RuntimeError("Queued coding assignments could not acquire a slot")
+                            sleep(0.01)
+                            continue
                         break
-                    earlier = list(pending)[:list(pending).index(task_id)]
-                    if any(conflicts(task_id, other) for other in [*running.values(), *earlier]):
-                        continue
-                    slot = self.claim(task_id, agent_id=assigned.get(task_id))
-                    if slot is None:
-                        continue
-                    try:
-                        running[executor.submit(copy_context().run, pending.pop(task_id))] = task_id
-                    except BaseException:
-                        self.release(task_id)
-                        raise
-                if not running:
-                    raise RuntimeError("No eligible coding owner for queued assignments")
-                completed, _ = wait(running, return_when=FIRST_COMPLETED)
-                for future in completed:
-                    task_id = running.pop(future)
-                    try:
-                        results[task_id] = future.result()
-                    except Exception as exc:
-                        results[task_id] = {"ok": False, "error": str(exc)}
-                    finally:
-                        self.release(task_id)
+                    idle_rounds = 0
+                    completed, _ = wait(running, return_when=FIRST_COMPLETED)
+                    for future in completed:
+                        task_id = running.pop(future)
+                        try:
+                            results[task_id] = future.result()
+                        except Exception as exc:
+                            results[task_id] = {"ok": False, "error": str(exc)}
+                        finally:
+                            self.release(task_id)
+                            with self._lock:
+                                self.capacity.active_model_calls = max(0, self.capacity.active_model_calls - 1)
+            finally:
+                for task_id in list(running.values()):
+                    self.release(task_id)
+                with self._lock:
+                    self.capacity.active_model_calls = 0
         return results
 
 

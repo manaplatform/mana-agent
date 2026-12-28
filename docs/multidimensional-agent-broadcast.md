@@ -15,14 +15,21 @@ may overlap while overlapping file scopes wait in admission order.
 The native supervisor still checks sensitive operations and completion.
 
 Stalled reviews use START_EDIT, CHECK_ONE_FACT or BLOCKED with a target,
-objective, reason and summary. Mission reviews keep the CodingReviewDecision
-fields and do not return those stall directives. Only mission reviews may
-split the task.
+objective, reason and summary. CONTINUE: C, CONTINUE: A, and other generic
+stall replies are rejected. CHECK_ONE_FACT must name one missing fact.
+Mission reviews keep the CodingReviewDecision fields and do not return those
+stall directives. Only mission reviews may split the task.
+Advisory review failures do not stop authorized Coding work. A stale advisory
+decision is discarded when the source revision changes, and Main can review
+again without waiting for a new recovery episode.
 Re-evaluate when a relevant target arrives during recovery. Peer replies
 are delivered between decisions. Use wait_for_first only if no useful work
-can continue in parallel. A selected peer is routed under its own role.
-The tool interpreter uses a scoped settled receipt. Actual executions
-remain with ToolRunner. Slots are capacity, not guaranteed simultaneous calls.
+can continue in parallel. A selected peer is routed under its registered
+slot identity and configured model. Peers receive the authorized evidence
+references from the request and may cite only those refs.
+The tool interpreter uses a scoped settled receipt and the requested Tools
+slot. Actual executions remain with ToolRunner. Slots are capacity, not
+guaranteed simultaneous calls.
 
 ## Defaults and activation
 
@@ -103,6 +110,7 @@ Scripted, no paid inference:
 ```bash
 python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k main_coding_review
 python -m pytest -q tests/multi_agent/test_consultation.py tests/gateway/test_multidimensional_broadcast.py tests/coding/test_adaptive_progress.py
+python -m pytest -q tests/gateway/test_coding_performance_regressions.py
 python -m pytest -q -s tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_multidimensional_broadcast.py tests/evals/test_broadcast_comparison.py -k measured_gateway
 ```
 
