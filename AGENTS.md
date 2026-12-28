@@ -128,10 +128,15 @@ scoped operations. Credit comes from settled, goal-relevant observations.
 In native coding, ground progress in settled, goal-relevant observations. A
 different relevant source range or relationship can advance investigation at
 the same file revision. Compare repeated actions by observed state and
-information gain. Treat a mutation receipt as an observed source change.
-Correctness requires current independent verification. Pending approvals,
-transient external failures, and authorized operations still in flight are
-lifecycle observations.
+information gain. In write-capable realtime AUTO and DEBUG, record information
+gain and decision readiness separately from implementation, diagnostics, and
+verification. A settled parallel group counts as one model decision. Fresh
+source ranges and scoped absence can add information while an engineering
+stall persists. Reuse one checkpointed recovery episode and give the model
+specific feedback as the stall continues. Treat a mutation receipt as an
+observed source change. Completion requires current independent verification.
+Pending approvals, transient external failures, and authorized operations
+still in flight are lifecycle observations.
 
 Keep evidence gathering demand-driven within the existing loop. The model
 chooses tools and capabilities during recovery. Preserve validated results,

@@ -6,6 +6,12 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-28 — Give realtime Internal AUTO and DEBUG current exact source
+  coverage and track engineering outcomes separately from investigation.
+  Preserve recovery across repeated inspection and surface the relevant
+  receipts in the existing Coder and Main flow. User verification is
+  `python -m pytest -q tests/gateway/test_coding_loop_replay.py tests/coding/test_adaptive_progress.py`.
+  [Paired measurement and broader checks](docs/regressions/unified-adaptive-coding.md#offline-replay-of-implementation-readiness-and-recovery).
 - 2026-12-28 — Reconcile normal nonzero exits from validated direct Coding
   searches when complete checkout observations show no mutation. Keep the
   search failure and transactional receipt available and run the existing

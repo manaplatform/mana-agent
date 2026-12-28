@@ -236,7 +236,7 @@ class CodingEvidenceTools:
                     if record.usable and record.sources:
                         source = record.sources[0]
                         rows.append({"tool": tool, "index": index, "reused": True, "evidence": [saved_ref],
-                                     "result": {**metadata, "content": source.excerpt}})
+                                     "result": {**metadata, "content": source.excerpt, "coverage": "excerpt"}})
                         continue
                 pending.append((index, key, tool, args))
 
@@ -277,8 +277,11 @@ class CodingEvidenceTools:
                             **question, "receipts": dict(list(receipts.items())[-100:]),
                         }})
             remaining = max(0, self.remaining()) if self.remaining is not None else None
-            emit_activity("coding.progress", title="Repository investigation returned", status="success",
-                operation_id=f"{call_id}:evidence", metadata={"reused_evidence": reused, "tool_budget_remaining": remaining})
+            failures = sum(not row["result"].get("ok") for row in rows)
+            emit_activity("coding.progress", title="Scoped inspection settled",
+                summary=f"{len(rows) - failures} completed, {failures} failed, {reused} reused",
+                status="warning" if failures else "success", operation_id=f"{call_id}:evidence",
+                metadata={"reused_evidence": reused, "tool_budget_remaining": remaining})
             return {"ok": True, "remaining": remaining,
                     "observations": sorted(rows, key=lambda row: row["index"]),
                     "gap": question["objective"] if any(not row["result"].get("ok") for row in rows) else ""}

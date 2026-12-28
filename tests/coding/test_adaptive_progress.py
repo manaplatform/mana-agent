@@ -92,6 +92,83 @@ def test_edit_ready_source_does_not_suppress_other_relevant_observations(tmp_pat
     assert not resumed.actionable_source(tmp_path)
 
 
+@pytest.mark.parametrize("tool", ["read_file", "read_symbol", "batch_read_files", "repo_batch_read",
+                                  "investigate_repository", "context_read_artifact", "retrieve_repository_evidence"])
+def test_current_exact_source_has_the_same_readiness_across_receipts(tmp_path, tool):
+    from mana_agent.repository_evidence.observations import read_source
+
+    (tmp_path / "app.py").write_text("first = 1\nsecond = 2\n")
+    current = read_source(tmp_path, "app.py", start_line=2, end_line=2)
+    if tool == "investigate_repository":
+        receipt = {"ok": True, "observations": [{"tool": "read_file", "result": current}]}
+    elif tool in {"batch_read_files", "repo_batch_read", "retrieve_repository_evidence"}:
+        receipt = {"ok": True, "files": [current]}
+    else:
+        receipt = current
+    progress = AdaptiveProgress()
+    progress.observe_source_context(tool, receipt, targets={"app.py"})
+    assert progress.actionable_source(tmp_path)
+    assert progress.edit_ranges == {"app.py": [[2, 2]]}
+    restored = AdaptiveProgress.restore(progress.checkpoint())
+    assert restored.edit_ranges == progress.edit_ranges
+    assert not restored.actionable_source(tmp_path, scope=("other.py",))
+
+
+@pytest.mark.parametrize("change", ["preview", "truncated", "historical", "missing-revision", "failed"])
+def test_nested_excerpts_and_unqualified_results_cannot_establish_readiness(tmp_path, change):
+    from mana_agent.repository_evidence.observations import read_source
+
+    (tmp_path / "app.py").write_text("value = 1\n")
+    row = read_source(tmp_path, "app.py")
+    if change == "preview":
+        row["preview"] = row.pop("content")
+    elif change == "truncated":
+        row["truncated"] = True
+    elif change == "historical":
+        row["freshness"] = "historical"
+    elif change == "missing-revision":
+        row.pop("source_revision")
+    else:
+        row["ok"] = False
+    progress = AdaptiveProgress()
+    progress.observe_source_context("investigate_repository", {
+        "ok": True, "observations": [{"tool": "read_file", "result": row}],
+    }, targets={"app.py"})
+    assert not progress.actionable_source(tmp_path)
+
+
+def test_fresh_parallel_ranges_and_scoped_absence_preserve_an_engineering_stall(tmp_path):
+    from mana_agent.repository_evidence.observations import read_source
+
+    (tmp_path / "app.py").write_text("config = 1\n" * 15)
+    progress = AdaptiveProgress()
+    scope = {"goal": "Fix app.py", "targets": {"app.py"}}
+    for turn in range(1, 7):
+        observations = []
+        for line in (2 * turn - 1, 2 * turn):
+            result = read_source(tmp_path, "app.py", start_line=line, end_line=line)
+            observations.append(progress.assess("read_file", {"path": "app.py", "start_line": line}, result, **scope))
+            progress.observe_source_context("read_file", result, targets=scope["targets"])
+        assert all(row.meaningful for row in observations)
+        progress.advance_engineering(observations, 2, inspecting=True, target_located=turn == 1, outcome=())
+    assert progress.recovering
+    assert progress.decision_counts == {"settled": 6, "inspection": 6, "information": 6, "target_readiness": 1}
+    assert progress.edit_ranges == {"app.py": [[1, 12]]}
+    restored = AdaptiveProgress.restore(progress.checkpoint())
+    for query in ("missing_one", "missing_two"):
+        absence = restored.assess("repo_search", {"query": query, "paths": ["app.py"]},
+                                  {"ok": True, "search_status": "no_matches"}, **scope)
+        assert absence.meaningful
+        restored.advance_engineering([absence], 2, inspecting=True, target_located=False, outcome=())
+    assert absence.repetition == ("repeated_absence_in_same_scope",)
+    inconclusive = restored.assess("read_file", {"path": "other.py"}, {"ok": True}, **scope)
+    restored.advance_engineering([inconclusive], 2, inspecting=True, target_located=False, outcome=())
+    assert restored.recovering and restored.decisions_without_outcome == 9
+    assert restored.advance_engineering([absence], 2, inspecting=False, target_located=False,
+                                        outcome={"diagnostic"}) is None
+    assert not restored.recovering and restored.decisions_without_outcome == 0
+
+
 @pytest.mark.parametrize("name", ["repo_batch_search", "batch_search_files"])
 def test_batch_search_scores_the_returned_member_against_its_selected_scope(name):
     progress = AdaptiveProgress(edit_sources={"app.py": [0, 0, 0, 0, 0]})

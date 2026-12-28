@@ -437,7 +437,7 @@ Decision rules:
 
 Step rules:
 - Steps must be concrete, executable, ordered, and non-redundant.
-- Gather repository-local evidence before edits.
+- Identify missing repository context that affects a proposed edit. Reuse current observations already available.
 - Include at least one verify-oriented step when edits are expected.
 - Define a clear `success_signal` for every step.
 - Define a bounded `fallback` for every step.

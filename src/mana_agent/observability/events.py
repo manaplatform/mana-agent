@@ -192,6 +192,7 @@ _CODES = {
     **dict.fromkeys(("missing_dependency", "prerequisite_failed", "timeout", "lease_loss"), FailureCategory.ENVIRONMENT_FAILURE),
     **dict.fromkeys(("provider_error", "inference_timeout", "rate_limited", "authentication_failed"), FailureCategory.PROVIDER_FAILURE),
     "no_progress": FailureCategory.NO_PROGRESS,
+    "no_engineering_progress": FailureCategory.NO_PROGRESS,
     "planning_failure": FailureCategory.PLANNING_FAILURE,
     "recovery_exhausted": FailureCategory.RECOVERY_EXHAUSTED,
 }
@@ -240,11 +241,12 @@ def _coding_measurements(value):
         if type(value.get(key)) is bool:
             fields[key] = value[key]
     for key in ("evidence_lookup_ms", "evidence_refresh_ms", "time_to_first_edit_ms",
-                "time_to_first_successful_mutation_ms"):
+                "time_to_first_successful_mutation_ms", "evidence_processing_ms", "recovery_processing_ms",
+                "host_context_ms"):
         if (measurement := _number(value.get(key))) is not None:
             fields[key] = measurement
     for key in ("evidence_files_reused", "evidence_files_refreshed", "redundant_reads_avoided",
-                "investigation_calls", "model_requests_before_first_edit"):
+                "investigation_calls", "model_requests_before_first_edit", "source_ranges_reused"):
         if (measurement := _number(value.get(key), integer=True)) is not None:
             fields[key] = measurement
     reason = value.get("evidence_reason")

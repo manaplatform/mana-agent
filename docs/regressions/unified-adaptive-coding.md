@@ -56,6 +56,68 @@ compare the reported slow case using equivalent controlled inputs. Capture
 the elapsed scan time and the argument assertions together. The scripted
 gateway cases check the orchestration and do not measure live scan latency.
 
+## Offline replay of implementation readiness and recovery
+
+In the starting checkout, `AdaptiveProgress.advance()` cleared a stall on
+any meaningful observation. A new range could keep a write assignment in
+inspection, even with enough current source to select a change. Compound
+investigation could earn information credit from its nested reads, while
+readiness only recognized direct read tools. The default shadow utility
+ranking recorded the signal without exposing readiness to the Coder. Main's
+extended inspection trigger could observe part of this symptom independently
+of the generic progress reset.
+
+The repair keeps progress by receipt and by Coder decision. Twelve distinct
+lines read in six parallel groups still add information. Without an
+engineering outcome, the groups can also establish a continuing stall. A
+scope or source change invalidates its affected exact ranges. A true
+dependency discovery or diagnostic can still guide the model's next action.
+There is one recovery episode for a continuing stall and one initial Main
+escalation. Follow-up feedback uses the context and outcomes already observed.
+
+The replay uses the normal Internal gateway, separate offline Main and Coder
+fixtures, exact approvals for the fixture checks, and real Python behavior
+checks in temporary workspaces. The Coder fixture chooses an edit after it
+receives the relevant readiness or recovery observation. Its bounded read
+sequence gives the baseline a chance to finish the same assignment. It
+tests the feedback path. It cannot predict how a provider model will react.
+The fixture also exercises a write before a later dependency read, a failed
+acceptance check followed by another edit, and twelve read-only inspections.
+
+Use the same fixture against the baseline and proposed checkout. Run these
+commands from the repository with the test environment active.
+
+```sh
+baseline_dir=$(mktemp -d)/baseline
+git worktree add --detach "$baseline_dir" 315695bdd6a7c1949078d6168c0673e9193d3b45
+cp tests/gateway/test_coding_loop_replay.py "$baseline_dir/tests/gateway/"
+(cd "$baseline_dir" && MANA_CODING_REPLAY_BASELINE=1 python -m pytest -q -s tests/gateway/test_coding_loop_replay.py)
+python -m pytest -q -s tests/gateway/test_coding_loop_replay.py
+```
+
+Save the `CODING_LOOP_REPLAY` JSON rows from each run. Count Coder requests
+at edit selection and Main reviews separately. Confirm the resulting source
+and the supervisor's acceptance receipt before comparing completion times.
+The JSON also reports useful operation and diagnostic timing, tool and
+provider fixture timing, repeated observations, range reuse, recovery, and
+estimated fixture tokens. New timing fields show `null` where the baseline
+had no corresponding instrumentation. Token estimates count fixture text
+and tool calls and carry no provider billing claim.
+
+The runtime checks cover current exact source from direct, batch, nested, and
+retained reads, rejection of previews and stale ranges, source projection
+through a native provider adapter in every utility mode, current check
+receipts, and exact resumption after approval.
+
+```sh
+python -m pytest -q tests/coding/test_adaptive_progress.py tests/coding/test_scoped_evidence_tools.py tests/test_internal_coding_engine_workflow.py tests/gateway/test_debug_plan_mode_contract.py tests/test_parallel_tool_scheduler.py tests/test_prompts_contract.py tests/coding/test_tool_runner_execution.py tests/coding/test_verification_diagnostics.py
+```
+
+The reviewed reference was `9b3a5550`. The paired baseline is `315695bd`
+so Main review and read-only search reconciliation are represented on both
+sides. Keep provider behavior and live latency marked unverified until a
+representative matched run has an approved provider, model, and spending cap.
+
 ## Revision-based file evidence
 
 At the file-evidence baseline, one read could maintain evidence before and

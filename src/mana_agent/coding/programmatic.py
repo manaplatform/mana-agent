@@ -560,11 +560,11 @@ class ToolExecutionDispatcher:
                     })
             compact = getattr(self, "compact_results", False)
             observation = model_result(result, self.runner.authority, compact=compact)
-            if (count_admitted and self.read_cache is not None
-                    and name in {"read_file", "read_symbol", "repo_batch_read", "batch_read_files"}):
-                for row in result.result.get("files", [result.result]):
-                    if isinstance(row, dict):
-                        self.read_cache.remember_source(row)
+            if count_admitted and self.read_cache is not None and name != INVESTIGATE:
+                from mana_agent.repository_evidence.observations import exact_source_rows
+
+                for row in exact_source_rows(name, result.result):
+                    self.read_cache.remember_source(row)
             if (compact and name == "repo_search" and str(arguments.get("query", "")).isidentifier()
                     and not arguments.get("regex") and len(observation.get("matches") or ()) > 1
                     and self.is_tool_allowed("find_symbols")):

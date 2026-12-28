@@ -232,6 +232,38 @@ def source_rows(result: dict):
             yield from (row for row in rows if isinstance(row, dict) and "source_evidence" in row)
 
 
+def exact_source_rows(tool: str, result: dict):
+    """Yield complete returned ranges from admitted reads, keeping search previews separate."""
+    from mana_agent.repository_evidence.models import supported_observation
+
+    if result.get("model_context_truncated") or result.get("stale"):
+        return
+    if tool == "investigate_repository":
+        for observation in result.get("observations") or ():
+            if isinstance(observation, dict) and isinstance(payload := observation.get("result"), dict):
+                child = observation.get("tool")
+                if isinstance(child, str) and child in FILE_EVIDENCE_READS:
+                    yield from exact_source_rows(child, payload)
+        return
+    if tool not in FILE_EVIDENCE_READS and tool not in {"context_read_artifact", "retrieve_repository_evidence"}:
+        return
+    for row in source_rows(result):
+        stamp = row.get("source_evidence")
+        revision, content = row.get("source_revision"), row.get("content")
+        if (not isinstance(stamp, dict) or not supported_observation(row)
+                or not isinstance(stamp.get("sha256"), str) or len(stamp["sha256"]) != 64
+                or row.get("truncated") or row.get("model_context_truncated") or row.get("coverage") == "excerpt"
+                or not isinstance(revision, (list, tuple)) or len(revision) != 5
+                or not all(type(value) is int for value in revision) or not isinstance(content, str)):
+            continue
+        start, end = stamp.get("start_line"), stamp.get("end_line")
+        if (type(start) is int and type(end) is int and 0 < start <= end
+                and len(content.splitlines()) == end - start + 1):
+            yield row
+        elif row.get("complete") is True and row.get("total_lines") == 0 and content == "":
+            yield row
+
+
 def project_source_observations(result: dict) -> dict:
     """Keep independent supported rows and the tool receipt when discovery is incomplete."""
     projected = dict(result)

@@ -316,6 +316,63 @@ def test_model_can_choose_investigation_first_and_search_after_edit(mode_gateway
     assert set(outcome.data["changed_files"]) == {"app.py", "dependency.py"}
 
 
+@pytest.mark.parametrize("utility_mode", ["disabled", "shadow", "advisory"])
+def test_native_provider_receives_nested_source_readiness(mode_gateway, monkeypatch, utility_mode):
+    from mana_agent.coding.facade import UnifiedCodingAgentFacade
+    from mana_agent.coding.internal_engine import InternalCodingEngine
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+    from mana_agent.llm.capabilities import ModelProfile, observation
+    from mana_agent.llm.engine import NativeLLMEngine
+    from mana_agent.llm.messages import ToolCall
+
+    gateway, workflow = mode_gateway
+    monkeypatch.setenv("MANA_TOOL_UTILITY_MODE", utility_mode)
+    requests = []
+    selections = [
+        ("investigate_repository", {"objective": "Locate the current line", "paths": ["app.py"],
+                                    "requests": [{"tool": "read_file", "path": "app.py"}]}),
+        ("write_file", {"path": "app.py", "content": "fixed\n"}),
+        (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
+        (CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Current app.py was verified."}),
+    ]
+
+    class Adapter:
+        async def generate(self, request):
+            index = len(requests)
+            requests.append(request)
+            if index == 1:
+                observation = next(json.loads(m.content) for m in request.messages if m.tool_call_id == "ready-0")
+                assert observation["observations"][0]["result"]["content"] == "before\n"
+                assert "app.py: lines 1–1 at the current revision" in observation["implementation_readiness"]
+            name, arguments = selections[index]
+            return ModelResponse(tool_calls=[ToolCall(id=f"ready-{index}", name=name, args=arguments)])
+
+    profile = ModelProfile(provider="openai", model_id="test-model", facts={
+        name: observation(value, source="provider", confidence=1) for name, value in {
+            "tool_calling": True, "input_text": True, "output_text": True,
+            "context_window": 65536, "max_output_tokens": 1024,
+        }.items()
+    })
+    model = NativeLLMEngine(provider="openai", model="test-model", api_key="fixture",
+                            base_url="https://example.invalid", endpoint="responses", adapter=Adapter())
+    monkeypatch.setattr(model, "profile", lambda *_args, **_kwargs: profile)
+
+    async def verify(root, _command, *, task_id):
+        assert (root / "app.py").read_text() == "fixed\n"
+        return {"passed": True, "exit_code": 0, "output": "checked"}
+
+    monkeypatch.setattr("mana_agent.gateway.mode_workflow.run_checkout_verification", verify)
+    gateway._coding_agent = UnifiedCodingAgentFacade(
+        repo_root=gateway.root, default_mode="internal",
+        internal_engine=InternalCodingEngine(provider=model.provider, model=model.model, llm_client=model,
+                                            programmatic_tool_calling_enabled=False),
+    )
+    result = workflow.start("session", "Fix app.py and check the changed behavior", mode="auto", repair=True,
+                            workflow=workflow_choice())
+    assert result.status == "success", result.message
+    assert len(requests) == 4
+
+
 def test_adaptive_coding_recovers_from_missing_source_and_a_rejected_patch(mode_gateway, monkeypatch):
     from mana_agent.coding.facade import UnifiedCodingAgentFacade
     from mana_agent.coding.internal_engine import InternalCodingEngine

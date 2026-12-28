@@ -39,6 +39,34 @@ checkout or task changes during review, the assignment retains its settled
 checkpoint. Resume it in the owning chat after the reported condition is
 resolved.
 
+### Implementation readiness and stalled inspection
+
+Realtime Internal AUTO and DEBUG give the Coder a compact observation of
+current exact source ranges, recent diagnostics, applied changes, and pending
+verification. Scoped direct, batch, compound, and retained reads can establish
+exact coverage with current revision and line-range proof. Search previews and
+evidence excerpts still inform investigation. A change to the source, checkout,
+scope, or objective can invalidate prior readiness. Utility rankings are
+independent of this observation. ToolRunner still validates each selection and
+its authority.
+
+New information can help the model while the assignment is still waiting for
+an edit, a useful diagnostic, or an acceptance result. The runtime tracks
+those outcomes separately and counts a parallel result group as one settled
+model decision. During a persistent stall, the Coder sees the located targets,
+current source and checks, and the results of recent ineffective strategies.
+The existing Main review receives the first escalation for that episode.
+The Coder keeps its authorized tools and can return to investigation when a
+missing fact would affect its decision. Read-only and explicit PLAN workflows
+keep their own progress contracts.
+
+The timing record distinguishes the Coder's edit selection, a successful
+mutation, and verified completion. Provider activity measures request wait and
+provider-context preparation separately. Coding telemetry also records local
+context preparation, evidence processing, retained range reuse, and recovery
+processing. Main mission and reviews have their own request and timing records.
+[Offline replay and regression commands](regressions/unified-adaptive-coding.md#offline-replay-of-implementation-readiness-and-recovery)
+
 ### Checkpoints and verification
 
 Automatic coding recovery selects checkpoints from the current chat. To

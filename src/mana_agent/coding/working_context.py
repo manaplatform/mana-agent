@@ -7,9 +7,10 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from mana_agent.coding.verification_evidence import verification_evidence
 from mana_agent.human_inbox.models import canonical_digest
 from mana_agent.repository_evidence.models import EvidenceRef, has_unknown_evidence, relative_source
-from mana_agent.repository_evidence.observations import source_rows, source_stamps
+from mana_agent.repository_evidence.observations import exact_source_rows, source_rows, source_stamps
 
 
 class CodingContextSelection(BaseModel):
@@ -105,7 +106,7 @@ def read_retained_source(root, reference, selection, *, session_id, repository_i
     """Return a covered, current range from an authorized ToolRunner artifact."""
     from mana_agent.coding.evidence_tools import within_scope
     from mana_agent.context_cost.artifact_store import ArtifactAccessError, ContextArtifactStore
-    from mana_agent.repository_evidence.observations import source_digest
+    from mana_agent.repository_evidence.observations import source_snapshot
 
     store = store if store is not None else ContextArtifactStore()
     try:
@@ -119,7 +120,8 @@ def read_retained_source(root, reference, selection, *, session_id, repository_i
         return None
     if not isinstance(payload, dict) or has_unknown_evidence(payload):
         return None
-    for row in source_rows(payload):
+    rows = exact_source_rows("investigate_repository", payload) if "observations" in payload else source_rows(payload)
+    for row in rows:
         check()
         stamp = row["source_evidence"]
         path = stamp.get("path")
@@ -133,11 +135,16 @@ def read_retained_source(root, reference, selection, *, session_id, repository_i
         if selection.query and selection.query.casefold() not in selected["content"].casefold():
             continue
         try:
-            if selected["sha256"] != source_digest(root, path):
+            snapshot = source_snapshot(root, path)
+            if selected["sha256"] != snapshot.digest:
+                continue
+            current_lines = snapshot.data.decode("utf-8", errors="replace").splitlines(keepends=True)
+            if selected["content"] != "".join(current_lines[selected["start_line"] - 1:selected["end_line"]]):
                 continue
         except (OSError, ValueError):
             continue
-        return {"ok": True, **selected, "reused": True, "freshness": "current", "artifact_ref": reference}
+        return {"ok": True, **selected, "source_revision": list(snapshot.revision),
+                "reused": True, "freshness": "current", "artifact_ref": reference}
     return None
 
 
@@ -309,6 +316,39 @@ def retrieve_coding_context(operation, selection: CodingContextSelection) -> dic
     end = selection.offset + selection.limit
     return {"ok": True, **metadata, "content": raw[selection.offset:end],
             "next_offset": min(end, len(raw)), "has_more": end < len(raw)}
+
+
+def implementation_readiness(progress, execution_state) -> str:
+    """Describe current scoped observations without certifying an edit or granting access."""
+    fields = []
+    for path in list(progress.edit_sources)[-4:]:
+        spans = progress.edit_ranges.get(path, ())[-3:]
+        if spans:
+            covered = ", ".join("empty file" if start == 0 else f"lines {start}–{end}" for start, end in spans)
+            fields.append(f"{path[:160]}: {covered} at the current revision")
+    if fields:
+        fields = ["Current exact source: " + "; ".join(fields) + "."]
+    elif progress.relevant_paths:
+        fields.append("Located targets: " + ", ".join(path[:160] for path in progress.relevant_paths[-4:]) +
+                      ". No current exact range is retained for these targets.")
+    latest = {}
+    if execution_state.verification_results:
+        latest = execution_state.verification_results[-1].get("result") or {}
+    if latest.get("passed") is False and latest.get("exit_code") not in {None, 0}:
+        diagnostic = next((item for item in latest.get("diagnostics", ()) if item.get("message")), {})
+        detail = str(diagnostic.get("message", ""))[:160]
+        if detail:
+            fields.append(f"Latest failed check observed: {detail}")
+        else:
+            fields.append("The latest settled check failed. Its receipt contains the observed output.")
+    if execution_state.changed_files:
+        files = ", ".join(path[:160] for path in execution_state.changed_files[-4:])
+        fields.append(f"Recorded changes: {files}.")
+        if not verification_evidence(execution_state.verification_results, [])[1]:
+            fields.append("Current acceptance verification is outstanding.")
+    elif fields:
+        fields.append("No source mutation has been applied.")
+    return " ".join(fields)
 
 
 def working_context_summary(progress, execution_state) -> str:
