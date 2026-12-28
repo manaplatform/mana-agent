@@ -1,6 +1,7 @@
 """Exercise actual mode admission, native loop, filesystem and verification with offline providers."""
 import json
 import sys
+from pathlib import Path
 from time import perf_counter
 
 import pytest
@@ -12,6 +13,13 @@ from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
 from mana_agent.coding.read_share import SharedReadCache
 from mana_agent.llm.types import ModelResponse
 from mana_agent.multi_agent.registry.agent_registry import AgentRegistry
+
+# Pytest prepends this file's directory, not tests/gateway, so sibling gateway
+# fixtures are otherwise invisible when evals are collected on their own.
+_GATEWAY_TESTS = Path(__file__).resolve().parents[1] / "gateway"
+if str(_GATEWAY_TESTS) not in sys.path:
+    sys.path.insert(0, str(_GATEWAY_TESTS))
+
 from test_debug_plan_mode_contract import mode_gateway as mode_gateway, main_review, workflow_choice
 from test_multidimensional_broadcast import _approve_if_needed, _flags
 

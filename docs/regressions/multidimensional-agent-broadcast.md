@@ -78,6 +78,26 @@ User-owned verification:
 python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_multidimensional_broadcast.py -k 'main_coding_review or mission_review_rejects_stall_fields'
 ```
 
+## Broadcast comparison collection failed outside `tests/gateway`
+
+Collecting `tests/evals/test_broadcast_comparison.py` raised
+`ModuleNotFoundError: No module named 'test_debug_plan_mode_contract'`.
+The comparison module imported gateway fixtures as top-level modules, which
+works only when pytest has already prepended `tests/gateway`. Collecting
+`tests/evals` alone, or collecting evals before gateway, never put that
+directory on `sys.path`.
+
+The comparison module now inserts `tests/gateway` before those imports.
+Do not import gateway fixture modules from another test directory without
+making that directory resolvable during collection.
+
+User-owned verification:
+
+```bash
+python -m pytest -q tests/evals/test_broadcast_comparison.py --collect-only
+python -m pytest -q tests/evals/test_broadcast_comparison.py tests/gateway/test_multidimensional_broadcast.py -k 'measured_gateway or shared_reads'
+```
+
 ## Verification
 
 User-owned:

@@ -6,6 +6,13 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-28 — Collect `tests/evals/test_broadcast_comparison.py` without
+  requiring `tests/gateway` to already be on `sys.path`. The comparison module
+  now loads the gateway fixture modules from their actual directory. User
+  verification is
+  `python -m pytest -q tests/evals/test_broadcast_comparison.py --collect-only`.
+  [Broadcast comparison collection](docs/regressions/multidimensional-agent-broadcast.md).
+
 - 2026-12-28 — Reuse current authorized source across coding tools and agents.
   Realtime reads now share revision-aware coverage, restore retained ranges
   after context compaction, and avoid a second physical read of an unchanged
