@@ -157,6 +157,18 @@ def test_unknown_structure_is_excluded_from_projection_and_working_context(tmp_p
     assert "app.py lines 1–1" in working_context_summary(progress, state)
 
 
+def test_working_context_reports_baseline_coverage_without_selecting_action():
+    state = SimpleNamespace(executed_operations=[], changed_files=[], verification_results=[{
+        "result": {"purpose": "baseline", "passed": True, "criterion": "The current checkout builds."},
+    }])
+    summary = working_context_summary(AdaptiveProgress(), state)
+
+    assert "Latest baseline check passed" in summary
+    assert "The current checkout builds." in summary
+    assert "next edit" not in summary
+    assert "before-state" not in summary
+
+
 def test_artifact_reuse_validates_workspace_revision_and_coverage(tmp_path, monkeypatch):
     root = tmp_path.resolve()
     target = root / "code.py"

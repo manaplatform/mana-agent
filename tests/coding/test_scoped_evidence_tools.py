@@ -172,23 +172,31 @@ def test_recovery_rejects_an_unfocused_inspection_and_keeps_other_calls():
     assert call_id == "read"
 
 
-def test_recovery_probe_requires_distinct_actions_and_strips_host_metadata():
+def test_recovery_evidence_reference_must_name_a_settled_call():
     arguments = {"path": "dependency.py", "evidence_need": "Check who owns the default before editing app.py."}
     call = {"id": "read", "name": "read_file", "args": arguments}
-    options = {"allow_partial_inspection": True, "require_focused_inspection": True, "require_recovery_probe": True}
+    options = {"allow_partial_inspection": True, "require_focused_inspection": True,
+               "recovery_observations": ("prior-read",)}
 
     calls, rejection, _ = validate_adaptive_group([call], None, {"read_file"}, **options)
-    assert rejection is None and calls[0]["inspection_rejection"]["error_code"] == "RECOVERY_PROBE_REQUIRED"
+    assert rejection is None and calls[0]["inspection_rejection"]["error_code"] == "RECOVERY_EVIDENCE_REQUIRED"
 
-    arguments["recovery_probe"] = {"if_confirmed": "Edit app.py", "if_disconfirmed": " edit   app.py "}
+    arguments["evidence_from"] = "read"
     calls, rejection, _ = validate_adaptive_group([call], None, {"read_file"}, **options)
-    assert rejection is None and calls[0]["inspection_rejection"]["error_code"] == "INVALID_RECOVERY_PROBE"
+    assert rejection is None and calls[0]["inspection_rejection"]["error_code"] == "RECOVERY_EVIDENCE_REQUIRED"
 
-    arguments["recovery_probe"]["if_disconfirmed"] = "Run the default-resolution diagnostic."
+    arguments["evidence_from"] = "prior-read"
+    arguments["recovery_probe"] = {"if_confirmed": "Edit app.py", "if_disconfirmed": "Run a diagnostic."}
     calls, rejection, _ = validate_adaptive_group([call], None, {"read_file"}, **options)
     assert rejection is None and "inspection_rejection" not in calls[0]
     assert calls[0]["args"] == {"path": "dependency.py"}
-    assert calls[0]["recovery_probe"] == arguments["recovery_probe"]
+    assert calls[0]["evidence_from"] == "prior-read"
+
+    del arguments["evidence_from"]
+    calls, rejection, _ = validate_adaptive_group(
+        [call], None, {"read_file"}, require_focused_inspection=True,
+    )
+    assert rejection is None and "inspection_rejection" not in calls[0]
 
 
 def test_file_evidence_tools_round_trip_and_conflict(scoped_reader, tmp_path, monkeypatch):

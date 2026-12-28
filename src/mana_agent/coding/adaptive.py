@@ -11,7 +11,9 @@ from pydantic_core import PydanticCustomError
 
 from mana_agent.agent.mode import VerificationCommand
 from mana_agent.agent.plan_service import Question
-from mana_agent.coding.evidence_tools import FILE_EVIDENCE_TOOLS, INTEGRATE, INVESTIGATE
+from mana_agent.coding.evidence_tools import (
+    EVIDENCE_LIST, EVIDENCE_QUERY, EVIDENCE_READ, FILE_EVIDENCE_TOOLS, INTEGRATE, INVESTIGATE,
+)
 from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
 from mana_agent.coding.scheduler import OperationKind, classify_tool_operation
 from mana_agent.repository_evidence.models import RuntimeWiringEvidence
@@ -36,25 +38,27 @@ SCOPED_DISCOVERY_TOOLS = frozenset({
 EVIDENCE_NEED = "evidence_need"
 EVIDENCE_NEED_MAX_LENGTH = 500
 EVIDENCE_NEED_DESCRIPTION = "Name the missing fact and the specific edit or check the answer could change."
-RECOVERY_PROBE = "recovery_probe"
-RECOVERY_PROBE_TOOLS = FOCUSED_INSPECTION_TOOLS | {INVESTIGATE}
-RECOVERY_PROBE_DESCRIPTION = "State what you would do if the evidence confirms the hypothesis and what you would do if it rules it out."
+EVIDENCE_FROM = "evidence_from"
+EVIDENCE_FROM_DESCRIPTION = "Call ID of a settled observation listed by the current recovery guidance."
+EVIDENCE_CALL_ID_LIMIT = 256
+RECOVERY_INSPECTION_TOOLS = FOCUSED_INSPECTION_TOOLS | {
+    INVESTIGATE, "repository_evidence_query", EVIDENCE_REFERENCE_TOOL, EVIDENCE_READ, EVIDENCE_LIST, EVIDENCE_QUERY,
+    "git_status", "git_diff", "git_log", "git_branch",
+}
+RECOVERY_PROBE = "recovery_probe"  # Legacy provider history and approval arguments only.
 SHELL_TOOL_NAMES = frozenset({"run_command", "run_script_once", "shell"})
 USE_REPOSITORY_TOOL = "USE_REPOSITORY_TOOL"
 REPOSITORY_INSPECTION_DESCRIPTION = (
-    "Use read_file for a known range and repo_search for text. Select retrieve_repository_evidence "
-    "to rank scoped source ranges or follow bounded dependency relationships. For an ambiguous identifier or a type "
-    "definition, use find_symbols with the owning package and declaration kind. For a known method in "
-    "a large file, read_symbol with its qualified name. Use navigate_symbol for references or callers. "
-    "For advanced rg or grep, select run_command with literal argv, using -e for the pattern and -- before explicit source files. "
-    "Use ls for the top-level layout, git_status or git_diff for checkout state, and git_log for history. "
-    f"Select {ISOLATED_CHECK_TOOL} separately with direct argv for a build or check."
+    "read_file returns source lines. repo_search finds text. retrieve_repository_evidence ranks scoped source "
+    "ranges and dependency relationships. find_symbols locates definitions, read_symbol returns symbol source, "
+    "and navigate_symbol resolves references and callers. ls lists the root. git_status and git_diff show checkout "
+    "state, and git_log shows history. run_command accepts advanced rg or grep with literal argv, -e for the pattern, "
+    f"and -- before explicit source files. {ISOLATED_CHECK_TOOL} runs a build or check from literal argv."
 )
 VERIFICATION_DESCRIPTION = (
-    "Run a focused check for the changed behavior in its owning package. Broaden for shared interfaces, "
-    "integration risk or required checks. Select a baseline or diagnostic when investigating. "
-    "Use literal argv, a relative cwd, and setup_argv for prerequisites. For pytest file coverage, "
-    "use -v and whole-file or directory selectors so the receipt can identify individual outcomes."
+    "Runs a focused check in the assigned checkout. Baseline records existing behavior, diagnostic tests a "
+    "hypothesis, and acceptance checks the requested outcome. The command takes literal argv, a relative cwd, "
+    "and optional setup_argv. Pytest file outcomes are available with -v and whole-file or directory selectors."
 )
 
 
@@ -169,31 +173,10 @@ def isolated_check_follows_latest_write(operations: list[dict[str, Any]]) -> boo
     return last_check > last_write
 
 
-class CodingRecoveryProbe(BaseModel):
-    """A source inspection whose two outcomes would lead to different decisions."""
-
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-
-    if_confirmed: str = Field(
-        min_length=1, max_length=EVIDENCE_NEED_MAX_LENGTH,
-        description="The edit or check you would choose if the observation supports the hypothesis.",
-    )
-    if_disconfirmed: str = Field(
-        min_length=1, max_length=EVIDENCE_NEED_MAX_LENGTH,
-        description="The different action you would choose if the observation rules out the hypothesis.",
-    )
-
-    @model_validator(mode="after")
-    def distinct_actions(self):
-        if " ".join(self.if_confirmed.casefold().split()) == " ".join(self.if_disconfirmed.casefold().split()):
-            raise ValueError("Supply different next actions for the two outcomes.")
-        return self
-
-
 def validate_adaptive_group(
     calls: list[dict[str, Any]], budget: AdaptiveWriteBudget | None, offered_names: set[str],
     *, unauthorized_names: frozenset[str] = frozenset(), require_focused_inspection: bool = False,
-    allow_partial_inspection: bool = False, require_recovery_probe: bool = False,
+    allow_partial_inspection: bool = False, recovery_observations: tuple[str, ...] = (),
 ) -> tuple[list[dict[str, Any]], tuple[str, str] | None, str | None]:
     from mana_agent.tools.repository import DiscoveryScopeRequired, validate_delegated_discovery
     from mana_agent.tools.repository_search import InvalidSearchPattern
@@ -221,11 +204,16 @@ def validate_adaptive_group(
                 return [], ("INVALID_TOOL_CALLER", "Select investigate_repository as a direct tool call."), call["id"]
         args = dict(call.get("args") or {})
         need = args.pop(EVIDENCE_NEED, None)
-        probe = args.pop(RECOVERY_PROBE, None) if name in RECOVERY_PROBE_TOOLS else None
+        evidence_from = None
+        if name in RECOVERY_INSPECTION_TOOLS:
+            evidence_from = args.pop(EVIDENCE_FROM, None)
+            args.pop(RECOVERY_PROBE, None)
         if need is not None and (not isinstance(need, str) or len(need) > EVIDENCE_NEED_MAX_LENGTH):
-            return [], ("INVALID_EVIDENCE_NEED", EVIDENCE_NEED_DESCRIPTION), call["id"]
-        need = need.strip() if need else ""
-        rejection = validate_adaptive_tool(name, args)
+            rejection = "INVALID_EVIDENCE_NEED", EVIDENCE_NEED_DESCRIPTION
+            need = ""
+        else:
+            need = need.strip() if need else ""
+            rejection = validate_adaptive_tool(name, args)
         if not rejection and name in SCOPED_DISCOVERY_TOOLS:
             try:
                 validate_delegated_discovery(name, args)
@@ -237,27 +225,23 @@ def validate_adaptive_group(
                              "Use ls if the top-level location is unknown.")
             except (TypeError, ValueError) as exc:
                 rejection = "INVALID_SEARCH_SCOPE", f"{exc} Use ls if the top-level location is unknown."
-        if not rejection and require_focused_inspection and name in FOCUSED_INSPECTION_TOOLS and not need:
-            detail = f"Supply {EVIDENCE_NEED}. {EVIDENCE_NEED_DESCRIPTION}"
-            rejection = "FOCUSED_INSPECTION_REQUIRED", detail
-        if not rejection and name in RECOVERY_PROBE_TOOLS:
-            if probe is None:
-                if require_recovery_probe:
-                    rejection = ("RECOVERY_PROBE_REQUIRED", f"Supply {RECOVERY_PROBE}. {RECOVERY_PROBE_DESCRIPTION}")
-            else:
-                try:
-                    CodingRecoveryProbe.model_validate(probe)
-                except ValueError:
-                    rejection = "INVALID_RECOVERY_PROBE", RECOVERY_PROBE_DESCRIPTION
+        if not rejection and require_focused_inspection and name in RECOVERY_INSPECTION_TOOLS:
+            if not need:
+                rejection = "FOCUSED_INSPECTION_REQUIRED", f"Supply {EVIDENCE_NEED}. {EVIDENCE_NEED_DESCRIPTION}"
+            elif recovery_observations and evidence_from not in recovery_observations:
+                available = ", ".join(recovery_observations)
+                rejection = ("RECOVERY_EVIDENCE_REQUIRED",
+                             f"Set {EVIDENCE_FROM} to a current settled call ID: {available}.")
         selected = {"id": call["id"], "name": name, "args": args, "caller": call.get("caller")}
-        if need and name in FOCUSED_INSPECTION_TOOLS:
+        if need and name in RECOVERY_INSPECTION_TOOLS:
             selected[EVIDENCE_NEED] = need
-        if probe is not None and not rejection:
-            selected[RECOVERY_PROBE] = probe
+        if not rejection and require_focused_inspection and evidence_from in recovery_observations:
+            selected[EVIDENCE_FROM] = evidence_from
         if rejection:
             code, detail = rejection
             if not allow_partial_inspection or code not in {
-                "FOCUSED_INSPECTION_REQUIRED", "SCOPED_EVIDENCE_REQUIRED", "RECOVERY_PROBE_REQUIRED", "INVALID_RECOVERY_PROBE",
+                "INVALID_EVIDENCE_NEED", "FOCUSED_INSPECTION_REQUIRED", "SCOPED_EVIDENCE_REQUIRED",
+                "RECOVERY_EVIDENCE_REQUIRED",
             }:
                 return [], rejection, call["id"]
             selected["inspection_rejection"] = {"ok": False, "executed": 0, "error_code": code, "error": detail}
@@ -363,7 +347,7 @@ class AdaptiveVerificationCommand(VerificationCommand):
     setup_argv: tuple[tuple[str, ...], ...] = Field(default=(), max_length=4)
     timeout: int = Field(default=120, ge=1, le=3600)
     purpose: Literal["acceptance", "baseline", "diagnostic"] = "acceptance"
-    criterion: str = Field(default="", max_length=300, description="Behavior or requirement this check covers.")
+    criterion: str = Field(default="", max_length=300, description="What the command checks or measures.")
     inputs: tuple[str, ...] = Field(default=(), max_length=32, description="Repository-relative test, config or other input files to bind to this receipt.")
     repeat_reason: str = Field(default="", max_length=300, description="New reason to repeat a failed check on the same observed inputs.")
     output_marker: str = Field(default="", description="Required literal output when expected is fail.")

@@ -453,6 +453,25 @@ def test_cache_identity_and_capacity_bounds() -> None:
     assert cache.get("read_file", {"path": "c.py"}) is None
 
 
+def test_recovery_evidence_keeps_versioned_ranges_past_cache_ttl(monkeypatch) -> None:
+    now = 0
+    monkeypatch.setattr("mana_agent.coding.scheduler.time.time", lambda: now)
+    cache = OperationReadCache(ttl_seconds=1, workspace_id="ws-a", task_id="task-a")
+    path = {"path": "a.py"}
+    cache.put("read_file", path, {"ok": True}, {"a.py"})
+    cache.put("source_snapshot", path, {"ok": True}, {"a.py"})
+    cache.remember_source({"ok": True, "content": "value = 1\n",
+                           "source_evidence": {**path, "sha256": "0" * 64, "start_line": 1, "end_line": 1}})
+
+    now = 2
+    assert cache.get("read_file", path) is None
+    assert cache.get("source_snapshot", path)
+    assert cache.source_ranges("a.py")[0]["content"] == "value = 1\n"
+    cache.invalidate_paths({"a.py"})
+    assert cache.get("source_snapshot", path) is None
+    assert not cache.source_ranges("a.py")
+
+
 def test_critical_path_ready_policy_prefers_longer_chain() -> None:
     dispatcher = MockDispatcher(execution_delays={"read_file": 0.01, "write_file": 0.01})
     graph = DependencyGraph.build([

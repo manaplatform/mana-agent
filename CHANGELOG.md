@@ -6,6 +6,16 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-28 — Leave tool and action selection to the model in shared and
+  native coding prompts. Remove prescribed action sequences and report the
+  stated scope of a baseline check. User-owned check is
+  `python -m pytest -q tests/test_prompts_contract.py tests/test_prompting_builder.py tests/coding/test_repository_intelligence.py -k 'prompts or prompt_builder or baseline_coverage'`.
+- 2026-12-28 — Guide realtime Internal AUTO and DEBUG from settled results
+  to a small edit or focused diagnostic. During recovery, require inspection
+  to cite a current settled tool call with `evidence_from` and name the next
+  decision with `evidence_need`. Reuse scoped source ranges and retain current
+  acceptance checks. User-owned check is
+  `python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/coding/test_scoped_evidence_tools.py tests/coding/test_adaptive_progress.py tests/test_parallel_tool_scheduler.py -k 'realtime_recovery_keeps_working or recovery_evidence or destructive_patch_resumes_the_exact_action or p1_e0_host_completion'`.
 - 2026-12-28 — Isolate investigation file-evidence stores per checkout in
   engine tests, and give the realtime recovery search the `recovery_probe`
   required after a cached inspection replan. User-owned check is

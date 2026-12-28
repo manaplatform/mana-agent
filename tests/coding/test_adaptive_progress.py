@@ -2,6 +2,7 @@ import pytest
 
 from mana_agent.coding.adaptive_progress import AdaptiveProgress, action_identity, recovery_feedback
 from mana_agent.coding.models import ISOLATED_CHECK_TOOL
+from mana_agent.repository_evidence.observations import source_revision
 
 
 def test_realtime_recovery_renews_guidance_without_exhausting_valid_actions():
@@ -14,25 +15,35 @@ def test_realtime_recovery_renews_guidance_without_exhausting_valid_actions():
     assert not progress.recovering
 
 
-def test_recovery_probe_requirement_survives_checkpoint_until_progress_or_drift():
+def test_recovery_evidence_restores_settled_current_observations(tmp_path):
+    path = tmp_path / "app.py"
+    path.write_text("value = 1\n")
+    revision = list(source_revision(tmp_path, "app.py"))
+    result = {"ok": True, "source_revision": revision,
+              "source_evidence": {"path": "app.py", "start_line": 1, "end_line": 1}}
     progress = AdaptiveProgress(binding="attempt-scope")
     progress.advance(False, 1, continue_after_recovery=True)
-    progress.recovery_probe_required = True
+    observed = progress.remember_observation("source", "read_file", result)
+    assert observed["sources"] == [{"path": "app.py", "start_line": 1, "end_line": 1, "source_revision": revision}]
+    assert progress.remember_observation("cached", "read_file", {**result, "reused": True}) is None
+    assert progress.remember_observation("pending", ISOLATED_CHECK_TOOL, {"permission_required": True}) is None
     saved = progress.checkpoint()
 
     restored = AdaptiveProgress.restore(saved, binding="attempt-scope")
-    assert restored.recovery_probe_required
+    assert restored.current_observations(tmp_path) == {"source": observed}
     assert restored.advance(False, 1, continue_after_recovery=True) == "replan"
-    assert restored.recovery_probe_required
-    restored.advance(True, 1, continue_after_recovery=True)
-    assert not restored.recovery_probe_required
+    assert restored.current_observations(tmp_path) == {"source": observed}
+    assert not restored.current_observations(tmp_path, scope=("another.py",))
+    assert not AdaptiveProgress.restore(saved, binding="another-scope").current_observations(tmp_path)
 
-    drifted = AdaptiveProgress.restore(saved, binding="attempt-scope")
-    drifted.invalidate(["app.py"])
-    assert not drifted.recovery_probe_required
-    legacy = AdaptiveProgress.restore({k: v for k, v in saved.items() if k != "recovery_probe_required"},
-                                      binding="attempt-scope")
-    assert not legacy.recovery_probe_required
+    path.write_text("value = 10\n")
+    assert not restored.current_observations(tmp_path)
+    restored.invalidate(["app.py"])
+    assert not restored.recovery_observations
+
+    del saved["recovery_observations"]
+    legacy = AdaptiveProgress.restore({**saved, "recovery_probe_required": True}, binding="attempt-scope")
+    assert legacy.recovering and not legacy.current_observations(tmp_path)
 
 
 def test_artifact_scope_mismatch_guides_a_new_selection_without_credit():

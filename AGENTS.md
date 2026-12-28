@@ -69,6 +69,8 @@ If a model call fails or returns invalid, incomplete, empty, or unsafe output, *
 ### Rule 15 — Keep deterministic logic in its proper role
 Deterministic code may perform schema checks, safety validation, permission checks, file existence checks, normalization, secure execution, state transitions, deduplication, caching, and authorized transport retries. It must not make a missing model decision on the model's behalf.
 
+Across all workflows, describe the tools and give the decision-making model the task context and settled results. The model chooses what to do, which tools to use, and what to leave alone. Keep any required authorization, protocol, and completion checks at their execution boundaries.
+
 ### Rule 16 — Preserve decision provenance
 Record the relevant decision ID, validated action, model/provider where available, task/attempt ID, scope, selected tool, and outcome in appropriately redacted structured telemetry. Never treat a stale memory note or older decision as authority to execute against changed state.
 

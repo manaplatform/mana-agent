@@ -338,7 +338,10 @@ def working_context_summary(progress, execution_state) -> str:
     if execution_state.verification_results:
         latest = execution_state.verification_results[-1].get("result", {})
         if latest.get("purpose") == "baseline" and latest.get("passed") is True:
-            fields.append("Latest check passed on the baseline. Use it as the before-state for the next edit or diagnostic.")
+            criterion = str(latest.get("criterion") or "").strip()
+            fields.append("Latest baseline check passed.")
+            if criterion:
+                fields.append(f"The stated criterion was {criterion[:160]}")
         elif latest.get("passed") is not None:
             fields.append("Latest recorded check passed." if latest["passed"] else "Latest recorded check failed.")
         if progress.recovering and latest.get("passed") is False and latest.get("diagnostics"):

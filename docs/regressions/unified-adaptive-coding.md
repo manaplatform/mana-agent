@@ -34,20 +34,47 @@ active. The mixed group checks that valid siblings keep their results, calls
 requiring a rejected read receive a dependency failure, and a search missing
 its scope receives its own correction in sequential and parallel execution.
 A scoped search and passing baseline leave recovery active, then the model
-uses a dependency read to make and verify an edit in the same checkout.
-The cached reread is continued inspection, so its replan requires a
-`recovery_probe` on that later search.
-Additional fixtures cover whitespace-only needs, authorization, ordering
-through a rejected call, probe validation and restoration, and provider
-correction for literal and batch search context outside the registered range.
+uses a dependency read to select a distinguishing diagnostic and make and
+verify an edit in the same checkout. The first diagnostic and first edit each
+record the elapsed time and model-call count.
 
-**Do not reintroduce** a recovery search fixture that omits `recovery_probe`
-after a cached inspection has already required distinct confirm and rule-out
-actions.
+The NetPeek incident showed that the model could supply distinct
+`recovery_probe` texts on successful inspections and still keep reading.
+The validator checked the two strings without connecting the result to the
+next tool decision. The realtime Internal loop supplies settled results to
+the model, which chooses the next operation. On recovery, the validator checks the selected
+`evidence_from` call ID against settled observations from the task, alongside
+the existing `evidence_need`. A cached reread retains its range and version.
+The model can inspect a different range or a new relationship with a focused
+need. Legacy probe metadata is ignored at dispatch so older checkpoints and
+exact approval resumes retain their original provider call history.
+
+**Do not reintroduce** hypothetical branches as a substitute for a
+settled-result reference, or grant fresh progress for relabeling a cached read.
+The validator must keep independent valid siblings and require current final
+acceptance evidence. The shared prompts must keep action selection with the
+model across tasks. A check receipt describes what the tool checked. A
+passing build or general suite does not demonstrate a measured improvement
+in the specific behavior unless the check exercised and measured it.
 
 ```sh
-python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/coding/test_scoped_evidence_tools.py tests/coding/test_adaptive_progress.py tests/test_parallel_tool_scheduler.py -k 'realtime_recovery_keeps_working or recovery_rejects_an_unfocused_inspection or recovery_probe or keeps_valid_actions_after_evidence_rejection or rejected_inspection_preserves_ordering'
+python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/coding/test_scoped_evidence_tools.py tests/coding/test_adaptive_progress.py tests/test_parallel_tool_scheduler.py -k 'realtime_recovery_keeps_working or recovery_rejects_an_unfocused_inspection or recovery_evidence or rejected_inspection_preserves_ordering or destructive_patch_resumes_the_exact_action or p1_e0_host_completion'
 ```
+
+The prompt and check-context contracts have a smaller user-owned check.
+
+```sh
+python -m pytest -q tests/test_prompts_contract.py tests/test_prompting_builder.py tests/coding/test_repository_intelligence.py -k 'prompts or prompt_builder or baseline_coverage'
+```
+
+For a live comparison, start each NetPeek run from the same clean fixture
+revision and use the same provider, model, task prompt, approvals and input.
+Compare elapsed time and model calls to `first_focused_diagnostic` or
+`first_source_edit`, and retain the final qualifying acceptance receipt.
+The NetPeek check must exercise `scan` with its existing arguments and
+compare the reported slow case using equivalent controlled inputs. Capture
+the elapsed scan time and the argument assertions together. The scripted
+gateway cases check the orchestration and do not measure live scan latency.
 
 ## Revision-based file evidence
 

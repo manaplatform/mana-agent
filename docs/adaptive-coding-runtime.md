@@ -102,29 +102,34 @@ current source available for editing, further inspection without a stated
 evidence need still records new source. Inspection of that kind counts toward
 replanning if the group produces no other meaningful result.
 
-Recovery asks the model to select a scoped edit, a focused diagnostic, or a
-concrete blocker. If it chooses further scoped reads, searches, listings, or
-retained source retrieval, each call uses `evidence_need` to identify the
-missing fact and the edit or check the answer could change.
-`investigate_repository` uses its existing `objective` for the same purpose.
-A call missing a focus or a search scope receives a correction before
-dispatch. Independent valid calls can run in the same group. A call whose
+The runtime returns observations and the registered tool definitions. The
+model chooses every next action, including whether to measure existing
+behavior, investigate a hypothesis, or edit. A baseline result states the
+criterion it exercised. When no-progress recovery starts, each further
+inspection uses `evidence_need` to identify the missing
+fact and the edit or check its answer could change. It also uses `evidence_from`
+to cite a tool call ID from the assignment's listed settled observations.
+The list carries the observed source range and version where the tool supplied
+them. File references with a recorded source revision are withdrawn when that
+revision changes. If no observation can be cited, the model can establish one
+with a focused inspection.
+
+A call missing a focus, valid reference or search scope receives a correction
+before dispatch. Independent valid calls can run in the same group. A call whose
 `depends_on` prerequisite was rejected receives a dependency failure, and
 `after` treats rejection as a settled outcome. All calls retain their
 original result IDs.
 
-Repeating a cached read with a new explanation earns no progress credit.
-Recovery retains new findings and passing baselines for subsequent
-decisions. Continued inspection refreshes the model's replanning guidance
-at the configured threshold within the same recovery episode. When another
-review follows continued inspection with current exact source available,
-subsequent inspections include a `recovery_probe` with two distinct actions in
-`if_confirmed` and `if_disconfirmed`. The selected edit or diagnostic uses
-its normal tool and authority checks. A meaningful diagnostic or settled
-change clears the episode, and completion requires current verification.
-The recovery guidance identifies current observed files and the available
-diagnostic path even with utility scoring in `shadow` mode. Staged workflows
-retain their bounded recovery policy.
+Reading a covered range in the same revision reuses the scoped source and its
+provenance without earning progress credit. The bounded assignment cache
+keeps version-checked source past the ordinary operation-cache TTL. The model
+can retrieve omitted text through `context_read_artifact`. Continued inspection
+and passing baselines leave recovery active. A meaningful diagnostic or settled change
+clears the episode. The selected edit or check uses its existing authority
+checks, and completion requires qualifying acceptance evidence on the final
+revision. Pending approvals and settled receipts stay attached to their
+original call IDs on resume. Staged workflows retain their bounded recovery
+policy.
 
 `repo_batch_search` and `batch_search_files` put each query, scope, and
 optional `context` from 0 through 10 inside an item of `patterns`. Provider

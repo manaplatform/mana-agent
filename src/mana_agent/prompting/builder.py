@@ -82,8 +82,7 @@ def _behavior_rules(*, full_auto_mode: bool = False) -> str:
     sections = [
         "Agent Behavior Rules\n"
         "- Keep continuity through compact summaries and durable memory, not by appending old turns to the system prompt.\n"
-        "- Inspect before editing, use repository-scoped tools, and preserve unrelated user changes.\n"
-        "- Prefer batch tools: repo_batch_read for multiple files, repo_batch_search for multiple queries, run_script_once for grouped commands, and apply_patch_batch for related multi-file patches.\n"
+        "- Preserve unrelated user changes.\n"
         "- Keep per-turn task details, retrieved files, tool outputs, and temporary plans out of the stable prompt.\n"
         "- Summarize oversized context before continuing.",
         CODING_AGENT_RECOGNITION_PROMPT,
@@ -363,7 +362,7 @@ def build_coding_system_prompt(
         render_output_contract(flow.context.mode),
     ]
     if include_edit_rules:
-        temporary_constraints.append("Current task has edit intent; inspect, patch, and verify.")
+        temporary_constraints.append("The current task has an implementation outcome.")
     if flow_context:
         temporary_constraints.append(_join_sections(CODING_FLOW_MEMORY_PROMPT, f"Active Flow Context\n{flow_context.strip()}"))
     ephemeral = build_ephemeral_context(

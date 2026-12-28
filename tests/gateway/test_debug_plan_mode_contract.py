@@ -774,7 +774,7 @@ def test_adaptive_coding_recovers_from_shell_inspection_and_checks_build(mode_ga
                 assert SHELL_TOOL_NAMES <= self.offered.keys()
                 assert {"ls", "git_status", "read_file", ISOLATED_CHECK_TOOL} <= self.offered.keys()
                 assert set(self.offered["ls"]["parameters"]["properties"]) == {
-                    "evidence_need", "recovery_probe", "after", "depends_on",
+                    "evidence_need", "evidence_from", "after", "depends_on",
                 }
             if turn == 1:
                 assert outputs["0-1"]["executed"] == 0 and outputs["0-1"]["rejected_call_id"] == "0-0"
@@ -1300,33 +1300,42 @@ def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monk
     (gateway.root / "dependency.py").write_text("expected = True\n")
     (gateway.root / "caller.py").write_text("from dependency import expected\n")
     warnings = []
+    milestones = []
+    correction_notices = []
     calls = []
 
     def activity(_event, *, title=None, **fields):
-        if fields.get("metadata", {}).get("reason_code") == "CODING_NO_PROGRESS":
+        metadata = fields.get("metadata", {})
+        if metadata.get("reason_code") == "CODING_NO_PROGRESS":
             warnings.append(title)
+        if metadata.get("reason_code") == "RECOVERY_EVIDENCE_REQUIRED":
+            correction_notices.append(fields["summary"])
+        if _event == "context.coding_milestone":
+            milestones.append(metadata.get("phase"))
 
     monkeypatch.setattr("mana_agent.services.activity_context.emit_activity", activity)
     inspection = [
         (f"inspection-{index}", "read_file", {"path": "app.py", "start_line": line, "end_line": line})
         for index, line in enumerate(range(1, 6) if new_ranges else [1] * 5)
     ]
-    probe = {"if_confirmed": "Update the caller to import the dependency value.",
-             "if_disconfirmed": "Run the default-resolution diagnostic for the caller."}
     selections = [
         *inspection,
         # Reframing a cached read does not resolve the stall.
-        ("cached", "read_file", {**inspection[0][2], "evidence_need": "Confirm the first assignment before replacing it."}),
+        ("cached", "read_file", {**inspection[0][2], "evidence_from": "inspection-0",
+                                "evidence_need": "Confirm the first assignment before replacing it."}),
         ("after-cache", "read_file", inspection[-1][2]),
         ("focused-search", "repo_search", {"query": "expected", "paths": ["dependency.py"],
                                            "evidence_need": "Find the dependency assignment before choosing the edit.",
-                                           "recovery_probe": probe}),
+                                           "evidence_from": "inspection-0"}),
         ("baseline", ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"], "purpose": "baseline"}),
         ("after-baseline", "read_file", inspection[-1][2]),
-        ("missing-probe", "read_file", {"path": "dependency.py", "evidence_need":
-                                         "Confirm the value this caller should consume before editing app.py."}),
+        ("missing-reference", "read_file", {"path": "dependency.py", "evidence_need":
+                                             "Confirm the value this caller should consume before editing app.py."}),
         ("focused-read", "read_file", {"path": "dependency.py", "evidence_need":
-                                       "Confirm the value this caller should consume before editing app.py.", "recovery_probe": probe}),
+                                       "Confirm the value this caller should consume before editing app.py.",
+                                       "evidence_from": "focused-search"}),
+        ("diagnostic", ISOLATED_CHECK_TOOL, {"argv": ["python", "dependency.py"], "purpose": "diagnostic",
+                                           "criterion": "Distinguish a dependency load failure from the caller fallback."}),
         ("edit", "write_file", {"path": "app.py", "content": "from dependency import expected\n"}),
         ("check", ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
         ("complete", CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Verified the repair."}),
@@ -1347,6 +1356,9 @@ def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monk
                 receipts = {message.tool_call_id: json.loads(message.content) for message in messages
                             if message.role == "tool"}
                 assert "evidence_need" in receipts["inspection-1"]["progress_notice"]
+                assert receipts["inspection-0"]["observation_ref"]["call_id"] == "inspection-0"
+                assert receipts["inspection-0"]["observation_ref"]["sources"][0]["sha256"]
+                assert "next_action" not in receipts["inspection-0"]
                 if new_ranges:
                     assert receipts["inspection-1"]["content"] == "value_2 = 2\n"
                 for rejected_id in rejected_calls.intersection(receipts):
@@ -1354,21 +1366,26 @@ def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monk
                     assert rejected["error_code"] == "FOCUSED_INSPECTION_REQUIRED" and not rejected["executed"]
                 if call_id == "focused-search":
                     assert receipts["cached"]["reused"]
+                    assert receipts["cached"]["source_evidence"]["sha256"] == receipts["inspection-0"]["sha256"]
+                    assert "observation_ref" not in receipts["cached"]
                     now = started + timedelta(seconds=3)
                 if call_id == "after-baseline":
                     assert receipts["focused-search"]["matches"]
-                    assert "Reconsider the current hypothesis" in receipts["focused-search"]["progress_notice"]
-                    assert "recovery_probe" in receipts["focused-search"]["progress_notice"]
+                    assert "evidence_from" in receipts["focused-search"]["progress_notice"]
                     assert receipts["baseline"]["purpose"] == "baseline" and receipts["baseline"]["passed"]
                 if call_id == "focused-read":
                     assert receipts["scoped-sibling"]["content"] == "from dependency import expected\n"
                     assert receipts["dependent"]["error_code"] == "DEPENDENCY_FAILED"
                     assert receipts["missing-scope"]["error_code"] == "SCOPED_EVIDENCE_REQUIRED"
-                    assert receipts["missing-probe"]["error_code"] == "RECOVERY_PROBE_REQUIRED"
-                if call_id == "edit":
+                    assert receipts["missing-reference"]["error_code"] == "RECOVERY_EVIDENCE_REQUIRED"
+                    assert "focused-search" in receipts["missing-reference"]["error"]
+                if call_id == "diagnostic":
                     assert rejected_calls <= receipts.keys()
                     assert receipts["focused-read"]["content"] == "expected = True\n"
-                    assert "matching outcome" in receipts["focused-read"]["recovery_next_action"]
+                    assert receipts["focused-read"]["evidence_from"] == "focused-search"
+                    assert "next_action" not in receipts["focused-read"]
+                if call_id == "edit":
+                    assert receipts["diagnostic"]["purpose"] == "diagnostic" and receipts["diagnostic"]["passed"]
             calls.append(call_id)
             group = [{"id": call_id, "name": name, "args": args}]
             if call_id == "after-baseline":
@@ -1376,12 +1393,12 @@ def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monk
                     {"id": "scoped-sibling", "name": "read_file", "args": {
                         "path": "caller.py", "after": [call_id],
                         "evidence_need": "Check the existing import before editing the adapter in app.py.",
-                        "recovery_probe": probe,
+                        "evidence_from": "focused-search",
                     }},
                     {"id": "dependent", "name": "read_file", "args": {
                         "path": "dependency.py", "depends_on": [call_id],
                         "evidence_need": "Check the expected value after confirming the assignment in app.py.",
-                        "recovery_probe": probe,
+                        "evidence_from": "focused-search",
                     }},
                     {"id": "missing-scope", "name": "repo_search", "args": {
                         "query": "expected", "evidence_need": "Find other callers before broadening the edit.",
@@ -1392,7 +1409,7 @@ def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monk
     async def verify(root, command, *, task_id):
         assert now > started + timedelta(seconds=supervisor.config.default_task_deadline_seconds)
         content = (root / "app.py").read_text()
-        if command.purpose == "baseline":
+        if command.purpose in {"baseline", "diagnostic"}:
             assert content.startswith("value_1 = 1\n")
         else:
             assert content == "from dependency import expected\n"
@@ -1409,16 +1426,21 @@ def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monk
     assert result.status == "success", result.message
     assert calls == [call_id for call_id, _, _ in selections]
     assert len(warnings) == 1
+    assert correction_notices == [
+        "The model selected an inspection without a valid reference to a settled result.",
+    ]
+    assert milestones.count("first_focused_diagnostic") == 1
+    assert milestones.index("first_focused_diagnostic") < milestones.index("first_source_edit")
     task_id = result.data["task_id"]
     child, = workflow.board.list_tasks(parent_task_id=task_id)
     assert all(supervisor.get_task(task).deadline_at is None for task in (task_id, child.task_id))
     receipts = ToolQueueStore(workflow.board.store.db).operation_receipts(child.task_id)
     executed = {row["tool_call_id"] for row in receipts}
     assert "scoped-sibling" in executed
-    assert (rejected_calls | {"dependent", "missing-scope", "missing-probe"}).isdisjoint(executed)
+    assert (rejected_calls | {"dependent", "missing-scope", "missing-reference"}).isdisjoint(executed)
     saved_progress = workflow.board.get_task(task_id).mode_workflow["adaptive_continuation"]["native_adaptive_progress"]
     assert not saved_progress["recovering"] and not saved_progress["recovery_episode"]
-    assert not saved_progress["recovery_probe_required"]
+    assert "recovery_probe_required" not in saved_progress
     assert supervisor.get_verified_execution_result(child.task_id).is_verified
 
 

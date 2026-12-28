@@ -8,22 +8,24 @@ import re
 from typing import Any
 
 from mana_agent.coding.adaptive import (
-    EVIDENCE_NEED, EVIDENCE_NEED_DESCRIPTION, RECOVERY_PROBE, RECOVERY_PROBE_DESCRIPTION, REPOSITORY_EVIDENCE_TOOLS,
-    SCOPED_SOURCE_TOOLS, SHELL_TOOL_NAMES,
+    EVIDENCE_CALL_ID_LIMIT, EVIDENCE_FROM, EVIDENCE_FROM_DESCRIPTION, EVIDENCE_NEED, EVIDENCE_NEED_DESCRIPTION,
+    RECOVERY_INSPECTION_TOOLS, RECOVERY_PROBE, REPOSITORY_EVIDENCE_TOOLS, SCOPED_SOURCE_TOOLS, SHELL_TOOL_NAMES,
 )
-from mana_agent.coding.evidence_tools import INTEGRATE, INVESTIGATE
+from mana_agent.coding.evidence_tools import INTEGRATE, INVESTIGATE, within_scope
 from mana_agent.coding.models import ISOLATED_CHECK_TOOL
 from mana_agent.coding.scheduler import extract_target_paths
 from mana_agent.coding.verification_evidence import check_identity, qualifies_for_completion, verification_kind
 from mana_agent.human_inbox.models import canonical_digest
 from mana_agent.repository_evidence.models import relative_source, supported_observation
-from mana_agent.repository_evidence.observations import source_rows
+from mana_agent.repository_evidence.observations import source_revision, source_rows
 from mana_agent.tools.repository_search import search_selection_key
 
 
 _HISTORY_LIMIT = 256
 _RECENT_LIMIT = 32
 _ROWS_LIMIT = 40  # The existing bounded evidence projection.
+_RECOVERY_OBSERVATION_LIMIT = 8
+_RECOVERY_SOURCE_LIMIT = 4
 CHECKPOINT_BYTES = 256 * 1024
 SCORING_POLICY = "p0-e1-v1"
 PROGRESS_THRESHOLD = 0.5
@@ -52,7 +54,7 @@ def _engineering_terms(text: str) -> set[str]:
 
 def action_identity(name: str, arguments: dict[str, Any]) -> str:
     normalized = {key: value for key, value in arguments.items()
-                  if key not in {EVIDENCE_NEED, RECOVERY_PROBE, "repository_reason"}}
+                  if key not in {EVIDENCE_NEED, EVIDENCE_FROM, RECOVERY_PROBE, "repository_reason"}}
     search = search_selection_key(name, normalized)
     if search is not None:
         # Result limits and surrounding context change presentation, not the search strategy.
@@ -104,10 +106,10 @@ def recovery_feedback(name: str, result: dict[str, Any]) -> tuple[str, str] | No
         )
     if name == "context_read_artifact" and code == "retained_context_not_found":
         return "retained_context_not_found", "Use the retained summary or read the precise missing source range."
-    if code == "focused_inspection_required":
+    if code in {"focused_inspection_required", "invalid_evidence_need"}:
         return code, EVIDENCE_NEED_DESCRIPTION
-    if code in {"recovery_probe_required", "invalid_recovery_probe"}:
-        return code, RECOVERY_PROBE_DESCRIPTION
+    if code == "recovery_evidence_required":
+        return code, EVIDENCE_FROM_DESCRIPTION
     if code == "scoped_evidence_required":
         return code, "Use literal repository-relative paths or a targeted filename glob for the search."
     if code in {"tool_not_authorized", "permissionerror", "permission_denied", "search_permission_denied", "invalid_approval",
@@ -284,7 +286,7 @@ class AdaptiveProgress:
     recovery_context: dict = field(default_factory=dict)
     recovery_episode: str = ""
     recovery_attempt: int = 0
-    recovery_probe_required: bool = False
+    recovery_observations: dict[str, dict] = field(default_factory=dict)
     exhausted: bool = False
 
     @classmethod
@@ -333,6 +335,11 @@ class AdaptiveProgress:
         self.ranges = {key: spans[-_RECENT_LIMIT:] for key, spans in list(self.ranges.items())[-_HISTORY_LIMIT:]}
         self.edit_sources = dict(list(self.edit_sources.items())[-_RECENT_LIMIT:])
         self.checks = dict(list(self.checks.items())[-_RECENT_LIMIT:])
+        self.recovery_observations = {
+            key: row for key, row in list(self.recovery_observations.items())[-_RECOVERY_OBSERVATION_LIMIT:]
+            if isinstance(row, dict) and row.get("call_id") == key and isinstance(row.get("sources"), list)
+            and all(isinstance(source, dict) and _path(source.get("path")) for source in row["sources"])
+        }
         self.recent = self.recent[-_RECENT_LIMIT:]
 
     def invalidate(self, paths=(), *, goal_changed=False):
@@ -340,6 +347,7 @@ class AdaptiveProgress:
         self.epoch += 1
         self._clear_stall()
         self.recovery_episode = ""
+        self.recovery_observations.clear()
         affected = set(paths)
         self.relevant_paths = [path for path in self.relevant_paths if path not in affected and not goal_changed]
         self.diagnostic_paths = [path for path in self.diagnostic_paths if path not in affected and not goal_changed]
@@ -354,8 +362,6 @@ class AdaptiveProgress:
 
     def actionable_source(self, root) -> bool:
         """Exact observed source remains usable only at the recorded checkout revision."""
-        from mana_agent.repository_evidence.observations import source_revision
-
         for path, expected in tuple(self.edit_sources.items()):
             try:
                 if tuple(expected) == source_revision(root, path):
@@ -397,10 +403,57 @@ class AdaptiveProgress:
                 path, revision = source
                 self.edit_sources[path] = revision
 
+    def remember_observation(self, call_id: str, tool: str, result: dict) -> dict | None:
+        """Keep a small index of settled observations in this assignment."""
+        if (not isinstance(call_id, str) or not call_id.isprintable() or len(call_id) > EVIDENCE_CALL_ID_LIMIT
+                or result.get("permission_required") or result.get("running") or result.get("executed") == 0
+                or result.get("reused") or result.get("stale") or result.get("freshness") == "historical"):
+            return None
+        settled_inspection = (tool in RECOVERY_INSPECTION_TOOLS and result.get("ok") is True
+                              and not result.get("mutations"))
+        settled_check = (tool == ISOLATED_CHECK_TOOL and result.get("verification_available") is not False
+                         and type(result.get("exit_code")) is int)
+        if not (settled_inspection or settled_check):
+            return None
+        sources = []
+        for row in source_rows(result):
+            stamp = row["source_evidence"]
+            if not isinstance(stamp, dict) or not (path := _path(stamp.get("path"))):
+                continue
+            source = {"path": path}
+            for key in ("sha256", "start_line", "end_line"):
+                if key in stamp:
+                    source[key] = stamp[key]
+            revision = row.get("source_revision")
+            if isinstance(revision, list) and len(revision) == 5 and all(type(item) is int for item in revision):
+                source["source_revision"] = revision
+            sources.append(source)
+            if len(sources) == _RECOVERY_SOURCE_LIMIT:
+                break
+        observation = {"call_id": call_id, "tool": tool, "sources": sources}
+        self.recovery_observations[call_id] = observation
+        if len(self.recovery_observations) > _RECOVERY_OBSERVATION_LIMIT:
+            self.recovery_observations.pop(next(iter(self.recovery_observations)))
+        return observation
+
+    def current_observations(self, root, *, scope=()) -> dict[str, dict]:
+        """Withdraw versioned file references after checkout or scope drift."""
+        def current(source):
+            if not within_scope(source["path"], scope):
+                return False
+            if "source_revision" not in source:
+                return True
+            try:
+                return tuple(source["source_revision"]) == source_revision(root, source["path"])
+            except (OSError, ValueError, TypeError):
+                return False
+
+        return {key: row for key, row in self.recovery_observations.items()
+                if all(current(source) for source in row["sources"])}
+
     def _clear_stall(self) -> None:
         self.cycles = self.recovery_cycles = 0
         self.recovering = self.exhausted = False
-        self.recovery_probe_required = False
 
     def correction_key(self, code: str, selections: list[tuple[str, dict]]) -> str:
         paths = {path for name, args in selections for path in extract_target_paths(name, args)}
@@ -701,7 +754,7 @@ class AdaptiveProgress:
             targets = targets | selected
         if reason in {
             "artifact_scope_mismatch", "retained_context_not_found", "focused_inspection_required", "scoped_evidence_required",
-            "recovery_probe_required", "invalid_recovery_probe",
+            "invalid_evidence_need", "recovery_evidence_required",
         }:
             return _ineffective(ProgressKind.NO_NEW_INFORMATION, reason)
         if reason in _EXTERNAL:

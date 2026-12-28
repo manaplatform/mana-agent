@@ -672,7 +672,9 @@ class OperationReadCache:
             if not entry:
                 return None
             t_stamp, result, _ = entry
-            if time.time() - t_stamp > self.ttl_seconds:
+            # The native source reader checks the snapshot's stat revision
+            # after ToolRunner admits the read, so age alone cannot invalidate it.
+            if tool_name != "source_snapshot" and time.time() - t_stamp > self.ttl_seconds:
                 self._cache.pop(key, None)
                 return None
             return dict(result)
@@ -704,11 +706,11 @@ class OperationReadCache:
                   "content": content, "repository_evidence_refs": row.get("repository_evidence_refs", [])}, {path})
 
     def source_ranges(self, path: str) -> tuple[dict[str, Any], ...]:
-        now = time.time()
+        """Return bounded assignment-local ranges for digest validation by the source reader."""
         with self._lock:
             prefix = f"{self.workspace_id}:{self.task_id}:source_range:"
-            return tuple(row for key, (stamp, row, paths) in self._cache.items()
-                         if key.startswith(prefix) and path in paths and now - stamp <= self.ttl_seconds)
+            return tuple(row for key, (_, row, paths) in self._cache.items()
+                         if key.startswith(prefix) and path in paths)
 
     def invalidate_paths(self, modified_paths: set[str]) -> int:
         """Invalidate any cached reads overlapping with modified paths."""
