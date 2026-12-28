@@ -6,6 +6,15 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-28 — Keep a Main `sensitive_action` review from aborting the coding
+  task when the model returns a clarification with one choice. The question
+  schema now advertises an empty choice list or two or more choices, and every
+  Native Main review gets the same one bounded correction already used for
+  mission and stall reviews. A still-invalid decision remains fail-closed and
+  does not execute the sensitive action. User verification is
+  `venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'question_schema or single_choice_sensitive or decision_repair or fences_a_destructive'`.
+  [Main sensitive-action review](docs/regressions/debug-plan-execution-contract.md).
+
 - 2026-12-28 — Repair the remaining source-reuse, Main-review, and fixture
   contracts exposed by the full suite. Identical current reads now report
   `reused`, investigation observations populate shared coverage, `read_symbol`

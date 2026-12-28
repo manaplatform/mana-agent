@@ -422,9 +422,33 @@ class Question(ModeContract):
     field_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
     prompt: str = Field(min_length=1)
     reason: str = Field(min_length=1, description="What information is missing and why progress depends on it.")
-    choices: Annotated[dict[str, str], DecisionEntries("value", "description")] = Field(default_factory=dict)
+    choices: Annotated[dict[str, str], DecisionEntries("value", "description")] = Field(
+        default_factory=dict,
+        description="Leave empty for a free-text question. Otherwise provide two or more choices.",
+    )
     recommended_choice: str = ""
     allow_free_form: bool = True
+
+    @classmethod
+    def __get_pydantic_json_schema__(cls, core_schema, handler):
+        schema = handler(core_schema)
+        choices = schema.get("properties", {}).get("choices")
+        if not isinstance(choices, dict):
+            return schema
+        description = choices.get("description") or (
+            "Leave empty for a free-text question. Otherwise provide two or more choices."
+        )
+        if choices.get("type") == "array":
+            items = choices.get("items", {"type": "object"})
+            schema["properties"]["choices"] = {
+                "title": choices.get("title", "Choices"),
+                "description": description,
+                "anyOf": [
+                    {"type": "array", "maxItems": 0, "items": items},
+                    {"type": "array", "minItems": 2, "items": items},
+                ],
+            }
+        return schema
 
     @model_validator(mode="after")
     def validate_choices(self):

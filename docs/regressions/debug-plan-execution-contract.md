@@ -33,6 +33,33 @@ parent write locks that conflict with child leases, or prose cleanup on exact
 patch content. Passing verification must come from executed checks, with
 coordinator authority for runtime integration.
 
+## Sensitive-action review aborted on a one-choice question
+
+On 2026-12-28, a DEBUG coding turn failed with “Main could not make a valid
+sensitive_action decision (ValidationError). questions.0: offer two or more
+choices, or ask a free-text question without choices.” The assigned Main model
+returned a clarification whose `choices` list had one entry. The Python
+`Question` contract already rejected that shape, but the model-facing schema
+advertised `choices` as an unconstrained array. Mission and stall reviews
+requested one bounded decision correction; sensitive-action and completion
+reviews did not. A native structured-output response therefore failed on the
+first invalid question and stopped the coding task. The proposed sensitive
+action did not run.
+
+The permanent fix advertises the empty-or-two-or-more choice rule in the
+question schema, tells Main that a clarification must omit choices or offer
+two or more, and requests the same one bounded correction for every Native
+Main review. A decision that remains invalid after that correction still
+fails closed. Do not accept a one-choice clarification, skip correction for
+sensitive-action or completion reviews, or treat a Main review as
+authorization for the sensitive action.
+
+User-owned verification:
+
+```bash
+venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'question_schema or single_choice_sensitive or decision_repair or fences_a_destructive'
+```
+
 ## Main review used a null Ask-agent model
 
 Gateway construction captured `agent_decision_llm()` as the Main review

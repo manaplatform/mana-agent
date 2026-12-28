@@ -92,6 +92,9 @@ def coding_with_main_review(mode_gateway, monkeypatch):
             if proposal["point"] == "mission":
                 assert "This is a mission review" in prompt
                 assert "Do not include stalled-review fields" in prompt
+            if proposal["point"] == "sensitive_action":
+                assert "This is a sensitive-action review" in prompt
+                assert "two or more choices" in prompt
             reviews.append(proposal)
             return reviewer(proposal)
 
@@ -211,6 +214,114 @@ def test_main_coding_review_fences_a_destructive_action(coding_with_main_review,
     assert [review["point"] for review in reviews] == ["mission", "sensitive_action"]
     assert len(calls) == (2 if response == "replan" else 1)
     assert not workflow.lane.execution_supervisor.store.actions_for_task(reviews[-1]["coding_task_id"])
+
+
+def test_question_schema_requires_two_choices_or_none():
+    from pydantic import ValidationError
+    from mana_agent.agent.plan_service import Question
+    from mana_agent.coding.supervision import CodingReviewDecision
+
+    schema = Question.model_json_schema()["properties"]["choices"]
+    assert schema["description"].startswith("Leave empty for a free-text question")
+    assert any(option.get("maxItems") == 0 for option in schema["anyOf"])
+    assert any(option.get("minItems") == 2 for option in schema["anyOf"])
+    review_choices = CodingReviewDecision.model_json_schema()["$defs"]["Question"]["properties"]["choices"]
+    assert any(option.get("minItems") == 2 for option in review_choices["anyOf"])
+    Question.model_validate({
+        "field_id": "scope", "prompt": "Which files should change?",
+        "reason": "The requested edit needs a write scope.",
+    })
+    Question.model_validate({
+        "field_id": "scope", "prompt": "Which files should change?",
+        "reason": "The requested edit needs a write scope.",
+        "choices": [
+            {"value": "app", "description": "Change app.py"},
+            {"value": "tests", "description": "Change the focused test"},
+        ],
+    })
+    with pytest.raises(ValidationError, match="two or more choices"):
+        Question.model_validate({
+            "field_id": "scope", "prompt": "Which files should change?",
+            "reason": "The requested edit needs a write scope.",
+            "choices": [{"value": "app", "description": "Change app.py"}],
+        })
+
+
+def test_main_coding_review_rejects_a_single_choice_sensitive_question(coding_with_main_review):
+    from mana_agent.coding.models import CODING_RESULT_TOOL
+
+    gateway, workflow, configure, reviews, calls = coding_with_main_review
+    app = gateway.root / "app.py"
+    patch = "*** Begin Patch\n*** Delete File: app.py\n*** End Patch"
+
+    def decide(proposal):
+        if proposal["point"] == "mission":
+            return main_review(proposal, "CONTINUE")
+        assert proposal["point"] == "sensitive_action"
+        return {
+            **main_review(proposal, "WAIT_FOR_USER", "Need a decision before deleting the file."),
+            "questions": [{
+                "field_id": "delete",
+                "prompt": "Delete app.py?",
+                "reason": "The proposed patch removes the file.",
+                "choices": [{"value": "yes", "description": "Delete the file"}],
+            }],
+        }
+
+    result = configure([
+        ("apply_patch", {"patch": patch}),
+        (CODING_RESULT_TOOL, {"disposition": "blocked", "summary": "No authorized repair found.",
+                             "blocker_kind": "repository"}),
+    ], decide)
+    assert result.status == "error"
+    assert "Main could not make a valid sensitive_action decision (ValidationError)" in result.message
+    assert "two or more choices" in result.message
+    assert app.read_text() == "before\n"
+    assert [review["point"] for review in reviews] == ["mission", "sensitive_action"]
+    assert len(calls) == 1
+    assert not workflow.lane.execution_supervisor.store.actions_for_task(reviews[-1]["coding_task_id"])
+
+
+def test_sensitive_action_review_requests_one_decision_repair(coding_with_main_review, monkeypatch):
+    from mana_agent.coding.models import CODING_RESULT_TOOL
+    from mana_agent.llm.engine import NativeLLMEngine
+
+    gateway, workflow, configure, reviews, calls = coding_with_main_review
+    seen = []
+
+    class RepairingMain(NativeLLMEngine):
+        def __init__(self):
+            self.model = "main-test-model"
+            self.provider = "test-provider"
+
+        def decide_sync(self, messages, schema, **options):
+            proposal = json.loads(messages[-1].content)
+            seen.append((proposal["point"], options.get("repair_decision")))
+            reviews.append(proposal)
+            if proposal["point"] == "mission":
+                return main_review(proposal, "CONTINUE")
+            assert proposal["point"] == "sensitive_action"
+            return main_review(proposal, "REPLAN", "Preserve the file and reconsider the change.")
+
+    original_start = workflow.start
+
+    def start(*args, **kwargs):
+        workflow.main_model = RepairingMain
+        return original_start(*args, **kwargs)
+
+    monkeypatch.setattr(workflow, "start", start)
+    patch = "*** Begin Patch\n*** Delete File: app.py\n*** End Patch"
+    result = configure([
+        ("apply_patch", {"patch": patch}),
+        (CODING_RESULT_TOOL, {"disposition": "blocked", "summary": "No authorized repair found.",
+                             "blocker_kind": "repository"}),
+    ], lambda proposal: main_review(proposal, "CONTINUE"))
+    assert result.status == "error"
+    assert ("sensitive_action", True) in seen
+    assert all(repair is True for _, repair in seen)
+    assert gateway.root.joinpath("app.py").read_text() == "before\n"
+    assert [review["point"] for review in reviews] == ["mission", "sensitive_action"]
+    assert len(calls) == 2
 
 
 def test_main_coding_review_escalates_settled_stall(coding_with_main_review):
