@@ -6,6 +6,13 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-29 — Coding review tests. Match the destructive patch's review
+  result by tool call ID when background mission guidance follows it. The
+  regression checks that Main's `REPLAN` leaves the patch unexecuted and the
+  Coder can report a blocker. User verification is
+  `python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py::test_main_coding_review_fences_a_destructive_action`.
+  [Debug and Plan contracts](docs/regressions/debug-plan-execution-contract.md#late-mission-guidance-broke-the-destructive-action-test).
+
 - 2026-12-29 — Provider configuration. Desktop shows and edits the selected
   provider's API base URL, restores named-provider defaults on request, and
   refreshes models with the existing key. Custom OpenAI-compatible

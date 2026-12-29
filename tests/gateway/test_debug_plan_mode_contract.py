@@ -181,16 +181,31 @@ def test_main_coding_review_returns_completion_to_the_same_coder(coding_with_mai
 
 
 @pytest.mark.parametrize("response", ["replan", "invalid", "stale"])
-def test_main_coding_review_fences_a_destructive_action(coding_with_main_review, response):
+def test_main_coding_review_fences_a_destructive_action(coding_with_main_review, monkeypatch, response):
+    from mana_agent.coding.background_review import BackgroundCodingReview
     from mana_agent.coding.models import CODING_RESULT_TOOL
 
     gateway, workflow, configure, reviews, calls = coding_with_main_review
     app = gateway.root / "app.py"
     patch = "*** Begin Patch\n*** Delete File: app.py\n*** End Patch"
+    mission_summary = "Continue within the assigned goal."
+    blocked_summary = "No authorized repair found."
+    release_mission = Event()
+    start_review = BackgroundCodingReview.start
+
+    def start(self, point, observation):
+        if point == "sensitive_action":
+            release_mission.set()
+        return start_review(self, point, observation)
+
+    monkeypatch.setattr(BackgroundCodingReview, "start", start)
 
     def decide(proposal):
         if proposal["point"] == "mission":
-            return main_review(proposal, "CONTINUE")
+            if response == "replan":
+                # Deliver mission guidance after the patch receives its review result.
+                assert release_mission.wait(10), "The Coder did not reach sensitive-action review"
+            return main_review(proposal, "CONTINUE", mission_summary)
         assert proposal["point"] == "sensitive_action"
         assert app.read_bytes() == b"before\n"
         assert proposal["observations"]["actions"][0]["call_id"] == calls[-1]["id"]
@@ -203,14 +218,23 @@ def test_main_coding_review_fences_a_destructive_action(coding_with_main_review,
 
     def observe_history(name, messages):
         if name == CODING_RESULT_TOOL:
-            assert json.loads(messages[-1].content)["executed"] == 0
+            receipt, = [message for message in messages
+                        if message.role == "tool" and message.tool_call_id == calls[-1]["id"]]
+            feedback = json.loads(receipt.content)
+            assert feedback["error_code"] == "MAIN_REVIEW"
+            assert feedback["decision"] == "REPLAN"
+            assert feedback["executed"] == 0
+            assert any(message.role == "user" and mission_summary in message.content
+                       for message in messages[messages.index(receipt) + 1:])
 
     result = configure([
         ("apply_patch", {"patch": patch}),
-        (CODING_RESULT_TOOL, {"disposition": "blocked", "summary": "No authorized repair found.",
+        (CODING_RESULT_TOOL, {"disposition": "blocked", "summary": blocked_summary,
                              "blocker_kind": "repository"}),
     ], decide, observe_history=observe_history)
     assert result.status == "error"
+    if response == "replan":
+        assert blocked_summary in result.message
     assert app.read_text() == ("changed while Main was reviewing\n" if response == "stale" else "before\n")
     assert [review["point"] for review in reviews] == ["mission", "sensitive_action"]
     assert len(calls) == (2 if response == "replan" else 1)

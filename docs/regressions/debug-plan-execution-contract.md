@@ -60,6 +60,31 @@ User-owned verification:
 venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'question_schema or single_choice_sensitive or decision_repair or fences_a_destructive'
 ```
 
+## Late mission guidance broke the destructive-action test
+
+GitHub Actions job `162488769844` failed the `replan` case with a
+`JSONDecodeError` in the fake Coder. The fixture treated the last history
+message as the patch's JSON result. The coding loop can append background
+mission guidance after the correlated `MAIN_REVIEW` result, so the fake
+Coder could try to decode prose and raise before returning its next decision.
+
+The test now holds the mission review until sensitive-action review starts.
+It checks that the patch's result reports `REPLAN` and zero executions with
+mission guidance following it. It also checks that the Coder's next decision
+supplies the reported blocker, the file survives, and the supervisor records
+no action for the patch. The invalid and stale review cases still check that
+the Coder stops and the patch never executes.
+
+**Do not reintroduce** history-tail assumptions in review contract tests.
+Correlate tool results by role and call ID so later guidance can appear in
+the same model request.
+
+User-owned verification:
+
+```bash
+python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py::test_main_coding_review_fences_a_destructive_action
+```
+
 ## Coding owner placeholders blocked AUTO and DEBUG
 
 On 2026-12-28, gateway AUTO and DEBUG turns failed with `No live Coding owner
