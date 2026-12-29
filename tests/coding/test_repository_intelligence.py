@@ -8,8 +8,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from mana_agent.chat.activity import safe_text
 from mana_agent.coding.adaptive_progress import AdaptiveProgress
-from mana_agent.coding.working_context import CodingContextSelection, retrieve_coding_context, working_context_summary
+from mana_agent.coding.working_context import (
+    CodingContextSelection, read_retained_source, retrieve_coding_context, working_context_summary,
+)
 from mana_agent.context_cost.artifact_store import ArtifactAccessError, ContextArtifactStore
 from mana_agent.context_cost.compression import engineering_projection
 from mana_agent.repository_evidence.models import EvidenceRef, EvidenceSource
@@ -169,11 +172,13 @@ def test_working_context_reports_baseline_coverage_without_selecting_action():
     assert "before-state" not in summary
 
 
-def test_artifact_reuse_validates_workspace_revision_and_coverage(tmp_path, monkeypatch):
+@pytest.mark.parametrize("line_ending", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_artifact_reuse_validates_workspace_revision_and_coverage(tmp_path, monkeypatch, line_ending):
     root = tmp_path.resolve()
     target = root / "code.py"
-    target.write_bytes(b"first\nsecond\nthird\n")
+    target.write_bytes(line_ending.join((b"first", b"second", b"third", b"")))
     retained = read_source(root, "code.py", start_line=2, end_line=2)
+    retained["content"] = safe_text(retained["content"])
     store = ContextArtifactStore(root / "artifacts")
     identity = {"session_id": "session", "repository_id": "repo", "workspace_id": "worktree"}
     ref = store.put(retained, content_type="execution/result", **identity).artifact_id
@@ -190,12 +195,16 @@ def test_artifact_reuse_validates_workspace_revision_and_coverage(tmp_path, monk
     result = retrieve(line_start=2, line_end=2)
     assert result["content"] == "second\n"
     assert result["coverage"] == "range"
+    selection = CodingContextSelection(path="code.py", line_start=2, line_end=2)
+    current = read_retained_source(root, ref, selection, store=store, **identity)
+    assert current is not None and current["content"] == "second\n" and current["reused"]
     assert retrieve(line_start=1, line_end=2)["error_code"] == "RETAINED_RANGE_NOT_FOUND"
     operation.runner.workspace_id = "different-worktree"
     with pytest.raises(ArtifactAccessError, match="scope"):
         retrieve(line_start=2)
     operation.runner.workspace_id = "worktree"
     target.write_text("changed\n")
+    assert read_retained_source(root, ref, selection, store=store, **identity) is None
     assert retrieve(line_start=2)["stale"]
     historical = retrieve(line_start=2, historical=True)
     assert historical["freshness"] == "historical"
@@ -204,7 +213,7 @@ def test_artifact_reuse_validates_workspace_revision_and_coverage(tmp_path, monk
 
 def test_artifact_path_lookup_skips_foreign_link_but_exact_reference_fails(tmp_path, monkeypatch):
     root = tmp_path.resolve()
-    (root / "code.py").write_text("first\nsecond\n")
+    (root / "code.py").write_bytes(b"first\nsecond\n")
     source = read_source(root, "code.py")
     store = ContextArtifactStore(root / "artifacts")
     monkeypatch.setattr("mana_agent.context_cost.artifact_store.ContextArtifactStore", lambda **_: store)

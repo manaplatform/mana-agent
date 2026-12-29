@@ -106,7 +106,7 @@ def read_retained_source(root, reference, selection, *, session_id, repository_i
     """Return a covered, current range from an authorized ToolRunner artifact."""
     from mana_agent.coding.evidence_tools import within_scope
     from mana_agent.context_cost.artifact_store import ArtifactAccessError, ContextArtifactStore
-    from mana_agent.repository_evidence.observations import source_snapshot
+    from mana_agent.repository_evidence.observations import matches_retained_source, source_snapshot
 
     store = store if store is not None else ContextArtifactStore()
     try:
@@ -139,7 +139,8 @@ def read_retained_source(root, reference, selection, *, session_id, repository_i
             if selected["sha256"] != snapshot.digest:
                 continue
             current_lines = snapshot.data.decode("utf-8", errors="replace").splitlines(keepends=True)
-            if selected["content"] != "".join(current_lines[selected["start_line"] - 1:selected["end_line"]]):
+            current_text = "".join(current_lines[selected["start_line"] - 1:selected["end_line"]])
+            if not matches_retained_source(selected["content"], current_text):
                 continue
         except (OSError, ValueError):
             continue

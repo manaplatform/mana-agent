@@ -6,6 +6,13 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-29 — Repository evidence. Reuse retained Windows source ranges
+  after ToolRunner projects CRLF to LF. Source digests and read budgets still
+  use checkout bytes, including when a resumed assignment needs to refresh
+  its snapshot. User verification is
+  `python -m pytest -q tests/coding/test_source_coverage.py tests/coding/test_repository_intelligence.py tests/coding/test_tool_runner_execution.py`.
+  [Windows source reuse regression](docs/regressions/cross-tool-source-reuse.md#windows-crlf-source-reuse).
+
 - 2026-12-29 — Coding review tests. Match the destructive patch's review
   result by tool call ID when background mission guidance follows it. The
   regression checks that Main's `REPLAN` leaves the patch unexecuted and the

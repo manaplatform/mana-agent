@@ -134,6 +134,27 @@ request. Define the snapshot class before registering the context variable.
 Verify the import and the registered tool response with
 `python3.12 -m pytest -q tests/coding/test_source_coverage.py tests/runtime/test_desktop_protocol.py`.
 
+## Windows CRLF source reuse
+
+The Windows Python 3.12 job reported ten failures. ToolRunner had stripped
+carriage returns from its sanitized result, so comparisons between retained
+LF text and the current CRLF source missed valid coverage. Two fixtures also
+used text-mode writes where their assertions depended on the exact newline
+bytes. [Failed Windows job](https://github.com/manaplatform/mana-agent/actions/runs/52520594140/job/162488769984)
+
+The reader and receipt-backed artifact lookup recognize the CRLF-to-LF
+projection when comparing current source and retained text. The reader selects
+and budgets the original lines. The range caches carry the observed byte count
+so a resumed read can reopen the current snapshot if a projection changed the
+byte count or the retained range lacks it. Reconstructed full snapshots must
+match the raw source digest. Regressions write explicit LF and CRLF bytes on
+every platform and check overlap, resumed reads, byte limits and artifact
+freshness.
+
+Do not treat a projected range as raw source when its byte count differs from
+the read receipt. Check coverage against the current revision and use the
+checkout bytes for source digests and budgets.
+
 ## Verification
 
 User-owned:

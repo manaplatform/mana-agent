@@ -732,7 +732,7 @@ class ToolExecutionDispatcher:
             complete=bool(row.get("complete")), truncated=bool(row.get("truncated")),
             total_lines=int(row.get("total_lines") or (end or 0)),
             producer=str(getattr(getattr(self.runner, "authority", None), "actor_id", "") or tool_name),
-            observation_id=observation_id, artifact_ref=artifact_ref,
+            observation_id=observation_id, artifact_ref=artifact_ref, bytes_read=row.get("bytes_read"),
         )
         index = self._coverage_index()
         generation = index.generation

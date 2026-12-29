@@ -67,11 +67,13 @@ def test_full_read_then_contained_range_reuses_without_progress_credit(supervise
                            goal="edit app.py", targets={"app.py"}).ineffective
 
 
-def test_partial_overlap_reads_only_missing_lines(supervised_tools, monkeypatch):
+@pytest.mark.parametrize("line_ending", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_partial_overlap_reads_only_missing_lines(supervised_tools, monkeypatch, line_ending):
     from mana_agent.repository_evidence import observations
 
     root, _, _, child = supervised_tools
-    (root / "app.py").write_text("a\nb\nc\nd\ne\n")
+    raw = b"a\nb\nc\nd\ne\n".replace(b"\n", line_ending)
+    (root / "app.py").write_bytes(raw)
     loads = []
     original = observations._source_bytes
     monkeypatch.setattr(observations, "_source_bytes", lambda checkout, path: loads.append(path) or original(checkout, path))
@@ -83,6 +85,9 @@ def test_partial_overlap_reads_only_missing_lines(supervised_tools, monkeypatch)
     assert overlap["content"] == "b\nc\nd\ne\n"
     assert overlap["reused_source_lines"] == 2
     assert overlap["new_source_lines"] == 2
+    assert overlap["bytes_read"] == len(raw) - len(b"a" + line_ending)
+    assert overlap["file_size_bytes"] == len(raw)
+    assert overlap["sha256"] == first["sha256"]
     assert loads == ["app.py"]
 
 
@@ -312,12 +317,15 @@ def test_git_history_and_diff_are_distinct_from_working_tree(tmp_path):
     assert index.lookup(working, 1, 1)["content"] == "now\n"
 
 
-def test_truncated_source_requires_additional_coverage(tmp_path):
-    (tmp_path / "app.py").write_text("one\ntwo\nthree\n")
-    first = read_source(tmp_path, "app.py", max_chars=4)
-    assert first["truncated"] and first["content"] == "one\n"
+@pytest.mark.parametrize("line_ending", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_truncated_source_requires_additional_coverage(tmp_path, line_ending):
+    first_line = b"one" + line_ending
+    remaining = line_ending.join((b"two", b"three", b""))
+    (tmp_path / "app.py").write_bytes(first_line + remaining)
+    first = read_source(tmp_path, "app.py", max_chars=len(first_line))
+    assert first["truncated"] and first["content"].encode() == first_line
     rest = read_source(tmp_path, "app.py", start_line=2, end_line=3)
-    assert rest["content"] == "two\nthree\n" and not rest.get("reused")
+    assert rest["content"].encode() == remaining and not rest.get("reused")
 
 
 def test_repeated_shell_inspection_reuses_retained_source(supervised_tools):
@@ -368,17 +376,22 @@ def test_provider_tool_results_keep_independent_receipts(supervised_tools):
     assert second.get("reused") or second.get("cache_hit")
 
 
-def test_resume_restores_retained_ranges(supervised_tools):
+@pytest.mark.parametrize("line_ending", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_resume_restores_retained_ranges(supervised_tools, line_ending):
     root, _, _, child = supervised_tools
-    (root / "app.py").write_text("keep\nthis\n")
+    raw = line_ending.join((b"keep", b"this", b""))
+    (root / "app.py").write_bytes(raw)
     with activity_scope(child):
         dispatcher = _dispatcher(root, child)
         first = dispatcher.dispatch("read_file", {"path": "app.py"}, call_id="saved")
-        resumed = ToolExecutionDispatcher.for_coding_task(repo_root=root, task_id=child.task_id)
-        resumed.count_admitted_tools = True
+        reset_shared_state()
+        resumed = _dispatcher(root, child)
         resumed.read_cache.remember_source(first)
         again = resumed.dispatch("read_file", {"path": "app.py", "start_line": 2, "end_line": 2}, call_id="resume")
     assert again["content"] == "this\n" and again.get("reused")
+    assert again["bytes_read"] == len(b"this" + line_ending)
+    assert again["file_size_bytes"] == len(raw)
+    assert again["sha256"] == first["sha256"]
 
 
 def test_repeated_git_metadata_reuses_root_and_counts_subprocesses(tmp_path):

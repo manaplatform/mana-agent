@@ -70,7 +70,8 @@ def cached_source_snapshot(root: Path, path: str) -> SourceSnapshot | None:
     if (reconstructed and reconstructed.get("ok") and reconstructed.get("complete")
             and isinstance(reconstructed.get("content"), str) and isinstance(reconstructed.get("sha256"), str)):
         data = reconstructed["content"].encode("utf-8")
-        return SourceSnapshot(root, path, revision, data, reconstructed["sha256"])
+        if sha256(data).hexdigest() == reconstructed["sha256"]:
+            return SourceSnapshot(root, path, revision, data, reconstructed["sha256"])
     return None
 
 
@@ -185,11 +186,27 @@ def _retained_for(path: str, retained: tuple[dict, ...]) -> tuple[dict, ...]:
     return tuple(merged)
 
 
+def matches_retained_source(retained: str, current: str) -> bool:
+    """Allow the CRLF-to-LF projection used in ToolRunner receipts."""
+    return retained == current or retained == current.replace("\r\n", "\n")
+
+
 def _reconstruct_from_retained(path: str, retained: tuple[dict, ...], *, start_line, end_line,
                                max_chars, revision: tuple[int, ...]) -> dict | None:
     matching = []
     for row in retained:
         if not isinstance(row, dict) or row.get("path", path) != path or not isinstance(row.get("content"), str):
+            continue
+        row_revision = row.get("source_revision")
+        if not isinstance(row_revision, (list, tuple)) or tuple(row_revision) != revision:
+            continue
+        encoded = row["content"].encode("utf-8")
+        # A projected range may have lost CRLF bytes. Use a current snapshot
+        # for byte accounting whenever the retained text cannot supply them.
+        if len(encoded) != row.get("bytes_read") and not (
+            row.get("complete") is True and len(encoded) == revision[2]
+            and sha256(encoded).hexdigest() == row.get("sha256")
+        ):
             continue
         start_value, end_value = row.get("start_line"), row.get("end_line")
         if row.get("complete") is True and row.get("total_lines") == 0 and row.get("content") == "":
@@ -197,12 +214,6 @@ def _reconstruct_from_retained(path: str, retained: tuple[dict, ...], *, start_l
         elif type(start_value) is int and type(end_value) is int:
             matching.append(row)
     if not matching:
-        return None
-    revisions = {tuple(row["source_revision"]) for row in matching
-                 if isinstance(row.get("source_revision"), (list, tuple)) and len(row["source_revision"]) == 5}
-    if revisions and revision not in revisions:
-        return None
-    if not revisions:
         return None
     digest = next((row.get("sha256") for row in matching if isinstance(row.get("sha256"), str)), "")
     if len(digest) != 64:
@@ -266,7 +277,7 @@ def _reconstruct_from_retained(path: str, retained: tuple[dict, ...], *, start_l
                             end_line=actual_end if actual_end >= start else None, excerpt=content[:12000])
     result = {"ok": True, "path": path, "content": content, "start_line": start,
               "end_line": actual_end, "total_lines": total, "sha256": digest,
-              "file_size_bytes": sum(len(line.encode("utf-8")) for line in covered.values()),
+              "file_size_bytes": revision[2],
               "bytes_read": len(content.encode("utf-8")), "source_revision": list(revision),
               "complete": complete, "partial": not complete, "truncated": truncated,
               "reused": True, "cache_hit": True, "reused_source_lines": len(selected_lines),
@@ -307,8 +318,6 @@ def read_source(root: Path, path: str, *, start_line=None, end_line=None, max_ch
             revision=current_revision,
         )
         if reconstructed is not None:
-            if capture and snapshot is not None:
-                operation.source_snapshots[path] = snapshot
             return reconstructed
         snapshot = source_snapshot(root, path)
         if remember_snapshot is not None and len(snapshot.data) <= SOURCE_OUTPUT_BYTES:
@@ -327,7 +336,7 @@ def read_source(root: Path, path: str, *, start_line=None, end_line=None, max_ch
                 "error": f"Requested start line {start} is beyond the end of this file."}
     requested_end = end
     selected_lines = []
-    covered = {}
+    covered: set[int] = set()
     retained_refs = []
     for row in retained:
         if (not isinstance(row, dict) or row.get("sha256") != digest
@@ -338,12 +347,14 @@ def read_source(root: Path, path: str, *, start_line=None, end_line=None, max_ch
         if first > last:
             continue
         retained_lines = row["content"].splitlines(keepends=True)
+        if len(retained_lines) != row["end_line"] - row["start_line"] + 1:
+            continue
         matched = False
         for number in range(first, last + 1):
-            line = retained_lines[number - row["start_line"]]
+            current_line = lines[number - 1]
             # A persisted result can have been redacted or compacted after the receipt.
-            if line == lines[number - 1]:
-                covered[number] = line
+            if matches_retained_source(retained_lines[number - row["start_line"]], current_line):
+                covered.add(number)
                 matched = True
         if matched:
             for ref in row.get("repository_evidence_refs") or ():
@@ -351,7 +362,7 @@ def read_source(root: Path, path: str, *, start_line=None, end_line=None, max_ch
                     retained_refs.append(ref)
     remaining = max_chars
     for number in range(start, end + 1):
-        line = covered.get(number, lines[number - 1])
+        line = lines[number - 1]
         size = len(line.encode("utf-8"))
         if remaining is not None:
             if size > remaining:
