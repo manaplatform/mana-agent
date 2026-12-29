@@ -525,7 +525,9 @@ function describeRun(event?: Activity) {
   if (!event) return 'Submitting'
   if (event.type === 'model.started' && event.status === 'running') {
     const model = event.metadata?.model
-    if (event.title === 'Waiting for coding model') return event.title
+    if (event.metadata?.model_slot?.toString().startsWith('coding-') || event.title === 'Waiting for coding model') {
+      return 'Waiting for Coding provider'
+    }
     return typeof model === 'string' && model ? `Waiting for ${model}` : 'Waiting for the model'
   }
   return event.title ?? 'Working'
@@ -544,7 +546,8 @@ function visibleOperationRows(events: Activity[]) {
     const isTool = event.metadata?.provenance === 'native_tool_runner'
       && /^tool\.(requested|started|completed|failed|cancelled|interrupted|waiting)$/.test(event.type)
     const isModel = /^model\.(started|completed|failed|metadata)$/.test(event.type)
-    const key = event.operation_id && (isTool || isModel)
+    const isReview = event.type === 'coding.progress' && typeof event.metadata?.review_id === 'string'
+    const key = event.operation_id && (isTool || isModel || isReview)
       ? `${event.attempt_id ?? ''}:${event.operation_attempt_id ?? ''}:${event.operation_id}`
       : event.event_id
     const previous = rows.get(key)
@@ -734,6 +737,7 @@ function App() {
 
   const updateRunPhase = useCallback((target: SessionScope, row: Activity) => {
     if (!isRunActivity(row)) return
+    if (row.metadata?.review_id && (row.type.startsWith('model.') || row.metadata.blocking === false)) return
     const active = runRef.current.get(chatKey(target))
     if (!active || (row.turn_id !== active.scope.turn && row.execution_id !== active.scope.turn)) return
     setRunPhases((all) => {

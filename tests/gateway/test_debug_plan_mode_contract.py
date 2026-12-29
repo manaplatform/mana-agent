@@ -104,12 +104,14 @@ def coding_with_main_review(mode_gateway, monkeypatch):
             return self
 
         async def generate(self, messages, *, continuation):
-            name, args = next(actions)
+            selection = next(actions)
+            group = selection if isinstance(selection, list) else [selection]
             if inspect_history:
-                inspect_history(name, messages)
-            call = {"id": f"coder-{len(calls)}", "name": name, "args": args}
-            calls.append(call)
-            return ModelResponse(tool_calls=[call])
+                inspect_history(group[0][0], messages)
+            tool_calls = [{"id": f"coder-{len(calls) + index}", "name": name, "args": args}
+                          for index, (name, args) in enumerate(group)]
+            calls.extend(tool_calls)
+            return ModelResponse(tool_calls=tool_calls)
 
     async def verify(_root, _command, *, task_id):
         return {"passed": True, "exit_code": 0, "output": "focused check passed"}
@@ -644,32 +646,37 @@ def test_main_coding_review_resumes_from_settled_receipts(coding_with_main_revie
 
 
 @pytest.mark.parametrize("adaptive", [False, True])
-def test_main_coding_review_runs_in_background_and_broadcast(coding_with_main_review, monkeypatch, adaptive):
+@pytest.mark.parametrize("mode", ["auto", "debug"])
+def test_main_coding_review_runs_in_background_and_broadcast(coding_with_main_review, monkeypatch, adaptive, mode):
     monkeypatch.setattr("mana_agent.config.agent_broadcast.get_setting",
                         lambda name, default=None: adaptive if name == "MANA_ADAPTIVE_MULTI_AGENT_ENABLED" else default)
     from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
     from mana_agent.multi_agent.communication.broadcast import BroadcastScope, hub_for
 
     gateway, workflow, configure, reviews, calls = coding_with_main_review
-    coder_started = Event()
+    mission_started = Event()
     release_mission = Event()
 
     def decide(proposal):
         if proposal["point"] == "mission":
-            assert coder_started.wait(2), "Coder should start while Main mission review is in flight"
-            assert release_mission.wait(2)
+            mission_started.set()
+            assert release_mission.wait(5), "The authorized edit did not settle during Main mission review"
             return main_review(proposal, "CONTINUE")
         return main_review(proposal, "FINALIZE" if proposal["point"] == "completion" else "CONTINUE")
 
     def observe_history(name, messages):
-        coder_started.set()
-        release_mission.set()
+        if name == "write_file":
+            assert mission_started.wait(5)
+        if name == ISOLATED_CHECK_TOOL:
+            assert (gateway.root / "app.py").read_text() == "fixed\n"
+            assert mission_started.is_set() and not release_mission.is_set()
+            release_mission.set()
 
     result = configure([
         ("write_file", {"path": "app.py", "content": "fixed\n"}),
         (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
         (CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Fixed and checked."}),
-    ], decide, observe_history=observe_history)
+    ], decide, observe_history=observe_history, mode=mode)
     assert result.status == "success", result.message
     assert calls and reviews[0]["point"] == "mission"
     parent = workflow.board.get_task(result.data["task_id"])
@@ -678,6 +685,54 @@ def test_main_coding_review_runs_in_background_and_broadcast(coding_with_main_re
     review_events = [event for event in events if event.get("topic") == "review"]
     assert {event["event_type"] for event in review_events} >= {"review.requested", "review.decided"}
     assert any(event.get("payload", {}).get("point") == "mission" for event in review_events)
+
+
+@pytest.mark.parametrize("mode", ["auto", "debug"])
+def test_main_sensitive_review_only_fences_its_node(coding_with_main_review, monkeypatch, mode):
+    from mana_agent.coding.models import CODING_RESULT_TOOL
+    from mana_agent.coding.programmatic import ToolExecutionDispatcher
+
+    gateway, workflow, configure, reviews, _ = coding_with_main_review
+    target = gateway.root / "app.py"
+    (gateway.root / "check_callers.py").write_text("INDEPENDENT_RESULT = 17\n")
+    review_started, read_settled = Event(), Event()
+    dispatch = ToolExecutionDispatcher.dispatch_selected
+
+    def observe_dispatch(self, node, **options):
+        if node.tool_name == "read_file":
+            assert review_started.wait(5)
+        result = dispatch(self, node, **options)
+        if node.tool_name == "read_file":
+            assert result["ok"] is True
+            read_settled.set()
+        return result
+
+    monkeypatch.setattr(ToolExecutionDispatcher, "dispatch_selected", observe_dispatch)
+
+    def decide(proposal):
+        if proposal["point"] == "mission":
+            return main_review(proposal, "CONTINUE")
+        review_started.set()
+        assert read_settled.wait(5), "The independent read did not settle during the sensitive review"
+        assert target.read_text() == "before\n"
+        return main_review(proposal, "REPLAN", "Preserve the application file.")
+
+    def observe_history(name, messages):
+        if name == CODING_RESULT_TOOL:
+            results = [message for message in messages if message.role == "tool"]
+            assert [message.tool_call_id for message in results] == ["coder-0", "coder-1"]
+            assert json.loads(results[0].content)["error_code"] == "MAIN_REVIEW"
+            assert "INDEPENDENT_RESULT = 17" in results[1].content
+
+    result = configure([
+        [("apply_patch", {"patch": "*** Begin Patch\n*** Delete File: app.py\n*** End Patch"}),
+         ("read_file", {"path": "check_callers.py"})],
+        (CODING_RESULT_TOOL, {"disposition": "blocked", "summary": "Deletion was reconsidered.",
+                             "blocker_kind": "repository"}),
+    ], decide, observe_history=observe_history, mode=mode)
+    assert result.status == "error" and "Deletion was reconsidered." in result.message
+    assert read_settled.is_set() and target.read_text() == "before\n"
+    assert not workflow.lane.execution_supervisor.store.actions_for_task(reviews[-1]["coding_task_id"])
 
 
 @pytest.mark.parametrize("mode", ["auto", "debug"])

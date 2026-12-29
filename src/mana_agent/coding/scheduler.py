@@ -34,7 +34,7 @@ import re
 import threading
 import time
 from collections import Counter, deque
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
@@ -904,6 +904,7 @@ class ParallelToolExecutor:
         awaiting_approval: Callable[[dict[str, Any]], bool] | None = None,
         concurrency_limit: int | None = None,
         prepared_result: Callable[[str, dict[str, Any], str], dict[str, Any] | None] | None = None,
+        before_dispatch: Mapping[str, Callable[[], Awaitable[dict | None]]] | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Execute all nodes in the DependencyGraph according to dependency order and concurrency bounds."""
         policy = ready_policy if ready_policy in READY_POLICIES else self.ready_policy
@@ -923,6 +924,8 @@ class ParallelToolExecutor:
         started = time.monotonic()
         deadline = started + timeout_seconds if timeout_seconds is not None else None
         running_tasks: dict[asyncio.Task, str] = {}
+        review_tasks: dict[asyncio.Task, str] = {}
+        cleared_reviews: set[str] = set()
         active_concurrency = 0
         peak_concurrency = 0
         construction_ms = 0
@@ -1113,7 +1116,7 @@ class ParallelToolExecutor:
         cancel_wait = asyncio.create_task(cancel_ev.wait()) if cancel_ev is not None else None
         stop_reason = "CANCELLED"
         try:
-            while ready_queue or running_tasks:
+            while ready_queue or running_tasks or review_tasks:
                 if cancel_ev is not None and cancel_ev.is_set():
                     break
                 if deadline is not None and time.monotonic() >= deadline:
@@ -1128,7 +1131,7 @@ class ParallelToolExecutor:
                         if any(graph.nodes[cid].kind != OperationKind.READ or not graph.nodes[cid].scope_complete
                                for cid in running_tasks.values()):
                             break
-                        if running_tasks or approval_wait:
+                        if running_tasks or review_tasks or approval_wait:
                             candidates = readers
                         else:
                             first = min(ready_queue, key=lambda cid: graph.nodes[cid].index)
@@ -1137,10 +1140,16 @@ class ParallelToolExecutor:
                         break
                     ready_cid = _select_ready(candidates, graph, policy, ready_at, utility)
                     ready_queue.remove(ready_cid)
-                    running_tasks[asyncio.create_task(_run_single_node(graph.nodes[ready_cid]))] = ready_cid
-                if not running_tasks:
+                    review = (before_dispatch or {}).get(ready_cid)
+                    node = graph.nodes[ready_cid]
+                    if (review is not None and ready_cid not in cleared_reviews and node.status == "pending"
+                            and not (node.failed_prerequisites or node.success_dependencies - completed_nodes)):
+                        review_tasks[asyncio.create_task(review())] = ready_cid
+                        continue
+                    running_tasks[asyncio.create_task(_run_single_node(node))] = ready_cid
+                if not running_tasks and not review_tasks:
                     break
-                waiting = set(running_tasks) | ({cancel_wait} if cancel_wait is not None else set())
+                waiting = set(running_tasks) | set(review_tasks) | ({cancel_wait} if cancel_wait is not None else set())
                 done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED,
                                              timeout=None if deadline is None else max(0, deadline - time.monotonic()))
                 if cancel_wait in done:
@@ -1148,7 +1157,15 @@ class ParallelToolExecutor:
                 if not done:
                     stop_reason = "TOOL_GROUP_TIMEOUT"
                     break
-                for finished in sorted(done, key=lambda task: graph.nodes[running_tasks[task]].index):
+                for finished in sorted(done & review_tasks.keys(), key=lambda task: graph.nodes[review_tasks[task]].index):
+                    cid = review_tasks.pop(finished)
+                    if rejection := finished.result():
+                        graph.nodes[cid].status = "rejected"
+                        graph.nodes[cid].result = rejection
+                        failed_nodes.add(cid)
+                    cleared_reviews.add(cid)
+                    ready_queue.append(cid)
+                for finished in sorted(done & running_tasks.keys(), key=lambda task: graph.nodes[running_tasks[task]].index):
                     await finished
                     node = graph.nodes[running_tasks.pop(finished)]
                     if node.status == "waiting_approval":
@@ -1165,9 +1182,10 @@ class ParallelToolExecutor:
         finally:
             if cancel_wait is not None:
                 cancel_wait.cancel()
-            for running in running_tasks:
+            inflight = [*running_tasks, *review_tasks]
+            for running in inflight:
                 running.cancel()
-            await asyncio.gather(*running_tasks, *([cancel_wait] if cancel_wait is not None else []),
+            await asyncio.gather(*inflight, *([cancel_wait] if cancel_wait is not None else []),
                                  return_exceptions=True)
             for node in graph.nodes.values():
                 never_started = node.status in {"pending", "skipped", "rejected"} or (

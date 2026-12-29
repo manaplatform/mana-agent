@@ -38,8 +38,13 @@ def _emit_inference_activity(event_type: str, **fields: Any) -> None:
     context = current_activity_context()
     if context is not None and context.execution_lane == "coding":
         fields["backend"] = "internal"
-        if event_type == "model.started":
-            fields["title"] = "Waiting for coding model"
+    if context is not None and context.model_slot:
+        metadata = {**fields.get("metadata", {}), "model_slot": context.model_slot}
+        if context.model_review_id:
+            metadata.update(review_id=context.model_review_id, review_phase=context.model_review_phase)
+        fields["metadata"] = metadata
+        if event_type == "model.started" and context.model_slot.startswith("coding-"):
+            fields["title"] = "Waiting for Coding provider"
     metrics = fields.pop("telemetry", {})
     if event_type in {"model.started", "model.completed", "model.failed"}:
         emit(event_type, **fields, **metrics)
@@ -310,6 +315,11 @@ class NativeLLMEngine:
         if self.endpoint == "anthropic_messages":
             options["volatile_continuations"] = self._volatile_continuations
         return adapter(**options)
+
+    def _transport_name(self) -> str:
+        if self.endpoint in {"responses", "chat_completions", "anthropic_messages"}:
+            return self.endpoint
+        return "injected" if self.adapter is not None else "unknown"
 
     def _reserve(self, request: InferenceRequest, *, realtime_context: RealtimeCodingContext | None = None) -> str:
         governor = self.context_cost_governor
@@ -623,16 +633,21 @@ class NativeLLMEngine:
         attempt = 0
         try:
             for attempt in range(self.max_attempts):
-                adapter = self._adapter()
                 try:
                     async with self._provider_permit(request) as admission_ms:
+                        adapter = self._adapter()
                         started = time.perf_counter()
                         _emit_inference_activity("model.started", title="Waiting for model", status="running",
                             operation_id=request.request_id,
                             metadata={"provider": request.provider, "model": request.model, "timeout_seconds": self.timeout,
                                       "capability_prepare_ms": metadata_ms, "context_preparation_ms": context_ms,
-                                      "model_admission_ms": admission_ms, "retry": attempt})
-                        response = await asyncio.wait_for(adapter.generate(request), timeout=self.timeout)
+                                      "model_admission_ms": admission_ms, "retry": attempt,
+                                      "endpoint_type": self._transport_name()})
+                        try:
+                            response = await asyncio.wait_for(adapter.generate(request), timeout=self.timeout)
+                        finally:
+                            if self.adapter is None:
+                                await adapter.close()
                     self._complete(request, response, reservation, started, realtime_context=realtime_context, retries=attempt)
                     return response
                 except Exception as exc:
@@ -643,9 +658,6 @@ class NativeLLMEngine:
                     if not safe or request.tools and any(t.get("type") for t in request.tools) or attempt + 1 >= self.max_attempts:
                         raise
                     await asyncio.sleep(min(.25 * 2 ** attempt, 2))
-                finally:
-                    if self.adapter is None:
-                        await adapter.close()
         except BaseException as exc:
             request_error = self._failed(request, reservation, exc, started,
                                          decision_correction_available=_decision_correction_available,
@@ -889,7 +901,8 @@ class NativeLLMEngine:
             _emit_inference_activity("model.started", title="Waiting for model stream", status="running",
                 operation_id=request.request_id, metadata={"provider": self.provider, "model": self.model,
                     "timeout_seconds": self.timeout, "capability_prepare_ms": metadata_ms,
-                    "context_preparation_ms": context_ms, "model_admission_ms": admission_ms})
+                    "context_preparation_ms": context_ms, "model_admission_ms": admission_ms,
+                    "endpoint_type": self._transport_name()})
             adapter = self._adapter()
             events = adapter.stream(request).__aiter__()
             while True:

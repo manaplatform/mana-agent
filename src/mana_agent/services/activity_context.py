@@ -34,6 +34,8 @@ class ActivityContext:
     broadcast_enabled: bool | None = None
     model_admission: Any = field(default=None, repr=False, compare=False)
     model_slot: str = ""
+    model_review_id: str = ""
+    model_review_phase: str = ""
     model_advisory_stop: Any = field(default=None, repr=False, compare=False)
     required_model_review: bool = False
     authorize_tool: Any = field(default=None, repr=False, compare=False)

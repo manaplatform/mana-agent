@@ -1056,7 +1056,9 @@ class ModeWorkflow:
         )
         from mana_agent.coding.scheduler import dispatch_cancellation
         from mana_agent.llm.engine import NativeLLMEngine
-        from mana_agent.llm.errors import StructuredOutputError, describe_decision_validation
+        from mana_agent.llm.errors import (
+            InferenceCancelledError, InferenceTimeoutError, StructuredOutputError, describe_decision_validation,
+        )
         from mana_agent.llm.messages import SystemMessage, UserMessage
         from pydantic import ValidationError
 
@@ -1200,7 +1202,16 @@ class ModeWorkflow:
             UserMessage(content=context),
         ]
         started = time.monotonic()
-        metadata = {"phase": point, **supervision["assignment"]}
+        actions = observation.get("actions") or []
+        call_ids = [action["call_id"] for action in actions]
+        review_title = {
+            "mission": "Main reviewing mission in background",
+            "stalled": "Main reviewing stall in background",
+            "sensitive_action": "Waiting for review of " + ", ".join(action["tool"] for action in actions),
+            "completion": "Waiting for completion review",
+        }[point]
+        metadata = {"phase": point, "review_id": review_id, "blocking": not advisory, "coding_task_id": child_id,
+                    "reviewed_call_ids": call_ids, "model_slot": "main-1", **supervision["assignment"]}
         review_context = {"main_review_request": MainReviewRequest(
             review_id, point, bool(observation.get("write_allowed")), protected,
         )}
@@ -1216,10 +1227,43 @@ class ModeWorkflow:
         def observe_rejection(index: int, error: Exception, final: bool) -> None:
             nonlocal latest_rejection
             latest_rejection = rejection_detail(error)
-            emit_activity("coding.progress", title="Main coding review rejected",
-                          status="rejected", operation_id=review_id, summary=latest_rejection,
+            emit_activity("coding.progress", title=review_title,
+                          status="running", operation_id=review_id, summary=latest_rejection,
                           metadata={**metadata, "reason_code": "MAIN_REVIEW_DECISION_REJECTED",
                                     "correction_index": index, "final": final})
+
+        def clear_pending():
+            pending = supervision.setdefault("pending_reviews", {})
+            pending.pop(review_id, None)
+            if supervision.get("pending", {}).get("review_id") == review_id:
+                supervision.pop("pending", None)
+                if pending:
+                    supervision["pending"] = next(iter(pending.values()))
+
+        def decide_model(context):
+            stop = advisory_stop or dispatch_cancellation()
+            if isinstance(model, NativeLLMEngine):
+                return model.decide_sync(
+                    messages, schema, repair_decision=True, validation_context=review_context,
+                    on_decision_rejected=observe_rejection, decision_cancel=stop,
+                    decision_timeout=model.timeout if advisory else None,
+                )
+            if context.model_admission is None:
+                return model.decide_sync(messages, schema)
+
+            async def decide_admitted():
+                async with context.model_admission.permit(
+                    context_model["provider"], context_model["model"], slot=context.model_slot,
+                    advisory_stop=advisory_stop, required_review=not advisory,
+                ):
+                    if stop is not None and stop.is_set():
+                        raise InferenceCancelledError("Main review was cancelled before inference")
+                    with context.publication():
+                        pass
+                    return model.decide_sync(messages, schema)
+
+            context_model = supervision["assignment"]
+            return asyncio.run(decide_admitted())
 
         with self._activity(task_id, state, read_only=True):
             with current_activity_context().publication():
@@ -1237,30 +1281,78 @@ class ModeWorkflow:
                     pending_reviews[review_id] = {"review_id": review_id, "point": point, "attempts": attempts}
                     supervision["pending"] = pending_reviews[review_id]
                     self._persist_locked(task_id, state)
-            emit_activity("coding.progress", title="Main coding review", status="running",
+            emit_activity("coding.progress", title=review_title, status="running",
                           operation_id=review_id, metadata={**metadata, "reason_code": "MAIN_REVIEW_STARTED"})
             try:
-                options = ({"decision_cancel": advisory_stop or dispatch_cancellation(),
-                            "repair_decision": True, "validation_context": review_context,
-                            "on_decision_rejected": observe_rejection}
-                           if isinstance(model, NativeLLMEngine) else {})
                 with activity_scope(replace(
                     current_activity_context(), model_slot="main-1",
+                    model_review_id=review_id, model_review_phase=point,
                     model_advisory_stop=advisory_stop, required_model_review=not advisory,
                 )):
-                    response = model.decide_sync(messages, schema, **options)
+                    response = decide_model(current_activity_context())
                 # Revalidate instances as data so injected clients cannot skip
                 # the request-bound checks by returning a prebuilt model.
                 if isinstance(response, CodingReviewDecision):
                     response = response.model_dump(mode="json")
                 decision = schema.model_validate(response, context=review_context)
                 serialized = decision.model_dump(mode="json")
+                actual_checkout = self._checkout_identity(root) if (root / ".git").exists() else ""
+                actual_versions = versions()
+                with current_activity_context().publication():
+                    live = guard()
+                    current = self.board.get_task(state.get("adaptive_pool_child") or task_id).mode_workflow
+                    stop = dispatch_cancellation()
+                    pending_reviews = current["main_supervision"].get("pending_reviews") or {}
+                    pending_ok = (
+                        review_id in pending_reviews
+                        or current["main_supervision"].get("pending", {}).get("review_id") == review_id
+                    )
+                    source_changed = actual_checkout != checkout or actual_versions != source_versions
+                    if ([(record.attempt_id, record.attempt_generation) for record in live] != attempts
+                            or current.get("revision") != revision
+                            or (stop is not None and stop.is_set())
+                            or (advisory_stop is not None and advisory_stop.is_set())
+                            or not pending_ok):
+                        if advisory:
+                            raise AdvisoryReviewUnavailable("Coding changed during the advisory Main review.")
+                        raise CodingReviewError("Coding changed during the Main review. Resume from the current checkpoint.")
+                    if source_changed:
+                        if advisory:
+                            raise AdvisoryReviewUnavailable("Advisory Main review observed a newer source revision.")
+                        raise CodingReviewError("Coding changed during the Main review. Resume from the current checkpoint.")
+                    with self._state_lock:
+                        if advisory_stop is not None and advisory_stop.is_set():
+                            raise AdvisoryReviewUnavailable("Main review was superseded by an active decision gate.")
+                        recorded = supervision.get("decisions", [])
+                        recorded.append({
+                            "review_id": review_id, "point": point, "attempts": attempts, "revision": revision,
+                            "checkout": checkout, "source_digest": canonical_digest(source_versions),
+                            "operation_ids": [row["call_id"] for row in operations if row.get("call_id")],
+                            "reviewed_call_ids": call_ids,
+                            "verification_ids": [row["operation_id"] for row in checks if row.get("operation_id")],
+                            "decision": serialized,
+                        })
+                        supervision["decisions"] = recorded[-32:]
+                        clear_pending()
+                        self._persist_locked(task_id, state)
             except Exception as exc:
                 safe_detail = rejection_detail(exc) or latest_rejection
                 detail = f" {safe_detail}" if safe_detail else ""
-                emit_activity("coding.progress", title="Main coding review could not complete", status="failed",
+                superseded = advisory_stop is not None and advisory_stop.is_set()
+                cancelled = superseded or isinstance(exc, InferenceCancelledError)
+                timed_out = isinstance(exc, (InferenceTimeoutError, TimeoutError))
+                outcome = ("superseded" if superseded else "cancelled" if cancelled
+                           else "timed out" if timed_out else "failed")
+                emit_activity("coding.progress", title=f"Main {point.replace('_', ' ')} review {outcome}",
+                              status="cancelled" if cancelled else "failed",
                               operation_id=review_id, summary=safe_detail,
-                              metadata={**metadata, "reason_code": type(exc).__name__})
+                              metadata={**metadata, "reason_code": type(exc).__name__, "outcome": outcome,
+                                        "duration_ms": round((time.monotonic() - started) * 1000)})
+                with current_activity_context().publication(), self._state_lock:
+                    clear_pending()
+                    self._persist_locked(task_id, state)
+                if isinstance(exc, CodingReviewError):
+                    raise
                 if advisory:
                     raise AdvisoryReviewUnavailable(
                         f"Main advisory {point} review was unusable ({type(exc).__name__}).{detail}"
@@ -1270,48 +1362,6 @@ class ModeWorkflow:
                     "Resume the coding task after checking the assigned Main model."
                 ) from None
 
-            actual_checkout = self._checkout_identity(root) if (root / ".git").exists() else ""
-            actual_versions = versions()
-            with current_activity_context().publication():
-                live = guard()
-                current = self.board.get_task(state.get("adaptive_pool_child") or task_id).mode_workflow
-                stop = dispatch_cancellation()
-                pending_reviews = current["main_supervision"].get("pending_reviews") or {}
-                pending_ok = (
-                    review_id in pending_reviews
-                    or current["main_supervision"].get("pending", {}).get("review_id") == review_id
-                )
-                source_changed = actual_checkout != checkout or actual_versions != source_versions
-                if ([(record.attempt_id, record.attempt_generation) for record in live] != attempts
-                        or current.get("revision") != revision
-                        or (stop is not None and stop.is_set())
-                        or (advisory_stop is not None and advisory_stop.is_set())
-                        or not pending_ok):
-                    if advisory:
-                        raise AdvisoryReviewUnavailable("Coding changed during the advisory Main review.")
-                    raise CodingReviewError("Coding changed during the Main review. Resume from the current checkpoint.")
-                if source_changed:
-                    if advisory:
-                        raise AdvisoryReviewUnavailable("Advisory Main review observed a newer source revision.")
-                    raise CodingReviewError("Coding changed during the Main review. Resume from the current checkpoint.")
-                with self._state_lock:
-                    if advisory_stop is not None and advisory_stop.is_set():
-                        raise AdvisoryReviewUnavailable("Main review was superseded by an active decision gate.")
-                    decisions.append({
-                        "review_id": review_id, "point": point, "attempts": attempts, "revision": revision,
-                        "checkout": checkout, "source_digest": canonical_digest(source_versions),
-                        "operation_ids": [row["call_id"] for row in operations if row.get("call_id")],
-                        "verification_ids": [row["operation_id"] for row in checks if row.get("operation_id")],
-                        "decision": serialized,
-                    })
-                    supervision["decisions"] = decisions[-32:]
-                    live_pending = supervision.setdefault("pending_reviews", {})
-                    live_pending.pop(review_id, None)
-                    if supervision.get("pending", {}).get("review_id") == review_id:
-                        supervision.pop("pending", None)
-                        if live_pending:
-                            supervision["pending"] = next(iter(live_pending.values()))
-                    self._persist_locked(task_id, state)
             emit_activity("coding.progress", title="Main coding review decided", status="success",
                           summary=decision.action.value, operation_id=review_id,
                           metadata={**metadata, "reason_code": "MAIN_REVIEW_DECIDED",
@@ -1353,23 +1403,10 @@ class ModeWorkflow:
             from mana_agent.coding.supervision import CodingReviewError
             from mana_agent.llm.engine import NativeLLMEngine
 
-            model = self.main_model()
-            if not callable(getattr(model, "decide_sync", None)):
-                raise CodingReviewError("The assigned Main model is unavailable. Resume with the Main model configured.")
-            if isinstance(model, NativeLLMEngine):
-                model = copy(model)
-            pool = getattr(self.gateway, "_coding_pool", None)
-            if pool is not None:
-                pool.observe_model_route("main-1", model=getattr(model, "model", ""), provider=getattr(model, "provider", ""))
-            assignment = {"model": getattr(model, "model", ""), "provider": getattr(model, "provider", "")}
-            if not all(assignment.values()):
-                raise CodingReviewError("The Main model assignment has no provider or model identity.")
             supervision = state.setdefault("main_supervision", {
-                "assignment": assignment, "mission_decision_id": state.get("routing_decision_id"),
+                "mission_decision_id": state.get("routing_decision_id"),
                 "mission_digest": canonical_digest(state["coding_decision"]), "decisions": [],
             })
-            if supervision["assignment"] != assignment:
-                raise CodingReviewError("The Main model assignment changed. Resume with the originally assigned model.")
 
             def review_guard():
                 parent_attempt = self._check_live(task_id)
@@ -1380,12 +1417,28 @@ class ModeWorkflow:
 
             from mana_agent.coding.background_review import BackgroundCodingReview, advisory_cancellation
 
+            def run_review(point, observation):
+                review_guard()
+                model = self.main_model()
+                if not callable(getattr(model, "decide_sync", None)):
+                    raise CodingReviewError("The assigned Main model is unavailable. Resume with Main configured.")
+                assignment = {"model": getattr(model, "model", ""), "provider": getattr(model, "provider", "")}
+                if not all(assignment.values()):
+                    raise CodingReviewError("The Main model assignment has no provider or model identity.")
+                pool = getattr(self.gateway, "_coding_pool", None)
+                if pool is not None:
+                    pool.observe_model_route("main-1", **assignment)
+                with self._state_lock:
+                    if supervision.setdefault("assignment", assignment) != assignment:
+                        raise CodingReviewError("The Main model assignment changed. Resume with the originally assigned model.")
+                return self._review_adaptive_coding(
+                    task_id, child_id, state, root, copy(model) if isinstance(model, NativeLLMEngine) else model,
+                    review_guard, point, observation, advisory_stop=advisory_cancellation(),
+                )
+
             parent_task = self.board.get_task(task_id)
             review_coding = BackgroundCodingReview(
-                lambda point, observation: self._review_adaptive_coding(
-                    task_id, child_id, state, root, model, review_guard, point, observation,
-                    advisory_stop=advisory_cancellation(),
-                ),
+                run_review,
                 root=root, task_id=task_id, coding_task_id=child_id,
                 root_task_id=parent_task.root_task_id or task_id,
             )
@@ -1604,14 +1657,6 @@ class ModeWorkflow:
                         state["coding_decision"], state["goal"], state["constraints"], state["revision"],
                     ])
                     if (supervision.get("mission_review") or {}).get("mission_digest") != mission:
-                        if (terminal := decision.terminal_coding_result()) and result.get("status") != "waiting" and (
-                                result.get("adaptive_result") or {}).get("disposition") != "complete":
-                            return {"adaptive_result": terminal}
-                        if (getattr(decision, "independent_assignments", ()) and not state.get("files_changed")
-                                and result.get("status") != "waiting" and not decision.terminal_coding_result()):
-                            state["independent_assignments"] = [
-                                item.model_dump(mode="json") for item in decision.independent_assignments
-                            ]
                         supervision["mission_review"] = {
                             "mission_digest": mission, "review_id": decision.review_id,
                             "summary": decision.summary,

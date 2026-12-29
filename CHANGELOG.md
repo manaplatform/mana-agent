@@ -6,6 +6,13 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-30 — TUI startup and activity journals. Use the shared reentrant
+  file fence for session writes and activity persistence. Log the startup
+  stage, exception type, and source location when first-turn setup fails.
+  User verification is
+  `venv/bin/python -m pytest -q tests/test_tui_startup.py tests/test_activity_stream.py tests/execution_supervisor/test_escrow_index.py`.
+  [Session initialization regression](docs/regressions/tui-startup-latency.md#chat-setup-failed-while-saving-the-session).
+
 - 2026-12-30 — Main coding review. Validate the review identity and action
   before accepting the model's response so the existing correction can fix
   a sensitive-action reply. Report the specific safe validation reason

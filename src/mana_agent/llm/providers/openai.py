@@ -369,7 +369,7 @@ class OpenAIProvider:
         sequence = 0
         response = None
         item_types: dict[int, str] = {}
-        finalized_call: ToolCall | None = None
+        finalized_calls: dict[int, ToolCall] = {}
         stable_items = self.endpoint == "responses" and self.provider == "openai" and (
             urlsplit(self.options.get("base_url") or "https://api.openai.com/v1").hostname == "api.openai.com"
         )
@@ -414,21 +414,21 @@ class OpenAIProvider:
                     elif kind == "response.output_item.done" and stable_items:
                         index, item = data["output_index"], data["item"]
                         announced = calls.get(index)
-                        if (finalized_call is None and announced is not None and item.get("type") == "function_call"
+                        if (index not in finalized_calls and announced is not None and item.get("type") == "function_call"
                                 and item.get("status") == "completed" and not item.get("caller")
-                                and all(item_types.get(i) == "reasoning" for i in range(index))):
+                                and all(item_types.get(i) == "reasoning" or i in finalized_calls for i in range(index))):
                             if any(item.get(field) != announced.get(field) for field in ("id", "call_id", "name")):
                                 raise InvalidResponseError("Finalized tool call differs from its declared identity")
                             finalized_call = _chat_tool_call(item["call_id"], item, request)
                             if announced.get("arguments") and json.loads(announced["arguments"]) != finalized_call.args:
                                 raise InvalidResponseError("Finalized tool call differs from its streamed arguments")
+                            finalized_calls[index] = finalized_call
                             event = dict(type="tool.finalized", item_id=item["id"], call_id=finalized_call.id,
                                          name=finalized_call.name, tool_call=finalized_call)
                     elif kind == "response.completed":
                         response = self.normalize(data["response"], request)
-                        if finalized_call is not None and (
-                            not response.tool_calls or response.tool_calls[0] != finalized_call
-                        ):
+                        finalized_prefix = [call for _, call in sorted(finalized_calls.items())]
+                        if response.tool_calls[:len(finalized_prefix)] != finalized_prefix:
                             raise InvalidResponseError("The completed response changed a finalized tool call")
                         by_id = {call.id: call for call in response.tool_calls}
                         for item in calls.values():

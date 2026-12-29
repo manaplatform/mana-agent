@@ -161,18 +161,10 @@ class ExecutionEventHub:
                 yield not tombstone.exists()
             return
         # Share the existing portable file-lock implementation, including Windows.
-        from mana_agent.execution_supervisor.store import (
-            _acquire_file_lock, _release_file_lock, _thread_lock_for_store_path,
-        )
+        from mana_agent.execution_supervisor.store import file_write_fence
         path = conversation_events_path(repository, conversation).with_suffix(".lock")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with _thread_lock_for_store_path(path):
-            with path.open("a+b") as handle:
-                _acquire_file_lock(handle)
-                try:
-                    yield True
-                finally:
-                    _release_file_lock(handle)
+        with file_write_fence(path):
+            yield True
 
     def _refresh_journal(self, repository: str, conversation: str) -> deque:
         path = conversation_events_path(repository, conversation)

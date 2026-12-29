@@ -17,6 +17,7 @@ import threading
 import uuid
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -463,6 +464,7 @@ class InternalCodingEngine(CodingEngine):
                 task_mode = ""
 
             execution_mode = task.execution_policy.mode if task.execution_policy.required else (ctx_mode or task_mode or "realtime")
+            owned_review = None
 
             try:
                 if not self.enabled:
@@ -476,6 +478,15 @@ class InternalCodingEngine(CodingEngine):
                     dispatcher.native_observation_inbox = NativeObservationInbox(
                         dispatcher, activity, cursor=int(saved_context.get("native_observation_cursor") or 0),
                     )
+                reviewer = getattr(self, "review_coding", None)
+                if usage_estimates_only and callable(reviewer) and not callable(getattr(reviewer, "drain", None)):
+                    from mana_agent.coding.background_review import BackgroundCodingReview
+
+                    owned_review = BackgroundCodingReview(
+                        reviewer, root=workspace.worktree_path, task_id=task_id, coding_task_id=task_id,
+                        root_task_id=activity.root_task_id if activity else task_id,
+                    )
+                    session.review_coding = owned_review
 
                 if execution_mode == "batch":
                     final_summary = await self._run_batch_coding_workflow(task, workspace, session, cancel_ev)
@@ -561,6 +572,8 @@ class InternalCodingEngine(CodingEngine):
                     visibility="terminal",
                 ))
             finally:
+                if owned_review is not None:
+                    owned_review.close()
                 if dispatcher.native_observation_inbox is not None:
                     dispatcher.native_observation_inbox.close()
 
@@ -681,29 +694,43 @@ class InternalCodingEngine(CodingEngine):
         from mana_agent.llm.engine import NativeLLMEngine
         from mana_agent.services.activity_context import current_activity_context, emit_activity
 
-        async def invoke():
+        from mana_agent.coding.scheduler import settled_thread
+        activity = current_activity_context()
+
+        async def call_model():
             if isinstance(model, NativeLLMEngine):
                 return await model.generate(messages, continuation=continuation, realtime_context=realtime_context,
                                             _on_finalized_tool=on_finalized_tool)
             if hasattr(model, "generate"):
                 return await model.generate(messages, continuation=continuation)
             if hasattr(model, "generate_sync"):
-                return await asyncio.to_thread(model.generate_sync, messages)
+                return await settled_thread(model.generate_sync, messages)
             if callable(getattr(model, "ainvoke", None)):
                 return await model.ainvoke(messages)
             if callable(getattr(model, "invoke", None)):
-                return await asyncio.to_thread(model.invoke, messages)
+                return await settled_thread(model.invoke, messages)
             if callable(model):
-                return await asyncio.to_thread(model, messages)
+                return await settled_thread(model, messages)
             raise RuntimeError(f"Coding model {type(model).__name__} does not provide an inference method")
 
         # NativeLLMEngine tracks the actual HTTP request, including timeout and failure.
         report_locally = not isinstance(model, NativeLLMEngine)
         identity = {"operation_id": f"model-{task_id}-{turn}", "model": self.model}
         started = time.monotonic()
-        if report_locally:
-            emit_activity("model.started", title="Waiting for the coding model", status="running", **identity)
-        activity = current_activity_context()
+
+        async def invoke():
+            if not report_locally:
+                return await call_model()
+            admission = activity.model_admission if activity else None
+            if admission is None:
+                emit_activity("model.started", title="Waiting for Coding provider", status="running", **identity)
+                return await call_model()
+            async with admission.permit(self.provider, self.model, slot=activity.model_slot) as delay:
+                with activity.publication():
+                    pass
+                emit_activity("model.started", title="Waiting for Coding provider", status="running",
+                              metadata={"model_admission_ms": delay}, **identity)
+                return await call_model()
         timeout = None
         if activity is not None and activity.supervisor is not None:
             supervisor = activity.supervisor
@@ -786,7 +813,7 @@ class InternalCodingEngine(CodingEngine):
         )
         from mana_agent.human_inbox.models import canonical_digest
         from mana_agent.coding.verification_evidence import verification_evidence
-        from mana_agent.coding.supervision import requires_sensitive_review
+        from mana_agent.coding.supervision import CodingReviewError, requires_sensitive_review
         from mana_agent.coding.working_context import (
             coverage_observation, implementation_readiness, working_context_summary,
         )
@@ -1128,7 +1155,8 @@ class InternalCodingEngine(CodingEngine):
         evidence_misses = 0
         max_evidence_misses = getattr(self, "max_no_progress_cycles", 3)
         no_progress_result_required = progress.exhausted
-        review_coding = getattr(self, "review_coding", None) if usage_estimates_only and not investigation else None
+        review_coding = (getattr(session, "review_coding", getattr(self, "review_coding", None))
+                         if usage_estimates_only and not investigation else None)
         stale_review = bool(saved_native.get("native_progress_drift"))
         review_stall = "" if stale_review else saved_native.get("native_main_review_stall", "")
         stall_review_applied = bool(saved_native.get("native_main_review_stall_applied"))
@@ -1227,9 +1255,8 @@ class InternalCodingEngine(CodingEngine):
                 continuation = None
             return True
 
-        async def review_selected_action(calls):
-            selected = []
-            paths = set()
+        def sensitive_observations(calls):
+            selected = {}
             for call in calls:
                 if call.get("inspection_rejection"):
                     continue
@@ -1237,20 +1264,14 @@ class InternalCodingEngine(CodingEngine):
                 policy = session.dispatcher.runner.authority.policies.get(name)
                 if policy is None or not requires_sensitive_review(name, args, policy):
                     continue
-                paths.update(extract_target_paths(name, args))
-                selected.append({
+                selected[call["id"]] = {"actions": [{
                     "call_id": call["id"], "tool": name, "effect": policy.effect,
                     "identity": canonical_digest(args), "arguments": safe_text(
                         json.dumps(redact_secrets(args), ensure_ascii=False), limit=4000,
                         protected=activity.protected_text if activity else (),
                     ),
-                })
-            if selected:
-                return await settled_thread(review_coding, "sensitive_action", {
-                    "actions": selected, "paths": sorted(paths - {"."}),
-                    "working_context": working_context_summary(progress, session.state),
-                })
-            return None
+                }], "paths": sorted(extract_target_paths(name, args) - {"."})}
+            return selected
 
         def answer_reviewed_calls(calls, decision):
             for call in calls:
@@ -1363,7 +1384,7 @@ class InternalCodingEngine(CodingEngine):
                         pass
                 if outcome:
                     review_stall = ""
-                if (target_located and not outcome and review_coding and stall_review_applied
+                if (target_located and not outcome and review_coding
                         and stall_review_source_key and stall_review_source_key != source_key()):
                     review_stall = "current_target_context_changed"
                 if "diagnostic" in outcome and review_coding:
@@ -1745,24 +1766,19 @@ class InternalCodingEngine(CodingEngine):
         def background_review():
             return review_coding if callable(getattr(review_coding, "drain", None)) else None
 
-        last_advisory = {"decision": None}
         review_snapshot = None
         previous_directive = ""
 
         def source_key():
-            # Additional ranges of an already retained revision, or the start of
-            # a recovery episode, are not a new stall-review context. Re-review
-            # when a target first arrives or the file revision changes.
-            return canonical_digest([progress_goal, progress.edit_sources,
-                                     session.state.changed_files])
+            return canonical_digest([progress_goal, progress.edit_sources, session.state.changed_files,
+                                     progress.recovery_episode, progress.checks])
 
-        async def apply_ready_reviews(*, deferred=None):
+        def apply_ready_reviews():
             nonlocal review_stall, previous_directive, stall_review_applied, stall_review_source_key
             coordinator = background_review()
             if coordinator is None:
                 return None
             applied = False
-            last_advisory["decision"] = None
             try:
                 drained = coordinator.drain()
             except Exception:
@@ -1772,7 +1788,6 @@ class InternalCodingEngine(CodingEngine):
                     if progress.recovering and not session.state.changed_files:
                         review_stall = "current_target_context_changed"
                     continue
-                last_advisory["decision"] = decision
                 applied = True
                 if (point == "mission" and not decision.terminal_coding_result() and not source_changes
                         and not action_wait and getattr(decision, "independent_assignments", ())
@@ -1798,22 +1813,16 @@ class InternalCodingEngine(CodingEngine):
                         publish_board_change(
                             root=workspace.worktree_path, producer="supervision", topic="review",
                             event_type="supervision.directive", task_id=task.task_id,
-                            root_task_id=task.task_id, payload={"directive": getattr(decision, "directive", ""),
+                            root_task_id=activity.root_task_id if activity else task.task_id,
+                            payload={"directive": getattr(decision, "directive", ""),
                                                                 "target": getattr(decision, "target", ""),
                                                                 "review_id": decision.review_id},
                         )
                     except Exception:
                         pass
-                target = messages if deferred is None else deferred
-                target.append(UserMessage(f"Main coding review ({decision.action.value}): {guidance}"))
-                if outcome := decision.terminal_coding_result():
-                    return json.dumps(outcome, ensure_ascii=False)
-            if applied and deferred is None:
+                messages.append(UserMessage(f"Main coding review ({decision.action.value}): {guidance}"))
+            if applied:
                 checkpoint()
-            elif (progress.recovering and review_coding and not review_stall
-                  and not stall_review_applied
-                  and coordinator is not None and not coordinator.in_flight("stalled")):
-                review_stall = "advisory_review_unavailable"
             return None
 
         def stall_review_observation():
@@ -1861,13 +1870,17 @@ class InternalCodingEngine(CodingEngine):
                     })):
                 return
             if coordinator := background_review():
-                if not coordinator.in_flight("stalled"):
+                current_key = source_key()
+                if current_key != stall_review_source_key:
                     observation = stall_review_observation()
-                    review_snapshot = source_key()
-                    stall_review_source_key = review_snapshot
-                    observation["source_key"] = review_snapshot
-                    coordinator.start("stalled", observation)
-                    review_stall = ""
+                    observation["source_key"] = current_key
+                    try:
+                        coordinator.start("stalled", observation)
+                    except RuntimeError:
+                        emit_activity("coding.progress", title="Main stall review unavailable", status="warning",
+                                      task_id=task.task_id, operation_id=f"{task.task_id}:stall:{current_key}")
+                    review_snapshot = stall_review_source_key = current_key
+                review_stall = ""
 
         if recovered_dispatch:
             checkpoint()
@@ -1897,19 +1910,9 @@ class InternalCodingEngine(CodingEngine):
                     checkpoint()
             if realtime_write_progress:
                 actionable_source = progress.actionable_source(workspace.worktree_path, scope=scope)
-            if applied := await apply_ready_reviews():
+            if applied := apply_ready_reviews():
                 return applied
             start_stall_review()
-            if review_coding and review_stall and background_review() is None:
-                observation = stall_review_observation()
-                decision = await settled_thread(review_coding, "stalled", observation)
-                review_stall = ""
-                stall_review_applied = True
-                guidance = decision.guidance() if hasattr(decision, "guidance") else decision.summary
-                messages.append(UserMessage(f"Main coding review ({decision.action.value}): {guidance}"))
-                checkpoint()
-                if outcome := decision.terminal_coding_result():
-                    return json.dumps(outcome, ensure_ascii=False)
             if adaptive_mode and no_progress_result_required and not recovery_result_announced:
                 messages.append(UserMessage(recovery_result_instruction))
                 recovery_result_announced = True
@@ -2074,13 +2077,17 @@ class InternalCodingEngine(CodingEngine):
             prepared_read = None
             on_finalized_tool = None
             if (usage_estimates_only and isinstance(model_with_tools, NativeLLMEngine)
+                    and model_with_tools.endpoint == "responses"
                     and session.dispatcher.native_tool_workers is not None and activity is not None
                     and activity.supervisor is not None and not no_progress_result_required
                     and {"read_file", "repo_search"} & offered_names):
                 from mana_agent.coding.native_stream import NativeStreamRead
 
                 session.dispatcher.source_output_bytes = SOURCE_OUTPUT_BYTES
-                prepared_read = NativeStreamRead(session.dispatcher, offered_names, cancel_ev)
+                prepared_read = NativeStreamRead(
+                    session.dispatcher, offered_names, cancel_ev,
+                    limit=min(tool_limit or self.max_concurrency, session.dispatcher.native_tool_workers.limit),
+                )
 
                 async def on_finalized_tool(call):
                     if (realtime_context is not None and call.id in realtime_context.prior_call_ids
@@ -2138,7 +2145,7 @@ class InternalCodingEngine(CodingEngine):
                 finally:
                     session.state.native_model_wait_ms += round((time.monotonic() - started) * 1000)
             except InvalidResponseError as exc:
-                if prepared_read is not None and prepared_read.call is not None:
+                if prepared_read is not None and prepared_read.reads:
                     raise RuntimeError("A finalized read was already admitted. Reconcile its receipt before continuing.") from exc
                 if not adaptive_mode or exc.reason_code not in {
                     "tool_not_offered", "tool_arguments_invalid", "empty_response", "tool_call_id_reused",
@@ -2190,19 +2197,6 @@ class InternalCodingEngine(CodingEngine):
                 # The response was based on older source. Ask for a fresh selection before dispatch.
                 turn += 1
                 continue
-            # A split may have arrived while the first provider request was outstanding.
-            # Settle delegation before admitting a new batch, never replay hosted operations.
-            if (realtime_write_progress and not session.state.changed_files
-                    and not getattr(response, "protocol_pending", False)
-                    and not getattr(response, "protocol_events", ())
-                    and (coordinator := background_review())
-                    and (mission := coordinator.settled("mission")) is not None
-                    and (mission.terminal_coding_result() or (
-                        not source_changes and not action_wait and team_profile.adaptive_multi_agent_enabled
-                        and len(mission.independent_assignments) > 1
-                    ))):
-                if applied := await apply_ready_reviews():
-                    return applied
             raw_tool_calls = getattr(response, "tool_calls", None) or []
             if adaptive_mode and no_progress_result_required and any(
                 call.get("name") not in offered_names for call in raw_tool_calls
@@ -2311,21 +2305,6 @@ class InternalCodingEngine(CodingEngine):
                                 and not any(row.get("ok") for row in session.state.executed_operations)):
                             raise ValueError("Complete the diagnosis using an observed tool result.")
                         if review_coding and outcome.disposition == "complete":
-                            deferred_reviews = []
-                            if coordinator := background_review():
-                                if applied := await apply_ready_reviews(deferred=deferred_reviews):
-                                    return applied
-                                advisory = last_advisory["decision"]
-                                if (deferred_reviews and advisory is not None
-                                        and advisory.action is not ContinuationAction.CONTINUE):
-                                    messages.append(getattr(response, "message", None) or AssistantMessage(
-                                        content="", tool_calls=tool_calls,
-                                    ))
-                                    answer_reviewed_calls(tool_calls, advisory)
-                                    messages.extend(deferred_reviews)
-                                    checkpoint()
-                                    turn += 1
-                                    continue
                             decision = await settled_thread(review_coding, "completion", {
                                 "proposal": outcome.model_dump(mode="json"),
                                 "changed_files": list(session.state.changed_files),
@@ -2336,9 +2315,6 @@ class InternalCodingEngine(CodingEngine):
                                     content="", tool_calls=tool_calls,
                                 ))
                                 answer_reviewed_calls(tool_calls, decision)
-                                if deferred_reviews:
-                                    messages.extend(deferred_reviews)
-                                    checkpoint()
                                 if terminal := decision.terminal_coding_result():
                                     return json.dumps(terminal, ensure_ascii=False)
                                 turn += 1
@@ -2419,7 +2395,7 @@ class InternalCodingEngine(CodingEngine):
                 if rejection:
                     code, detail = rejection
                     for call in tool_calls:
-                        if not prepared_read or not prepared_read.call or call["id"] != prepared_read.call.id:
+                        if not prepared_read or call["id"] not in prepared_read.reads:
                             session.dispatcher.publish_undispatched(call["name"], call["id"], {"error_code": code})
                         message = detail
                         if rejected_call_id and call["id"] != rejected_call_id:
@@ -2514,7 +2490,7 @@ class InternalCodingEngine(CodingEngine):
                         raise ValueError("Place each prerequisite before its dependent in an approval-capable group.")
                 except (TypeError, ValueError) as exc:
                     for call in tool_calls:
-                        if not prepared_read or not prepared_read.call or call["id"] != prepared_read.call.id:
+                        if not prepared_read or call["id"] not in prepared_read.reads:
                             session.dispatcher.publish_undispatched(
                                 call["name"], call["id"], {"error_code": "INVALID_TOOL_DEPENDENCIES"},
                             )
@@ -2530,14 +2506,6 @@ class InternalCodingEngine(CodingEngine):
                         if notice := record_progress([observed]):
                             messages.append(UserMessage(notice))
                         checkpoint()
-                    turn += 1
-                    continue
-            if review_coding:
-                decision = await review_selected_action(tool_calls)
-                if decision is not None and decision.action is not ContinuationAction.CONTINUE:
-                    answer_reviewed_calls(tool_calls, decision)
-                    if terminal := decision.terminal_coding_result():
-                        return json.dumps(terminal, ensure_ascii=False)
                     turn += 1
                     continue
             if inspection_rejections:
@@ -2571,6 +2539,26 @@ class InternalCodingEngine(CodingEngine):
                     checkpoint()
                     turn += 1
                     continue
+            review_errors = {}
+            review_outcomes = {}
+
+            async def review_call(call_id, observation):
+                try:
+                    decision = await settled_thread(review_coding, "sensitive_action", {
+                        **observation, "working_context": working_context_summary(progress, session.state),
+                    })
+                except CodingReviewError as error:
+                    review_errors[call_id] = error
+                    return {"ok": False, "executed": 0, "error_code": "MAIN_REVIEW_UNAVAILABLE", "error": str(error)}
+                if decision.action is ContinuationAction.CONTINUE:
+                    return None
+                if terminal := decision.terminal_coding_result():
+                    review_outcomes[call_id] = terminal
+                return {"ok": False, "executed": 0, "error_code": "MAIN_REVIEW",
+                        "decision": decision.action.value, "summary": decision.summary}
+
+            gates = {call_id: partial(review_call, call_id, observation)
+                     for call_id, observation in sensitive_observations(tool_calls).items()} if review_coding else {}
             if parallel:
                 if (not usage_estimates_only
                         and len(tool_calls) > session.state.max_tool_calls - session.state.tool_calls_executed):
@@ -2689,7 +2677,8 @@ class InternalCodingEngine(CodingEngine):
                     ready_policy=DEFAULT_READY_POLICY,
                     awaiting_approval=_awaiting_action_approval if approval_group else None,
                     concurrency_limit=tool_limit if self.parallel_scheduling_enabled else 1,
-                    prepared_result=prepared_read.project if prepared_read and prepared_read.call else None,
+                    prepared_result=prepared_read.project if prepared_read and prepared_read.reads else None,
+                    before_dispatch=gates,
                 )
                 emit_telemetry(
                     "scheduling.graph",
@@ -2835,6 +2824,15 @@ class InternalCodingEngine(CodingEngine):
                         session.state.native_pending_calls = [
                             identity for identity in session.state.native_pending_calls if identity != call_id]
                         continue
+                    if call_id in gates and (rejection := await gates[call_id]()):
+                        session.dispatcher.publish_undispatched(fn_name, call_id, rejection)
+                        messages.append(ToolResultMessage(content=json.dumps(rejection), tool_call_id=call_id,
+                                                          caller=tc.get("caller")))
+                        session.state.native_pending_calls.remove(call_id)
+                        if node:
+                            node.status, node.result = "rejected", rejection
+                            graph.repair(failed=call_id, success_only=True)
+                        continue
 
                     if (not usage_estimates_only and session.state.tool_calls_executed >= session.state.max_tool_calls
                             and fn_name != INVESTIGATE):
@@ -2861,7 +2859,7 @@ class InternalCodingEngine(CodingEngine):
                     if adaptive_mode:
                         fn_output = await settled_thread(
                             session.handle_function_call, call_spec,
-                            prepared_result=prepared_read.project if prepared_read and prepared_read.call else None,
+                            prepared_result=prepared_read.project if prepared_read and prepared_read.reads else None,
                         )
                     else:
                         fn_output = session.handle_function_call(call_spec)
@@ -2985,6 +2983,12 @@ class InternalCodingEngine(CodingEngine):
 
             if adaptive_mode or investigation:
                 checkpoint()
+            for call in tool_calls:
+                call_id = call["id"]
+                if call_id in review_errors:
+                    raise review_errors[call_id]
+                if call_id in review_outcomes:
+                    return json.dumps(review_outcomes[call_id], ensure_ascii=False)
             turn += 1
             if turn >= max_turns and not final_summary and not adaptive_mode:
                 renewed, renewal_reason = await self._evaluate_progress_and_renew_budget(

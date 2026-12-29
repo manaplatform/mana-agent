@@ -201,6 +201,8 @@ class ExecutionPanel(Vertical):
             if status in TERMINAL or kind.startswith(("context.", "cost.", "budget.", "checkpoint.")):
                 continue
             meta = event.get("metadata") or {}
+            if meta.get("review_id") and kind.startswith("model."):
+                continue  # The correlated review row describes the current phase.
             parent = event.get("parent_execution_id") or meta.get("parent_execution_id")
             if parent and parent in described_operations and kind.startswith("command."):
                 continue

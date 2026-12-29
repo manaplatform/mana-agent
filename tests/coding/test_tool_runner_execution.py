@@ -337,24 +337,28 @@ def test_finalize_streamed_read_executes_once_before_provider_turn_settles(super
         return execute(self, name, args)
 
     monkeypatch.setattr(ToolExecutionDispatcher, "_execute_builtin_tool", observe)
-    workers = NativeToolWorkers(1)
+    workers = NativeToolWorkers(2)
     try:
         with activity_scope(child):
             dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=root, task_id=child.task_id)
             dispatcher.native_tool_workers = workers
-            read = NativeStreamRead(dispatcher, {"read_file", "edit_file"}, threading.Event())
-            read.admit(ToolCall(id="effect", name="edit_file", args={"path": "app.py"}))
-            assert read.call is None
+            (root / "other.py").write_text("other\n")
+            read = NativeStreamRead(dispatcher, {"read_file", "edit_file"}, threading.Event(), limit=3)
             read.admit(ToolCall(id="first", name="read_file", args={"path": "app.py"}))
-            assert read.pending.future.result(timeout=5).result["content"] == "original\n"
-            assert executed == ["read_file"]
+            read.admit(ToolCall(id="second", name="read_file", args={"path": "other.py"}))
+            read.admit(ToolCall(id="effect", name="edit_file", args={"path": "app.py"}))
+            read.admit(ToolCall(id="after-effect", name="read_file", args={"path": "app.py"}))
+            assert set(read.reads) == {"first", "second"}
+            assert read.reads["first"].pending.future.result(timeout=5).result["content"] == "original\n"
+            assert read.reads["second"].pending.future.result(timeout=5).result["content"] == "other\n"
+            assert executed == ["read_file", "read_file"]
             if change_source:
                 (root / "app.py").write_text("current\n")
             session = ProgrammaticExecutionSession(task_id=child.task_id, dispatcher=dispatcher)
             reply = session.handle_function_call({"name": "read_file", "arguments": {"path": "app.py"},
                                                   "call_id": "first"}, prepared_result=read.project)
             result = json.loads(reply["output"])
-            assert executed == ["read_file"]
+            assert executed == ["read_file", "read_file"]
             if change_source:
                 assert result["error_code"] == "STALE_SOURCE_OBSERVATION"
             else:

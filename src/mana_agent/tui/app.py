@@ -476,7 +476,7 @@ class ManaChatApp(ManaThemeApp):
         except Exception:
             if not cancelled.is_set():
                 self._set_startup_status("Chat setup failed · /retry to retry · Esc to cancel")
-                self.notify("Chat setup failed. Check the workspace and provider configuration.", severity="error")
+                self.notify("Chat setup failed. See the local log for details.", severity="error")
                 mark_startup("runtime_ready", "failed")
             return
         finally:

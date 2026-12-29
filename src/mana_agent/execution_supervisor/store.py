@@ -187,7 +187,7 @@ class _StorePathLock:
                 # descriptor would contend with this thread's existing lock.
                 yield
                 return
-            with self.path.open("r+b") as handle:
+            with self.path.open("a+b") as handle:
                 _acquire_file_lock(handle)
                 self._held = True
                 try:
@@ -208,6 +208,14 @@ def _lock_for_store_path(path: Path) -> _StorePathLock:
         if lock is None:
             lock = _STORE_PATH_LOCKS[resolved] = _StorePathLock(resolved)
         return lock
+
+
+@contextmanager
+def file_write_fence(path: Path) -> Iterator[None]:
+    """Share the reentrant OS lock for a durable write fence."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _lock_for_store_path(path).hold():
+        yield
 
 
 def _retry_on_permission_error(operation: Callable[[], T]) -> T:
