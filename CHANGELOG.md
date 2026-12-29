@@ -6,6 +6,12 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-29 — TUI CI. Wait for the operation row and its streamed output
+  before checking that the expanded row keeps its identity, command, and
+  working directory. User verification is
+  `python -m pytest -q tests/test_operation_rows.py`.
+  [Streaming operation row regression](docs/regressions/agent-activity-visibility.md#ubuntu-ci-streaming-operation-row-timing).
+
 - 2026-12-29 — Repository evidence. Reuse retained Windows source ranges
   after ToolRunner projects CRLF to LF. Source digests and read budgets still
   use checkout bytes, including when a resumed assignment needs to refresh
