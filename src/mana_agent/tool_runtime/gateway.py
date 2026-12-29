@@ -115,6 +115,27 @@ def invoke_admitted(runner, name, arguments, implementation, *, call_id, decisio
     return runner.execute(request, implementation)
 
 
+def schedule_admitted(workers, runner, name, arguments, implementation, *, call_id, decision_id,
+                      timeout_seconds=120, invocation_mode: str | None = None, defer: bool = False):
+    request = runner.request(name, arguments, call_id=call_id, decision_id=decision_id,
+                             timeout_seconds=timeout_seconds, invocation_mode=invocation_mode)
+    runner.submit_job(request)
+    def execute():
+        try:
+            return runner.execute(request, implementation, queued=True)
+        except BaseException:
+            runner.abandon_job(request)
+            raise
+
+    if not defer:
+        return workers.run(execute)
+    try:
+        return workers.submit(execute)
+    except RuntimeError:
+        runner.abandon_job(request)
+        raise
+
+
 def normalize_result(value: Any) -> dict:
     if isinstance(value, str):
         try:

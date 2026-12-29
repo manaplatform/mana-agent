@@ -7,6 +7,7 @@ import struct
 from typing import Annotated, BinaryIO, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+from mana_agent.config.user_config import DEFAULT_CODING_BACKEND, DEFAULT_TEAM_RUNTIME
 from mana_agent.mcp.management import ImportFormat, ServerDefinition
 
 PROTOCOL_VERSION = 2
@@ -40,12 +41,12 @@ class RuntimePreferences(Parameters):
     fast_model: str = Field(max_length=250)
     adaptive_routing: bool
     lane_workers: int = Field(ge=1, le=50)
-    adaptive_multi_agent: bool = False
-    consultation: bool = False
-    broadcast: bool = False
-    coding_slots: int = Field(default=1, ge=1, le=4)
-    tools_slots: int = Field(default=0, ge=0, le=8)
-    engine: Literal["internal", "external"]
+    adaptive_multi_agent: bool = DEFAULT_TEAM_RUNTIME["MANA_ADAPTIVE_MULTI_AGENT_ENABLED"]
+    consultation: bool = DEFAULT_TEAM_RUNTIME["MANA_AGENT_CONSULTATION_ENABLED"]
+    broadcast: bool = DEFAULT_TEAM_RUNTIME["MANA_AGENT_BROADCAST_ENABLED"]
+    coding_slots: int = Field(default=DEFAULT_TEAM_RUNTIME["MANA_CODING_SLOTS"], ge=1, le=4)
+    tools_slots: int = Field(default=DEFAULT_TEAM_RUNTIME["MANA_TOOLS_MODEL_SLOTS"], ge=0, le=8)
+    engine: Literal["internal", "external"] = DEFAULT_CODING_BACKEND
     tool_limit: int = Field(ge=1, le=200)
     approval: Literal["default", "auto_approve_safe", "full_access"]
     memory_timeout: int = Field(ge=1, le=300)

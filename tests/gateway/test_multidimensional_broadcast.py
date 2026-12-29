@@ -31,8 +31,6 @@ def _flags(monkeypatch, **overrides):
         "MANA_ADAPTIVE_MULTI_AGENT_ENABLED": False,
         "MANA_AGENT_CONSULTATION_ENABLED": False,
         "MANA_AGENT_BROADCAST_ENABLED": False,
-        "MANA_CODING_SLOTS": 1,
-        "MANA_TOOLS_MODEL_SLOTS": 0,
         "MANA_LANE_GLOBAL_WORKER_LIMIT": 8,
         "MANA_MODEL_MAIN": "main",
         "MANA_MODEL_CODING": "coding",
@@ -63,12 +61,19 @@ def _approve_if_needed(workflow, result):
     return result
 
 
-def test_default_concurrency_and_flags_stay_off():
+def test_missing_configuration_enables_the_native_team(tmp_path, monkeypatch):
+    from mana_agent.config.settings import Settings
+    from mana_agent.coding.selection import resolve_coding_backend
+
+    monkeypatch.setenv("MANA_HOME", str(tmp_path))
     config = load_agent_broadcast_config()
-    assert config.adaptive_multi_agent_enabled is False
-    assert config.consultation_enabled is False
-    assert config.broadcast_enabled is False
-    assert config.effective_coding_slots() == 1
+    assert config == load_agent_broadcast_config(Settings())
+    assert config.adaptive_multi_agent_enabled
+    assert config.consultation_enabled
+    assert config.broadcast_enabled
+    assert (config.effective_coding_slots(), config.effective_tools_slots()) == (4, 8)
+    assert (config.max_concurrent_model_calls, config.max_concurrent_tools) == (13, 8)
+    assert resolve_coding_backend(Settings()).backend == "internal"
     coding = default_lane_contracts()[LaneId.CODING]
     assert coding.max_subagents == 2
     assert coding.max_concurrent_jobs == 2
@@ -410,6 +415,341 @@ def test_four_independent_assignments_use_coding_slots(mode_gateway, monkeypatch
     assert all((gateway.root / f"{letter}.py").read_text() == "VALUE = 2\n" for letter in "abcd")
 
 
+@pytest.mark.parametrize("tool", [
+    "investigate_repository", "repo_batch_search", "batch_search_files", "repo_batch_read", "batch_read_files",
+])
+@pytest.mark.parametrize("limit", [2, 8])
+def test_gateway_batch_refills_capacity_and_preserves_order(tmp_path, monkeypatch, tool, limit):
+    from threading import Event
+    from mana_agent.coding.programmatic import ToolExecutionDispatcher
+    from mana_agent.config.settings import Settings
+    from mana_agent.gateway import AgentChatGateway
+    from test_chat_gateway import _DummyAskService
+
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "mana-home"))
+    monkeypatch.setattr("mana_agent.commands.cli_internal.build_ask_service", lambda *a, **k: _DummyAskService())
+    root = tmp_path / "project"
+    root.mkdir()
+    paths = [f"file_{i}.py" for i in range(8)]
+    for i, path in enumerate(paths):
+        (root / path).write_text(f"VALUE = {i}\n")
+    (root / "app.py").write_text("before\n")
+    set_approval_mode("full_access")
+    started, finished = [], []
+    lock, release = Lock(), Event()
+    execute = ToolExecutionDispatcher._execute_builtin_tool
+
+    def controlled(self, name, args):
+        if name not in {"read_file", "repo_search"}:
+            return execute(self, name, args)
+        path = args["path"] if name == "read_file" else args["paths"][0]
+        with lock:
+            started.append(path)
+            if len(started) == limit:
+                assert not finished
+                release.set()
+        assert release.wait(8), "The batch failed to fill available permits"
+        result = execute(self, name, args)
+        with lock:
+            finished.append(path)
+        return result
+
+    monkeypatch.setattr(ToolExecutionDispatcher, "_execute_builtin_tool", controlled)
+
+    class Coder:
+        def with_tools(self, tools):
+            return self
+
+        async def generate(self, messages, **options):
+            results = [json.loads(m.content) for m in messages if m.role == "tool"]
+            if not results:
+                if tool == "investigate_repository":
+                    args = {"objective": "Determine the values", "paths": paths,
+                            "requests": [{"tool": "read_file", "path": path} for path in paths]}
+                elif tool in {"repo_batch_search", "batch_search_files"}:
+                    args = {"patterns": [{"query": "VALUE", "paths": [path]} for path in paths]}
+                else:
+                    args = {"files": paths}
+                name = tool
+            elif len(results) == 1:
+                result = results[0]
+                assert result["ok"], result
+                if tool == "investigate_repository":
+                    assert [row["result"]["path"] for row in result["observations"]] == paths
+                elif "search" in tool:
+                    assert [row["matches"][0]["file"] for row in result["results"]] == paths
+                else:
+                    assert [row["path"] for row in result["files"]] == paths
+                name, args = "write_file", {"path": "app.py", "content": "after\n"}
+            elif len(results) == 2:
+                name, args = ISOLATED_CHECK_TOOL, {"argv": [
+                    sys.executable, "-c", "from pathlib import Path; assert Path('app.py').read_text() == 'after\\n'",
+                ]}
+            else:
+                assert results[-1]["passed"]
+                name, args = CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Checked the result."}
+            return ModelResponse(tool_calls=[{"id": f"batch-{len(results)}", "name": name, "args": args}])
+
+    facade = UnifiedCodingAgentFacade(
+        repo_root=root, default_mode="internal",
+        internal_engine=InternalCodingEngine(llm_client=Coder(), programmatic_tool_calling_enabled=False),
+    )
+    gateway = AgentChatGateway(root, coding_agent=True, coding_agent_instance=facade, agent_tools=False,
+                               settings=Settings(MANA_AGENT_MAX_CONCURRENT_TOOLS=limit))
+    try:
+        workflow = gateway.mode_workflow
+        workflow.main_model = None
+        result = workflow.start(gateway.create_new_session(frontend="test"), "Use the values to repair app.py.",
+                                mode="auto", repair=True, workflow=workflow_choice())
+        assert result.status == "success", result.message
+        assert sorted(started) == sorted(finished) == paths
+        assert gateway._native_tool_workers.status()["peak"] == limit
+    finally:
+        release.set()
+        gateway.request_shutdown(source="offline_test")
+
+
+@pytest.mark.parametrize("approve_while_sibling_runs", [False, True])
+def test_pool_approval_resumes_only_the_waiting_assignment(mode_gateway, monkeypatch, approve_while_sibling_runs):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    gateway, workflow = mode_gateway
+    _flags(monkeypatch, MANA_ADAPTIVE_MULTI_AGENT_ENABLED=True, MANA_AGENT_BROADCAST_ENABLED=True)
+    (gateway.root / "helper.py").write_text("before\n")
+    (gateway.root / "check.py").write_text(
+        "from pathlib import Path\nassert Path('app.py').read_text() == 'after\\n'\n"
+    )
+    counts = {"app": 0, "helper": 0}
+    paused, sibling_waiting, app_resumed, sibling_release = (Event() for _ in range(4))
+    approval_items = []
+    suspend = workflow.lane.suspend_for_human_input
+
+    def observed_pause(*args, **kwargs):
+        result = suspend(*args, **kwargs)
+        approval_items.append(kwargs["inbox_item_id"])
+        paused.set()
+        return result
+
+    monkeypatch.setattr(workflow.lane, "suspend_for_human_input", observed_pause)
+
+    class Main:
+        provider, model = "offline-fixture", "main"
+
+        def decide_sync(self, messages, schema):
+            proposal = json.loads(messages[-1].content)
+            point = proposal["point"]
+            decision = main_review(proposal, "FINALIZE" if point == "completion" else "CONTINUE")
+            if point == "mission":
+                decision["independent_assignments"] = [
+                    {"local_id": name, "goal": f"Independently repair {name}.py", "files": [f"{name}.py"]}
+                    for name in counts
+                ]
+            return decision
+
+    class Coder:
+        def with_tools(self, tools):
+            return self
+
+        async def generate(self, messages, *, continuation):
+            text = "\n".join(str(m.content) for m in messages)
+            target = next((name for name in counts if f"Independently repair {name}.py" in text), None)
+            if not target:
+                return ModelResponse(tool_calls=[{"id": "initial", "name": "list_files", "args": {"path": "."}}])
+            counts[target] += 1
+            turn = counts[target]
+            assert turn <= 3
+            if target == "helper" and turn == 1:
+                assert paused.wait(8), "The independent sibling must be able to proceed after a pause"
+                if approve_while_sibling_runs:
+                    sibling_waiting.set()
+                    assert sibling_release.wait(8)
+                set_approval_mode("full_access")
+            if turn == 1:
+                name, args = "write_file", {"path": f"{target}.py", "content": "after\n"}
+            elif turn == 2:
+                name = ISOLATED_CHECK_TOOL
+                args = {"argv": [sys.executable, "-B", "check.py"] if target == "app" else [
+                    sys.executable, "-c", "from pathlib import Path; assert Path('helper.py').read_text() == 'after\\n'",
+                ]}
+            else:
+                assert any(json.loads(m.content).get("passed") for m in messages if m.role == "tool")
+                if target == "app":
+                    app_resumed.set()
+                name, args = CODING_RESULT_TOOL, {"disposition": "complete", "summary": f"{target} checked"}
+            return ModelResponse(tool_calls=[{"id": f"{target}-{turn}", "name": name, "args": args}])
+
+    workflow.main_model = Main
+    gateway._coding_agent = UnifiedCodingAgentFacade(
+        repo_root=gateway.root, default_mode="internal",
+        internal_engine=InternalCodingEngine(llm_client=Coder(), programmatic_tool_calling_enabled=False),
+    )
+    def start():
+        return workflow.start("session", "Repair both modules.", mode="auto", repair=True, workflow=workflow_choice())
+
+    if approve_while_sibling_runs:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            running = executor.submit(start)
+            try:
+                assert sibling_waiting.wait(8)
+                assert counts == {"app": 2, "helper": 1}
+                item = workflow.inbox.repository.get(approval_items[0])
+                workflow.inbox.respond(ResponseSubmission(
+                    inbox_item_id=item.inbox_item_id, operation=ResponseOperation.APPROVE,
+                    actor_id=getpass.getuser(), current_action_digest=item.action_digest,
+                    idempotency_key=f"broadcast-fixture:{item.inbox_item_id}",
+                ))
+                assert app_resumed.wait(8), "Approval must wake the exact branch before the other model returns"
+                assert not running.done()
+                assert counts == {"app": 3, "helper": 1}
+            finally:
+                sibling_release.set()
+            result = running.result(timeout=8)
+    else:
+        first = start()
+        assert first.status == "input_required", first.message
+        assert counts == {"app": 2, "helper": 3}
+        assert (gateway.root / "helper.py").read_text() == "after\n"
+        result = _approve_if_needed(workflow, first)
+    assert result.status == "success", result.message
+    assert counts == {"app": 3, "helper": 3}
+    assert sorted(result.data["changed_files"]) == ["app.py", "helper.py"]
+
+
+def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(tmp_path, monkeypatch):
+    from threading import Event
+    from mana_agent.config.settings import Settings
+    from mana_agent.gateway import AgentChatGateway
+    from mana_agent.multi_agent.communication.broadcast import BroadcastHub
+    from mana_agent.tools import repository
+    from test_chat_gateway import _DummyAskService
+
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "mana-home"))
+    monkeypatch.setattr("mana_agent.commands.cli_internal.build_ask_service", lambda *a, **k: _DummyAskService())
+    root = tmp_path / "project"
+    root.mkdir()
+    for name in ("a", "b", "c", "slow", "other", "spare"):
+        (root / f"{name}.py").write_text("VALUE = 1\n")
+    marker = "sibling_value_from_committed_tool_output"
+    (root / "fast.py").write_text(f"VALUE = '{marker}'\n")
+    set_approval_mode("full_access")
+    slow_started, held_model, fast_committed, consumed, followup_started, release = (Event() for _ in range(6))
+    counters = {}
+    trace_lock = Lock()
+
+    search = repository.repo_search
+
+    def controlled_search(*args, **kwargs):
+        if kwargs.get("scope") == ("slow.py",):
+            slow_started.set()
+            assert release.wait(8), "A slow search settled without a sibling starting follow-up work"
+        return search(*args, **kwargs)
+
+    monkeypatch.setattr(repository, "repo_search", controlled_search)
+    notify = BroadcastHub.notify_committed
+
+    def committed(self, event):
+        notify(self, event)
+        if event.event_type == "tool.settled" and event.correlation_id == "fast-search":
+            fast_committed.set()
+
+    monkeypatch.setattr(BroadcastHub, "notify_committed", committed)
+    from mana_agent.coding.programmatic import ToolExecutionDispatcher
+
+    execute = ToolExecutionDispatcher._execute_builtin_tool
+
+    def record_start(self, name, args):
+        if name == "write_file" and args.get("path") == "b.py":
+            assert slow_started.is_set() and held_model.is_set() and not release.is_set()
+            assert consumed.is_set() and marker in args["content"]
+            followup_started.set()
+            release.set()
+        return execute(self, name, args)
+
+    monkeypatch.setattr(ToolExecutionDispatcher, "_execute_builtin_tool", record_start)
+
+    class Main:
+        provider, model = "offline-fixture", "main"
+
+        def decide_sync(self, messages, schema):
+            proposal = json.loads(messages[-1].content)
+            point = proposal["point"]
+            decision = main_review(proposal, "FINALIZE" if point == "completion" else "CONTINUE")
+            if point == "mission":
+                decision["independent_assignments"] = [
+                    {"local_id": letter, "goal": f"Independently update {letter}.py", "files": [f"{letter}.py"]}
+                    for letter in "abc"
+                ]
+            return decision
+
+    class Coder:
+        def with_tools(self, tools):
+            return self
+
+        async def generate(self, messages, **options):
+            payload = "\n".join(str(m.content) for m in messages)
+            target = next((letter for letter in "abc" if f"Independently update {letter}.py" in payload), "main")
+            with trace_lock:
+                index = counters.get(target, 0)
+                counters[target] = index + 1
+            assert index < 10, "Fixture exceeded its decision bound"
+
+            def select(name, args):
+                return ModelResponse(tool_calls=[{"id": f"{target}-{index}", "name": name, "args": args}])
+
+            if target == "main":
+                return select("list_files", {"path": "."})
+            if index == 0 and target == "a":
+                return ModelResponse(tool_calls=[
+                    {"id": "fast-search" if path == "fast" else f"{path}-search",
+                     "name": "repo_search", "args": {"query": "VALUE", "paths": [f"{path}.py"]}}
+                    for path in ("fast", "slow", "other", "spare")
+                ])
+            if index == 0 and target == "b":
+                assert fast_committed.wait(8)
+                return select("read_file", {"path": "b.py"})
+            if index == 0 and target == "c":
+                held_model.set()
+                assert release.wait(8)
+            first_write = {"a": 1, "b": 1, "c": 0}[target]
+            if index == first_write:
+                value = 2
+                if target == "b":
+                    sibling = [m for m in messages if (m.message_id or "").startswith("shared-observation:")]
+                    observed = next(m.content for m in sibling if marker in m.content)
+                    assert "producer_task_id" in observed
+                    value = marker
+                    consumed.set()
+                return select("write_file", {"path": f"{target}.py", "content": f"VALUE = {value!r}\n"})
+            if index == first_write + 1:
+                expected = marker if target == "b" else 2
+                return select(ISOLATED_CHECK_TOOL, {
+                    "argv": [sys.executable, "-c", f"import {target}; assert {target}.VALUE == {expected!r}"],
+                })
+            assert any(json.loads(m.content).get("passed") for m in messages if m.role == "tool")
+            return select(CODING_RESULT_TOOL, {"disposition": "complete", "summary": f"{target}.py verified"})
+
+    facade = UnifiedCodingAgentFacade(
+        repo_root=root, default_mode="internal",
+        internal_engine=InternalCodingEngine(llm_client=Coder(), programmatic_tool_calling_enabled=False),
+    )
+    gateway = AgentChatGateway(root, coding_agent=True, coding_agent_instance=facade, agent_tools=False,
+                               settings=Settings(MANA_CODING_BACKEND="internal"))
+    workflow = gateway.mode_workflow
+    workflow.main_model = Main
+    try:
+        session_id = gateway.create_new_session(frontend="test")
+        result = workflow.start(session_id, "Update three independent modules from observed source.",
+                                mode="auto", repair=True, workflow=workflow_choice())
+        result = _approve_if_needed(workflow, result)
+        assert result.status == "success", result.message
+        assert followup_started.is_set()
+        assert (root / "b.py").read_text() == f"VALUE = {marker!r}\n"
+    finally:
+        release.set()
+        gateway.request_shutdown(source="offline_test")
+
+
 @pytest.mark.parametrize("summary", ["A", "C", "       C       ", "CONTINUE: C", "CONTINUE: A",
                                      "Continue working", "Keep investigating", "Gather more evidence"])
 def test_stall_rejects_option_letters_and_misplaced_assignments(summary):
@@ -447,11 +787,13 @@ def test_mission_review_rejects_stall_fields():
 
 def test_team_profile_preserves_other_preferences(monkeypatch):
     from mana_agent.config.agent_broadcast import configure_team_profile
-    values = _flags(monkeypatch)
+    values = _flags(monkeypatch, MANA_CODING_SLOTS=1, MANA_TOOLS_MODEL_SLOTS=0,
+                    MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS=4)
     monkeypatch.setattr("mana_agent.config.user_config.save_user_config",
                         lambda patch, *, merge: values.update(patch))
     active = configure_team_profile(enabled=True)
-    assert active["logical_coding_slots"] == 4 and active["logical_tools_slots"] == 8
+    assert active["logical_coding_slots"] == 1 and active["logical_tools_slots"] == 0
+    assert active["max_concurrent_model_calls"] == 4
     assert active["broadcast_enabled"] and active["consultation_enabled"]
     assert not configure_team_profile(enabled=False)["adaptive_multi_agent_enabled"]
     assert values["MANA_MODEL_MAIN"] == "main"
@@ -488,6 +830,47 @@ def test_same_file_assignments_serialize():
     from mana_agent.coding.scheduler import repository_scopes_overlap
     assert repository_scopes_overlap(["app.py"], ["app.py"])
     assert not repository_scopes_overlap(["a.py"], ["b.py"])
+
+
+@pytest.mark.parametrize("mode", ["pause", "settled", "cycle"])
+def test_coding_pool_waits_for_explicit_predecessor_without_delaying_independent_work(monkeypatch, mode):
+    from threading import Event
+
+    _flags(monkeypatch, MANA_ADAPTIVE_MULTI_AGENT_ENABLED=True)
+    pool = CodingPool(AgentRegistry())
+    parent_started, independent_started, parent_settled = Event(), Event(), Event()
+
+    def parent():
+        parent_started.set()
+        assert independent_started.wait(5)
+        parent_settled.set()
+        return {"waiting": {"inbox_item_id": "approval"}} if mode == "pause" else {"ok": True}
+
+    def independent():
+        assert parent_started.wait(5)
+        independent_started.set()
+        return {"ok": True}
+
+    def dependent():
+        assert parent_settled.is_set()
+        assert mode == "settled"
+        return {"ok": True}
+
+    jobs = [("dependent", dependent), ("parent", parent), ("independent", independent)]
+    scopes = {"dependent": ["a.py"], "parent": ["a.py"], "independent": ["b.py"]}
+    dependencies = {"dependent": ["parent"]}
+    if mode == "cycle":
+        dependencies["parent"] = ["dependent"]
+        with pytest.raises(ValueError, match="cycle"):
+            pool.run_independent(jobs, scopes=scopes, dependencies=dependencies)
+        assert not parent_started.is_set()
+    else:
+        results = pool.run_independent(jobs, scopes=scopes, dependencies=dependencies)
+        assert results["independent"]["ok"]
+        if mode == "pause":
+            assert results["dependent"]["waiting_dependencies"] == ["parent"]
+        else:
+            assert results["dependent"]["ok"]
 
 
 def test_consult_peer_binds_the_canonical_registration():

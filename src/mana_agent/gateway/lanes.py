@@ -287,11 +287,12 @@ _OVERRIDABLE_FIELDS = frozenset({
 })
 
 
-def configured_lane_contracts(overrides: Mapping[str, Any] | None = None) -> dict[LaneId, LaneContract]:
+def configured_lane_contracts(overrides: Mapping[str, Any] | None = None, *,
+                              team_profile=None) -> dict[LaneId, LaneContract]:
     contracts = default_lane_contracts()
     try:
         from mana_agent.config.agent_broadcast import load_agent_broadcast_config
-        profile = load_agent_broadcast_config()
+        profile = team_profile or load_agent_broadcast_config()
         if profile.adaptive_multi_agent_enabled:
             coding = contracts[LaneId.CODING]
             contracts[LaneId.CODING] = replace(

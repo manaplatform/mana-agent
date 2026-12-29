@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator
 from typing import Any
+from urllib.parse import urlsplit
 from mana_agent.config.model_catalog import is_qwen_token_plan
 from mana_agent.llm.errors import InvalidResponseError, StructuredOutputError
 from mana_agent.llm.messages import ToolCall
@@ -367,6 +368,11 @@ class OpenAIProvider:
         last_sequence = -1
         sequence = 0
         response = None
+        item_types: dict[int, str] = {}
+        finalized_call: ToolCall | None = None
+        stable_items = self.endpoint == "responses" and self.provider == "openai" and (
+            urlsplit(self.options.get("base_url") or "https://api.openai.com/v1").hostname == "api.openai.com"
+        )
         final_usage = None
         final_reason = None
         served_models: set[str] = set()
@@ -386,8 +392,11 @@ class OpenAIProvider:
                     kind = data.get("type")
                     if kind == "response.output_text.delta":
                         event = dict(type="text.delta", delta=data["delta"], item_id=data.get("item_id", ""))
-                    elif kind == "response.output_item.added" and data.get("item", {}).get("type") == "function_call":
-                        calls[data["output_index"]] = dict(data["item"])
+                    elif kind == "response.output_item.added":
+                        index, item = data["output_index"], data["item"]
+                        item_types[index] = item["type"]
+                        if item["type"] == "function_call":
+                            calls[index] = dict(item)
                     elif kind == "response.function_call_arguments.delta":
                         item = calls.get(data["output_index"])
                         if item is None:
@@ -402,8 +411,25 @@ class OpenAIProvider:
                         if item.get("arguments") and json.loads(item["arguments"]) != json.loads(data["arguments"]):
                             raise InvalidResponseError("Complete tool arguments differ from the streamed fragments")
                         item["arguments"] = data["arguments"]
+                    elif kind == "response.output_item.done" and stable_items:
+                        index, item = data["output_index"], data["item"]
+                        announced = calls.get(index)
+                        if (finalized_call is None and announced is not None and item.get("type") == "function_call"
+                                and item.get("status") == "completed" and not item.get("caller")
+                                and all(item_types.get(i) == "reasoning" for i in range(index))):
+                            if any(item.get(field) != announced.get(field) for field in ("id", "call_id", "name")):
+                                raise InvalidResponseError("Finalized tool call differs from its declared identity")
+                            finalized_call = _chat_tool_call(item["call_id"], item, request)
+                            if announced.get("arguments") and json.loads(announced["arguments"]) != finalized_call.args:
+                                raise InvalidResponseError("Finalized tool call differs from its streamed arguments")
+                            event = dict(type="tool.finalized", item_id=item["id"], call_id=finalized_call.id,
+                                         name=finalized_call.name, tool_call=finalized_call)
                     elif kind == "response.completed":
                         response = self.normalize(data["response"], request)
+                        if finalized_call is not None and (
+                            not response.tool_calls or response.tool_calls[0] != finalized_call
+                        ):
+                            raise InvalidResponseError("The completed response changed a finalized tool call")
                         by_id = {call.id: call for call in response.tool_calls}
                         for item in calls.values():
                             call = by_id.get(item["call_id"])

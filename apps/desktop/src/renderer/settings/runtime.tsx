@@ -355,12 +355,12 @@ export function RuntimeFields({ section, editor, providers, providerError, retry
           <NumberField id="settings-worker-limit" label="Concurrent worker limit" value={draft.lane_workers}
             min={1} max={50} set={(value) => set('lane_workers', value)} />
           <Row label="Adaptive multi-agent" htmlFor="settings-adaptive-multi-agent"
-            description="Enable the optional 1 Main, 4 Coding, and 8 Tools topology. Simple edits stay on one coding owner.">
+            description="Use the configured Coding and Tools slots when independent work is ready.">
             <input id="settings-adaptive-multi-agent" type="checkbox" role="switch"
               checked={draft.adaptive_multi_agent} onChange={(event) => set('adaptive_multi_agent', event.target.checked)} />
           </Row>
           <Row label="Peer consultation" htmlFor="settings-consultation"
-            description="Allow a coding owner to ask one eligible peer about a concrete blocker.">
+            description="Allow a coding owner to ask eligible peers about a concrete blocker.">
             <input id="settings-consultation" type="checkbox" role="switch"
               checked={draft.consultation} onChange={(event) => set('consultation', event.target.checked)} />
           </Row>

@@ -224,7 +224,7 @@ def select_context(
 
             view, restored = restore_retained_source(
                 messages, retained_rows=context.retained_source, focus_paths=tuple(context.relevant_paths),
-                budget_chars=context.restore_budget_chars,
+                budget_chars=context.restore_budget_chars, protected_prefix=prefix,
             )
             if restored:
                 reasons["restored_retained_source"] = restored
@@ -283,7 +283,7 @@ def select_context(
 
         view, restored = restore_retained_source(
             view, retained_rows=context.retained_source, focus_paths=tuple(context.relevant_paths),
-            budget_chars=context.restore_budget_chars,
+            budget_chars=context.restore_budget_chars, protected_prefix=prefix,
         )
         if restored:
             reasons["restored_retained_source"] += restored

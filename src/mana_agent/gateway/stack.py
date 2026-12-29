@@ -516,7 +516,7 @@ def build_chat_stack(
             ).model_copy(
                 update={"model": coding_model_assignment.resolved_model}
             )
-            default_mode = "internal" if (coding_selection and coding_selection.backend == "internal") else "external"
+            default_mode = "internal" if (coding_selection or resolve_coding_backend(settings)).backend == "internal" else "external"
             facade_cls = UnifiedCodingAgentFacade if coding_agent_cls is CodexCodingAgentShim else coding_agent_cls
             coding_decision = coding_model_assignment.routing_decision
 

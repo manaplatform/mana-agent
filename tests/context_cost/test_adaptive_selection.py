@@ -44,6 +44,31 @@ def test_adaptive_selection_preserves_provider_prefix_and_group_correlation():
     assert selected.reasons == {"confirmed_capacity_retry": 1}
 
 
+@pytest.mark.parametrize("budget", [10000, 500])
+def test_retained_content_never_rewrites_the_accepted_prefix(budget):
+    from mana_agent.llm.engine import _conversation_fingerprint
+
+    calls = [SystemMessage("policy"), UserMessage("goal")]
+    for identity in ("accepted", "new"):
+        assistant, result = _read(identity, "app.py", "")
+        payload = json.loads(result.content)
+        payload.pop("content")
+        payload.update(start_line=1, end_line=1, omitted_ranges=[[1, 1]])
+        calls.extend([assistant, result.model_copy(update={"content": json.dumps(payload)})])
+    prefix = _conversation_fingerprint(calls[:4])
+    selected = select_context(
+        calls, context=RealtimeCodingContext(
+            focus="app.py", relevant_paths=frozenset({"app.py"}), source_tools=frozenset({"read_file"}),
+            retained_source=({"path": "app.py", "sha256": "a" * 64, "start_line": 1,
+                              "end_line": 1, "content": "current\n"},),
+        ), prefix=4, budget=budget, fixed_tokens=0, count=lambda message: len(message.model_dump_json()),
+        weights=utility_weights({}),
+    )
+    assert _conversation_fingerprint(selected.messages[:4]) == prefix
+    assert json.loads(selected.messages[-1].content)["content"] == "current\n"
+    validate_conversation(selected.messages)
+
+
 def test_adaptive_selection_deduplicates_revision_bound_groups_and_keeps_distinct_evidence():
     messages = [SystemMessage("fixed policy"), UserMessage("current scope")]
     messages.extend(_read("duplicate", "app.py", "same bytes"))

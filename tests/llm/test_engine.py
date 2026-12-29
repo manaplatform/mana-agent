@@ -1196,6 +1196,24 @@ def test_mode_decision_reports_provider_http_failure_without_replaying(
     assert protected not in str(activity)
 
 
+def test_responses_rejection_retains_only_safe_protocol_fields_from_http_body():
+    from types import SimpleNamespace
+
+    import httpx
+    from mana_agent.llm.errors import classify_sdk_http_failure
+
+    response = httpx.Response(400, headers={"x-request-id": "req_fixture"}, json={
+        "error": {"code": "invalid_request_error", "param": "input[21].output", "message": "private body"},
+    })
+    failure = classify_sdk_http_failure(
+        SimpleNamespace(response=response), 400, provider="openai", model="fixture", endpoint="responses",
+    )
+    assert "Parameter input[21].output." in failure.safe_message
+    assert "Provider code invalid_request_error." in failure.safe_message
+    assert "private body" not in failure.safe_message
+    assert not failure.retryable
+
+
 def test_sdk_http_failure_drops_unsafe_diagnostic_fields():
     import httpx
     from openai import APIStatusError

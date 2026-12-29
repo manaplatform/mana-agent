@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from graphlib import TopologicalSorter
 from typing import Literal
 
 from pydantic import Field, model_validator
@@ -77,6 +78,7 @@ class IndependentAssignment(StrictModel):
     goal: str = Field(min_length=1, max_length=2000)
     files: tuple[str, ...] = ()
     acceptance_criteria: tuple[str, ...] = ()
+    depends_on: tuple[str, ...] = Field(default=(), max_length=3)
 
 
 class CodingReviewDecision(StrictModel):
@@ -96,6 +98,13 @@ class CodingReviewDecision(StrictModel):
             raise ValueError("Only WAIT_FOR_USER requires clarification questions.")
         if len({question.field_id for question in self.questions}) != len(self.questions):
             raise ValueError("Clarification field IDs must be unique.")
+        if self.independent_assignments:
+            graph = {job.local_id: job.depends_on for job in self.independent_assignments}
+            if len(graph) != len(self.independent_assignments):
+                raise ValueError("Coding assignment IDs must be unique.")
+            if any(not graph.keys() >= set(parents) for parents in graph.values()):
+                raise ValueError("Coding dependencies must name assignments in this decision.")
+            TopologicalSorter(graph).prepare()
         return self
 
     def terminal_coding_result(self) -> dict | None:

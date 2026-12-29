@@ -7,6 +7,7 @@ Tool names are not the identity of an observation.
 
 from __future__ import annotations
 
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from threading import Event, RLock
 from typing import Any, Callable
@@ -63,13 +64,14 @@ def coverage_complete(needed: tuple[int, int], covered: list[tuple[int, int]]) -
 
 
 def authorization_identity(*, worktree: str, sandbox: str = "", scope: tuple[str, ...] | list[str] = (),
-                           conversation_id: str = "", actor_id: str = "") -> str:
+                           conversation_id: str = "", actor_id: str = "", root_task_id: str = "") -> str:
     """Bind reuse to the consumer's actual workspace and assignment scope."""
     payload = {
         "worktree": str(worktree or ""),
         "sandbox": str(sandbox or ""),
         "scope": sorted(str(item) for item in scope if item),
         "conversation_id": str(conversation_id or ""),
+        "root_task_id": str(root_task_id or ""),
         "actor_id": str(actor_id or ""),
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
@@ -129,9 +131,9 @@ class SourceObservation:
 class SharedReadCache:
     def __init__(self) -> None:
         self._lock = RLock()
-        self._inflight: dict[ReadShareKey, Event] = {}
+        self._inflight: dict[ReadShareKey, Future] = {}
+        self._invalidated: set[Future] = set()
         self._ready: dict[ReadShareKey, dict[str, Any]] = {}
-        self._generation = 0
         self.hits = 0
         self.misses = 0
         self.physical_reads = 0
@@ -144,72 +146,63 @@ class SharedReadCache:
             source_view, conversation_id,
         )
 
-    def reuse_or_run(self, key: ReadShareKey, runner: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    @staticmethod
+    def _reuse(result: dict[str, Any]) -> dict[str, Any]:
+        result = copy.deepcopy(result)
+        if result.get("ok"):
+            result.update(cache_hit=True, shared_read=True, reused=True)
+        return result
+
+    def reuse_or_run(self, key: ReadShareKey, runner: Callable[[], dict[str, Any]], *,
+                     retain: bool = True) -> dict[str, Any]:
         with self._lock:
-            generation = self._generation
-            cached = self._ready.get(key)
+            cached = self._ready.get(key) if retain else None
             if cached is not None:
                 self.hits += 1
-                result = copy.deepcopy(cached)
-                result["cache_hit"] = True
-                result["shared_read"] = True
-                result["reused"] = True
-                return result
-            waiter = self._inflight.get(key)
-            if waiter is None:
-                waiter = Event()
-                self._inflight[key] = waiter
-                owner = True
-            else:
-                owner = False
+                return self._reuse(cached)
+            in_flight = self._inflight.get(key)
+            owner = in_flight is None
+            if owner:
+                in_flight = Future()
+                self._inflight[key] = in_flight
         if not owner:
-            waiter.wait(timeout=30)
-            with self._lock:
-                cached = self._ready.get(key) if self._generation == generation else None
-            if cached is not None:
-                self.hits += 1
-                result = copy.deepcopy(cached)
-                result["cache_hit"] = True
-                result["shared_read"] = True
-                result["reused"] = True
-                return result
-            return runner()
+            result = in_flight.result(timeout=30)
+            if result.get("ok"):
+                with self._lock:
+                    self.hits += 1
+            return self._reuse(result)
         try:
             result = runner()
-        except Exception:
+        except BaseException as exc:
             with self._lock:
-                event = self._inflight.pop(key, None)
-            if event is not None:
-                event.set()
+                self._inflight.pop(key, None)
+                self._invalidated.discard(in_flight)
+                in_flight.set_exception(exc)
             raise
         with self._lock:
-            current = self._generation == generation
-            if current and isinstance(result, dict) and result.get("ok"):
-                self._ready[key] = copy.deepcopy(result)
-            event = self._inflight.pop(key, None)
             self.misses += 1
-            if isinstance(result, dict) and not result.get("cache_hit") and not result.get("reused"):
+            if not result.get("cache_hit") and not result.get("reused"):
                 self.physical_reads += 1
-        if event is not None:
-            event.set()
-        if not current:
-            return runner()
+            if in_flight in self._invalidated:
+                result = {"ok": False, "stale": True, "error_code": "STALE_SOURCE_OBSERVATION",
+                          "error": "Source changed while the shared read was in flight."}
+            elif retain and result.get("ok") and not result.get("truncated") and not result.get("model_context_truncated"):
+                self._ready[key] = copy.deepcopy(result)
+                if len(self._ready) > _MAX_FILES:
+                    self._ready.pop(next(iter(self._ready)))
+            self._invalidated.discard(in_flight)
+            self._inflight.pop(key, None)
+            in_flight.set_result(copy.deepcopy(result))
         return result
 
     def invalidate(self, *, worktree: str, paths: list[str] | None = None) -> None:
+        def affected(key):
+            return key.worktree == worktree and (not paths or set(paths).intersection(key.scope.split(",")))
+
         with self._lock:
-            self._generation += 1
-            for key in list(self._ready):
-                if key.worktree != worktree:
-                    continue
-                if not paths or any(path == key.scope or path in key.scope.split(",") for path in paths):
-                    del self._ready[key]
-            for key in list(self._inflight):
-                if key.worktree == worktree and (not paths or any(
-                        path == key.scope or path in key.scope.split(",") for path in paths)):
-                    event = self._inflight.pop(key, None)
-                    if event is not None:
-                        event.set()
+            for key in [key for key in self._ready if affected(key)]:
+                del self._ready[key]
+            self._invalidated.update(future for key, future in self._inflight.items() if affected(key))
 
 
 class SourceCoverageIndex:

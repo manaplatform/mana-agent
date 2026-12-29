@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import getpass
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 
@@ -18,6 +20,47 @@ def _dispatcher(root, task="task-a", sandbox="workspaceWrite"):
                                    sandbox=sandbox, allow_in_place_write=True),
         task_id=task,
     )
+
+
+def test_parallel_coding_git_reads_run_only_selected_commands(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    (repo / "app.py").write_text("before\n")
+    subprocess.run(["git", "add", "app.py"], cwd=repo, check=True)
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.test",
+                    "commit", "-qm", "fixture"], cwd=repo, check=True)
+    git_tools.reset_git_observation_cache()
+    raw = git_tools._run_raw_git
+    commands = []
+    start = Barrier(3)
+
+    def record(argv, **options):
+        commands.append(tuple(argv))
+        return raw(argv, **options)
+
+    monkeypatch.setattr(git_tools, "_run_raw_git", record)
+    dispatcher = _dispatcher(repo)
+
+    def run(item):
+        name, args = item
+        start.wait(timeout=5)
+        return dispatcher.dispatch(name, args, call_id=name)
+
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        results = list(workers.map(run, [
+            ("git_status", {}), ("git_branch", {"all": True}), ("git_log", {"limit": 10}),
+        ]))
+    assert all(result["ok"] for result in results)
+    assert sorted(commands) == sorted([
+        ("rev-parse", "--show-toplevel"), ("status", "--short"), ("branch", "--all"), ("log", "-10", "--oneline"),
+    ])
+    assert [result["execution"]["tool_call_id"] for result in results] == ["git_status", "git_branch", "git_log"]
+    (repo / "app.py").write_text("after\n")
+    latest = dispatcher.dispatch("git.status", {"porcelain": True}, call_id="changed")
+    assert "app.py" in latest["stdout"]
+    assert latest["state"]["status_porcelain"] == latest["stdout"].strip()
+    assert commands[-1] == ("status", "--porcelain=v1")
 
 
 def test_git_grant_is_scoped_to_task_and_exact_action(tmp_path, monkeypatch):

@@ -27,7 +27,7 @@ from mana_agent.config.selected_model_capabilities import (
     TEXT_REQUIREMENTS, TOOL_REQUIREMENTS, SelectedModel, inspect_selected_models,
 )
 from mana_agent.config.session import ConfigurationDraft
-from mana_agent.config.user_config import migrate_legacy_config
+from mana_agent.config.user_config import DEFAULT_CODING_BACKEND, migrate_legacy_config
 from mana_agent.llm.discovery import ModelDiscoveryService
 from mana_agent.search.registry import SEARCH_PROVIDERS
 from mana_agent.tui.theme import ManaThemeApp
@@ -299,7 +299,7 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
                 yield Label("Coding backend", classes="section-title")
                 ce_val = values.get("coding_engine")
                 mode_from_ce = ce_val.get("mode") if isinstance(ce_val, dict) else None
-                raw_mode = str(values.get("MANA_CODING_BACKEND") or mode_from_ce or "codex").strip().lower()
+                raw_mode = str(values.get("MANA_CODING_BACKEND") or mode_from_ce or DEFAULT_CODING_BACKEND).strip().lower()
                 backend_val = "internal" if raw_mode == "internal" else "codex"
                 yield Select(
                     [
@@ -315,7 +315,7 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
                     id="coding-backend-hint",
                     classes="hint",
                 )
-                yield Label("Adaptive multi-agent (opt-in)", classes="section-title")
+                yield Label("Adaptive multi-agent", classes="section-title")
                 yield Switch(value=bool(values.get("MANA_ADAPTIVE_MULTI_AGENT_ENABLED")), id="adaptive-multi-agent")
                 yield Switch(value=bool(values.get("MANA_AGENT_CONSULTATION_ENABLED")), id="agent-consultation")
                 yield Switch(value=bool(values.get("MANA_AGENT_BROADCAST_ENABLED")), id="agent-broadcast")
@@ -702,7 +702,7 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
             f"Web search        {search}\n"
             f"GitHub            {github}\n"
             f"Memory            {memory}"
-            f"\nCoding backend    {v.get('MANA_CODING_BACKEND') or 'codex'}"
+            f"\nCoding backend    {v.get('MANA_CODING_BACKEND') or DEFAULT_CODING_BACKEND}"
         )
 
     def _role_mapping_text(self) -> str:
@@ -754,10 +754,6 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
                 "MANA_ADAPTIVE_MULTI_AGENT_ENABLED": bool(self.query_one("#adaptive-multi-agent", Switch).value),
                 "MANA_AGENT_CONSULTATION_ENABLED": bool(self.query_one("#agent-consultation", Switch).value),
                 "MANA_AGENT_BROADCAST_ENABLED": bool(self.query_one("#agent-broadcast", Switch).value),
-                "MANA_CODING_SLOTS": 4 if bool(self.query_one("#adaptive-multi-agent", Switch).value) else 1,
-                "MANA_TOOLS_MODEL_SLOTS": 8 if bool(self.query_one("#adaptive-multi-agent", Switch).value) else 0,
-                "MANA_CODEX_ENABLED": True,
-                "MANA_INTERNAL_CODING_ENABLED": True,
                 "MEM0_ORG_ID": self.query_one("#mem0-org-id", Input).value.strip(),
                 "MEM0_PROJECT_ID": self.query_one("#mem0-project-id", Input).value.strip(),
                 "MEM0_BASE_URL": self.query_one("#mem0-base-url", Input).value.strip(),

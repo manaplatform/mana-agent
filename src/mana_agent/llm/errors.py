@@ -111,6 +111,8 @@ _REQUEST_VALIDATION_CODES = frozenset({
     "context_length_exceeded", "invalid_function_parameters", "invalid_json", "invalid_parameter",
     "invalid_schema", "invalid_type", "invalid_value", "missing_required_parameter", "unknown_parameter",
     "unsupported_feature", "unsupported_parameter", "unsupported_value",
+    "invalid_request_error", "invalid_prompt", "invalid_tool_call", "invalid_encrypted_content",
+    "invalid_previous_response_id", "missing_tool_output", "invalid_tool_output",
 })
 
 
@@ -138,15 +140,24 @@ def classify_sdk_http_failure(
     details = []
     if status in {400, 422}:
         body = getattr(exc, "body", None)
+        if not isinstance(body, dict):
+            response = getattr(exc, "response", None)
+            try:
+                if response is not None and len(response.content) <= 8192:
+                    body = response.json()
+            except (AttributeError, RuntimeError, ValueError):
+                pass
         error = body.get("error", body) if isinstance(body, dict) else None
-        if isinstance(error, dict):
-            code = error.get("code")
+        if isinstance(error, dict) or getattr(exc, "code", None) or getattr(exc, "param", None):
+            error = error if isinstance(error, dict) else {}
+            code = error.get("code") or getattr(exc, "code", None)
             if isinstance(code, str) and code in _REQUEST_VALIDATION_CODES:
                 details.append(f"Provider code {code}.")
                 if code == "context_length_exceeded":
                     failure = replace(failure, error_code=code)
             parameter = protocol_field(
-                error.get("param"), r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+|\[[0-9]+\])*",
+                error.get("param") or getattr(exc, "param", None),
+                r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+|\[[0-9]+\])*",
             )
             if parameter:
                 details.append(f"Parameter {parameter}.")

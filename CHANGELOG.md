@@ -6,6 +6,48 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-29 — Realtime Broadcast runtime. Record the full specification and
+  acceptance coverage before implementation. Persist native tool settlement
+  events with their receipts. Move Broadcast callbacks outside publication
+  transactions, use the same subscription checks for live delivery and
+  replay, and carry distinct peer consultation replies into the native
+  continuation checkpoint. Default to Internal and the 4 Coding, 8 Tools,
+  13 model call and 8 tool operation profile when settings are absent.
+  Preserve explicit opt-outs. Schedule native investigation and repository
+  read/search batch children on shared Gateway workers. Apply separate
+  admission at native provider requests. Record job readiness and claims
+  under the supervisor lease. Attach retained sibling observations at the
+  next model decision after checking the current assignment and source versions.
+  Recover completed native tool turns from scoped receipts and requeue
+  eligible unstarted reads. Resume individual approval branches and reuse
+  verified sibling outcomes. Track active job lease renewals, worker capacity,
+  provider queue reasons and dispatch time with available capacity.
+  Preserve accepted provider history when a late Main review arrives or
+  retained source is restored. Keep Broadcast mission and stall reviews off
+  the required action and completion paths. Separate team settings from
+  provider capabilities across tool turns. Share Git root lookup and avoid
+  auxiliary state probes on selected Coding reads. Project oversized
+  investigation results by child and preserve safe provider rejection fields.
+  Admit a finalized Responses read while streaming when the model and
+  transport support it. Prioritize a required Main review over a superseded
+  advisory request while retaining the shared model permit until release.
+  Honor explicit Coding dependencies and wake the exact approved branch
+  while sibling work is still running. Record observed model routes and
+  compare eight matched source reads through the three offline profiles.
+  Apply the Gateway's effective Broadcast and consultation settings to
+  native progress delivery and advisory tools. Resume callback delivery from
+  scoped, explicitly acknowledged cursors and reconcile missed notifications
+  from the durable event stream.
+  Record all 285 built-in registrations in the
+  [tool coverage inventory](docs/regressions/realtime-broadcast-tool-coverage.md).
+  User verification for the incident fixes is
+  `python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py::test_late_broadcast_review_preserves_accepted_tool_turn tests/coding/test_background_review.py tests/test_internal_coding_engine_workflow.py::test_reconcile_late_mission_review_preserves_provider_receipt tests/coding/test_git_approval_propagation.py::test_parallel_coding_git_reads_run_only_selected_commands tests/llm/test_engine.py::test_responses_rejection_retains_only_safe_protocol_fields_from_http_body tests/coding/test_source_coverage.py::test_investigation_projection_keeps_child_order_and_restores_current_ranges_only`.
+  User verification is
+  `python -m pytest -q tests/multi_agent/test_broadcast.py tests/multi_agent/test_consultation.py tests/test_parallel_tool_scheduler.py tests/test_native_model_admission.py tests/coding/test_tool_runner_execution.py tests/coding/test_source_coverage.py tests/gateway/test_multidimensional_broadcast.py tests/gateway/test_chat_gateway.py::test_gateway_initializes_effective_native_capacity`.
+  Run the paired offline comparison with
+  `python -m pytest -q -s tests/evals/test_broadcast_comparison.py -k measured_gateway`.
+  [Realtime Broadcast traceability](docs/regressions/realtime-broadcast-traceability.md).
+
 - 2026-12-29 — TUI CI. Wait for the operation row and its streamed output
   before checking that the expanded row keeps its identity, command, and
   working directory. User verification is

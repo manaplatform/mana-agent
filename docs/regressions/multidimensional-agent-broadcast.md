@@ -54,6 +54,29 @@ User-owned verification:
 python -m pytest -q tests/gateway/test_coding_performance_regressions.py
 ```
 
+## Late reviews and native Git reads
+
+On 2026-12-29, two saved AUTO/DEBUG continuations placed a late mission
+review before the provider's assistant tool group. The accepted prefix hash
+matched when the review moved after the correlated results. A separate run
+rebound the team profile to the provider capability object after a repository
+tool. The native loop now keeps separate bindings and consumes late guidance
+at the next legal boundary. A malformed advisory reply is discarded. Required
+reviews still gate their own actions.
+
+The Git incident had three selected Git operations and three receipts.
+Concurrent discovery duplicated root probes and each read triggered an
+additional status, branch and HEAD survey. Native reads now share root
+discovery and execute the selected command. Git mutation preflight and
+approval checks retain their own observations.
+
+An OpenAI Responses request returned HTTP 400 after three completed tool
+groups. The stored provider prefix matched its fingerprint. The last tool
+output was 35,544 bytes. The provider details did not establish the rejected
+field. The runtime projects investigation children individually, preserves
+their evidence references and retains safe protocol diagnostics when supplied.
+The cause of that rejection is unresolved.
+
 ## Do not reintroduce
 
 - Do not force consultation by keyword, timer, or read count.
@@ -61,7 +84,7 @@ python -m pytest -q tests/gateway/test_coding_performance_regressions.py
 - Do not steal an active supervisor lease to reassign coding work.
 - Do not treat advice, relayed messages, or repeated equivalent reads as
   progress or verification.
-- Do not enable the 1/4/8 topology as an unqualified default.
+- Keep the default 1/4/8 topology subject to active assignments, provider capacity and explicit opt-outs.
 - Do not run Main mission or stall review as a synchronous Coder barrier.
 - Do not execute a sensitive action or accept completion before that review
   decision is settled.
@@ -189,6 +212,55 @@ User-owned verification:
 ```bash
 python -m pytest -q tests/evals/test_broadcast_comparison.py --collect-only
 python -m pytest -q tests/evals/test_broadcast_comparison.py tests/gateway/test_multidimensional_broadcast.py -k 'measured_gateway or shared_reads'
+```
+
+## Approval received while a sibling is active
+
+The first pool implementation carried exact approval responses in a mission
+queue and looked at them after the entire set of Coding futures settled.
+The approved assignment could therefore wait behind a held sibling provider
+request even with its own scope and slot available. The slot-selection loop
+also reused the coding backend variable for a per-slot override, which could
+replace the backend before a split started.
+
+The coordinator now checks responses against the pending child's inbox
+identity on each scheduler wake. The existing supervisor grant and lease
+checks run before the child resumes. The per-slot override stays separate
+from the coding backend. A paused predecessor releases capacity and keeps
+success dependencies pending. A previously verified sibling retains its
+authoritative result on resume.
+
+Do not reintroduce a whole-pool settlement barrier before consuming an exact
+approval response or use the slot override as the coding backend.
+
+```bash
+python -m pytest -q tests/gateway/test_multidimensional_broadcast.py -k 'pool_approval or explicit_predecessor or four_independent'
+python -m pytest -q tests/test_native_model_admission.py
+```
+
+The live-approval fixture holds one sibling model open and requires the
+approved child to reach its next model decision before releasing that
+sibling. The exit-and-resume fixture checks that a completed sibling runs
+once.
+
+## Committed events awaiting callback delivery
+
+A callback subscriber previously woke only when a new event matched that
+subscriber. Events committed before subscription or without a delivered
+notification could wait for unrelated traffic. The stored acknowledgment
+was written but was never loaded on subscription.
+
+Subscription now checks the committed tail after registering for live
+notifications. It loads the acknowledgment for the same identity, scope,
+filters and grants. Recovery checks the durable tail even for already
+committed rows. A callback return advances the in-process delivery position.
+The consumer explicitly acknowledges when it has durably processed a row.
+
+Do not require a fresh event to replay committed results or treat callback
+invocation as acknowledgment.
+
+```bash
+python -m pytest -q tests/multi_agent/test_broadcast.py
 ```
 
 ## Verification

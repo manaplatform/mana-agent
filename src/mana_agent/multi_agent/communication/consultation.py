@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -12,14 +13,20 @@ from contextvars import copy_context
 from typing import Any, Callable
 from uuid import uuid4
 import json
+import logging
 
-from mana_agent.config.agent_broadcast import CONSULT_PEER_TOOL, load_agent_broadcast_config
-from mana_agent.multi_agent.communication.broadcast import BroadcastEvent, BroadcastScope, hub_for
+from mana_agent.config.agent_broadcast import AgentBroadcastConfig, CONSULT_PEER_TOOL, load_agent_broadcast_config
+from mana_agent.multi_agent.communication.broadcast import BroadcastEvent, BroadcastScope, Subscription, hub_for
 from mana_agent.multi_agent.communication.decision_room import DecisionRoom
 from mana_agent.multi_agent.communication.message_bus import MessageBus
 from mana_agent.multi_agent.core.types import MessageType
 from mana_agent.multi_agent.taskboard.taskboard import TaskBoard
 from mana_agent.tool_runtime.registry import ToolRegistration
+from mana_agent.services.activity_context import current_activity_context
+from mana_agent.chat.activity import safe_text
+from mana_agent.utils.redaction import redact_secrets
+
+logger = logging.getLogger(__name__)
 
 
 def _utc_now() -> datetime:
@@ -67,6 +74,13 @@ class ConsultationRequest:
     status: str = "open"
     replies: list[dict[str, Any]] = field(default_factory=list)
     stop: Event = field(default_factory=Event, repr=False)
+    first_ready: Event = field(default_factory=Event, repr=False)
+    closed: bool = False
+    first_waiters: int = 0
+    settled_peers: int = 0
+    rejected_peers: int = 0
+    first_reply_at: str = ""
+    last_reply_at: str = ""
 
 
 @dataclass
@@ -82,61 +96,140 @@ class ConsultationReply:
     uncertainty: str
     insufficient_evidence: bool = False
     revision: str = ""
+    peer_slot: str = ""
 
 
 class ConsultationService:
     def __init__(self, root: str | Path, taskboard: TaskBoard, *,
                  registry=None, peer_solver: Callable[[ConsultationRequest, str], ConsultationReply] | None = None,
-                 clock: Callable[[], datetime] | None = None) -> None:
+                 clock: Callable[[], datetime] | None = None, config: AgentBroadcastConfig | None = None) -> None:
         self.root = Path(root).resolve()
         self.taskboard = taskboard
         self.registry = registry
         self.peer_solver = peer_solver
         self.clock = clock or _utc_now
+        self.config = config or load_agent_broadcast_config()
         self.bus = MessageBus(self.root)
         self.room = DecisionRoom(self.root, taskboard, self.bus)
         self._lock = RLock()
         self._open: dict[str, ConsultationRequest] = {}
-        self._by_fingerprint: dict[str, str] = {}
-        self._peer_counts: dict[str, int] = {}
+        self._by_fingerprint: dict[tuple[str, str, str], str] = {}
+        self._peer_counts: dict[tuple[str, str, str], int] = {}
+        self._delivered: set[str] = set()
+        self._replay_cursor = 0
+        self._replay_subscription = None
         self._records: list[dict[str, Any]] = []
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mana-advice")
         self._pending = {}
         self._closed = False
 
     def schedule(self, arguments, *, owner_agent_id, task_id, revision):
-        """Submit once and deliver at a safe Coder boundary."""
-        key = (task_id, revision, blocker_fingerprint(
-            goal=arguments.get("goal", ""), failure=arguments.get("observed_failure", ""),
-            revision=revision, missing_fact=arguments.get("missing_fact", "")))
-        with self._lock:
-            if self._closed:
-                return {"ok": False, "error_code": "CONSULTATION_CLOSED"}
-            if key not in self._pending:
-                if len(self._pending) >= 2:
-                    return {"ok": False, "error_code": "CONSULTATION_BUSY", "continue_locally": True}
-                self._pending[key] = self._executor.submit(
-                    copy_context().run, self.consult, dict(arguments), owner_agent_id=owner_agent_id,
-                    task_id=task_id, revision=revision)
-        return {"ok": True, "pending": True, "advisory": True, "counts_as_progress": False,
-                "continue_locally": True, "counts_as_verification": False}
+        """Submit the consultation and return a handle before peers respond."""
+        request, reused, error = self._submit(
+            arguments, owner_agent_id=owner_agent_id, task_id=task_id, revision=revision,
+        )
+        if error is not None:
+            return error
+        return {
+            "ok": True, "pending": not request.closed, "request_id": request.request_id,
+            "reused": reused, "advisory": True, "counts_as_progress": False,
+            "continue_locally": True, "counts_as_verification": False,
+        }
+
+    def bind_consumer(self, *, owner_agent_id: str, task_id: str) -> None:
+        context = current_activity_context()
+        if context is None or context.broadcast_hub is None:
+            return
+        if task_id != context.task_id:
+            raise PermissionError("Consultation consumer must own its active assignment")
+        hub = context.broadcast_hub
+        grant = self._grant(task_id, owner_agent_id)
+        # Only the Gateway binds this subscription after selecting the operator's
+        # Coding assignment. The grant names this purpose and exact assignment.
+        self._replay_subscription = Subscription(
+            f"consultation-{uuid4().hex}", owner_agent_id, "coding",
+            frozenset({"consultation"}), frozenset({"consultation.reply", "consultation.closed"}),
+            BroadcastScope(hub.workspace_id, context.root_task_id, assignment_id=task_id),
+            grants=frozenset({grant}),
+        )
+        with context.publication():
+            hub.register_identity(owner_agent_id, role="coding", assignment_id=task_id, grants=(grant,))
+            hub.subscribe(self._replay_subscription)
+
+    @staticmethod
+    def _grant(task_id: str, owner_agent_id: str) -> str:
+        return f"consultation:{task_id}:{owner_agent_id}"
+
+    def restore_consumed(self, identities) -> None:
+        self._delivered.update(identity for identity in identities if isinstance(identity, str))
 
     def drain(self):
         with self._lock:
-            ready = [(key, self._pending.pop(key)) for key in list(self._pending) if self._pending[key].done()]
-        for key, future in ready:
-            if self._closed or (hasattr(self, "current_revision") and self.current_revision() != key[1]):
-                continue
-            try:
-                yield future.result()
-            except Exception:
-                yield {"advisory": True, "status": "unavailable", "continue_locally": True}
+            if self._closed:
+                return
+            ready = []
+            for request in self._open.values():
+                if not self._current(request) or (request.closed and request.status not in {"answered", "timeout"}):
+                    continue
+                for index, reply in enumerate(request.replies):
+                    if reply["reply_id"] in self._delivered or (index == 0 and request.first_waiters):
+                        continue
+                    self._delivered.add(reply["reply_id"])
+                    ready.append(self._result(request, reused=False, replies=(reply,)))
+        ready.extend(self._recover_replies())
+        yield from ready
+
+    def _recover_replies(self) -> list[dict[str, Any]]:
+        context = current_activity_context()
+        subscription = self._replay_subscription
+        if context is None or subscription is None or context.broadcast_hub is None:
+            return []
+        hub = context.broadcast_hub
+        replies = []
+        with self._lock, context.publication():
+            page = hub.inbox_page(
+                subscription.agent_id, root_task_id=subscription.scope.root_task_id,
+                after=self._replay_cursor, topic="consultation",
+            )
+            self._replay_cursor = page["cursor"]
+            for event in page["events"]:
+                if event["event_type"] != "consultation.reply":
+                    continue
+                # Local replies are delivered by the collector. Replay is for
+                # pending replies from older attempts and interrupted collectors.
+                if event["correlation_id"] in self._open:
+                    continue
+                if (event["task_id"] != context.task_id
+                        or not 0 < event.get("attempt_generation", 0) <= context.attempt_generation
+                        or self.current_revision() != event["revision"]):
+                    continue
+                closure = hub.subscribed_event(subscription.subscriber_id,
+                                               f"consultation.closed:{event['correlation_id']}")
+                if closure and closure["payload"]["status"] not in {"answered", "timeout", "shutdown"}:
+                    continue
+                ref = event.get("payload_ref")
+                if not ref:
+                    continue
+                try:
+                    reply = hub.fetch_payload(ref, agent_id=subscription.agent_id, grants=subscription.grants)
+                except (PermissionError, FileNotFoundError):
+                    continue
+                if reply.get("reply_id") and reply["reply_id"] not in self._delivered:
+                    self._delivered.add(reply["reply_id"])
+                    replies.append({"ok": True, "advice": reply, "replies": [reply],
+                                    "request_id": event["correlation_id"], "advisory": True,
+                                    "counts_as_progress": False, "counts_as_verification": False})
+        return replies
 
     def shutdown(self):
         with self._lock:
             self._closed = True
-            for request in self._open.values():
-                request.stop.set()
+            active = [request.request_id for request in self._open.values() if not request.closed]
+        for request_id in active:
+            self.close(request_id, reason="shutdown")
+        context = current_activity_context()
+        if context and context.broadcast_hub and self._replay_subscription:
+            context.broadcast_hub.unsubscribe(self._replay_subscription.subscriber_id)
         self._executor.shutdown(wait=False, cancel_futures=True)
 
     def signals(self, progress) -> list[str]:
@@ -144,81 +237,144 @@ class ConsultationService:
 
     def consult(self, arguments: dict[str, Any], *, owner_agent_id: str, task_id: str,
                 revision: str) -> dict[str, Any]:
-        config = load_agent_broadcast_config()
+        request, reused, error = self._submit(
+            arguments, owner_agent_id=owner_agent_id, task_id=task_id, revision=revision,
+            wait_for_first=True,
+        )
+        if error is not None:
+            return error
+        try:
+            remaining = max(0.0, (request.deadline - self.clock()).total_seconds())
+            if not request.first_ready.wait(remaining):
+                self.close(request.request_id, reason="timeout")
+            with self._lock:
+                replies = request.replies[:1] if self._current(request) else []
+                self._delivered.update(reply["reply_id"] for reply in replies)
+                return self._result(request, reused=reused, replies=replies)
+        finally:
+            with self._lock:
+                request.first_waiters -= 1
+
+    def _submit(self, arguments, *, owner_agent_id, task_id, revision, wait_for_first=False):
+        config = self.config
         if not config.consultation_enabled:
-            return {"ok": False, "error_code": "CONSULTATION_DISABLED",
-                    "error": "Peer consultation is disabled for this run."}
+            return None, False, {"ok": False, "error_code": "CONSULTATION_DISABLED",
+                                 "error": "Peer consultation is disabled for this run."}
         request = self._build_request(arguments, owner_agent_id=owner_agent_id, task_id=task_id, revision=revision)
+        key = (task_id, owner_agent_id, request.fingerprint)
         with self._lock:
             if self._closed:
-                return {"ok": False, "error_code": "CONSULTATION_CLOSED"}
-            existing_id = self._by_fingerprint.get(request.fingerprint)
-            if existing_id and existing_id in self._open:
+                return None, False, {"ok": False, "error_code": "CONSULTATION_CLOSED"}
+            self._pending = {identity: future for identity, future in self._pending.items() if not future.done()}
+            existing_id = self._by_fingerprint.get(key)
+            if existing_id:
                 existing = self._open[existing_id]
-                if existing.revision == revision and existing.status in {"open", "answered"}:
-                    return self._result(existing, reused=True)
-            used = self._peer_counts.get(request.fingerprint, 0)
+                if not existing.closed or existing.status == "answered":
+                    existing.first_waiters += int(wait_for_first)
+                    return existing, True, None
+            used = self._peer_counts.get(key, 0)
             if used >= config.consultation_peers:
-                return {"ok": False, "error_code": "CONSULTATION_PEER_LIMIT",
-                        "error": "This blocker already used the configured peer limit.",
-                        "continue_locally": True}
+                return None, False, {"ok": False, "error_code": "CONSULTATION_PEER_LIMIT",
+                                     "continue_locally": True}
+            if len(self._pending) >= 2:
+                return None, False, {"ok": False, "error_code": "CONSULTATION_BUSY", "continue_locally": True}
             request.peers = request.peers[:config.consultation_peers - used]
-            self._peer_counts[request.fingerprint] = used + len(request.peers)
+            self._peer_counts[key] = used + len(request.peers)
             self._open[request.request_id] = request
-            self._by_fingerprint[request.fingerprint] = request.request_id
-        discussion = self.room.open_discussion(
-            task_id, f"Consultation {request.fingerprint[:12]}",
-            [owner_agent_id, *request.peers], created_by_agent_id=owner_agent_id,
-        )
-        self.room.post_message(
-            discussion.discussion_id, task_id=task_id, from_agent_id=owner_agent_id,
-            to_agent_id=request.peers[0] if request.peers else None,
-            message_type=MessageType.QUESTION, content=request.question,
-            metadata={"consultation_id": request.request_id, "fingerprint": request.fingerprint,
-                      "revision": revision, "kind": "consultation"},
-        )
-        self._publish(request, "consultation.requested")
-        replies = []
-        if request.peers and not request.stop.is_set():
+            self._by_fingerprint[key] = request.request_id
+            request.first_waiters = int(wait_for_first)
+            self._pending[key] = self._executor.submit(copy_context().run, self._collect, request)
+        return request, False, None
+
+    def _current(self, request: ConsultationRequest) -> bool:
+        revision = getattr(self, "current_revision", None)
+        return revision is None or revision() == request.revision
+
+    def _collect(self, request: ConsultationRequest) -> None:
+        reason = "no_peer"
+        try:
+            if request.stop.is_set():
+                return
+            discussion = self.room.open_discussion(
+                request.task_id, f"Consultation {request.fingerprint[:12]}",
+                [request.owner_agent_id, *request.peers], created_by_agent_id=request.owner_agent_id,
+            )
+            self.room.post_message(
+                discussion.discussion_id, task_id=request.task_id, from_agent_id=request.owner_agent_id,
+                to_agent_id=request.peers[0] if request.peers else None,
+                message_type=MessageType.QUESTION, content=request.question,
+                metadata={"consultation_id": request.request_id, "fingerprint": request.fingerprint,
+                          "revision": request.revision, "kind": "consultation"},
+            )
+            self._publish(request, "consultation.requested")
+            if not request.peers or request.stop.is_set():
+                return
             pool = ThreadPoolExecutor(max_workers=len(request.peers), thread_name_prefix="mana-peer")
             futures = {pool.submit(copy_context().run, self._invite, request, peer): peer for peer in request.peers}
             try:
                 remaining = max(0.0, (request.deadline - self.clock()).total_seconds())
                 for future in as_completed(futures, timeout=remaining):
-                    if request.stop.is_set() or self.clock() >= request.deadline:
+                    if request.stop.is_set():
+                        return
+                    if self.clock() >= request.deadline:
+                        reason = "timeout"
                         break
-                    reply = future.result()
-                    if not reply or reply.peer_agent_id != futures[future] or reply.insufficient_evidence:
-                        continue
-                    validated = self._validate_reply(request, reply)
-                    if validated is not None:
-                        replies.append(validated)
-                        request.replies.append(validated)
+                    if not self._current(request):
+                        reason = "obsolete"
                         break
+                    self._accept_reply(request, futures[future], future.result())
+                else:
+                    reason = "answered" if request.replies else "no_peer"
             except TimeoutError:
-                pass
+                reason = "timeout"
             finally:
-                request.stop.set()
                 pool.shutdown(wait=False, cancel_futures=True)
-        if self._closed:
-            return {"ok": False, "error_code": "CONSULTATION_CLOSED"}
-        request.status = "answered" if replies else "unanswered"
-        if not replies:
-            request.status = "timeout" if self.clock() >= request.deadline else "no_peer"
-            self.close(request.request_id, reason=request.status)
-            return {"ok": True, "advice": None, "continue_locally": True,
-                    "status": request.status, "signals_are_advisory": True,
-                    "request_id": request.request_id}
-        self._publish(request, "consultation.answered")
-        return self._result(request, reused=False)
+        except Exception:
+            reason = "unavailable"
+        finally:
+            self.close(request.request_id, reason=reason)
+
+    def _accept_reply(self, request, peer, reply):
+        with self._lock:
+            if request.closed or not self._current(request):
+                return
+            request.settled_peers += 1
+            validated = None
+            if reply and reply.peer_agent_id == peer and not reply.insufficient_evidence:
+                validated = self._validate_reply(request, reply)
+            if not validated:
+                request.rejected_peers += 1
+                return
+            meaning = ("hypothesis", "proposed_change", "falsification", "evidence_ids")
+            for prior in request.replies:
+                if all(prior[key] == validated[key] for key in meaning):
+                    prior.setdefault("agreed_by", []).append(peer)
+                    return
+            validated["request_id"] = request.request_id
+            validated["reply_id"] = f"{request.request_id}:{peer}"
+            first = not request.replies
+            now = self.clock().isoformat()
+            request.last_reply_at = now
+            if first:
+                request.first_reply_at = now
+            if not self._publish(request, "consultation.reply", reply=validated):
+                request.rejected_peers += 1
+                return
+            request.replies.append(validated)
+            if first:
+                request.status = "answered"
+                request.first_ready.set()
+                self._publish(request, "consultation.answered")
 
     def close(self, request_id: str, *, reason: str = "resolved") -> None:
         with self._lock:
             request = self._open.get(request_id)
-            if request is None:
+            if request is None or request.closed:
                 return
+            request.closed = True
             request.stop.set()
             request.status = reason
+            request.first_ready.set()
             self._records.append({"request_id": request_id, "reason": reason,
                                   "fingerprint": request.fingerprint, "replies": list(request.replies)})
         self._publish(request, "consultation.closed")
@@ -238,7 +394,7 @@ class ConsultationService:
 
     def _build_request(self, arguments: dict[str, Any], *, owner_agent_id: str, task_id: str,
                        revision: str) -> ConsultationRequest:
-        config = load_agent_broadcast_config()
+        config = self.config
         question = str(arguments.get("question") or "").strip()
         missing = str(arguments.get("missing_fact") or "").strip()
         failure = str(arguments.get("observed_failure") or "").strip()
@@ -285,7 +441,12 @@ class ConsultationService:
             if agent_id == owner_agent_id or getattr(node.state, "value", "") == "done":
                 continue
             role = getattr(node.role, "value", str(node.role))
-            if role not in {"coding", "reviewer", "research", "verifier"}:
+            if role not in {"coding", "reviewer", "research", "verifier", "tool"}:
+                continue
+            allow_peer = getattr(self, "allow_peer", None)
+            if allow_peer is not None and not allow_peer(node):
+                continue
+            if role == "tool" and allow_peer is None:
                 continue
             if requested_id and agent_id != requested_id:
                 continue
@@ -315,10 +476,12 @@ class ConsultationService:
         if reply.insufficient_evidence:
             return {"peer_agent_id": reply.peer_agent_id, "insufficient_evidence": True,
                     "uncertainty": reply.uncertainty, "revision": request.revision}
-        if not reply.hypothesis or not reply.falsification:
+        if (not reply.hypothesis.strip() or not reply.falsification.strip()
+                or not set(reply.evidence_ids).issubset(request.evidence_refs)):
             return None
         return {
             "peer_agent_id": reply.peer_agent_id,
+            "peer_slot": reply.peer_slot,
             "hypothesis": reply.hypothesis,
             "evidence_ids": list(reply.evidence_ids),
             "proposed_change": reply.proposed_change,
@@ -331,30 +494,37 @@ class ConsultationService:
             "advisory": True,
         }
 
-    def _result(self, request: ConsultationRequest, *, reused: bool) -> dict[str, Any]:
-        reply = request.replies[0] if request.replies else None
+    def _result(self, request: ConsultationRequest, *, reused: bool, replies) -> dict[str, Any]:
+        reply = replies[0] if replies else None
         return {
             "ok": True,
             "request_id": request.request_id,
             "fingerprint": request.fingerprint,
             "reused": reused,
             "advice": reply,
+            "replies": list(replies),
+            "status": request.status,
             "advisory": True,
             "counts_as_progress": False,
             "counts_as_verification": False,
             "continue_locally": reply is None,
         }
 
-    def _publish(self, request: ConsultationRequest, event_type: str) -> None:
+    def _publish(self, request: ConsultationRequest, event_type: str, *, reply=None) -> bool:
         try:
-            hub = hub_for(self.root)
-            hub.register_identity(request.owner_agent_id, role="coding", assignment_id=request.task_id)
-            hub.publish(BroadcastEvent(
-                event_id=f"consult-{uuid4().hex}",
+            context = current_activity_context()
+            hub = context.broadcast_hub if context else hub_for(self.taskboard.store.root, db=self.taskboard.store.db)
+            if hub is None:
+                return True
+            task = self.taskboard.get_task(request.task_id)
+            grant = self._grant(request.task_id, request.owner_agent_id)
+            event = BroadcastEvent(
+                event_id=f"{event_type}:{reply['reply_id'] if reply else request.request_id}",
                 producer="consultation",
                 task_id=request.task_id,
-                attempt_id="",
-                scope=BroadcastScope(hub.workspace_id, request.task_id, assignment_id=request.task_id,
+                attempt_id=context.attempt_id if context else "",
+                attempt_generation=context.attempt_generation if context else 0,
+                scope=BroadcastScope(hub.workspace_id, task.root_task_id, assignment_id=request.task_id,
                                      worktree_revision=request.revision),
                 sequence=0,
                 topic="consultation",
@@ -364,13 +534,28 @@ class ConsultationService:
                 priority="consultation",
                 revision=request.revision,
                 payload_ref="",
+                required_grant=grant,
                 payload={"request_id": request.request_id, "status": request.status,
-                         "fingerprint": request.fingerprint},
+                         "fingerprint": request.fingerprint,
+                         "invited": len(request.peers), "settled": request.settled_peers,
+                         "rejected": request.rejected_peers, "accepted": len(request.replies) + int(reply is not None),
+                         "first_reply_at": request.first_reply_at, "last_reply_at": request.last_reply_at},
                 delivery="direct",
                 recipients=(request.owner_agent_id,),
-            ))
+            )
+            with context.publication() if context else nullcontext():
+                with hub.db.transaction() as conn:
+                    if reply:
+                        body = json.loads(safe_text(json.dumps(redact_secrets(reply)), None,
+                                                    protected=getattr(context, "protected_text", ())))
+                        event.payload_ref = hub.stage_payload(conn, body, required_grant=grant)
+                    inserted = hub.stage(conn, event)
+            if inserted:
+                hub.notify_committed(event)
+            return True
         except Exception:
-            pass
+            logger.debug("Consultation event could not be persisted", exc_info=True)
+            return False
 
 
 def consultation_registration() -> ToolRegistration:

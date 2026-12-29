@@ -27,6 +27,7 @@ FILE_EVIDENCE_TOOLS = frozenset({
     EVIDENCE_READ, EVIDENCE_CREATE, EVIDENCE_UPDATE, EVIDENCE_DELETE, EVIDENCE_LIST, EVIDENCE_QUERY,
 })
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+MAX_INVESTIGATION_REQUESTS = 8
 
 
 class ReadFile(BaseModel):
@@ -49,7 +50,7 @@ class InvestigationRequest(BaseModel):
     objective: Text
     paths: list[Text] = Field(min_length=1, max_length=16)
     requests: list[Annotated[ReadFile | SearchRepository, Field(discriminator="tool")]] = Field(
-        min_length=1, max_length=4,
+        min_length=1, max_length=MAX_INVESTIGATION_REQUESTS,
     )
 
 
@@ -98,7 +99,9 @@ class CodingEvidenceTools:
     """Bound tools shared by native dispatch and Codex app-server dispatch."""
 
     definitions = {
-        INVESTIGATE: (InvestigationRequest, "Execute up to four selected repository reads or searches within literal paths. State what the combined observations should resolve. Call this tool on its own."),
+        INVESTIGATE: (InvestigationRequest,
+                      f"Submit up to {MAX_INVESTIGATION_REQUESTS} selected repository reads or searches within literal paths. "
+                      "State what the combined observations should resolve. Call this tool on its own."),
         INTEGRATE: (EvidenceQuery, "Filter and rank current repository evidence within the selected paths or existing task. Returns observations and conflicts."),
         EVIDENCE_READ: (EvidencePathRequest, "Return the current file evidence record for a repository path, or null."),
         EVIDENCE_CREATE: (EvidenceWriteRequest, "Create a file evidence record if none exists. Requires a verified source hash."),
@@ -109,7 +112,7 @@ class CodingEvidenceTools:
     }
 
     def __init__(self, taskboard, task_id, root, *, dispatch, remaining, charge, authorize=None, workspace_id=None,
-                 realtime=False, sandbox="workspaceWrite"):
+                 realtime=False, sandbox="workspaceWrite", settle_children=None):
         self.taskboard = taskboard
         self.task_id = task_id
         self.root = Path(root).resolve()
@@ -120,6 +123,7 @@ class CodingEvidenceTools:
         self.workspace_id = workspace_id
         self.realtime = realtime
         self.sandbox = sandbox
+        self.settle_children = settle_children
         if realtime:
             self.definitions = {name: definition for name, definition in self.definitions.items() if name != INTEGRATE}
         self.lock = threading.RLock()
@@ -224,6 +228,7 @@ class CodingEvidenceTools:
                     authorization = authorization_identity(
                         worktree=str(self.root), sandbox=str(self.sandbox or ""),
                         scope=assigned_scope, conversation_id=conversation,
+                        root_task_id=getattr(current, "root_task_id", "") or self.task_id,
                     )
                     if path_authorized(args["path"], paths):
                         try:
@@ -285,10 +290,24 @@ class CodingEvidenceTools:
             if available is not None and len(pending) > available:
                 return {"ok": False, "error_code": "BUDGET_EXCEEDED", "remaining": available,
                         "required": len(pending), "observations": rows, "gap": question["objective"]}
-            for index, key, tool, args in pending:
+            if self.settle_children is not None:
                 with activity.publication():
-                    self.charge()
-                result = self.dispatch(tool, args, call_id=f"{call_id}:read:{index}")
+                    for _ in pending:
+                        self.charge()
+                results = self.settle_children(
+                    (tool, args, f"{call_id}:read:{index}")
+                    for index, _, tool, args in pending
+                )
+            else:
+                def dispatch_in_order():
+                    for position, (index, _, tool, args) in enumerate(pending):
+                        with activity.publication():
+                            self.charge()
+                        yield position, self.dispatch(tool, args, call_id=f"{call_id}:read:{index}")
+
+                results = dispatch_in_order()
+            for position, result in results:
+                index, key, tool, args = pending[position]
                 refs = result.get("repository_evidence_refs") or []
                 rows.append({"tool": tool, "index": index, "evidence": refs, "result": result})
                 receipt = None

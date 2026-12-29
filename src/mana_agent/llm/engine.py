@@ -8,6 +8,7 @@ import json
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from threading import Event
 from typing import TYPE_CHECKING, Any
 from pydantic import BaseModel, ValidationError
@@ -21,7 +22,7 @@ from mana_agent.llm.errors import (
 )
 if TYPE_CHECKING:
     from mana_agent.context_cost.selection import RealtimeCodingContext
-from mana_agent.llm.messages import messages_from_records, validate_conversation
+from mana_agent.llm.messages import ToolCall, messages_from_records, validate_conversation
 from mana_agent.llm.registry import resolve_profile
 from mana_agent.llm.tools import tool_specification
 from mana_agent.llm.types import ContinuationState, DecisionResponseEvidence, InferenceRequest, ModelResponse, StreamEvent
@@ -375,7 +376,8 @@ class NativeLLMEngine:
 
     def _complete(self, request: InferenceRequest, response: ModelResponse, reservation: str, started: float,
                   *, realtime_context: RealtimeCodingContext | None = None, retries: int = 0,
-                  first_response_ms: int | None = None) -> None:
+                  first_response_ms: int | None = None, first_token_ms: int | None = None,
+                  first_finalized_tool_ms: int | None = None) -> None:
         if response.refusal:
             detail = "Selected provider refused the request"
             error = InvalidResponseError(detail, public_detail=detail)
@@ -455,7 +457,8 @@ class NativeLLMEngine:
                       duration_ms=int((time.perf_counter() - started) * 1000),
                       metadata={"provider": request.provider, "model": request.model,
                                 "duration_ms": int((time.perf_counter() - started) * 1000),
-                                "first_response_ms": first_response_ms})
+                                "first_response_ms": first_response_ms, "first_token_ms": first_token_ms,
+                                "first_finalized_tool_ms": first_finalized_tool_ms})
         if response.public_summaries and self.profile().supports("public_reasoning_summaries"):
             for index, summary in enumerate(response.public_summaries):
                 _emit_inference_activity("agent.summary", title="Reasoning summary", summary=summary, status="success",
@@ -519,6 +522,15 @@ class NativeLLMEngine:
             title, status = "Model request cancelled", "cancelled"
         if isinstance(error, ProviderRequestError) and error.failure is not None:
             metadata["reason_code"] = error.failure.error_code
+            metadata["provider_request_id"] = error.failure.provider_request_id
+            metadata["http_status"] = error.failure.http_status
+            metadata["input_message_count"] = len(request.messages)
+            metadata["offered_tool_count"] = len(request.tools)
+            metadata["continuation_mode"] = request.continuation.mode if request.continuation else ""
+            metadata["tool_output_bytes"] = sum(
+                len(message.content.encode("utf-8")) for message in request.messages
+                if message.role == "tool" and isinstance(message.content, str)
+            )
         _emit_inference_activity("model.failed", title=title, status=status,
             operation_id=request.request_id, duration_ms=metadata["duration_ms"], metadata=metadata, summary=summary)
         if (realtime_context is not None and realtime_context.mandatory_only
@@ -580,14 +592,21 @@ class NativeLLMEngine:
     async def generate(
         self, messages: Any, *, schema: Any = None, continuation: Any = None,
         _decision_correction_available: bool = False, realtime_context: RealtimeCodingContext | None = None,
+        _on_finalized_tool: Callable[[ToolCall], Any] | None = None,
         **options: Any,
     ) -> ModelResponse:
-        if options.get("stream", self.parameters.get("stream", False)):
+        configured_stream = options.get("stream", self.parameters.get("stream"))
+        if configured_stream is None and _on_finalized_tool is not None:
+            profile = self.profile()
+            configured_stream = all(profile.supports(key) for key in ("streaming", "tool_call_streaming"))
+        if configured_stream:
             result = None
             async for event in self.stream(
                 messages, schema=schema, continuation=continuation,
                 _decision_correction_available=_decision_correction_available, realtime_context=realtime_context, **options,
             ):
+                if event.type == "tool.finalized" and event.tool_call is not None and _on_finalized_tool is not None:
+                    await _on_finalized_tool(event.tool_call)
                 if event.type == "completed":
                     result = event.response
             if result is None:
@@ -600,16 +619,20 @@ class NativeLLMEngine:
         request = self._request(messages, schema=schema, continuation=continuation, realtime_context=realtime_context, **options)
         self._report_context(request, realtime_context)
         reservation, started = self._reserve(request, realtime_context=realtime_context), time.perf_counter()
-        _emit_inference_activity("model.started", title="Waiting for model", status="running", operation_id=request.request_id,
-                      metadata={"provider": request.provider, "model": request.model, "timeout_seconds": self.timeout,
-                                "capability_prepare_ms": metadata_ms,
-                                "context_preparation_ms": round((started - preparing) * 1000)})
+        context_ms = round((started - preparing) * 1000)
         attempt = 0
         try:
             for attempt in range(self.max_attempts):
                 adapter = self._adapter()
                 try:
-                    response = await asyncio.wait_for(adapter.generate(request), timeout=self.timeout)
+                    async with self._provider_permit(request) as admission_ms:
+                        started = time.perf_counter()
+                        _emit_inference_activity("model.started", title="Waiting for model", status="running",
+                            operation_id=request.request_id,
+                            metadata={"provider": request.provider, "model": request.model, "timeout_seconds": self.timeout,
+                                      "capability_prepare_ms": metadata_ms, "context_preparation_ms": context_ms,
+                                      "model_admission_ms": admission_ms, "retry": attempt})
+                        response = await asyncio.wait_for(adapter.generate(request), timeout=self.timeout)
                     self._complete(request, response, reservation, started, realtime_context=realtime_context, retries=attempt)
                     return response
                 except Exception as exc:
@@ -633,6 +656,24 @@ class NativeLLMEngine:
                 raise InferenceTimeoutError("Selected inference request timed out; no alternate action was attempted") from exc
             raise
         raise InvalidResponseError("Inference attempt budget is empty")
+
+    @asynccontextmanager
+    async def _provider_permit(self, request: InferenceRequest):
+        from mana_agent.services.activity_context import current_activity_context
+
+        context = current_activity_context()
+        admission = context.model_admission if context else None
+        if admission is None:
+            yield 0
+            return
+        async with admission.permit(
+            request.provider, request.model, slot=context.model_slot,
+            advisory_stop=context.model_advisory_stop, required_review=context.required_model_review,
+        ) as delay:
+            # The request may have waited across cancellation or lease expiry.
+            with context.publication():
+                pass
+            yield delay
 
     def generate_sync(self, messages: Any, **options: Any) -> ModelResponse:
         try:
@@ -837,12 +878,18 @@ class NativeLLMEngine:
         completed = False
         received_event = False
         first_response_ms = None
-        deadline = time.monotonic() + self.timeout
-        _emit_inference_activity("model.started", title="Waiting for model stream", status="running",
-            operation_id=request.request_id, metadata={"provider": self.provider, "model": self.model,
-                                                        "timeout_seconds": self.timeout, "capability_prepare_ms": metadata_ms,
-                                                        "context_preparation_ms": round((started - preparing) * 1000)})
+        first_token_ms = None
+        first_finalized_tool_ms = None
+        context_ms = round((started - preparing) * 1000)
+        permit = AsyncExitStack()
         try:
+            admission_ms = await permit.enter_async_context(self._provider_permit(request))
+            started = time.perf_counter()
+            deadline = time.monotonic() + self.timeout
+            _emit_inference_activity("model.started", title="Waiting for model stream", status="running",
+                operation_id=request.request_id, metadata={"provider": self.provider, "model": self.model,
+                    "timeout_seconds": self.timeout, "capability_prepare_ms": metadata_ms,
+                    "context_preparation_ms": context_ms, "model_admission_ms": admission_ms})
             adapter = self._adapter()
             events = adapter.stream(request).__aiter__()
             while True:
@@ -855,17 +902,26 @@ class NativeLLMEngine:
                 if not received_event:
                     first_response_ms = round((time.perf_counter() - started) * 1000)
                 received_event = True
+                if event.type == "text.delta" and first_token_ms is None:
+                    first_token_ms = round((time.perf_counter() - started) * 1000)
                 if event.type in {"text.delta", "tool.arguments.delta"}:
                     _emit_inference_activity("model.stream", title="Receiving model response", status="running",
                         summary="Receiving text" if event.type == "text.delta" else "Receiving tool arguments",
                         operation_id=request.request_id, event_id=f"{request.request_id}:{event.sequence}",
                         metadata={"provider": self.provider, "model": self.model, "call_id": event.call_id,
                             "stream_type": event.type, "received_characters": len(event.delta)})
+                if event.type == "tool.finalized" and first_finalized_tool_ms is None:
+                    first_finalized_tool_ms = round((time.perf_counter() - started) * 1000)
+                    _emit_inference_activity("model.stream", title="Model finalized a tool call", status="running",
+                        operation_id=request.request_id, event_id=f"{request.request_id}:{event.sequence}",
+                        metadata={"call_id": event.call_id, "first_finalized_tool_ms": first_finalized_tool_ms})
                 if event.type == "completed":
                     if event.response is None:
                         raise InvalidResponseError("Completed stream has no response")
+                    await permit.aclose()
                     self._complete(request, event.response, reservation, started, realtime_context=realtime_context,
-                                   first_response_ms=first_response_ms)
+                                   first_response_ms=first_response_ms, first_token_ms=first_token_ms,
+                                   first_finalized_tool_ms=first_finalized_tool_ms)
                     reservation = ""
                     completed = True
                 yield event
@@ -883,11 +939,14 @@ class NativeLLMEngine:
                 raise InferenceTimeoutError("Inference stream timed out; reconcile before continuing") from exc
             raise
         finally:
-            close_stream = getattr(events, "aclose", None)
-            if close_stream:
-                await close_stream()
-            if self.adapter is None and adapter is not None:
-                await adapter.close()
+            try:
+                close_stream = getattr(events, "aclose", None)
+                if close_stream:
+                    await close_stream()
+                if self.adapter is None and adapter is not None:
+                    await adapter.close()
+            finally:
+                await permit.aclose()
 
 
 def create_model(*, api_key: str, model: str, base_url: str | None = None, provider: str | None = None,

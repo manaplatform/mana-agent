@@ -575,6 +575,36 @@ def test_gateway_constructs_minimally(tmp_path: Path, monkeypatch) -> None:
     }
 
 
+@pytest.mark.parametrize("enabled", [None, False])
+def test_gateway_initializes_effective_native_capacity(tmp_path: Path, monkeypatch, enabled) -> None:
+    from mana_agent.config.settings import Settings
+
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "mana-home"))
+    monkeypatch.setattr("mana_agent.commands.cli_internal.build_ask_service", lambda *a, **k: _DummyAskService())
+    options = {} if enabled is None else {
+        "MANA_ADAPTIVE_MULTI_AGENT_ENABLED": enabled,
+        "MANA_AGENT_CONSULTATION_ENABLED": enabled,
+        "MANA_AGENT_BROADCAST_ENABLED": enabled,
+    }
+    gateway = AgentChatGateway(tmp_path / "project", coding_agent=False, agent_tools=False,
+                               settings=Settings(**options))
+    try:
+        profile = gateway._team_profile
+        assert profile.topology_enabled is (enabled is None)
+        if enabled is None:
+            assert gateway._broadcast_hub.db is gateway._lane_coordinator.taskboard.store.db
+            assert gateway._native_model_admission.status() == {"limit": 13, "queued": 0, "active": 0, "peak": 0}
+            assert gateway._native_tool_workers.status() == {"limit": 8, "queued": 0, "active": 0, "peak": 0}
+            assert len(gateway._coding_pool.capacity.coding) == 4
+            assert len({slot.agent_id for slot in gateway._coding_pool.capacity.tools}) == 8
+        else:
+            assert gateway._broadcast_hub is None and gateway._coding_pool is None
+            assert gateway._native_tool_workers is None and gateway._native_model_admission is None
+            assert profile.effective_coding_slots() == 1 and profile.effective_tools_slots() == 0
+    finally:
+        gateway.request_shutdown(source="offline_test")
+
+
 def test_resumed_mcp_action_surfaces_its_result_in_chat_history(
     tmp_path: Path, monkeypatch
 ) -> None:

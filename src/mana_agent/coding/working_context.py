@@ -319,7 +319,7 @@ def retrieve_coding_context(operation, selection: CodingContextSelection) -> dic
             "next_offset": min(end, len(raw)), "has_more": end < len(raw)}
 
 
-def restore_retained_source(messages, *, retained_rows, focus_paths=(), budget_chars=12_000):
+def restore_retained_source(messages, *, retained_rows, focus_paths=(), budget_chars=12_000, protected_prefix=0):
     """Restore omitted authorized source into the selected model context.
 
     Runtime storage can still hold exact ranges after compression. Restore the
@@ -331,7 +331,10 @@ def restore_retained_source(messages, *, retained_rows, focus_paths=(), budget_c
     remaining = max(0, int(budget_chars))
     updated = []
     priority = [path for path in focus_paths if path]
-    for message in messages:
+    for index, message in enumerate(messages):
+        if index < protected_prefix:
+            updated.append(message)
+            continue
         content = getattr(message, "content", None)
         if not isinstance(content, str) or remaining <= 0:
             updated.append(message)
@@ -350,11 +353,16 @@ def restore_retained_source(messages, *, retained_rows, focus_paths=(), budget_c
             rows.append(payload)
         if isinstance(payload.get("files"), list):
             rows.extend(row for row in payload["files"] if isinstance(row, dict))
+        if isinstance(payload.get("observations"), list):
+            rows.extend(entry["result"] for entry in payload["observations"]
+                        if isinstance(entry, dict) and entry.get("tool") == "read_file"
+                        and isinstance(entry.get("result"), dict))
         for row in rows:
             path = (row.get("source_evidence") or {}).get("path") or row.get("path")
             omitted = row.get("omitted_ranges") or []
             missing_content = not isinstance(row.get("content"), str) or row.get("context_truncated")
-            if not path or not (missing_content or omitted or payload.get("reused") and "content" not in row):
+            if (not path or row.get("ok") is False or row.get("stale") or row.get("freshness") == "historical"
+                    or not (missing_content or omitted or payload.get("reused") and "content" not in row)):
                 continue
             if priority and path not in priority and not any(path.startswith(item + "/") for item in priority):
                 if restored:
@@ -367,7 +375,7 @@ def restore_retained_source(messages, *, retained_rows, focus_paths=(), budget_c
             lines = {}
             digest = row.get("sha256") or (row.get("source_evidence") or {}).get("sha256")
             for item in candidates:
-                if digest and item.get("sha256") and item["sha256"] != digest:
+                if not digest or item.get("sha256") != digest:
                     continue
                 first, last = item.get("start_line"), item.get("end_line")
                 if type(first) is not int or type(last) is not int:
@@ -377,7 +385,8 @@ def restore_retained_source(messages, *, retained_rows, focus_paths=(), budget_c
                     offset = number - first
                     if 0 <= offset < len(retained):
                         lines[number] = retained[offset]
-            if type(start) is not int or type(end) is not int or any(number not in lines for number in range(start, end + 1) if end >= start):
+            if (type(start) is not int or type(end) is not int or start < 1 or end < start
+                    or end - start + 1 > len(lines) or any(number not in lines for number in range(start, end + 1))):
                 continue
             text = "".join(lines[number] for number in range(start, end + 1)) if end >= start else ""
             if len(text) > remaining:
@@ -388,23 +397,14 @@ def restore_retained_source(messages, *, retained_rows, focus_paths=(), budget_c
                 row.pop("omitted_ranges", None)
                 row.pop("source_preview", None)
                 row.pop("context_truncated", None)
-                row["complete"] = row.get("complete") or (start == 1 and end == (row.get("total_lines") or end))
+                row.pop("summary", None)
+                row["complete"] = bool(row.get("complete") or (start == 1 and end == row.get("total_lines")))
                 row["coverage"] = "file" if row.get("complete") else "range"
             row["content"] = text
             row["restored_from_retained"] = True
             remaining -= len(text)
             restored += 1
             changed = True
-        if payload.get("reused") and "content" not in payload and payload.get("path"):
-            path = payload["path"]
-            candidates = [item for item in retained_rows if item.get("path") == path]
-            if candidates and isinstance(candidates[-1].get("content"), str):
-                payload["content"] = candidates[-1]["content"][:remaining]
-                payload["restored_from_retained"] = True
-                payload.pop("summary", None)
-                remaining -= len(payload["content"])
-                restored += 1
-                changed = True
         if changed:
             updated.append(message.model_copy(update={"content": json.dumps(payload, ensure_ascii=False)}))
         else:

@@ -171,6 +171,198 @@ def supervised_tools(tmp_path, monkeypatch):
     return root, supervisor, parent, start_task(parent.task_id)
 
 
+@pytest.mark.parametrize("case", ["allowed", "changed", "denied", "foreign"])
+def test_durable_native_job_and_scoped_sibling_observation(supervised_tools, case):
+    from mana_agent.coding.runtime_observations import NativeObservationInbox
+    from mana_agent.multi_agent.communication.broadcast import BroadcastScope, hub_for
+    from mana_agent.multi_agent.taskboard.taskboard import TaskBoard
+    from mana_agent.repository_evidence.service import EvidenceConflict
+    from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+    root, supervisor, parent, producer = supervised_tools
+    board = TaskBoard(root)
+    registry = producer.execution_registry
+    owner = registry.find_by_role(AgentRole.CODING)
+    recipient = registry.create_subagent(AgentRole.CODING, owner.parent_agent_id, list(owner.capabilities))
+    board.create_task(task_id=parent.task_id, title="Mission", owner_agent_id=owner.agent_id)
+    board.create_child_task(parent.task_id, task_id=producer.task_id, title="Producer", owner_agent_id=owner.agent_id)
+    receiver_task = supervisor.create_task(parent_task_id=parent.task_id, workspace_path=root)
+    supervisor.queue(receiver_task.task_id)
+    claimed, lease = supervisor.acquire_lease(receiver_task.task_id, owner=recipient.agent_id)
+    supervisor.start(receiver_task.task_id, attempt_id=claimed.attempt_id, lease_token=lease)
+    board.create_child_task(parent.task_id, task_id=receiver_task.task_id, title="Receiver",
+                            owner_agent_id=recipient.agent_id)
+    hub = hub_for(root, db=board.store.db)
+    store = ToolQueueStore(board.store.db)
+    common = {"taskboard": board, "repository_id": board.store.repository_id, "broadcast_hub": hub}
+    producer = replace(producer, **common)
+    receiver = replace(producer, task_id=receiver_task.task_id, attempt_id=claimed.attempt_id,
+                       attempt_generation=claimed.attempt_generation, lease_token=lease,
+                       root_task_id="unrelated" if case == "foreign" else parent.root_task_id)
+
+    def dispatcher_for(context, agent):
+        dispatcher = ToolExecutionDispatcher(repo_root=root, task_id=context.task_id)
+        dispatcher.bind_runtime(registry=registry, actor_id=agent.agent_id, task_id=context.task_id, taskboard=board)
+        return dispatcher
+
+    marker = "UNIQUE_NATIVE_BROADCAST_OBSERVATION"
+    (root / "app.py").write_text(f"VALUE = '{marker}'\n")
+    with activity_scope(producer):
+        dispatcher = dispatcher_for(producer, owner)
+        runner = dispatcher.runner
+        request = runner.request("repo_search", {"query": "VALUE", "paths": ["app.py"]},
+                                 call_id="fast", decision_id="model-fast")
+        key = runner.submit_job(request)
+        events = hub.snapshot(BroadcastScope(hub.workspace_id, parent.root_task_id))["events"]
+        assert [row["event_type"] for row in events if row.get("job_id") == key] == ["job.ready"]
+        forged = request.model_copy(update={"agent_id": "other-worker"})
+        with pytest.raises(EvidenceConflict):
+            store.claim_operation(forged, broadcast_hub=hub)
+        result = runner.execute(request, lambda args: dispatcher._execute_builtin_tool("repo_search", args), queued=True)
+        assert result.result["matches"][0]["text"].find(marker) >= 0
+    assert [row["event_type"] for row in hub.snapshot(BroadcastScope(hub.workspace_id, parent.root_task_id))["events"]
+            if row.get("job_id") == key] == ["job.ready", "job.claimed", "job.running", "tool.settled"]
+    if case == "changed":
+        (root / "app.py").write_text("VALUE = 'updated'\n")
+    with activity_scope(receiver):
+        dispatcher = dispatcher_for(receiver, recipient)
+        if case == "denied":
+            dispatcher.allowed_tools = frozenset({"read_file"})
+        inbox = NativeObservationInbox(dispatcher, receiver)
+        try:
+            observations = list(inbox.drain())
+            assert not list(inbox.drain())
+        finally:
+            inbox.close()
+    if case == "allowed":
+        observation, = observations
+        assert marker in observation["result"]["matches"][0]["text"]
+        assert observation["producer_task_id"] == producer.task_id
+    else:
+        assert observations == []
+
+
+@pytest.mark.parametrize("change_finished_source", [False, True])
+def test_native_restart_restores_settled_read_and_requeues_unstarted_read(
+        supervised_tools, monkeypatch, change_finished_source):
+    from datetime import timedelta
+    from mana_agent.coding.native_recovery import dispatch_checkpoint, restore_pending_tools
+    from mana_agent.execution_supervisor.models import RecoveryAction, RecoveryDecision, RetryCategory
+    from mana_agent.llm.messages import AssistantMessage, UserMessage
+    from mana_agent.multi_agent.communication.broadcast import hub_for
+    from mana_agent.multi_agent.taskboard.taskboard import TaskBoard
+    from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+    root, supervisor, parent, old = supervised_tools
+    board = TaskBoard(root)
+    owner = old.execution_registry.find_by_role(AgentRole.CODING)
+    board.create_task(task_id=parent.task_id, title="Mission", owner_agent_id=owner.agent_id)
+    board.create_child_task(parent.task_id, task_id=old.task_id, title="Read sources", owner_agent_id=owner.agent_id)
+    (root / "pending.py").write_text("pending source\n")
+    hub = hub_for(root, db=board.store.db)
+    old = replace(old, taskboard=board, repository_id=board.store.repository_id, broadcast_hub=hub)
+    calls = [
+        {"id": "finished", "name": "read_file", "args": {"path": "app.py"}},
+        {"id": "pending", "name": "read_file", "args": {"path": "pending.py"}},
+    ]
+    history = [UserMessage("Read the two paths."), AssistantMessage(content="", tool_calls=calls)]
+    with activity_scope(old):
+        dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=root, task_id=old.task_id)
+        runner = dispatcher.runner
+        manifest = dispatch_checkpoint(runner, calls, None)
+        first = runner.request("read_file", calls[0]["args"], call_id="finished", decision_id="finished")
+        second = runner.request("read_file", calls[1]["args"], call_id="pending", decision_id="pending")
+        runner.submit_job(first)
+        runner.submit_job(second)
+        runner.execute(first, lambda args: dispatcher._execute_builtin_tool("read_file", args), queued=True)
+
+    if change_finished_source:
+        (root / "app.py").write_text("current version\n")
+    supervisor.transition(old.task_id, ExecutionState.FAILED, reason="Offline fixture lost the worker")
+    retry = supervisor.retry(old.task_id, RecoveryDecision(
+        decision_id="recover-tools", task_id=old.task_id, action=RecoveryAction.RETRY,
+        retry_category=RetryCategory.MODEL, reason="Recover the authorized turn", same_task_retry_authorized=True,
+        safe_to_continue=True,
+    ))
+    monkeypatch.setattr(supervisor, "clock", lambda: retry.retry_not_before + timedelta(seconds=1))
+    supervisor.release_retry(old.task_id)
+    new, token = supervisor.acquire_lease(old.task_id, owner=owner.agent_id)
+    supervisor.start(old.task_id, attempt_id=new.attempt_id, lease_token=token)
+    resumed = replace(old, attempt_id=new.attempt_id, attempt_generation=new.attempt_generation, lease_token=token)
+    executed = []
+    execute = ToolExecutionDispatcher._execute_builtin_tool
+
+    def observe(self, name, args):
+        executed.append(args.get("path"))
+        return execute(self, name, args)
+
+    monkeypatch.setattr(ToolExecutionDispatcher, "_execute_builtin_tool", observe)
+    with activity_scope(resumed):
+        dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=root, task_id=old.task_id)
+        messages, operations = restore_pending_tools(dispatcher, {
+            "native_pending_calls": ["finished", "pending"], "native_dispatch": manifest,
+        }, history)
+    assert executed == ["pending.py"]
+    assert [m.tool_call_id for m in messages[-2:]] == ["finished", "pending"]
+    restored, resumed_result = (json.loads(m.content) for m in messages[-2:])
+    assert restored["recovered_receipt"] and restored["execution"]["attempt_id"] == old.attempt_id
+    assert restored.get("content") == (None if change_finished_source else "original\n")
+    assert resumed_result["content"] == "pending source\n"
+    assert [row["call_id"] for row in operations] == ["finished", "pending"]
+    retired = ToolQueueStore(board.store.db).recovery_operation(
+        old.task_id, "pending", first_generation=old.attempt_generation, current_generation=new.attempt_generation,
+    )
+    assert retired["status"] == "expired"
+
+
+@pytest.mark.parametrize("change_source", [False, True])
+def test_finalize_streamed_read_executes_once_before_provider_turn_settles(supervised_tools, monkeypatch, change_source):
+    from mana_agent.coding.native_stream import NativeStreamRead
+    from mana_agent.coding.programmatic import ProgrammaticExecutionSession
+    from mana_agent.coding.scheduler import NativeToolWorkers
+    from mana_agent.llm.messages import ToolCall
+    from mana_agent.multi_agent.taskboard.taskboard import TaskBoard
+
+    root, _, parent, child = supervised_tools
+    board = TaskBoard(root)
+    owner = child.execution_registry.find_by_role(AgentRole.CODING)
+    board.create_task(task_id=parent.task_id, title="Mission", owner_agent_id=owner.agent_id)
+    board.create_child_task(parent.task_id, task_id=child.task_id, title="Read source", owner_agent_id=owner.agent_id)
+    child = replace(child, taskboard=board, repository_id=board.store.repository_id)
+    executed = []
+    execute = ToolExecutionDispatcher._execute_builtin_tool
+
+    def observe(self, name, args):
+        executed.append(name)
+        return execute(self, name, args)
+
+    monkeypatch.setattr(ToolExecutionDispatcher, "_execute_builtin_tool", observe)
+    workers = NativeToolWorkers(1)
+    try:
+        with activity_scope(child):
+            dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=root, task_id=child.task_id)
+            dispatcher.native_tool_workers = workers
+            read = NativeStreamRead(dispatcher, {"read_file", "edit_file"}, threading.Event())
+            read.admit(ToolCall(id="effect", name="edit_file", args={"path": "app.py"}))
+            assert read.call is None
+            read.admit(ToolCall(id="first", name="read_file", args={"path": "app.py"}))
+            assert read.pending.future.result(timeout=5).result["content"] == "original\n"
+            assert executed == ["read_file"]
+            if change_source:
+                (root / "app.py").write_text("current\n")
+            session = ProgrammaticExecutionSession(task_id=child.task_id, dispatcher=dispatcher)
+            reply = session.handle_function_call({"name": "read_file", "arguments": {"path": "app.py"},
+                                                  "call_id": "first"}, prepared_result=read.project)
+            result = json.loads(reply["output"])
+            assert executed == ["read_file"]
+            if change_source:
+                assert result["error_code"] == "STALE_SOURCE_OBSERVATION"
+            else:
+                assert result["content"] == "original\n"
+    finally:
+        workers.shutdown()
+
+
 def test_admitted_realtime_reads_reuse_current_overlap_and_reject_changed_source(supervised_tools, monkeypatch):
     from mana_agent.repository_evidence import observations
 

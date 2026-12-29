@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import time
+from concurrent.futures import Future
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
@@ -99,6 +100,7 @@ class GitStateMemory:
 
 _SESSION_COMMAND_CACHE: dict[tuple[str, str], list[str]] = {}
 _REPO_ROOT_CACHE: dict[str, Path] = {}
+_REPO_ROOT_INFLIGHT: dict[str, Future] = {}
 _GIT_OBSERVATION_CACHE: dict[str, tuple[str, GitObservation]] = {}
 _GIT_SUBPROCESS_COUNT = 0
 _GIT_CACHE_LOCK = __import__("threading").RLock()
@@ -106,6 +108,17 @@ _DEFAULT_TIMEOUT_SECONDS = 120
 _GIT_DISPATCH_CONTEXT: ContextVar[tuple[dict[str, Any], str]] = ContextVar(
     "git_dispatch_context", default=({}, "")
 )
+_SELECTED_READ: ContextVar[bool] = ContextVar("git_selected_read", default=False)
+
+
+@contextmanager
+def selected_read():
+    """A Coding read requests its own argv, without a second implicit state survey."""
+    token = _SELECTED_READ.set(True)
+    try:
+        yield
+    finally:
+        _SELECTED_READ.reset(token)
 _READ_ONLY = {"status", "diff", "log", "show", "branch", "remote", "config", "help", "rev-parse", "rev-list", "ls-files"}
 _LOCAL_SAFE_WRITE = {"add", "restore", "stash", "switch", "checkout", "fetch"}
 _LOCAL_HISTORY_WRITE = {"commit", "merge", "revert", "tag"}
@@ -220,6 +233,33 @@ def _cheap_git_token(repo_root: Path) -> str:
     return "|".join(parts)
 
 
+def git_read_revision(repo_root: Path) -> str:
+    """Bind overlapping observations to the current Git directory, HEAD and environment."""
+    marker = repo_root / ".git"
+    try:
+        if not marker.is_dir() or marker.is_symlink():
+            return ""
+        head = (marker / "HEAD").read_bytes()
+        environment = {key: value for key, value in os.environ.items() if key.startswith("GIT_") or key in {
+            "HOME", "PATH", "LC_ALL", "LANG", "XDG_CONFIG_HOME",
+        }}
+        parts = [str(marker.stat().st_ino), _cheap_git_token(repo_root), head.hex()]
+        if head.startswith(b"ref: refs/"):
+            ref = marker / head[5:].decode("utf-8").strip()
+            if not ref.resolve().is_relative_to(marker):
+                return ""
+            if ref.is_file():
+                parts.append(ref.read_bytes().hex())
+        for name in ("packed-refs", "config", "refs/heads", "refs/remotes"):
+            path = marker / name
+            if path.exists():
+                info = path.stat()
+                parts.append(f"{name}:{info.st_mtime_ns}:{info.st_size}")
+        return hashlib.sha256(json.dumps([parts, environment], sort_keys=True).encode()).hexdigest()
+    except (OSError, ValueError):
+        return ""
+
+
 def resolve_repo_root(repo_path: str | Path | None = None) -> Path:
     start = Path(repo_path or ".").expanduser().resolve()
     if start.is_file():
@@ -229,14 +269,30 @@ def resolve_repo_root(repo_path: str | Path | None = None) -> Path:
         cached = _REPO_ROOT_CACHE.get(cache_key)
         if cached is not None and cached.exists():
             return cached
-    completed = _run_raw_git(["rev-parse", "--show-toplevel"], cwd=start, timeout=10)
-    if completed.returncode != 0:
-        raise ValueError(f"not a git repository: {start}")
-    resolved = Path(completed.stdout.strip()).resolve()
-    with _GIT_CACHE_LOCK:
-        _REPO_ROOT_CACHE[cache_key] = resolved
-        _REPO_ROOT_CACHE[str(resolved)] = resolved
-    return resolved
+        pending = _REPO_ROOT_INFLIGHT.get(cache_key)
+        if pending is None:
+            pending = _REPO_ROOT_INFLIGHT[cache_key] = Future()
+            leader = True
+        else:
+            leader = False
+    if not leader:
+        return pending.result(timeout=10)
+    try:
+        completed = _run_raw_git(["rev-parse", "--show-toplevel"], cwd=start, timeout=10)
+        if completed.returncode != 0:
+            raise ValueError(f"not a git repository: {start}")
+        resolved = Path(completed.stdout.strip()).resolve()
+        with _GIT_CACHE_LOCK:
+            _REPO_ROOT_CACHE[cache_key] = resolved
+            _REPO_ROOT_CACHE[str(resolved)] = resolved
+        pending.set_result(resolved)
+        return resolved
+    except BaseException as exc:
+        pending.set_exception(exc)
+        raise
+    finally:
+        with _GIT_CACHE_LOCK:
+            _REPO_ROOT_INFLIGHT.pop(cache_key, None)
 
 
 def git_version(repo_root: Path | None = None) -> str:
@@ -452,12 +508,18 @@ def _run_git_direct(
             env=env,
         )
         duration = round((time.perf_counter() - started) * 1000.0, 3)
-        if risk is GitRiskLevel.READ_ONLY:
+        if risk is GitRiskLevel.READ_ONLY and _SELECTED_READ.get() and memory is None:
+            state = {}
+            if normalized == ["status", "--porcelain=v1"] and completed.returncode == 0:
+                status = completed.stdout.strip()
+                state = {"status_porcelain": status, "status_hash": hashlib.sha256(status.encode()).hexdigest()}
+        elif risk is GitRiskLevel.READ_ONLY:
             observation = observe_git_state(repo_root)
+            state = observation.to_dict()
         else:
             invalidate_git_observations(repo_root)
             observation = observe_git_state(repo_root, refresh=True)
-        state = observation.to_dict()
+            state = observation.to_dict()
         if memory is not None:
             state["memory"] = memory.remember(repo_root, observation)
         return GitExecutionResult(

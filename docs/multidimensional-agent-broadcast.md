@@ -1,6 +1,6 @@
 # Multidimensional agent broadcast
 
-This runbook covers the optional 1 Main + 4 Coding + 8 Tools topology, the
+This runbook covers the default 1 Main + 4 Coding + 8 Tools topology, the
 shared board broadcast interface, and peer consultation. Production turns
 still enter through `AgentChatGateway`, lane admission, and the realtime
 Internal AUTO/DEBUG loop. External Codex keeps its inner loop. PLAN stays
@@ -12,7 +12,18 @@ Mission review runs alongside the original coder. A late split is accepted
 only before mutation at a settled boundary. A local edit can finish without
 starting more coders. For split work each job has one owner. Disjoint jobs
 may overlap while overlapping file scopes wait in admission order.
+Main can declare dependencies between assignments. A dependent assignment
+becomes runnable only after its predecessors complete successfully. An
+approval pause leaves unrelated assignments eligible.
 The native supervisor still checks sensitive operations and completion.
+Broadcast mission and stall reviews run independently of those checks. A
+required review can supersede an in-flight advisory request on the same
+Main slot across assignments. The advisory keeps its permit until the
+cancelled inference releases it. Late advice
+must still match the active attempt and current revision. A review delivered
+while Coding awaits inference enters the next decision after the complete
+assistant and tool result group. A resumed checkpoint can restore that order
+only when the saved Main decision and original provider fingerprint match.
 
 Stalled reviews use START_EDIT, CHECK_ONE_FACT or BLOCKED with a target,
 objective, reason and summary. CONTINUE: C, CONTINUE: A, and other generic
@@ -31,26 +42,22 @@ The tool interpreter uses a scoped settled receipt and the requested Tools
 slot. Actual executions remain with ToolRunner. Slots are capacity, not
 guaranteed simultaneous calls.
 
-## Defaults and activation
+## Defaults and configuration
 
-All three features are off by default:
+No team activation command is required. The Gateway resolves the profile on
+startup. A configured backend, a disabled feature and a lower configured
+limit take precedence over the defaults. Internal is selected when the
+backend is unset. Model access still requires a valid route and credentials.
 
-```toml
-MANA_ADAPTIVE_MULTI_AGENT_ENABLED = false
-MANA_AGENT_CONSULTATION_ENABLED = false
-MANA_AGENT_BROADCAST_ENABLED = false
-```
-
-To opt into 1/4/8 with the current providers, run in the project environment.
-This saves three toggles and the two slot counts. Restart the gateway.
-Check selected models and provider spending limits before using live inference.
+To set the three feature switches together explicitly, run in the project
+environment and restart the Gateway.
 
 ```bash
 python -c 'from mana_agent.config.agent_broadcast import configure_team_profile; print(configure_team_profile(enabled=True))'
 ```
 
-Pass enabled=False to disable all three features. The saved counts remain.
-Restore prior custom counts separately if needed.
+Pass `enabled=False` to disable all three features. This leaves saved
+capacity and model settings intact.
 
 A concrete 1/4/8 profile:
 
@@ -61,7 +68,7 @@ MANA_AGENT_BROADCAST_ENABLED = true
 MANA_CODING_SLOTS = 4
 MANA_TOOLS_MODEL_SLOTS = 8
 MANA_LANE_GLOBAL_WORKER_LIMIT = 8
-MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS = 4
+MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS = 13
 MANA_AGENT_MAX_CONCURRENT_TOOLS = 8
 MANA_MODEL_MAIN = "MODEL_LEVEL_3_HIGH_REASONING"
 MANA_MODEL_CODING = "MODEL_LEVEL_2_CODING"
@@ -79,10 +86,14 @@ configure screen has matching switches.
 
 Logical slots, active model calls, and executor workers are distinct.
 `load_agent_broadcast_config().status()` reports assignments, ineligible
-slots, and degraded capacity. Coding pool status lists claimed slots.
+slots, and degraded capacity. Coding pool status lists claimed slots and
+the model routes or unavailability it has observed for them.
 
 Activity remains in the existing Activity and Coding Activity panels.
 Broadcast notifications never grant tool authority.
+Optional board deltas use the active Gateway's Broadcast setting and the
+child's mission scope. Required Main review signals use the internal review
+channel to support action and completion gates.
 
 ## Board inventory
 
@@ -94,7 +105,7 @@ Broadcast notifications never grant tool authority.
 | Adaptive progress | native coding assignment | assignment | progress deltas | owner loop | source revision | checkpoint |
 | Verification receipts | isolated check / supervisor | supervisor | terminal receipts | Main completion review | input versions | rerun check |
 | Locks | LaneCoordinator | LaneCoordinator | lock acquired/released | scheduler | lease | supervisor fencing |
-| Consultation | DecisionRoom / ConsultationService | coding owner | requested/answered/closed | owner | blocker revision | continue locally |
+| Consultation | DecisionRoom / ConsultationService | coding owner | requested/reply/answered/closed | owner | blocker revision | restore unseen scoped replies at the next valid model boundary |
 | MessageBus discussions | agents | MessageBus | questions/answers | addressed agents | discussion id | DiscussionStore |
 | Memory | verified repair observer | scoped memory | none as authority | later assignments | source digest | invalidate stale |
 | Queues | ToolRunner | admitted owner | operation receipts | coding loop | attempt id | reconcile receipts |
@@ -103,6 +114,36 @@ Broadcast notifications never grant tool authority.
 
 Authoritative stores stay in place. Consumers take a scoped snapshot plus a
 revision cursor. Expired history rebuilds from current state.
+Native deterministic jobs persist readiness before they wait for a worker.
+ToolRunner revalidates each admitted job on claim. A finished observation
+can enter another Coding assignment at its next model decision when the
+recipient can access the tool and the original file inputs and producer
+attempt are current. For sibling delivery, the current implementation
+requires literal file inputs with a verifiable revision and a retained
+result body for source content. Other authorized outcomes can carry a
+historical status. A skipped selection has a separate `tool.not_dispatched`
+event with zero executions. The original provider receives its own ordered
+tool results. Independent approval waits suspend their own child and resume
+through the exact inbox claim. Verified siblings are integrated from their
+supervisor results. If siblings are still running, receipt of an approval
+wakes the coordinator and resubmits the matching branch as soon as its
+dependencies, scope and slot allow it.
+
+On the OpenAI Responses endpoint, a completed function item can start a
+bounded, authorized literal-file read or search before the response ends.
+The first eligible call is checked again against current input versions at
+consumption. Other transports retain their normal complete-turn boundary.
+[Responses function calling and streaming](https://developers.openai.com/api/docs/guides/function-calling#streaming)
+
+The Gateway task inspection surface lists current native jobs, lease age,
+queue reasons, worker outcomes and time with queued work and free workers.
+The worker metric measures dispatch delay within the shared pool. It excludes
+provider latency and time spent awaiting authorization.
+
+See [the registry inventory](regressions/realtime-broadcast-tool-coverage.md)
+for the per-tool routes and evidence gaps.
+See [the realtime Broadcast traceability matrix](regressions/realtime-broadcast-traceability.md)
+for the full Gateway acceptance scope and the evidence required for each path.
 
 ## Comparison commands
 
@@ -115,9 +156,18 @@ python -m pytest -q tests/gateway/test_coding_performance_regressions.py
 python -m pytest -q -s tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_multidimensional_broadcast.py tests/evals/test_broadcast_comparison.py -k measured_gateway
 ```
 
+The comparison issues the same eight-file batch and verifies the same edit
+under disabled, adaptive and full profiles. Local adapters use the native
+inference boundary with scripted delay. The samples report observed provider
+and source-read overlap, duplicate executions, first result, edit,
+verification and wall time. Retain the printed JSON per profile for the
+full acceptance gate. Production provider latency requires separate evidence.
+
 The comparison prints per-case measurements for disabled, adaptive and full
-profiles. It uses scripted offline providers and real gateway execution. First
-observed edit includes time to the next model callback. A historical baseline
+profiles. It builds the production Gateway with scripted offline providers
+and records durable tool settlements, reused receipts and shared worker
+peak when the shared pool is enabled. First observed edit includes time to
+the next model callback. A historical baseline
 requires running the same harness in a separate checkout at the reference SHA.
 Compare outcomes, call counts and unresolved cases. Measure real provider
 latency separately on an authorized run. No live speedup has been established.
@@ -128,7 +178,7 @@ latency separately on an authorized run. No live speedup has been established.
    and `MANA_AGENT_BROADCAST_ENABLED` back to false.
 2. Let in-flight coding assignments settle or cancel through the existing
    supervisor. Do not replay mutations or paid model calls.
-3. Resume through the original gateway owner and `adaptive-coding` child.
+3. Resume through the original gateway owner and the saved Coding child.
 4. Default lane concurrency remains 2 coding jobs / 2 subagents unless an
    operator override is still present in `MANA_LANE_CONTRACTS`.
 

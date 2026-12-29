@@ -563,18 +563,21 @@ settings-only capability probes.
 ## Adaptive multi-agent broadcast
 
 Adaptive multi-agent execution, peer consultation, and board broadcast are
-independently reversible and off by default. Enabling
-`MANA_ADAPTIVE_MULTI_AGENT_ENABLED` raises the optional topology to 1 Main,
-4 Coding, and 8 Tools model slots without changing an unconfigured install.
+enabled by default when their settings are absent. The default topology has
+1 Main, 4 Coding, and 8 Tools model slots. A slot is available for eligible
+work subject to its route and the provider and spending limits. The
+settings remain independently reversible. Internal is the default coding
+backend when no backend is configured. Set `MANA_CODING_BACKEND=external`
+to choose Codex explicitly.
 See [Multidimensional agent broadcast](multidimensional-agent-broadcast.md).
 
 ```bash
-MANA_ADAPTIVE_MULTI_AGENT_ENABLED=false
-MANA_AGENT_CONSULTATION_ENABLED=false
-MANA_AGENT_BROADCAST_ENABLED=false
-MANA_CODING_SLOTS=1
-MANA_TOOLS_MODEL_SLOTS=0
-MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS=4
+MANA_ADAPTIVE_MULTI_AGENT_ENABLED=true
+MANA_AGENT_CONSULTATION_ENABLED=true
+MANA_AGENT_BROADCAST_ENABLED=true
+MANA_CODING_SLOTS=4
+MANA_TOOLS_MODEL_SLOTS=8
+MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS=13
 MANA_AGENT_MAX_CONCURRENT_TOOLS=8
 MANA_CONSULTATION_MAX_ROUNDS=1
 MANA_CONSULTATION_MAX_PEERS=2

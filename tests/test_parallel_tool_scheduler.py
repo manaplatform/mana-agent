@@ -3,19 +3,62 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import pytest
 
 from mana_agent.coding.scheduler import (
     DependencyGraph,
+    NativeToolWorkers,
     OperationKind,
     OperationReadCache,
     ParallelToolExecutor,
     classify_tool_operation,
     extract_target_paths,
 )
+
+
+def test_shared_worker_refills_while_sibling_is_pending() -> None:
+    workers = NativeToolWorkers(2)
+    slow_started, release_slow, fast_observed = Event(), Event(), Event()
+    results = []
+
+    def slow():
+        slow_started.set()
+        assert release_slow.wait(5)
+        return "slow"
+
+    def fast():
+        assert slow_started.wait(5)
+        return "fast"
+
+    def collect():
+        jobs = {workers.submit(operation): index for index, operation in enumerate((slow, fast))}
+        for job in as_completed(jobs):
+            result = (jobs[job], job.result())
+            results.append(result)
+            if result[1] == "fast":
+                fast_observed.set()
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as coordinators:
+            batch = coordinators.submit(collect)
+            try:
+                assert fast_observed.wait(5)
+                independent = coordinators.submit(workers.run, lambda: "independent")
+                assert independent.result(timeout=5) == "independent"
+                assert not batch.done()
+                assert workers.status()["peak"] == 2
+            finally:
+                release_slow.set()
+            batch.result(timeout=5)
+        assert results == [(1, "fast"), (0, "slow")]
+        assert workers.status()["queued"] == workers.status()["active"] == 0
+    finally:
+        workers.shutdown()
 
 
 class MockDispatcher:

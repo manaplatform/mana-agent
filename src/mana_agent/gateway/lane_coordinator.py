@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
+import sqlite3
 import tempfile
 import threading
 import time
@@ -1001,11 +1003,20 @@ class LaneCoordinator:
             interval = self.execution_supervisor.config.heartbeat_seconds
             while not stop.wait(interval):
                 try:
-                    self.execution_supervisor.heartbeat(
+                    renewed = self.execution_supervisor.heartbeat(
                         execution.task_id,
                         attempt_id=attempt_id,
                         lease_token=lease_token,
                     )
+                    if execution.owning_lane == LaneId.CODING and not stop.is_set():
+                        from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+                        try:
+                            ToolQueueStore(self.taskboard.store.db).refresh_operation_leases(renewed)
+                        except (OSError, ValueError, sqlite3.Error):
+                            logging.getLogger(__name__).warning(
+                                "Could not refresh the job lease projection for %s", execution.task_id,
+                            )
                 except Exception as exc:
                     # Lifecycle transitions revoke a lease before their caller
                     # stops this thread (e.g. suspension or completion). A

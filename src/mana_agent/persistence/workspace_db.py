@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 import threading
@@ -9,9 +10,11 @@ import weakref
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 from mana_agent.workspaces.paths import workspace_dir
+
+logger = logging.getLogger(__name__)
 
 
 def _utc_now_iso() -> str:
@@ -501,10 +504,13 @@ class WorkspaceDatabase:
         self._local.tx_depth = depth + 1
         if depth == 0:
             conn.execute("BEGIN IMMEDIATE;")
+            self._local.commit_callbacks = []
+        committed = False
         try:
             yield conn
             if depth == 0:
                 conn.commit()
+                committed = True
         except Exception:
             if depth == 0:
                 try:
@@ -514,6 +520,33 @@ class WorkspaceDatabase:
             raise
         finally:
             self._local.tx_depth = max(0, getattr(self._local, "tx_depth", 1) - 1)
+            if depth == 0:
+                callbacks = self._local.commit_callbacks
+                self._local.commit_callbacks = []
+                if committed:
+                    for callback in callbacks:
+                        try:
+                            callback()
+                        except Exception:
+                            logger.warning("Workspace commit notification failed", exc_info=True)
+
+    def after_commit(self, callback: Callable[[], None]) -> None:
+        if not getattr(self._local, "tx_depth", 0):
+            raise RuntimeError("Commit notification requires an active workspace transaction")
+        self._local.commit_callbacks.append(callback)
+
+    def release_thread_connection(self) -> None:
+        """Release the SQLite connection owned by a short-lived worker."""
+        conn = getattr(self._local, "connection", None)
+        if conn is None:
+            return
+        if getattr(self._local, "tx_depth", 0):
+            raise RuntimeError("Cannot close a workspace connection inside a transaction")
+        with self._conn_lock:
+            if conn in self._all_connections:
+                conn.close()
+                self._all_connections.remove(conn)
+        self._local.connection = None
 
     def close(self) -> None:
         self._closed = True

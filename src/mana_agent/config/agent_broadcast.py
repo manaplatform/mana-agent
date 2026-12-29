@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
-from mana_agent.config.user_config import get_setting
+from mana_agent.config.user_config import DEFAULT_TEAM_RUNTIME, get_setting
 
 
 CONSULT_PEER_TOOL = "consult_peer"
@@ -51,14 +51,14 @@ class SlotAssignment:
 
 @dataclass(frozen=True)
 class AgentBroadcastConfig:
-    adaptive_multi_agent_enabled: bool = False
-    consultation_enabled: bool = False
-    broadcast_enabled: bool = False
-    coding_slots: int = 1
-    tools_slots: int = 0
+    adaptive_multi_agent_enabled: bool = DEFAULT_TEAM_RUNTIME["MANA_ADAPTIVE_MULTI_AGENT_ENABLED"]
+    consultation_enabled: bool = DEFAULT_TEAM_RUNTIME["MANA_AGENT_CONSULTATION_ENABLED"]
+    broadcast_enabled: bool = DEFAULT_TEAM_RUNTIME["MANA_AGENT_BROADCAST_ENABLED"]
+    coding_slots: int = DEFAULT_TEAM_RUNTIME["MANA_CODING_SLOTS"]
+    tools_slots: int = DEFAULT_TEAM_RUNTIME["MANA_TOOLS_MODEL_SLOTS"]
     executor_workers: int = 8
-    max_concurrent_model_calls: int = 4
-    max_concurrent_tools: int = 8
+    max_concurrent_model_calls: int = DEFAULT_TEAM_RUNTIME["MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS"]
+    max_concurrent_tools: int = DEFAULT_TEAM_RUNTIME["MANA_AGENT_MAX_CONCURRENT_TOOLS"]
     consultation_rounds: int = DEFAULT_CONSULTATION_ROUNDS
     consultation_peers: int = DEFAULT_CONSULTATION_PEERS
     consultation_deadline_seconds: int = 60
@@ -133,25 +133,27 @@ def load_agent_broadcast_config(settings: Any | None = None) -> AgentBroadcastCo
                 return getattr(settings, attr)
         return get_setting(name, default)
 
-    adaptive = _as_bool(read("MANA_ADAPTIVE_MULTI_AGENT_ENABLED", False))
-    consultation = _as_bool(read("MANA_AGENT_CONSULTATION_ENABLED", False))
-    broadcast = _as_bool(read("MANA_AGENT_BROADCAST_ENABLED", False))
-    coding_slots = _as_int(read("MANA_CODING_SLOTS", 4 if adaptive else 1), 1, minimum=1, maximum=MAX_CODING_SLOTS)
-    tools_slots = _as_int(read("MANA_TOOLS_MODEL_SLOTS", 8 if adaptive else 0), 0, minimum=0, maximum=MAX_TOOLS_SLOTS)
-    if adaptive and coding_slots <= 1:
-        coding_slots = MAX_CODING_SLOTS
-    if adaptive and tools_slots <= 0:
-        tools_slots = MAX_TOOLS_SLOTS
+    def flag(name: str) -> bool:
+        default = DEFAULT_TEAM_RUNTIME[name]
+        return _as_bool(read(name, default), default)
+
+    def slots(name: str, *, minimum: int, maximum: int) -> int:
+        default = DEFAULT_TEAM_RUNTIME[name]
+        return _as_int(read(name, default), default, minimum=minimum, maximum=maximum)
+
+    adaptive = flag("MANA_ADAPTIVE_MULTI_AGENT_ENABLED")
+    coding_slots = slots("MANA_CODING_SLOTS", minimum=1, maximum=MAX_CODING_SLOTS)
+    tools_slots = slots("MANA_TOOLS_MODEL_SLOTS", minimum=0, maximum=MAX_TOOLS_SLOTS)
     workers = _as_int(read("MANA_LANE_GLOBAL_WORKER_LIMIT", 8), 8, minimum=1, maximum=50)
     return AgentBroadcastConfig(
         adaptive_multi_agent_enabled=adaptive,
-        consultation_enabled=consultation,
-        broadcast_enabled=broadcast,
+        consultation_enabled=flag("MANA_AGENT_CONSULTATION_ENABLED"),
+        broadcast_enabled=flag("MANA_AGENT_BROADCAST_ENABLED"),
         coding_slots=coding_slots if adaptive else 1,
         tools_slots=tools_slots if adaptive else 0,
         executor_workers=min(workers, MAX_EXECUTOR_WORKERS) if adaptive else workers,
-        max_concurrent_model_calls=_as_int(read("MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS", 4), 4, minimum=1, maximum=13),
-        max_concurrent_tools=_as_int(read("MANA_AGENT_MAX_CONCURRENT_TOOLS", 8), 8, minimum=1, maximum=32),
+        max_concurrent_model_calls=slots("MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS", minimum=1, maximum=13),
+        max_concurrent_tools=slots("MANA_AGENT_MAX_CONCURRENT_TOOLS", minimum=1, maximum=32),
         consultation_rounds=_as_int(read("MANA_CONSULTATION_MAX_ROUNDS", 1), 1, minimum=1, maximum=2),
         consultation_peers=_as_int(read("MANA_CONSULTATION_MAX_PEERS", 2), 2, minimum=1, maximum=2),
         consultation_deadline_seconds=_as_int(read("MANA_CONSULTATION_DEADLINE_SECONDS", 60), 60, minimum=5, maximum=600),
@@ -163,7 +165,7 @@ def load_agent_broadcast_config(settings: Any | None = None) -> AgentBroadcastCo
 
 
 def configure_team_profile(*, enabled: bool) -> dict[str, Any]:
-    """Explicit activation only. Preserve provider, credentials and unrelated preferences."""
+    """Explicitly toggle the team features without replacing saved capacity."""
     from mana_agent.config.user_config import save_user_config, validate_config_values
 
     values = {
@@ -171,13 +173,6 @@ def configure_team_profile(*, enabled: bool) -> dict[str, Any]:
         "MANA_AGENT_CONSULTATION_ENABLED": enabled,
         "MANA_AGENT_BROADCAST_ENABLED": enabled,
     }
-    if enabled:
-        values.update(
-            MANA_CODING_SLOTS=4,
-            MANA_TOOLS_MODEL_SLOTS=8,
-            MANA_LANE_GLOBAL_WORKER_LIMIT=8,
-            MANA_AGENT_MAX_CONCURRENT_TOOLS=8,
-        )
     save_user_config(validate_config_values(values), merge=True)
     return load_agent_broadcast_config().status()
 

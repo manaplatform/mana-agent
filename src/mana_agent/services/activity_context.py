@@ -30,6 +30,12 @@ class ActivityContext:
     lease_token: str = field(default="", repr=False, compare=False)
     protected_text: tuple[str, ...] = field(default=(), repr=False, compare=False)
     execution_registry: Any = field(default=None, repr=False, compare=False)
+    broadcast_hub: Any = field(default=None, repr=False, compare=False)
+    broadcast_enabled: bool | None = None
+    model_admission: Any = field(default=None, repr=False, compare=False)
+    model_slot: str = ""
+    model_advisory_stop: Any = field(default=None, repr=False, compare=False)
+    required_model_review: bool = False
     authorize_tool: Any = field(default=None, repr=False, compare=False)
     execution_lane: str = ""
     taskboard: Any = field(default=None, repr=False, compare=False)

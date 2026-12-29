@@ -371,6 +371,7 @@ class InternalCodingEngine(CodingEngine):
                                 and not task.execution_policy.required and not task.context.get("mode_patch_proposal"))
         dispatcher.charge_tool = getattr(self, "charge_tool", None)
         dispatcher.count_admitted_tools = usage_estimates_only
+        dispatcher.native_tool_workers = getattr(self, "native_tool_workers", None) if usage_estimates_only else None
         dispatcher.allowed_tools = getattr(self, "allowed_tools", None)
         session = ProgrammaticExecutionSession(
             task_id=task_id, dispatcher=dispatcher, max_tool_calls=self.max_tool_calls, backend_name=self.name,
@@ -390,6 +391,7 @@ class InternalCodingEngine(CodingEngine):
                 charge=charge_read, authorize=getattr(self, "tool_authorize", None),
                 workspace_id=lambda: dispatcher.runner.workspace_id,
                 realtime=usage_estimates_only and task.requires_repository_write,
+                settle_children=dispatcher.settle_children if dispatcher.native_tool_workers is not None else None,
                 sandbox=workspace.sandbox)
         from mana_agent.multi_agent.registry.agent_registry import AgentRegistry
         from mana_agent.multi_agent.core.types import AgentRole
@@ -467,6 +469,13 @@ class InternalCodingEngine(CodingEngine):
                     raise RuntimeError("The native internal coding engine is disabled")
                 if cancel_ev.is_set():
                     raise asyncio.CancelledError()
+                if (usage_estimates_only and activity is not None and activity.broadcast_hub is not None
+                        and self.taskboard is not None):
+                    from mana_agent.coding.runtime_observations import NativeObservationInbox
+
+                    dispatcher.native_observation_inbox = NativeObservationInbox(
+                        dispatcher, activity, cursor=int(saved_context.get("native_observation_cursor") or 0),
+                    )
 
                 if execution_mode == "batch":
                     final_summary = await self._run_batch_coding_workflow(task, workspace, session, cancel_ev)
@@ -551,6 +560,9 @@ class InternalCodingEngine(CodingEngine):
                     error=error_msg,
                     visibility="terminal",
                 ))
+            finally:
+                if dispatcher.native_observation_inbox is not None:
+                    dispatcher.native_observation_inbox.close()
 
             t_p_done = _utc_now()
             t_done = _utc_now()
@@ -663,14 +675,16 @@ class InternalCodingEngine(CodingEngine):
         skills = render_stable_skills_index(repo_root=workspace.worktree_path)
         return "\n\n".join((self.system_instruction, rules, skills))
 
-    async def _await_model_turn(self, task_id, turn, model, messages, continuation, cancel_ev, *, realtime_context=None):
+    async def _await_model_turn(self, task_id, turn, model, messages, continuation, cancel_ev, *,
+                                realtime_context=None, on_finalized_tool=None):
         """Track the provider await for cancellation and publish one model lifecycle."""
         from mana_agent.llm.engine import NativeLLMEngine
         from mana_agent.services.activity_context import current_activity_context, emit_activity
 
         async def invoke():
-            if realtime_context is not None and isinstance(model, NativeLLMEngine):
-                return await model.generate(messages, continuation=continuation, realtime_context=realtime_context)
+            if isinstance(model, NativeLLMEngine):
+                return await model.generate(messages, continuation=continuation, realtime_context=realtime_context,
+                                            _on_finalized_tool=on_finalized_tool)
             if hasattr(model, "generate"):
                 return await model.generate(messages, continuation=continuation)
             if hasattr(model, "generate_sync"):
@@ -812,13 +826,13 @@ class InternalCodingEngine(CodingEngine):
         from mana_agent.config.agent_broadcast import (
             ANALYZE_TOOL_OUTPUT, CONSULT_PEER_TOOL, load_agent_broadcast_config,
         )
-        profile = load_agent_broadcast_config()
-        profile_config = profile
-        tool_limit = min(profile.executor_workers, profile.max_concurrent_tools) if profile.adaptive_multi_agent_enabled else None
+        team_profile = getattr(self, "team_profile", None) or load_agent_broadcast_config()
+        tool_limit = (min(team_profile.executor_workers, team_profile.max_concurrent_tools)
+                      if team_profile.adaptive_multi_agent_enabled else None)
         hidden = set()
-        if not profile.consultation_enabled:
+        if not team_profile.consultation_enabled:
             hidden.add(CONSULT_PEER_TOOL)
-        if not profile.adaptive_multi_agent_enabled:
+        if not team_profile.adaptive_multi_agent_enabled:
             hidden.add(ANALYZE_TOOL_OUTPUT)
         if hidden:
             tool_defs = [entry for entry in tool_defs if entry.get("function", {}).get("name") not in hidden]
@@ -990,11 +1004,33 @@ class InternalCodingEngine(CodingEngine):
         final_summary = ""
 
         saved_native = task.context.get("coding_resume_context") or {}
+        native_dispatch = None
+        recovered_dispatch = False
+        observation_inbox = session.dispatcher.native_observation_inbox
+        consultation_reply_ids = set(saved_native.get("native_consultation_reply_ids") or ())
+        advisory_inbox = getattr(self, "advisory_inbox", None)
+        if advisory_inbox is not None and hasattr(advisory_inbox, "restore_consumed"):
+            advisory_inbox.restore_consumed(consultation_reply_ids)
+
+        def record_consultation_replies(result):
+            if not isinstance(result, dict):
+                return
+            for reply in result.get("replies", ()):
+                if isinstance(reply, dict) and isinstance(reply.get("reply_id"), str):
+                    consultation_reply_ids.add(reply["reply_id"])
+
         continuation = saved_native.get("native_continuation") if isinstance(saved_native, dict) else None
-        if saved_native.get("native_pending_calls"):
+        session.state.native_continuation = continuation
+        if saved_native.get("native_pending_calls") and (not usage_estimates_only or not saved_native.get("native_messages")):
             raise RuntimeError("Interrupted native tool results require supervisor receipt reconciliation before continuation")
         if saved_native.get("native_messages"):
             history = messages_from_records(saved_native["native_messages"])
+            if saved_native.get("native_pending_calls"):
+                from mana_agent.coding.native_recovery import restore_pending_tools
+
+                history, settled = await settled_thread(restore_pending_tools, session.dispatcher, saved_native, history)
+                session.state.executed_operations.extend(settled)
+                recovered_dispatch = True
             messages = history if history[0].role == "system" else [*messages, *history]
             if usage_estimates_only and session.dispatcher.read_cache is not None:
                 restored_reads = {row["call_id"]: row["tool"] for row in session.state.executed_operations
@@ -1021,7 +1057,10 @@ class InternalCodingEngine(CodingEngine):
                         paths.append(path)
                 retained = tuple(item for path in paths[-8:] for item in session.dispatcher._retained_rows(path))
                 if retained:
-                    messages, _ = restore_retained_source(messages, retained_rows=retained, focus_paths=tuple(paths))
+                    prefix = (continuation or {}).get("message_count", 0)
+                    messages, _ = restore_retained_source(
+                        messages, retained_rows=retained, focus_paths=tuple(paths), protected_prefix=prefix,
+                    )
             if investigation:
                 messages.append(UserMessage(INVESTIGATION_REPORT_INSTRUCTION))
             elif task.context.get("coding_continuation_id"):
@@ -1143,7 +1182,10 @@ class InternalCodingEngine(CodingEngine):
                     "native_adaptive_progress": progress.checkpoint(),
                     "native_tool_utility": utility_store.checkpoint(),
                     "native_scheduling_ledger": scheduling_ledger.checkpoint(),
+                    "native_consultation_reply_ids": sorted(consultation_reply_ids),
+                    "native_observation_cursor": observation_inbox.cursor if observation_inbox else 0,
                     "native_action_wait": action_wait,
+                    "native_dispatch": native_dispatch if session.state.native_pending_calls else None,
                     "adaptive_source_changes": source_changes,
                     "adaptive_usage_estimates_only": usage_estimates_only,
                     "native_main_review_stall": review_stall,
@@ -1714,7 +1756,7 @@ class InternalCodingEngine(CodingEngine):
             return canonical_digest([progress_goal, progress.edit_sources,
                                      session.state.changed_files])
 
-        async def apply_ready_reviews():
+        async def apply_ready_reviews(*, deferred=None):
             nonlocal review_stall, previous_directive, stall_review_applied, stall_review_source_key
             coordinator = background_review()
             if coordinator is None:
@@ -1735,9 +1777,7 @@ class InternalCodingEngine(CodingEngine):
                 if (point == "mission" and not decision.terminal_coding_result() and not source_changes
                         and not action_wait and getattr(decision, "independent_assignments", ())
                         and not session.state.changed_files):
-                    from mana_agent.config.agent_broadcast import load_agent_broadcast_config
-                    if (load_agent_broadcast_config().adaptive_multi_agent_enabled
-                            and len(decision.independent_assignments) > 1):
+                    if team_profile.adaptive_multi_agent_enabled and len(decision.independent_assignments) > 1:
                         self._delegate_independent = [
                             item.model_dump(mode="json") for item in decision.independent_assignments
                         ]
@@ -1764,10 +1804,11 @@ class InternalCodingEngine(CodingEngine):
                         )
                     except Exception:
                         pass
-                messages.append(UserMessage(f"Main coding review ({decision.action.value}): {guidance}"))
+                target = messages if deferred is None else deferred
+                target.append(UserMessage(f"Main coding review ({decision.action.value}): {guidance}"))
                 if outcome := decision.terminal_coding_result():
                     return json.dumps(outcome, ensure_ascii=False)
-            if applied:
+            if applied and deferred is None:
                 checkpoint()
             elif (progress.recovering and review_coding and not review_stall
                   and not stall_review_applied
@@ -1828,14 +1869,32 @@ class InternalCodingEngine(CodingEngine):
                     coordinator.start("stalled", observation)
                     review_stall = ""
 
+        if recovered_dispatch:
+            checkpoint()
+
         while usage_estimates_only or turn < max_turns:
             if cancel_ev.is_set():
                 raise asyncio.CancelledError()
-            inbox = getattr(self, "advisory_inbox", None)
-            if inbox is not None:
-                for reply in inbox.drain():
+            if observation_inbox is not None:
+                cursor = observation_inbox.cursor
+                for observation in observation_inbox.drain():
+                    messages.append(UserMessage(
+                        "Observation from an authorized sibling assignment. Use the supplied result or status "
+                        "for this decision. Check current source before acting on it.\n"
+                        + json.dumps(observation, ensure_ascii=False),
+                        message_id=f"shared-observation:{observation['event_id']}",
+                    ))
+                if cursor != observation_inbox.cursor:
+                    checkpoint()
+            if advisory_inbox is not None:
+                attached_advice = False
+                for reply in advisory_inbox.drain():
                     messages.append(UserMessage("Advisory peer observation only. Check current source before use. "
                                                 + json.dumps(reply, ensure_ascii=False)))
+                    record_consultation_replies(reply)
+                    attached_advice = True
+                if attached_advice:
+                    checkpoint()
             if realtime_write_progress:
                 actionable_source = progress.actionable_source(workspace.worktree_path, scope=scope)
             if applied := await apply_ready_reviews():
@@ -1882,7 +1941,7 @@ class InternalCodingEngine(CodingEngine):
                                 )
                             except Exception:
                                 pass
-                    if profile_config.consultation_enabled:
+                    if team_profile.consultation_enabled:
                         from mana_agent.multi_agent.communication.consultation import consultation_signals
                         signals = consultation_signals(progress)
                         rendered = ", ".join(signals)
@@ -1895,7 +1954,7 @@ class InternalCodingEngine(CodingEngine):
                         and (remaining == 0 or max_turns - turn == 1)):
                     keep = {CODING_RESULT_TOOL}
                     from mana_agent.config.agent_broadcast import CONSULT_PEER_TOOL, load_agent_broadcast_config
-                    if no_progress_result_required and load_agent_broadcast_config().consultation_enabled:
+                    if no_progress_result_required and team_profile.consultation_enabled:
                         keep.add(CONSULT_PEER_TOOL)
                     definitions = [entry for entry in definitions if entry["function"]["name"] in keep]
                 if not adaptive_write:
@@ -2012,6 +2071,22 @@ class InternalCodingEngine(CodingEngine):
                 )
             if callable(getattr(self, "charge_model", None)):
                 self.charge_model()
+            prepared_read = None
+            on_finalized_tool = None
+            if (usage_estimates_only and isinstance(model_with_tools, NativeLLMEngine)
+                    and session.dispatcher.native_tool_workers is not None and activity is not None
+                    and activity.supervisor is not None and not no_progress_result_required
+                    and {"read_file", "repo_search"} & offered_names):
+                from mana_agent.coding.native_stream import NativeStreamRead
+
+                session.dispatcher.source_output_bytes = SOURCE_OUTPUT_BYTES
+                prepared_read = NativeStreamRead(session.dispatcher, offered_names, cancel_ev)
+
+                async def on_finalized_tool(call):
+                    if (realtime_context is not None and call.id in realtime_context.prior_call_ids
+                            or any(call.id == prior.id for message in messages for prior in message.tool_calls)):
+                        return
+                    await settled_thread(prepared_read.admit, call)
             if realtime_write_progress:
                 emit_telemetry("coding.evidence", task_id=task.task_id, operation_id=f"context-{task.task_id}-{turn}",
                                engine="internal", host_context_ms=(time.monotonic() - context_started) * 1000)
@@ -2022,7 +2097,7 @@ class InternalCodingEngine(CodingEngine):
                     try:
                         response = await self._await_model_turn(
                             task.task_id, turn, model_with_tools, messages, continuation, cancel_ev,
-                            realtime_context=realtime_context,
+                            realtime_context=realtime_context, on_finalized_tool=on_finalized_tool,
                         )
                     except Exception as exc:
                         if (not adaptive_mode or (not usage_estimates_only and max_turns - turn < 3)
@@ -2056,13 +2131,15 @@ class InternalCodingEngine(CodingEngine):
                         session.state.native_model_requests += 1
                         response = await self._await_model_turn(
                             task.task_id, turn, model_with_tools, messages, continuation, cancel_ev,
-                            realtime_context=realtime_context,
+                            realtime_context=realtime_context, on_finalized_tool=on_finalized_tool,
                         )
                     if realtime_context is not None and realtime_context.selected is not None:
                         messages = realtime_context.selected.messages
                 finally:
                     session.state.native_model_wait_ms += round((time.monotonic() - started) * 1000)
             except InvalidResponseError as exc:
+                if prepared_read is not None and prepared_read.call is not None:
+                    raise RuntimeError("A finalized read was already admitted. Reconcile its receipt before continuing.") from exc
                 if not adaptive_mode or exc.reason_code not in {
                     "tool_not_offered", "tool_arguments_invalid", "empty_response", "tool_call_id_reused",
                 }:
@@ -2119,7 +2196,11 @@ class InternalCodingEngine(CodingEngine):
                     and not getattr(response, "protocol_pending", False)
                     and not getattr(response, "protocol_events", ())
                     and (coordinator := background_review())
-                    and coordinator.settled("mission") is not None):
+                    and (mission := coordinator.settled("mission")) is not None
+                    and (mission.terminal_coding_result() or (
+                        not source_changes and not action_wait and team_profile.adaptive_multi_agent_enabled
+                        and len(mission.independent_assignments) > 1
+                    ))):
                 if applied := await apply_ready_reviews():
                     return applied
             raw_tool_calls = getattr(response, "tool_calls", None) or []
@@ -2171,7 +2252,7 @@ class InternalCodingEngine(CodingEngine):
             session.state.native_pending_calls = [
                 call.get("id") or call.get("tool_call_id")
                 for call in raw_tool_calls
-                if isinstance(call, dict) and (call.get("id") or call.get("tool_call_id"))
+                if call.get("id") or call.get("tool_call_id")
             ]
             for item in protocol_events:
                 if item.get("type") == "program":
@@ -2230,18 +2311,19 @@ class InternalCodingEngine(CodingEngine):
                                 and not any(row.get("ok") for row in session.state.executed_operations)):
                             raise ValueError("Complete the diagnosis using an observed tool result.")
                         if review_coding and outcome.disposition == "complete":
+                            deferred_reviews = []
                             if coordinator := background_review():
-                                await settled_thread(coordinator.wait_advisory)
-                                before_review = len(messages)
-                                if applied := await apply_ready_reviews():
+                                if applied := await apply_ready_reviews(deferred=deferred_reviews):
                                     return applied
                                 advisory = last_advisory["decision"]
-                                if (len(messages) > before_review and advisory is not None
+                                if (deferred_reviews and advisory is not None
                                         and advisory.action is not ContinuationAction.CONTINUE):
                                     messages.append(getattr(response, "message", None) or AssistantMessage(
                                         content="", tool_calls=tool_calls,
                                     ))
                                     answer_reviewed_calls(tool_calls, advisory)
+                                    messages.extend(deferred_reviews)
+                                    checkpoint()
                                     turn += 1
                                     continue
                             decision = await settled_thread(review_coding, "completion", {
@@ -2254,6 +2336,9 @@ class InternalCodingEngine(CodingEngine):
                                     content="", tool_calls=tool_calls,
                                 ))
                                 answer_reviewed_calls(tool_calls, decision)
+                                if deferred_reviews:
+                                    messages.extend(deferred_reviews)
+                                    checkpoint()
                                 if terminal := decision.terminal_coding_result():
                                     return json.dumps(terminal, ensure_ascii=False)
                                 turn += 1
@@ -2334,6 +2419,8 @@ class InternalCodingEngine(CodingEngine):
                 if rejection:
                     code, detail = rejection
                     for call in tool_calls:
+                        if not prepared_read or not prepared_read.call or call["id"] != prepared_read.call.id:
+                            session.dispatcher.publish_undispatched(call["name"], call["id"], {"error_code": code})
                         message = detail
                         if rejected_call_id and call["id"] != rejected_call_id:
                             message = "This call was not executed. Correct or omit the rejected call and resubmit the calls still needed."
@@ -2365,11 +2452,11 @@ class InternalCodingEngine(CodingEngine):
             if isinstance(model_with_tools, NativeLLMEngine) and any(
                 call.get("name") in REPOSITORY_EVIDENCE_TOOLS for call in tool_calls
             ):
-                profile = model_with_tools.profile()
-                limits = [limit for limit in (profile.context_window, profile.value("max_input_tokens")) if limit]
+                model_profile = model_with_tools.profile()
+                limits = [limit for limit in (model_profile.context_window, model_profile.value("max_input_tokens")) if limit]
                 if limits:
                     from mana_agent.config.settings import Settings
-                    default_output = profile.max_output_tokens or 0
+                    default_output = model_profile.max_output_tokens or 0
                     if model_with_tools.adapter is None:
                         default_output = max(1, int(default_output * Settings().mana_context_default_output_ratio))
                     output = next((model_with_tools.parameters[key] for key in
@@ -2378,9 +2465,9 @@ class InternalCodingEngine(CodingEngine):
                     history = [message.model_dump(mode="json") for message in messages]
                     if continuation is not None and continuation.mode == "stateless":
                         history = [*continuation.items, *history[continuation.message_count:]]
-                    input_limits = [limit for limit in (profile.value("max_input_tokens"),) if limit]
-                    if profile.context_window:
-                        input_limits.append(profile.context_window - output)
+                    input_limits = [limit for limit in (model_profile.value("max_input_tokens"),) if limit]
+                    if model_profile.context_window:
+                        input_limits.append(model_profile.context_window - output)
                     room = min(input_limits) - estimate_value_tokens(history) - estimate_value_tokens(model_with_tools.tools)
                     count = 4 if compound else len(tool_calls)
                     session.dispatcher.source_output_bytes = max(0, min(SOURCE_OUTPUT_BYTES, room // count // 2 - 512))
@@ -2427,6 +2514,10 @@ class InternalCodingEngine(CodingEngine):
                         raise ValueError("Place each prerequisite before its dependent in an approval-capable group.")
                 except (TypeError, ValueError) as exc:
                     for call in tool_calls:
+                        if not prepared_read or not prepared_read.call or call["id"] != prepared_read.call.id:
+                            session.dispatcher.publish_undispatched(
+                                call["name"], call["id"], {"error_code": "INVALID_TOOL_DEPENDENCIES"},
+                            )
                         messages.append(ToolResultMessage(
                             content=json.dumps({"ok": False, "executed": 0, "error_code": "INVALID_TOOL_DEPENDENCIES",
                                                 "error": safe_text(str(exc))}),
@@ -2461,6 +2552,25 @@ class InternalCodingEngine(CodingEngine):
                               operation_id=f"coding-inspection-{task.task_id}-{turn}", metadata={
                                   "reason_code": first["error_code"], "count": len(inspection_rejections),
                               })
+            if usage_estimates_only and activity is not None and activity.attempt_id and self.taskboard is not None:
+                from mana_agent.coding.native_recovery import dispatch_checkpoint
+
+                native_dispatch = dispatch_checkpoint(session.dispatcher.runner, tool_calls, graph)
+                if checkpoint():
+                    # Keep tool results ahead of steering added after the pending assistant message.
+                    calls = set(session.state.native_pending_calls)
+                    boundary = next(i for i, entry in reversed(list(enumerate(messages)))
+                                    if entry.role == "assistant" and any(call.id in calls for call in entry.tool_calls))
+                    rejected = [ToolResultMessage(content=json.dumps({
+                        "ok": False, "executed": 0, "error_code": "SELECTION_CONTEXT_CHANGED",
+                        "error": "Source or guidance changed before execution. Select the current authorized operation.",
+                    }), tool_call_id=call.id, caller=call.caller)
+                                for call in messages[boundary].tool_calls if call.id in calls]
+                    messages[boundary + 1:boundary + 1] = rejected
+                    session.state.native_pending_calls = []
+                    checkpoint()
+                    turn += 1
+                    continue
             if parallel:
                 if (not usage_estimates_only
                         and len(tool_calls) > session.state.max_tool_calls - session.state.tool_calls_executed):
@@ -2579,6 +2689,7 @@ class InternalCodingEngine(CodingEngine):
                     ready_policy=DEFAULT_READY_POLICY,
                     awaiting_approval=_awaiting_action_approval if approval_group else None,
                     concurrency_limit=tool_limit if self.parallel_scheduling_enabled else 1,
+                    prepared_result=prepared_read.project if prepared_read and prepared_read.call else None,
                 )
                 emit_telemetry(
                     "scheduling.graph",
@@ -2632,6 +2743,8 @@ class InternalCodingEngine(CodingEngine):
                             session.state.verification_recommendation = node.result["verification_policy_scope"]
                     output_str = res_entry.get("output", "") if res_entry else json.dumps({"ok": False, "error": "Not executed"})
                     messages.append(ToolResultMessage(content=output_str, tool_call_id=call_id, caller=tc.get("caller")))
+                    if node.tool_name == "consult_peer" and output_str:
+                        record_consultation_replies(json.loads(output_str))
                     session.state.native_pending_calls = [identity for identity in session.state.native_pending_calls if identity != call_id]
                     if node.status == "waiting_approval":
                         pending_approval = node
@@ -2716,6 +2829,7 @@ class InternalCodingEngine(CodingEngine):
                             "dependencies": sorted(failed),
                         }
                     if node and node.status in {"skipped", "rejected"}:
+                        session.dispatcher.publish_undispatched(fn_name, call_id, node.result)
                         messages.append(ToolResultMessage(content=json.dumps(node.result), tool_call_id=call_id,
                                                           caller=tc.get("caller")))
                         session.state.native_pending_calls = [
@@ -2744,7 +2858,13 @@ class InternalCodingEngine(CodingEngine):
                             break
 
                     call_spec = {"call_id": call_id, "name": fn_name, "arguments": args, "caller": tc.get("caller")}
-                    fn_output = await settled_thread(session.handle_function_call, call_spec) if adaptive_mode else session.handle_function_call(call_spec)
+                    if adaptive_mode:
+                        fn_output = await settled_thread(
+                            session.handle_function_call, call_spec,
+                            prepared_result=prepared_read.project if prepared_read and prepared_read.call else None,
+                        )
+                    else:
+                        fn_output = session.handle_function_call(call_spec)
                     op_names.append(fn_name)
                     if cancel_ev.is_set():
                         raise asyncio.CancelledError()
@@ -2759,6 +2879,8 @@ class InternalCodingEngine(CodingEngine):
                             graph.repair(failed=call_id, success_only=True)
 
                     messages.append(ToolResultMessage(content=output_str, tool_call_id=call_id, caller=tc.get("caller")))
+                    if fn_name == "consult_peer" and output_str:
+                        record_consultation_replies(json.loads(output_str))
                     if not adaptive_mode:
                         session.state.native_messages = [message.model_dump(mode="json") for message in messages]
                     session.state.native_pending_calls = [identity for identity in session.state.native_pending_calls if identity != call_id]

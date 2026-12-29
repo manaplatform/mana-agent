@@ -1,6 +1,8 @@
 """Persistence and atomic claims for existing tool queues, without a scheduler."""
 
 import json
+from threading import current_thread
+from typing import Any
 
 from mana_agent.multi_agent.core.types import QueueJobStatus
 from mana_agent.multi_agent.taskboard.deserializers import queue_job_from_dict, serialize
@@ -84,37 +86,331 @@ class ToolQueueStore:
             self.save(job)
             return job
 
-    def begin_operation(self, request):
-        key = f"{request.task_id}:{request.attempt_generation}:{request.operation_id}"
-        from hashlib import sha256
+    @staticmethod
+    def operation_key(request) -> str:
+        return f"{request.task_id}:{request.attempt_generation}:{request.operation_id}"
+
+    @staticmethod
+    def _operation_payload(request):
         from mana_agent.chat.activity import safe_text
+        from mana_agent.coding.programmatic import operation_fingerprint
+        from hashlib import sha256
         from mana_agent.services.activity_context import current_activity_context
         from mana_agent.utils.redaction import redact_secrets
+
         activity = current_activity_context()
         encoded = json.dumps(request.model_dump(mode="json"), sort_keys=True)
         digest = sha256(encoded.encode()).hexdigest()
-        sanitized = json.loads(safe_text(json.dumps(redact_secrets(request.model_dump(mode="json", exclude={"arguments"}))), None,
-                                         protected=getattr(activity, "protected_text", ())))
-        payload = {"kind": "operation", "request": sanitized, "request_digest": digest}
+        sanitized = json.loads(safe_text(
+            json.dumps(redact_secrets(request.model_dump(mode="json", exclude={"arguments"}))), None,
+            protected=getattr(activity, "protected_text", ()),
+        ))
+        return {"kind": "operation", "request": sanitized, "request_digest": digest,
+                "operation_fingerprint": operation_fingerprint(request.tool_name, request.arguments)}
+
+    @staticmethod
+    def _operation_lease(task_id: str) -> dict:
+        from mana_agent.services.activity_context import current_activity_context
+
+        activity = current_activity_context()
+        if activity is None or activity.supervisor is None:
+            return {}
+        task = activity.supervisor.get_task(task_id)
+        return {
+            "attempt_generation": task.attempt_generation,
+            "heartbeat_at": task.heartbeat_at.isoformat() if task.heartbeat_at else "",
+            "expires_at": task.lease_expires_at.isoformat() if task.lease_expires_at else "",
+            "processor": str(task.assigned_worker or ""),
+            "worker": current_thread().name,
+            "slot": activity.model_slot,
+        }
+
+    def _stage(self, conn, hub, event):
+        if hub.db is not self.db:
+            raise EvidenceConflict("Tool event requires the operation workspace database")
+        if hub.stage(conn, event):
+            self.db.after_commit(lambda: hub.notify_committed(event))
+            return event
+        return None
+
+    def _stage_job(self, conn, hub, key, payload, status):
+        if hub is None:
+            return
+        from mana_agent.multi_agent.communication.broadcast import BroadcastEvent, BroadcastScope
+
+        request = payload["request"]
+        event = BroadcastEvent(
+            event_id=f"job:{key}:{status}", producer="toolrunner",
+            task_id=request["task_id"], attempt_id=request["attempt_id"],
+            attempt_generation=request["attempt_generation"], job_id=key,
+            scope=BroadcastScope(self.db.workspace_id, request["root_task_id"],
+                                 assignment_id=request["task_id"]),
+            sequence=0, topic="tool.job", event_type=f"job.{status}",
+            correlation_id=request["tool_call_id"], causation_id=request["decision_id"],
+            priority="default" if status in {"ready", "claimed", "running"} else "terminal",
+            revision=request.get("registration_revision") or "", payload_ref="",
+            owner=request["requested_by_agent_id"], status=status,
+            required_grant=request["authorization_scope"],
+            payload={"tool": request["tool_name"], "worker": request["agent_id"],
+                     "lease": payload.get("lease", {}), "parent_task_id": request["parent_task_id"],
+                     "reason": payload.get("termination_reason", "")},
+        )
+        self._stage(conn, hub, event)
+
+    def _insert_operation(self, conn, key, request, payload, status):
+        prior = conn.execute("SELECT payload FROM tool_queue_jobs WHERE job_id=?", (key,)).fetchone()
+        if prior:
+            saved = json.loads(prior["payload"])
+            if saved.get("request_digest") != payload["request_digest"]:
+                raise EvidenceConflict("Operation identity already has different arguments")
+            raise EvidenceConflict("Operation already admitted; reconcile its durable state before replay")
+        conn.execute(
+            "INSERT INTO tool_queue_jobs(job_id,task_id,fingerprint,status,worker_id,payload,kind) VALUES (?,?,?,?,?,?,?)",
+            (key, request.task_id, request.tool_call_id, status, request.agent_id, json.dumps(payload), "operation"),
+        )
+
+    def submit_operation(self, request, *, broadcast_hub=None):
+        key = self.operation_key(request)
+        payload = self._operation_payload(request)
         with self.db.transaction() as conn:
-            prior = conn.execute("SELECT status,payload FROM tool_queue_jobs WHERE job_id=?", (key,)).fetchone()
-            if prior:
-                saved = json.loads(prior["payload"])
-                if saved.get("request_digest") != payload["request_digest"]:
-                    raise EvidenceConflict("Operation identity already has different arguments")
-                raise EvidenceConflict("Operation already dispatched; reconcile its durable result before replay")
-            conn.execute("INSERT INTO tool_queue_jobs(job_id,task_id,fingerprint,status,worker_id,payload,kind) VALUES (?,?,?,?,?,?,?)",
-                         (key, request.task_id, request.tool_call_id, "running", request.agent_id, json.dumps(payload), "operation"))
+            self._insert_operation(conn, key, request, payload, "ready")
+            self._stage_job(conn, broadcast_hub, key, payload, "ready")
         return key
 
-    def finish_operation(self, key, result):
+    def _advance_operation(self, request, previous, status, *, broadcast_hub=None):
+        key = self.operation_key(request)
+        expected = self._operation_payload(request)
         with self.db.transaction() as conn:
-            row = conn.execute("SELECT payload FROM tool_queue_jobs WHERE job_id=?", (key,)).fetchone()
+            row = conn.execute(
+                "SELECT payload FROM tool_queue_jobs WHERE kind='operation' AND job_id=? AND status=? AND worker_id=?",
+                (key, previous, request.agent_id),
+            ).fetchone()
+            if row is None:
+                raise EvidenceConflict(f"Operation has no current {previous} claim")
             payload = json.loads(row["payload"])
+            if payload["request_digest"] != expected["request_digest"]:
+                raise EvidenceConflict("Operation claim differs from its admitted request")
+            payload["lease"] = self._operation_lease(request.task_id)
+            if status == "running":
+                from datetime import datetime, timezone
+
+                payload["started_at"] = datetime.now(timezone.utc).isoformat()
+            claim = conn.execute(
+                "UPDATE tool_queue_jobs SET status=?,payload=?,row_version=row_version+1 "
+                "WHERE job_id=? AND status=? AND worker_id=?",
+                (status, json.dumps(payload), key, previous, request.agent_id),
+            )
+            if claim.rowcount != 1:
+                raise EvidenceConflict("Another worker already claimed the admitted operation")
+            self._stage_job(conn, broadcast_hub, key, payload, status)
+        return key
+
+    def claim_operation(self, request, *, broadcast_hub=None):
+        return self._advance_operation(request, "ready", "claimed", broadcast_hub=broadcast_hub)
+
+    def refresh_operation_leases(self, task):
+        """Project a successful supervisor renewal onto its still-owned job rows."""
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                "SELECT job_id,payload FROM tool_queue_jobs WHERE task_id=? AND kind='operation' "
+                "AND status IN ('claimed','running')", (task.task_id,),
+            ).fetchall()
+            for row in rows:
+                payload = json.loads(row["payload"])
+                request = payload["request"]
+                if (request["attempt_id"], request["attempt_generation"]) != (task.attempt_id, task.attempt_generation):
+                    continue
+                lease = payload.get("lease")
+                if not lease or lease["heartbeat_at"] >= task.heartbeat_at.isoformat():
+                    continue
+                lease.update(heartbeat_at=task.heartbeat_at.isoformat(), expires_at=task.lease_expires_at.isoformat())
+                conn.execute(
+                    "UPDATE tool_queue_jobs SET payload=?,row_version=row_version+1 WHERE job_id=?",
+                    (json.dumps(payload), row["job_id"]),
+                )
+
+    def operation_status(self, task_id, *, now):
+        """Bounded activity projection. Never expose arguments or lease credentials."""
+        from datetime import datetime
+
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT job_id,status,payload FROM tool_queue_jobs WHERE task_id=? AND kind='operation' "
+                "ORDER BY status IN ('ready','claimed','running','waiting_approval') DESC, rowid DESC LIMIT 64",
+                (task_id,),
+            ).fetchall()
+        jobs = []
+        for row in rows:
+            payload = json.loads(row["payload"])
+            request, lease = payload["request"], payload.get("lease") or {}
+            result = payload.get("result") or {}
+            heartbeat = lease.get("heartbeat_at")
+            jobs.append({
+                "job_id": row["job_id"], "status": row["status"], "operation": request["tool_name"],
+                "owner": request["requested_by_agent_id"], "worker": request["agent_id"],
+                "executor": lease.get("worker"), "slot": lease.get("slot"),
+                "attempt_generation": request["attempt_generation"],
+                "started_at": result.get("started_at") or payload.get("started_at"),
+                "duration_ms": result.get("duration_ms"), "lease_expires_at": lease.get("expires_at"),
+                "heartbeat_age_ms": max(0, round((now - datetime.fromisoformat(heartbeat)).total_seconds() * 1000))
+                if heartbeat and row["status"] in {"claimed", "running"} else None,
+                "blocked_reason": "approval" if row["status"] == "waiting_approval" else
+                                  payload.get("termination_reason", ""),
+            })
+        return jobs
+
+    def begin_operation(self, request, *, queued=False, broadcast_hub=None):
+        if queued:
+            return self._advance_operation(request, "claimed", "running", broadcast_hub=broadcast_hub)
+        key = self.operation_key(request)
+        payload = self._operation_payload(request)
+        with self.db.transaction() as conn:
+            self._insert_operation(conn, key, request, payload, "running")
+        return key
+
+    def abandon_unstarted_operation(self, request, *, reason, broadcast_hub=None):
+        # Claimed jobs can already be crossing the supervisor action boundary.
+        # Only the undispatched ready state is safe to retire without reconciliation.
+        key = self.operation_key(request)
+        expected = self._operation_payload(request)
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT payload FROM tool_queue_jobs WHERE job_id=? AND kind='operation' AND status='ready'",
+                (key,),
+            ).fetchone()
+            if row is None:
+                return
+            payload = json.loads(row["payload"])
+            if payload["request_digest"] != expected["request_digest"]:
+                raise EvidenceConflict("Abandonment differs from the admitted operation")
+            payload["termination_reason"] = reason
+            conn.execute(
+                "UPDATE tool_queue_jobs SET status='cancelled',payload=?,row_version=row_version+1 "
+                "WHERE job_id=? AND status='ready'", (json.dumps(payload), key),
+            )
+            self._stage_job(conn, broadcast_hub, key, payload, "cancelled")
+
+    def recovery_operation(self, task_id: str, call_id: str, *,
+                           first_generation: int, current_generation: int) -> dict | None:
+        """Resolve the latest retired receipt for an exact provider call."""
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT job_id,status,payload FROM tool_queue_jobs WHERE task_id=? AND kind='operation' AND fingerprint=?",
+                (task_id, call_id),
+            ).fetchall()
+        candidates = {}
+        for row in rows:
+            payload = json.loads(row["payload"])
+            generation = payload["request"]["attempt_generation"]
+            if not first_generation <= generation < current_generation:
+                continue
+            if generation in candidates:
+                raise EvidenceConflict("Multiple retired operations claim the same native tool call")
+            candidates[generation] = {**payload, "job_key": row["job_id"], "status": row["status"]}
+        if not candidates:
+            return None
+        return candidates[max(candidates)]
+
+    def expire_unstarted_operation(self, row: dict, *, current_generation: int, broadcast_hub=None) -> None:
+        request = row["request"]
+        if request["attempt_generation"] >= current_generation or row["status"] not in {"ready", "claimed"}:
+            raise EvidenceConflict("Only a retired, unstarted operation can expire")
+        key = row["job_key"]
+        with self.db.transaction() as conn:
+            prior = conn.execute(
+                "SELECT payload FROM tool_queue_jobs WHERE kind='operation' AND task_id=? AND job_id=? AND status=?",
+                (request["task_id"], key, row["status"]),
+            ).fetchone()
+            if prior is None:
+                raise EvidenceConflict("Retired operation changed before recovery")
+            payload = json.loads(prior["payload"])
+            if payload["request_digest"] != row["request_digest"]:
+                raise EvidenceConflict("Retired operation differs from the recovery receipt")
+            payload["termination_reason"] = "The supervisor retired the attempt before tool execution"
+            conn.execute(
+                "UPDATE tool_queue_jobs SET status='expired',payload=?,row_version=row_version+1 "
+                "WHERE job_id=? AND status=?", (json.dumps(payload), key, row["status"]),
+            )
+            self._stage_job(conn, broadcast_hub, key, payload, "expired")
+
+    def finish_operation(self, key, result, *, broadcast_hub=None, sharing=None):
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT payload FROM tool_queue_jobs WHERE job_id=? AND kind='operation' AND status='running'", (key,),
+            ).fetchone()
+            if row is None:
+                return None
+            payload = json.loads(row["payload"])
+            request = payload["request"]
+            if (request["task_id"], request["operation_id"], request["attempt_generation"], request["attempt_id"]) != (
+                    result.task_id, result.operation_id, result.attempt_generation, result.attempt_id):
+                raise EvidenceConflict("Tool result does not belong to the admitted operation attempt")
             payload["result"] = result.model_dump(mode="json", exclude={"result", "mutations"})
             payload["result"]["mutations"] = [item.model_dump(exclude={"diff"}) for item in result.mutations]
+            if sharing is not None:
+                payload["observation"] = sharing
             conn.execute("UPDATE tool_queue_jobs SET status=?,payload=?,row_version=row_version+1 WHERE job_id=? AND status='running'",
                          (result.status, json.dumps(payload), key))
+            if broadcast_hub is not None:
+                return self._stage_operation_result(conn, broadcast_hub, key, request, result)
+        return None
+
+    def _stage_operation_result(self, conn, hub, key, request, result):
+        from mana_agent.coding.runtime_observations import observation_grant
+        from mana_agent.multi_agent.communication.broadcast import BroadcastEvent, BroadcastScope
+
+        if hub.db is not self.db:
+            raise EvidenceConflict("Tool result broadcast requires the operation workspace database")
+        revision = str(result.result.get("source_revision") or result.result.get("revision") or "")
+        event_type = "tool.waiting_approval" if result.status == "waiting_approval" else "tool.settled"
+        artifacts = [row for row in result.output_references.get("result", ()) if row.get("reference")]
+        metadata = {
+            "receipt_key": key,
+            "tool": result.tool_name,
+            "duration_ms": result.duration_ms,
+            "started_at": result.started_at.isoformat() if result.started_at else "",
+            "ended_at": result.ended_at.isoformat() if result.ended_at else "",
+            "trace_complete": result.trace_complete,
+            "parent_task_id": result.parent_task_id,
+            "reused": bool(result.result.get("reused") or result.result.get("cache_hit")),
+            "outcome": str(result.result.get("retrieval_status") or result.result.get("search_status") or ""),
+            "result_artifacts": artifacts,
+        }
+        grant = request["authorization_scope"]
+        payload_ref = hub.stage_payload(conn, metadata, required_grant=grant) if artifacts else ""
+        event = BroadcastEvent(
+            event_id=f"tool-result:{key}",
+            producer="toolrunner",
+            task_id=result.task_id,
+            attempt_id=result.attempt_id,
+            attempt_generation=result.attempt_generation,
+            scope=BroadcastScope(self.db.workspace_id, request["root_task_id"],
+                                 assignment_id=request["task_id"], worktree_revision=revision),
+            sequence=0, topic="tool.result", event_type=event_type,
+            correlation_id=result.tool_call_id, causation_id=result.decision_id,
+            priority="default" if result.status == "waiting_approval" else "terminal",
+            revision=revision, payload_ref=payload_ref,
+            job_id=key, owner=result.requested_by_agent_id, status=result.status,
+            required_grant=observation_grant(request["root_task_id"]),
+            payload=metadata if not payload_ref else {},
+        )
+        return self._stage(conn, hub, event)
+
+    def retained_observation(self, key, *, root_task_id):
+        """Host-side lookup only. The recipient still revalidates its own access."""
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT payload FROM tool_queue_jobs WHERE kind='operation' AND job_id=?",
+                (key,),
+            ).fetchone()
+        if row is None:
+            return None
+        payload = json.loads(row["payload"])
+        request = payload.get("request") or {}
+        sharing = payload.get("observation")
+        if request.get("root_task_id") != root_task_id or not payload.get("result"):
+            return None
+        return request, payload["result"], sharing or {}
 
     def operation_receipts(self, task_id, *, limit=None):
         with self.db.connect() as conn:

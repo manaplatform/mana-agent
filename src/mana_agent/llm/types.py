@@ -87,11 +87,12 @@ class ModelResponse(BaseModel):
 
 
 class StreamEvent(BaseModel):
-    type: Literal["text.delta", "tool.arguments.delta", "tool.completed", "summary", "completed"]
+    type: Literal["text.delta", "tool.arguments.delta", "tool.finalized", "tool.completed", "summary", "completed"]
     request_id: str
     sequence: int
     item_id: str = ""
     call_id: str = ""
     name: str = ""
     delta: str = ""
+    tool_call: ToolCall | None = None
     response: ModelResponse | None = None

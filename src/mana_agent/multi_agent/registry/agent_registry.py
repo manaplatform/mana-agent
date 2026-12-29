@@ -9,8 +9,11 @@ from mana_agent.spirit.registry import default_spirit_ref
 
 
 class AgentRegistry:
-    def __init__(self, *, max_depth: int = 5, max_active_agents: int | None = None, default_main_agent_id: str | None = None) -> None:
+    def __init__(self, *, max_depth: int = 5, max_active_agents: int | None = None,
+                 default_main_agent_id: str | None = None,
+                 default_role_agent_ids: dict[AgentRole, str] | None = None) -> None:
         self._default_main_agent_id = default_main_agent_id
+        self._default_role_agent_ids = dict(default_role_agent_ids or {})
         self.max_depth = max_depth
         if max_active_agents is None:
             try:
@@ -38,7 +41,8 @@ class AgentRegistry:
             AgentRole.REVIEWER,
             AgentRole.SUMMARIZER,
         ):
-            self.register(role, parent_agent_id=main.agent_id if role == AgentRole.CODING else head.agent_id)
+            self.register(role, parent_agent_id=main.agent_id if role == AgentRole.CODING else head.agent_id,
+                          agent_id=self._default_role_agent_ids.get(role))
         self._bootstrapping_defaults = False
 
     def register(

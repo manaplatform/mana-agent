@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from mana_agent.coding.internal_engine import InternalCodingEngine
+from mana_agent.config.user_config import DEFAULT_CODING_BACKEND
 from mana_agent.batch.policy import TaskExecutionPolicy
 from mana_agent.coding.models import (
     CodingEngineMode,
@@ -39,7 +40,7 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
         *,
         repo_root: str | Path,
         working_directory: str | Path | None = None,
-        default_mode: CodingEngineMode = "external",
+        default_mode: CodingEngineMode = DEFAULT_CODING_BACKEND,
         codex_settings: CodexSettings | None = None,
         internal_engine: InternalCodingEngine | None = None,
         internal_engine_factory: Callable[[], InternalCodingEngine] | None = None,
@@ -286,7 +287,7 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
         engine.extra_tools.update(runtime.get("registered_tools", {}))
         for name in ("execution_registry", "tool_authorize", "execution_supervisor", "taskboard", "batch_manager", "batch_authorize",
                      "batch_authority", "batch_autonomous_config", "model", "provider", "model_configuration",
-                     "charge_model", "charge_tool", "coding_actor_id", "advisory_inbox",
+                     "charge_model", "charge_tool", "coding_actor_id", "advisory_inbox", "team_profile", "native_tool_workers",
                      "save_native_continuation", "validate_adaptive_completion", "review_coding", "allowed_tools",
                      "adaptive_usage_estimates_only", "resume_coding_action"):
             if name in runtime:

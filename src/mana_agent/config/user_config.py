@@ -62,6 +62,17 @@ NON_PERSISTED_SECRET_KEYS = {"MEM0_API_KEY", "SUPERMEMORY_API_KEY"}
 MANAGED_SECRET_KEYS = frozenset(NON_PERSISTED_SECRET_KEYS)
 _LEGACY_CUSTOM_CONFIG_KEYS = frozenset({"MANA_AI_PROVIDER", "OPENAI_BASE_URL", "CUSTOM_BASE_URL"})
 
+DEFAULT_CODING_BACKEND = "internal"
+DEFAULT_TEAM_RUNTIME = {
+    "MANA_ADAPTIVE_MULTI_AGENT_ENABLED": True,
+    "MANA_AGENT_CONSULTATION_ENABLED": True,
+    "MANA_AGENT_BROADCAST_ENABLED": True,
+    "MANA_CODING_SLOTS": 4,
+    "MANA_TOOLS_MODEL_SLOTS": 8,
+    "MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS": 13,
+    "MANA_AGENT_MAX_CONCURRENT_TOOLS": 8,
+}
+
 
 DEFAULT_USER_CONFIG: dict[str, Any] = {
     "MANA_CONFIG_SCHEMA_VERSION": 3,
@@ -96,13 +107,7 @@ DEFAULT_USER_CONFIG: dict[str, Any] = {
     "OPENAI_BATCH_RETRY_FAILED_REQUESTS": True,
     "OPENAI_BATCH_COST_OPTIMIZATION": True,
     "MANA_ADAPTIVE_ROUTING_ENABLED": True,
-    "MANA_ADAPTIVE_MULTI_AGENT_ENABLED": False,
-    "MANA_AGENT_CONSULTATION_ENABLED": False,
-    "MANA_AGENT_BROADCAST_ENABLED": False,
-    "MANA_CODING_SLOTS": 1,
-    "MANA_TOOLS_MODEL_SLOTS": 0,
-    "MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS": 4,
-    "MANA_AGENT_MAX_CONCURRENT_TOOLS": 8,
+    **DEFAULT_TEAM_RUNTIME,
     "MANA_CONSULTATION_MAX_ROUNDS": 1,
     "MANA_CONSULTATION_MAX_PEERS": 2,
     "MANA_CONSULTATION_DEADLINE_SECONDS": 60,
@@ -393,7 +398,7 @@ DEFAULT_USER_CONFIG: dict[str, Any] = {
         "experimental_sharing": False,
     },
     # Authoritative coding runtime: 'external' (OpenAI Codex) or 'internal' (Mana-Agent Native / Programmatic Tool Calling).
-    "MANA_CODING_BACKEND": "codex",
+    "MANA_CODING_BACKEND": DEFAULT_CODING_BACKEND,
     "MANA_CODEX_ENABLED": True,
     "MANA_CODEX_MAX_WORKERS": 2,
     "MANA_CODEX_STREAM_EVENTS": True,
@@ -408,7 +413,7 @@ DEFAULT_USER_CONFIG: dict[str, Any] = {
     "MANA_INTERNAL_MAX_TOOL_CALLS": 50,
     "MANA_TOOL_UTILITY_MODE": "shadow",
     "coding_engine": {
-        "mode": "external",
+        "mode": DEFAULT_CODING_BACKEND,
         "internal": {
             "enabled": True,
             "programmatic_tool_calling": True,
@@ -1337,6 +1342,9 @@ def load_effective_settings(*, include_env: bool = False) -> dict[str, Any]:
     """
     values = dict(DEFAULT_USER_CONFIG)
     user_values = load_user_config()
+    legacy_coding = user_values.get("coding_engine")
+    if isinstance(legacy_coding, dict) and "mode" in legacy_coding and "MANA_CODING_BACKEND" not in user_values:
+        user_values = {**user_values, "MANA_CODING_BACKEND": legacy_coding["mode"]}
     values.update(user_values)
     from mana_agent.config.provider_credentials import read_keys
 
@@ -1628,7 +1636,7 @@ def validate_config_values(values: dict[str, Any]) -> dict[str, Any]:
         cleaned["coding_engine"] = ce_settings.model_dump(mode="json")
         mode = ce_settings.mode.lower()
         if mode in {"internal", "external", "codex"}:
-            cleaned["MANA_CODING_BACKEND"] = mode
+            cleaned.setdefault("MANA_CODING_BACKEND", mode)
         if ce_settings.internal:
             cleaned["MANA_INTERNAL_CODING_ENABLED"] = ce_settings.internal.enabled
             cleaned["MANA_INTERNAL_PROGRAMMATIC_TOOL_CALLING"] = ce_settings.internal.programmatic_tool_calling
@@ -1643,7 +1651,7 @@ def validate_config_values(values: dict[str, Any]) -> dict[str, Any]:
             raise UserConfigError(
                 f"MANA_CODING_BACKEND must be 'internal', 'external', or 'codex' (got '{backend_val}')."
             )
-        cleaned["MANA_CODING_BACKEND"] = backend_val or "codex"
+        cleaned["MANA_CODING_BACKEND"] = backend_val or DEFAULT_CODING_BACKEND
     for name in (
         "MANA_MODEL_MAIN",
         "MANA_MODEL_HEAD_DECISION",

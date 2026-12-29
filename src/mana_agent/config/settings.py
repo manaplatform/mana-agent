@@ -7,7 +7,7 @@ from typing import Any, Literal
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from mana_agent.config.user_config import settings_source_for_pydantic
+from mana_agent.config.user_config import DEFAULT_CODING_BACKEND, DEFAULT_TEAM_RUNTIME, settings_source_for_pydantic
 
 
 MANA_ROOT_DIRNAME = ".mana"
@@ -313,21 +313,23 @@ class Settings(BaseSettings):
         default=False, alias="MANA_ROUTING_MULTI_AGENT_ENABLED"
     )
     mana_adaptive_multi_agent_enabled: bool = Field(
-        default=False, alias="MANA_ADAPTIVE_MULTI_AGENT_ENABLED"
+        default=DEFAULT_TEAM_RUNTIME["MANA_ADAPTIVE_MULTI_AGENT_ENABLED"], alias="MANA_ADAPTIVE_MULTI_AGENT_ENABLED"
     )
     mana_agent_consultation_enabled: bool = Field(
-        default=False, alias="MANA_AGENT_CONSULTATION_ENABLED"
+        default=DEFAULT_TEAM_RUNTIME["MANA_AGENT_CONSULTATION_ENABLED"], alias="MANA_AGENT_CONSULTATION_ENABLED"
     )
     mana_agent_broadcast_enabled: bool = Field(
-        default=False, alias="MANA_AGENT_BROADCAST_ENABLED"
+        default=DEFAULT_TEAM_RUNTIME["MANA_AGENT_BROADCAST_ENABLED"], alias="MANA_AGENT_BROADCAST_ENABLED"
     )
-    mana_coding_slots: int = Field(default=1, alias="MANA_CODING_SLOTS")
-    mana_tools_model_slots: int = Field(default=0, alias="MANA_TOOLS_MODEL_SLOTS")
+    mana_coding_slots: int = Field(default=DEFAULT_TEAM_RUNTIME["MANA_CODING_SLOTS"], alias="MANA_CODING_SLOTS")
+    mana_tools_model_slots: int = Field(
+        default=DEFAULT_TEAM_RUNTIME["MANA_TOOLS_MODEL_SLOTS"], alias="MANA_TOOLS_MODEL_SLOTS",
+    )
     mana_agent_max_concurrent_model_calls: int = Field(
-        default=4, alias="MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS"
+        default=DEFAULT_TEAM_RUNTIME["MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS"], alias="MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS"
     )
     mana_agent_max_concurrent_tools: int = Field(
-        default=8, alias="MANA_AGENT_MAX_CONCURRENT_TOOLS"
+        default=DEFAULT_TEAM_RUNTIME["MANA_AGENT_MAX_CONCURRENT_TOOLS"], alias="MANA_AGENT_MAX_CONCURRENT_TOOLS"
     )
     mana_consultation_max_rounds: int = Field(default=1, alias="MANA_CONSULTATION_MAX_ROUNDS")
     mana_consultation_max_peers: int = Field(default=2, alias="MANA_CONSULTATION_MAX_PEERS")
@@ -621,7 +623,7 @@ class Settings(BaseSettings):
     )
     # Authoritative coding runtime: Codex (external) or Mana-Agent native (internal).
     mana_coding_backend: str = Field(
-        default="codex",
+        default=DEFAULT_CODING_BACKEND,
         alias="MANA_CODING_BACKEND",
         description="Authoritative coding runtime: 'external' (OpenAI Codex) or 'internal' (Mana-Agent native with Programmatic Tool Calling).",
     )

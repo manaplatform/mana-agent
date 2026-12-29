@@ -47,6 +47,42 @@ def test_native_reads_whole_files_and_returns_exact_bounded_ranges(tmp_path, new
     assert not read("alias.py")["ok"]
 
 
+@pytest.mark.parametrize("case", ["exact", "wrong_review", "changed_call", "changed_prefix", "missing_result"])
+def test_reconcile_late_mission_review_preserves_provider_receipt(case):
+    from mana_agent.coding.native_recovery import reconcile_late_mission_review
+    from mana_agent.llm.engine import _conversation_fingerprint
+    from mana_agent.llm.messages import AssistantMessage, SystemMessage, ToolResultMessage, UserMessage
+    from mana_agent.llm.types import ContinuationState
+
+    prefix = [SystemMessage("policy"), UserMessage("goal")]
+    assistant = AssistantMessage(tool_calls=[
+        {"id": "first", "name": "git_status", "args": {}},
+        {"id": "second", "name": "git_branch", "args": {}},
+    ])
+    review = UserMessage("Main coding review (CONTINUE): Check the current branch.")
+    results = [ToolResultMessage(content="{}", tool_call_id=call.id) for call in assistant.tool_calls]
+    receipt = ContinuationState(provider="openai", model="fixture", endpoint="responses", message_count=3,
+                                message_fingerprint=_conversation_fingerprint([*prefix, assistant]))
+    saved = {"native_continuation": receipt.model_dump(mode="json"), "native_pending_calls": [],
+             "native_messages": [m.model_dump(mode="json") for m in [*prefix, review, assistant, *results]]}
+    decisions = [{"point": "mission", "decision": {"summary": "Check the current branch.", "action": "CONTINUE"}}]
+    if case == "wrong_review":
+        decisions[0]["decision"]["summary"] = "Different review."
+    if case == "changed_call":
+        saved["native_messages"][3]["tool_calls"][0]["name"] = "read_file"
+    if case == "changed_prefix":
+        saved["native_messages"][1]["content"] = "different goal"
+    if case == "missing_result":
+        saved["native_messages"].pop()
+    repaired = reconcile_late_mission_review(saved, decisions)
+    if case == "exact":
+        assert repaired["native_continuation"] == saved["native_continuation"]
+        assert repaired["native_messages"] == [m.model_dump(mode="json") for m in [*prefix, assistant, *results, review]]
+        assert reconcile_late_mission_review(repaired, decisions) is repaired
+    else:
+        assert repaired is saved
+
+
 def test_native_resume_adds_refreshed_evidence_to_saved_history(tmp_path):
     class Model:
         async def generate(self, messages, *, continuation):

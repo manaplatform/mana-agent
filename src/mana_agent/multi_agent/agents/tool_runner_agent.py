@@ -511,7 +511,7 @@ class ToolRunnerAgent:
             workspace_root=str(self.authority.workspace.worktree_path.resolve()), timeout_seconds=timeout_seconds,
             deadline=datetime.now(timezone.utc) + timedelta(seconds=timeout_seconds), cancellation_id=execution_id)
 
-    def execute(self, request: ToolOperationRequest, implementation: Callable[[dict[str, Any]], dict[str, Any]]) -> ToolOperationResult:
+    def _validate_request(self, request: ToolOperationRequest) -> OperationPolicy:
         a = self.authority
         policy = a.policies.get(request.tool_name)
         registration = a.registrations.get(request.tool_name)
@@ -613,6 +613,81 @@ class ToolRunnerAgent:
                     for item in value:
                         validate_paths(item)
             validate_paths(request.arguments)
+        return policy
+
+    def observation_authority_is_current(self) -> bool:
+        from mana_agent.repository_evidence.tasks import validate_assignment
+
+        authority = self.authority
+        if authority.taskboard is None or authority.activity is None:
+            return False
+        node = authority.registry.agents.get(authority.actor_id)
+        if node is None or node.state == AgentState.DONE or node.role != AgentRole.CODING:
+            return False
+        with authority.activity.publication():
+            validate_assignment(authority.taskboard, authority.task_id, expected=authority.coding_assignment)
+            task = authority.taskboard.get_task(authority.task_id)
+            return authority.actor_id in {task.owner_agent_id, *task.assigned_agent_ids, *task.assigned_subagent_ids}
+
+    def producer_observation_is_current(self, request: dict[str, Any]) -> bool:
+        authority = self.authority
+        context = authority.activity
+        if context is None or context.supervisor is None:
+            return False
+        record = context.supervisor.store.get_task_or_none(request["task_id"])
+        if (record is None or record.attempt_id != request["attempt_id"]
+                or record.attempt_generation != request["attempt_generation"] or record.cancellation_status):
+            return False
+        task = authority.taskboard.store.repository.get_task_or_none(request["task_id"])
+        actor = request["requested_by_agent_id"]
+        return bool(task and task.root_task_id == context.root_task_id and
+                    actor in {task.owner_agent_id, *task.assigned_agent_ids, *task.assigned_subagent_ids})
+
+    def validate_observation_recipient(self, producer_request: dict[str, Any], arguments: dict[str, Any],
+                                       *, source_content: bool = True) -> None:
+        if not self.observation_authority_is_current():
+            raise ExecutionAuthorityError("Observation recipient lost its Coding assignment")
+        request = self.request(producer_request["tool_name"], arguments,
+                               call_id=producer_request["tool_call_id"], decision_id=producer_request["decision_id"],
+                               invocation_mode=producer_request["invocation_mode"])
+        if (request.tool_identity != producer_request["tool_identity"]
+                or request.registration_revision != producer_request["registration_revision"]):
+            raise ExecutionAuthorityError("Observation was produced under another tool registration")
+        policy = self._validate_request(request)
+        if source_content and (not policy.repository or policy.effect != "read_only"):
+            raise ExecutionAuthorityError("Observation is outside the permitted source read capabilities")
+
+    def submit_job(self, request: ToolOperationRequest) -> str:
+        """Register authorized work before it competes for a worker."""
+        from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+        authority = self.authority
+        self._validate_request(request)
+        context = authority.activity
+        if context is None or authority.taskboard is None:
+            raise ExecutionAuthorityError("Native tool jobs require a supervised TaskBoard assignment")
+        running = RunningOperation(request, authority, self)
+        running.validate_live()
+        store = ToolQueueStore(authority.taskboard.store.db)
+        with context.publication():
+            key = store.submit_operation(request, broadcast_hub=context.broadcast_hub)
+        running.emit("tool.requested", status="queued")
+        return key
+
+    def abandon_job(self, request: ToolOperationRequest) -> None:
+        from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+        context = self.authority.activity
+        ToolQueueStore(self.authority.taskboard.store.db).abandon_unstarted_operation(
+            request, reason="Operation could not start under its admitted authority",
+            broadcast_hub=context.broadcast_hub,
+        )
+
+    def execute(self, request: ToolOperationRequest, implementation: Callable[[dict[str, Any]], dict[str, Any]],
+                *, queued: bool = False) -> ToolOperationResult:
+        a = self.authority
+        context = a.activity
+        policy = self._validate_request(request)
         fingerprint = hashlib.sha256(json.dumps(
             {"tool": request.tool_name, "arguments": request.arguments}, sort_keys=True, default=str,
         ).encode()).hexdigest()
@@ -644,12 +719,26 @@ class ToolRunnerAgent:
             running = RunningOperation(request, a, self)
             with running.scope():
                 running.validate_live()
-                running.emit("tool.requested", status="queued")
-                lock = _LOCKS.workspace_lock(request.workspace_root, validate=running.validate_live) if policy.repository and policy.effect != "read_only" and not a.externally_locked else nullcontext()
+                if queued:
+                    from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+                    store = ToolQueueStore(a.taskboard.store.db)
+                    with context.publication():
+                        store.claim_operation(request, broadcast_hub=context.broadcast_hub)
+                else:
+                    running.emit("tool.requested", status="queued")
+                lock = nullcontext()
+                file_path = ""
+                if policy.repository and policy.effect != "read_only" and not a.externally_locked:
+                    file_path = self._scoped_edit_path(request) if queued and policy.effect == "mutation" else ""
+                    lock = _LOCKS.workspace_lock(request.workspace_root, validate=running.validate_live,
+                                                 file_path=file_path)
                 with lock:
                     running.validate_live()
+                    if file_path and self._scoped_edit_path(request) != file_path:
+                        raise ExecutionAuthorityError("The selected file changed its lock scope before execution")
                     try:
-                        result = self._execute(running, implementation, policy, fingerprint)
+                        result = self._execute(running, implementation, policy, fingerprint, queued=queued)
                     except Exception as exc:
                         running.emit("tool.interrupted", status="interrupted", error=safe_text(str(exc), protected=running.protected),
                             termination_reason="Execution stopped; reconcile any durable action receipt before retry")
@@ -660,7 +749,30 @@ class ToolRunnerAgent:
                 self.results[request.tool_call_id] = (fingerprint, result)
             return result
 
-    def _execute(self, operation: RunningOperation, implementation, policy, fingerprint: str) -> ToolOperationResult:
+    def _scoped_edit_path(self, request: ToolOperationRequest) -> str:
+        """Only canonical, existing, single-link files admit concurrent native edits."""
+        from mana_agent.tool_runtime.providers import builtin_tools
+
+        if (request.tool_name not in {"write_file", "edit_file", "multi_edit_file"}
+                or self.authority.registrations.get(request.tool_name) is not builtin_tools().resolve(request.tool_name)):
+            return ""
+        root = Path(request.workspace_root)
+        path = request.arguments.get("path")
+        if not isinstance(path, str) or not path:
+            return ""
+        target = root / path
+        try:
+            if target.resolve() != target or not target.is_relative_to(root):
+                return ""
+            info = target.stat()
+        except (OSError, ValueError):
+            return ""
+        if not S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return ""
+        return str(target).casefold()
+
+    def _execute(self, operation: RunningOperation, implementation, policy, fingerprint: str,
+                 *, queued: bool = False) -> ToolOperationResult:
         from mana_agent.execution_supervisor.models import ActionRequestState, SideEffectClassification
         request, context = operation.request, self.authority.activity
         observe_mutations = policy.effect == "mutation" or (
@@ -670,6 +782,18 @@ class ToolRunnerAgent:
             )
         )
         root = Path(request.workspace_root)
+        share_args = None
+        source_before = None
+        if context is not None and context.broadcast_hub is not None and policy.repository and policy.effect == "read_only":
+            from mana_agent.coding.runtime_observations import literal_source_versions
+            from mana_agent.utils.redaction import redact_secrets
+
+            candidate = json.dumps(request.arguments, ensure_ascii=False, sort_keys=True)
+            clean = safe_text(json.dumps(redact_secrets(request.arguments), ensure_ascii=False, sort_keys=True),
+                              limit=None, protected=operation.protected)
+            if candidate == clean:
+                share_args = request.arguments
+                source_before = literal_source_versions(root, request.tool_name, share_args)
         source_candidates = policy.repository and policy.effect == "command" and (root / ".git").exists()
         before = FileSnapshot()
         baseline_error = None
@@ -722,7 +846,9 @@ class ToolRunnerAgent:
             from mana_agent.repository_evidence.tool_queue import ToolQueueStore
             queue_store = ToolQueueStore(self.authority.taskboard.store.db)
             with context.publication() if context else nullcontext():
-                operation_key = queue_store.begin_operation(request)
+                operation_key = queue_store.begin_operation(
+                    request, queued=queued, broadcast_hub=context.broadcast_hub if context and queued else None,
+                )
         raw: dict[str, Any]
         execution_started = False
         try:
@@ -822,7 +948,7 @@ class ToolRunnerAgent:
             if raw.get(channel) and not operation.offsets.get(channel) and not operation.public.get("child_operation_ids"):
                 operation.retain(channel, str(raw[channel]))
         public_result = _public_value(raw, operation.protected)
-        if request.tool_name != "context_read_artifact":
+        if request.tool_name not in {"context_read_artifact", "retrieve_repository_evidence"}:
             operation.retain("result", json.dumps(public_result, ensure_ascii=False, default=str))
         result = ToolOperationResult(tool_call_id=request.tool_call_id, operation_id=request.operation_id,
             operation_attempt_id=request.operation_attempt_id, task_id=request.task_id, attempt_id=request.attempt_id,
@@ -899,9 +1025,14 @@ class ToolRunnerAgent:
         result.trace_complete = operation.trace_complete
         result.result["execution"] = result.model_dump(mode="json", exclude={"result", "mutations"})
         result.result["mutations"] = _public_value([m.model_dump() for m in mutations], operation.protected)
+        broadcast_hub = context.broadcast_hub if context else None
         if queue_store is not None and request.tool_name != "retrieve_repository_evidence":
+            sharing = None
+            if (source_before
+                    and source_before == literal_source_versions(root, request.tool_name, share_args)):
+                sharing = {"arguments": share_args, "source_versions": source_before}
             with context.publication() if context else nullcontext():
-                queue_store.finish_operation(operation_key, result)
+                queue_store.finish_operation(operation_key, result, broadcast_hub=broadcast_hub, sharing=sharing)
         from mana_agent.repository_evidence.observations import FILE_EVIDENCE_READS
 
         managed_evidence = self.authority.taskboard is not None and context is not None and context.attempt_id
@@ -933,9 +1064,16 @@ class ToolRunnerAgent:
                     )
                     logger.warning("Could not record repository evidence for %s", request.operation_id)
         if request.tool_name == "retrieve_repository_evidence":
+            settled_body = {key: value for key, value in result.result.items() if key not in {"execution", "mutations"}}
+            operation.retain("result", json.dumps(settled_body, ensure_ascii=False, default=str))
+            result.output_references = operation.references
+            result.retained_bytes = operation.retained_bytes
+            result.omitted_bytes = operation.omitted_bytes
+            result.trace_complete = operation.trace_complete
+            result.result["execution"] = result.model_dump(mode="json", exclude={"result", "mutations"})
             if queue_store is not None:
                 with context.publication() if context else nullcontext():
-                    queue_store.finish_operation(operation_key, result)
+                    queue_store.finish_operation(operation_key, result, broadcast_hub=broadcast_hub)
             coverage = result.result.get("coverage", {})
             operation.emit("repository.retrieval", status=status,
                 retrieval={**result.result.get("retrieval_metrics", {}),

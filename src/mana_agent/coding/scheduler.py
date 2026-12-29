@@ -33,9 +33,10 @@ import posixpath
 import re
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterable, Sequence
-from contextvars import ContextVar
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial
@@ -52,6 +53,101 @@ DEFAULT_READY_POLICY = "fifo"
 _CACHE_MAX_ENTRIES = 256
 _SHELL_TOOLS = {"run_command", "run_script_once", "shell"}
 _SCHEDULABLE_SHELL_READS = {"cat", "head", "ls", "pwd", "stat", "tail", "wc"}
+_native_tool_worker: ContextVar[object | None] = ContextVar("native_tool_worker", default=None)
+
+
+class NativeToolWorkers:
+    """Gateway-owned capacity for already selected deterministic operations."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self._pool = ThreadPoolExecutor(max_workers=limit, thread_name_prefix="mana-native-tool")
+        self._lock = threading.Lock()
+        self._queued = 0
+        self._active = 0
+        self._peak = 0
+        self._outcomes = Counter()
+        self._queue_delay = 0.0
+        self._dispatch_idle = 0.0
+        self._dispatch_idle_at = None
+
+    def _observe_capacity(self, now):
+        if self._dispatch_idle_at is not None:
+            self._dispatch_idle += now - self._dispatch_idle_at
+        self._dispatch_idle_at = now if self._queued and self._active < self.limit else None
+
+    def submit(self, operation):
+        context = copy_context()
+        enqueued = time.monotonic()
+
+        def execute():
+            with self._lock:
+                self._queued -= 1
+                self._active += 1
+                self._peak = max(self._peak, self._active)
+                now = time.monotonic()
+                self._queue_delay += now - enqueued
+                self._observe_capacity(now)
+            token = _native_tool_worker.set(self)
+            status, reused = "interrupted", False
+            try:
+                result = operation()
+                status = getattr(result, "status", "success")
+                body = getattr(result, "result", {})
+                reused = bool(isinstance(body, dict) and (body.get("reused") or body.get("cache_hit")))
+                return result
+            finally:
+                _native_tool_worker.reset(token)
+                with self._lock:
+                    self._active -= 1
+                    self._outcomes[status] += 1
+                    if reused:
+                        self._outcomes["reused"] += 1
+                    self._observe_capacity(time.monotonic())
+
+        with self._lock:
+            self._queued += 1
+            self._observe_capacity(time.monotonic())
+            try:
+                future = self._pool.submit(context.run, execute)
+            except RuntimeError:
+                self._queued -= 1
+                self._observe_capacity(time.monotonic())
+                raise
+
+        def cancelled(future):
+            if future.cancelled():
+                with self._lock:
+                    self._queued -= 1
+                    self._outcomes["cancelled_before_start"] += 1
+                    self._observe_capacity(time.monotonic())
+
+        future.add_done_callback(cancelled)
+        return future
+
+    def run(self, operation):
+        if _native_tool_worker.get() is self:
+            return operation()
+        return self.submit(operation).result()
+
+    def status(self) -> dict[str, int]:
+        with self._lock:
+            return {"limit": self.limit, "queued": self._queued, "active": self._active, "peak": self._peak}
+
+    def diagnostics(self) -> dict[str, Any]:
+        with self._lock:
+            self._observe_capacity(time.monotonic())
+            return {
+                "limit": self.limit, "queued": self._queued, "active": self._active, "peak": self._peak,
+                "queue_delay_total_ms": round(self._queue_delay * 1000),
+                "runnable_with_free_worker_ms": round(self._dispatch_idle * 1000),
+                "outcomes": dict(self._outcomes),
+                "state": "capacity" if self._queued and self._active >= self.limit else
+                         "dispatching" if self._queued else "executing" if self._active else "idle",
+            }
+
+    def shutdown(self) -> None:
+        self._pool.shutdown(wait=True)
 
 
 class OperationKind(str, Enum):
@@ -807,6 +903,7 @@ class ParallelToolExecutor:
         ready_policy: str | None = None,
         awaiting_approval: Callable[[dict[str, Any]], bool] | None = None,
         concurrency_limit: int | None = None,
+        prepared_result: Callable[[str, dict[str, Any], str], dict[str, Any] | None] | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Execute all nodes in the DependencyGraph according to dependency order and concurrency bounds."""
         policy = ready_policy if ready_policy in READY_POLICIES else self.ready_policy
@@ -913,7 +1010,10 @@ class ParallelToolExecutor:
                         result = cached
                         is_cached = True
 
-                if retained is not None:
+                prepared = await settled_thread(prepared_result, node.tool_name, node.arguments, node.call_id) if prepared_result else None
+                if prepared is not None:
+                    result = prepared
+                elif retained is not None:
                     result = await settled_thread(
                         dispatch,
                         _cached_result=retained, _cached_source_revision=revision,
@@ -1070,17 +1170,22 @@ class ParallelToolExecutor:
             await asyncio.gather(*running_tasks, *([cancel_wait] if cancel_wait is not None else []),
                                  return_exceptions=True)
             for node in graph.nodes.values():
+                never_started = node.status in {"pending", "skipped", "rejected"} or (
+                    node.status == "cancelled" and node.result and node.result.get("executed") == 0
+                )
                 if node.result is None or node.status == "cancelled":
                     if approval_wait and node.status == "pending":
                         node.status = "deferred"
                         node.result = {"ok": False, "executed": 0, "error_code": "WAITING_FOR_APPROVAL",
                                        "error": "This call was not dispatched while an action awaits approval."}
-                        continue
-                    uncertain = node.status == "cancelled" and node.duration_ms > 0 and node.kind != OperationKind.READ
-                    node.status = "cancelled"
-                    node.result = {"ok": False, "error_code": stop_reason,
-                                   "error": "Tool group stopped before a publishable result.",
-                                   "reconciliation_required": uncertain}
+                    else:
+                        uncertain = node.status == "cancelled" and node.duration_ms > 0 and node.kind != OperationKind.READ
+                        node.status = "cancelled"
+                        node.result = {"ok": False, "error_code": stop_reason,
+                                       "error": "Tool group stopped before a publishable result.",
+                                       "reconciliation_required": uncertain}
+                if never_started and callable(getattr(dispatcher, "publish_undispatched", None)):
+                    dispatcher.publish_undispatched(node.tool_name, node.call_id, node.result)
         makespan_ms = int((time.monotonic() - started) * 1000)
         if on_event is not None and total_nodes > 1:
             on_event(

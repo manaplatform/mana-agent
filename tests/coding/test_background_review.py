@@ -1,6 +1,9 @@
 """Background Main review publishes and drains through the broadcast hub."""
 
 from threading import Event
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
 
 from mana_agent.coding.background_review import BackgroundCodingReview
 from mana_agent.coding.supervision import CodingReviewDecision
@@ -24,11 +27,11 @@ def test_background_review_publishes_and_drains_from_broadcast(tmp_path):
         review, root=tmp_path, task_id="task-1", coding_task_id="coding-1", root_task_id="task-1",
     )
     try:
-        coordinator.start("mission", {"routing_decision": {"mode": "auto"}})
+        mission = coordinator.start("mission", {"routing_decision": {"mode": "auto"}})
         assert started.wait(2)
         assert coordinator.drain() == []
         release.set()
-        coordinator.wait_advisory()
+        mission.result(timeout=2)
         drained = coordinator.drain()
         assert drained and drained[0][0] == "mission"
         assert drained[0][1].action is ContinuationAction.CONTINUE
@@ -37,3 +40,36 @@ def test_background_review_publishes_and_drains_from_broadcast(tmp_path):
         assert {event["event_type"] for event in events} >= {"review.requested", "review.decided"}
     finally:
         coordinator.close()
+
+
+@pytest.mark.parametrize("advisory", ["mission", "stalled"])
+@pytest.mark.parametrize("gate", ["completion", "sensitive_action"])
+def test_pending_broadcast_advice_never_delays_a_gate_or_shutdown(tmp_path, advisory, gate):
+    started, release = Event(), Event()
+
+    def review(point, observation):
+        if point == advisory:
+            started.set()
+            assert release.wait(8)
+        return CodingReviewDecision(
+            review_id=point, action=ContinuationAction.CONTINUE, summary="Review result", questions=(),
+        )
+
+    coordinator = BackgroundCodingReview(
+        review, root=tmp_path, task_id="root", coding_task_id="child", root_task_id="root",
+    )
+    with ThreadPoolExecutor(max_workers=1) as caller:
+        try:
+            pending = coordinator.start(advisory, {"revision": 1})
+            assert started.wait(2)
+            required = caller.submit(coordinator.wait, gate, {"revision": 1})
+            assert required.result(timeout=2).review_id == gate
+            caller.submit(coordinator.close).result(timeout=2)
+            assert not pending.done()
+        finally:
+            release.set()
+        with pytest.raises(RuntimeError, match="superseded"):
+            pending.result(timeout=2)
+    hub = hub_for(tmp_path)
+    events = hub.snapshot(BroadcastScope(hub.workspace_id, "root"))["events"]
+    assert [row["payload"]["point"] for row in events if row["event_type"] == "review.decided"] == [gate]

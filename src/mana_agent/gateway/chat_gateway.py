@@ -71,7 +71,7 @@ from mana_agent.gateway.lane_coordinator import (
     LaneCoordinatorError,
     LaneReservation,
 )
-from mana_agent.gateway.lanes import ACTIVE_LANE_STATES, LaneId, LaneTaskState, select_lane
+from mana_agent.gateway.lanes import ACTIVE_LANE_STATES, LaneId, LaneTaskState, configured_lane_contracts, select_lane
 from mana_agent.context_cost.accounting import ModelContextLimitError, TokenEstimationRequest
 from mana_agent.context_cost.models import ContextBudgetExceeded
 from mana_agent.context_cost.profiles import ModelIdentity
@@ -1301,17 +1301,31 @@ class AgentChatGateway:
             raise
         self._chat_service = self._stack.chat_service
         self._coding_agent = self._stack.coding_agent
+        from mana_agent.config.agent_broadcast import load_agent_broadcast_config
+        from mana_agent.multi_agent.core.types import AgentRole
         from mana_agent.multi_agent.registry.agent_registry import AgentRegistry
-        self._execution_registry = AgentRegistry(default_main_agent_id="main")
-        try:
-            from mana_agent.config.agent_broadcast import load_agent_broadcast_config
-            from mana_agent.multi_agent.runtime.coding_pool import CodingPool
-            if load_agent_broadcast_config().adaptive_multi_agent_enabled:
-                self._coding_pool = CodingPool(self._execution_registry)
-            else:
-                self._coding_pool = None
-        except Exception:
-            self._coding_pool = None
+        from mana_agent.multi_agent.runtime.coding_pool import CodingPool
+        self._team_profile = load_agent_broadcast_config(self.settings)
+        self._execution_registry = AgentRegistry(
+            default_main_agent_id="main", max_active_agents=self._team_profile.registry_capacity(),
+            default_role_agent_ids={AgentRole.CODING: "coding-1", AgentRole.TOOL: "tools-1"},
+        )
+        self._coding_pool = (
+            CodingPool(self._execution_registry, config=self._team_profile)
+            if self._team_profile.adaptive_multi_agent_enabled else None
+        )
+        self._native_tool_workers = None
+        self._native_model_admission = None
+        if self._team_profile.adaptive_multi_agent_enabled:
+            from mana_agent.coding.scheduler import NativeToolWorkers
+            from mana_agent.llm.admission import ModelAdmission
+
+            self._native_tool_workers = NativeToolWorkers(
+                min(self._team_profile.executor_workers, self._team_profile.max_concurrent_tools),
+            )
+            self._native_model_admission = ModelAdmission(
+                self._team_profile.max_concurrent_model_calls, self.config.lane_provider_limits,
+            )
         self._tools_orchestrator = self._stack.tools_orchestrator
         self.execution_manager = self._stack.execution_manager
         self.routing_authority = self._stack.routing_authority
@@ -1347,13 +1361,20 @@ class AgentChatGateway:
 
         self._lane_coordinator = LaneCoordinator(
             self.root,
-            contracts=self.config.lane_overrides,
+            contracts=configured_lane_contracts(self.config.lane_overrides, team_profile=self._team_profile),
             event_sink=self._event_sink,
             global_worker_limit=self.config.lane_global_worker_limit,
             provider_limits=self.config.lane_provider_limits,
             session_token_budget=self.config.lane_session_token_budget,
             global_token_budget=self.config.lane_global_token_budget,
         )
+        self._broadcast_hub = None
+        if self._team_profile.broadcast_enabled:
+            from mana_agent.multi_agent.communication.broadcast import hub_for
+
+            board_store = self._lane_coordinator.taskboard.store
+            self._broadcast_hub = hub_for(board_store.root, db=board_store.db)
+            self._broadcast_hub.recover()
         if isinstance(self.routing_authority, GatewayRoutingAuthority):
             self._lane_coordinator.execution_supervisor.routing_observer = self.routing_authority.observe_execution
             self._lane_coordinator.routing_denial_observer = self._observe_routing_denial
@@ -5083,6 +5104,8 @@ class AgentChatGateway:
             {"source": source, "session_id": session_id},
         )
         self.close_session(session_id=session_id)
+        if self._native_tool_workers is not None:
+            self._native_tool_workers.shutdown()
         self._emit_lifecycle_event(
             "runtime.shutdown.completed",
             "Runtime shutdown completed",
@@ -5103,6 +5126,12 @@ class AgentChatGateway:
 
     def inspect_task(self, task_id: str) -> dict[str, Any]:
         diagnostics = self._lane_coordinator.scheduling_diagnostics(task_id)
+        if self._native_model_admission is not None and self._native_tool_workers is not None:
+            diagnostics["native_gateway_capacity"] = {
+                "model_requests": self._native_model_admission.diagnostics(),
+                "tool_operations": self._native_tool_workers.diagnostics(),
+                "team": self._coding_pool.status() if self._coding_pool is not None else {},
+            }
         try:
             task = self._lane_coordinator.inspect_task(task_id)
         except LaneCoordinatorError:
@@ -5131,12 +5160,19 @@ class AgentChatGateway:
 
     def _task_surface(self, execution: Any) -> dict[str, Any]:
         payload = asdict(execution)
+        payload.pop("supervisor_lease_token", None)
         try:
             task = self._lane_coordinator.taskboard.get_task(
                 execution.taskboard_task_id
             )
         except KeyError:
             return payload
+        if task.mode_workflow.get("adaptive_coding") and self._native_tool_workers is not None:
+            from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+            payload["native_jobs"] = ToolQueueStore(self._lane_coordinator.taskboard.store.db).operation_status(
+                task.task_id, now=self._lane_coordinator.execution_supervisor.clock(),
+            )
         payload.update(
             {
                 "taskboard_status": task.status.value,

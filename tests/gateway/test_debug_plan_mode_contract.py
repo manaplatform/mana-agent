@@ -224,8 +224,8 @@ def test_main_coding_review_fences_a_destructive_action(coding_with_main_review,
             assert feedback["error_code"] == "MAIN_REVIEW"
             assert feedback["decision"] == "REPLAN"
             assert feedback["executed"] == 0
-            assert any(message.role == "user" and mission_summary in message.content
-                       for message in messages[messages.index(receipt) + 1:])
+            assert not any(message.role == "user" and mission_summary in message.content
+                           for message in messages[messages.index(receipt) + 1:])
 
     result = configure([
         ("apply_patch", {"patch": patch}),
@@ -428,10 +428,12 @@ def test_main_coding_review_refreshes_after_source_arrival(coding_with_main_revi
 def test_main_coding_review_rejects_stall_fields_on_mission(coding_with_main_review):
     from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
 
-    gateway, _, configure, reviews, _ = coding_with_main_review
+    gateway, workflow, configure, reviews, _ = coding_with_main_review
     mission_seen = Event()
 
     def decide(proposal):
+        if proposal["point"] == "completion":
+            return main_review(proposal, "FINALIZE")
         decision = main_review(proposal, "CONTINUE")
         if proposal["point"] == "mission":
             decision.update(directive="START_EDIT", target="app.py",
@@ -449,10 +451,91 @@ def test_main_coding_review_rejects_stall_fields_on_mission(coding_with_main_rev
         (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
         (CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Fixed and checked."}),
     ], decide, observe_history=observe_history)
-    assert result.status == "error"
-    assert "Main could not make a valid mission decision (ValidationError)" in result.message
-    assert "extra forbidden" in result.message
+    assert result.status == "success", result.message
+    state = workflow.board.get_task(result.data["task_id"]).mode_workflow
+    assert [item["point"] for item in state["main_supervision"]["decisions"]] == ["completion"]
     assert reviews and reviews[0]["point"] == "mission"
+
+
+def test_late_broadcast_review_preserves_accepted_tool_turn(coding_with_main_review, monkeypatch):
+    from mana_agent.coding.background_review import BackgroundCodingReview
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+    from mana_agent.llm.engine import _conversation_fingerprint
+    from mana_agent.llm.engine import NativeLLMEngine
+    from mana_agent.llm.capabilities import ModelProfile, observation
+    from mana_agent.llm.messages import validate_conversation
+    from mana_agent.llm.types import ContinuationState
+
+    gateway, workflow, _, _, _ = coding_with_main_review
+    release, settled = Event(), Event()
+    start = BackgroundCodingReview.start
+    calls = []
+
+    def capture(self, point, observation):
+        future = start(self, point, observation)
+        if point == "mission":
+            future.add_done_callback(lambda _: settled.set())
+        return future
+
+    monkeypatch.setattr(BackgroundCodingReview, "start", capture)
+
+    def decide(proposal):
+        if proposal["point"] == "mission":
+            assert release.wait(5)
+            return main_review(proposal, "CONTINUE", "Check the retained handler.")
+        return main_review(proposal, "FINALIZE")
+
+    class Coder:
+        async def generate(self, request):
+            messages, continuation = request.messages, request.continuation
+            validate_conversation(messages)
+            index = len(calls)
+            if continuation:
+                assert _conversation_fingerprint(messages[:continuation.message_count]) == continuation.message_fingerprint
+            if index == 0:
+                release.set()
+                assert settled.wait(5)
+                name, args = "read_file", {"path": "app.py"}
+            elif index == 1:
+                review, = [i for i, m in enumerate(messages) if "Check the retained handler." in m.content]
+                assert review > next(i for i, m in enumerate(messages) if m.tool_call_id == "call-0")
+                name, args = "write_file", {"path": "app.py", "content": "fixed\n"}
+            elif index == 2:
+                name, args = ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}
+            else:
+                name, args = CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Verified the repair."}
+            calls.append(name)
+            response = ModelResponse(tool_calls=[{"id": f"call-{index}", "name": name, "args": args}])
+            response.continuation = ContinuationState(
+                provider="openai", endpoint="responses", model="fixture", message_count=len(messages) + 1,
+                message_fingerprint=_conversation_fingerprint([*messages, response.message]),
+            )
+            return response
+
+    from mana_agent.coding.facade import UnifiedCodingAgentFacade
+    from mana_agent.coding.internal_engine import InternalCodingEngine
+
+    workflow.main_model = lambda: SimpleNamespace(
+        provider="fixture", model="main", decide_sync=lambda messages, schema: decide(json.loads(messages[-1].content)),
+    )
+    client = NativeLLMEngine(provider="openai", model="fixture", api_key="fixture",
+                             base_url="https://fixture.invalid", endpoint="responses", adapter=Coder())
+    model_profile = ModelProfile(provider="openai", model_id="fixture", facts={
+        key: observation(value, source="provider", confidence=1) for key, value in {
+            "tool_calling": True, "input_text": True, "output_text": True,
+            "context_window": 65536, "max_output_tokens": 1024,
+        }.items()
+    })
+    monkeypatch.setattr(client, "profile", lambda *args, **kwargs: model_profile)
+    gateway._coding_agent = UnifiedCodingAgentFacade(
+        repo_root=gateway.root, default_mode="internal",
+        internal_engine=InternalCodingEngine(llm_client=client, model=client.model, provider=client.provider,
+                                            programmatic_tool_calling_enabled=False),
+    )
+    result = workflow.start("session", "Fix app.py and verify the requested behavior", mode="auto", repair=True,
+                            workflow=workflow_choice())
+    assert result.status == "success", result.message
+    assert calls == ["read_file", "write_file", ISOLATED_CHECK_TOOL, CODING_RESULT_TOOL]
 
 
 def test_main_coding_review_resumes_from_settled_receipts(coding_with_main_review):

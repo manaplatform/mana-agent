@@ -223,6 +223,37 @@ def test_compressed_context_restores_retained_source():
     assert payload.get("restored_from_retained")
 
 
+def test_investigation_projection_keeps_child_order_and_restores_current_ranges_only():
+    import json
+    from mana_agent.llm.messages import ToolResultMessage
+
+    text = "value = 1234\n" * 500
+    observations = [
+        {"index": index, "tool": "read_file", "result": {
+            "ok": True, "path": f"file_{index}.py", "content": text, "start_line": 1, "end_line": 500,
+            "total_lines": 500, "sha256": "a" * 64,
+            "source_evidence": {"path": f"file_{index}.py", "sha256": "a" * 64, "excerpt": text},
+            "execution": {"operation_id": f"read-{index}", "status": "success", "duration_ms": 10},
+        }} for index in range(8)
+    ]
+    original = {"ok": True, "artifact_ref": "retained", "observations": observations}
+    projection = engineering_projection(original)
+    assert len(json.dumps(projection)) < len(json.dumps(original)) // 2
+    assert [row["index"] for row in projection["observations"]] == list(range(8))
+    assert [row["result"]["execution"]["operation_id"] for row in projection["observations"]] == [
+        f"read-{index}" for index in range(8)
+    ]
+    assert original["observations"][0]["result"]["content"] == text
+    messages, count = restore_retained_source(
+        [ToolResultMessage(content=json.dumps(projection), tool_call_id="investigate")],
+        retained_rows=[{"path": f"file_{index}.py", "sha256": digest, "start_line": 1,
+                        "end_line": 500, "content": text} for index, digest in enumerate(("a" * 64, "b" * 64))],
+    )
+    rows = json.loads(messages[0].content)["observations"]
+    assert count == 1 and rows[0]["result"]["content"] == text
+    assert "content" not in rows[1]["result"]
+
+
 def test_four_agents_coalesce_identical_source_reads(supervised_tools, monkeypatch):
     from mana_agent.repository_evidence import observations
 
@@ -266,6 +297,42 @@ def test_inflight_invalidation_does_not_repopulate_current_cache(tmp_path):
     thread.join(timeout=5)
     index.invalidate(worktree=str(tmp_path), paths=["app.py"])
     assert index.lookup(identity, 1, 1) is None
+
+
+def test_equivalent_inflight_read_is_not_replayed_after_invalidation(tmp_path, monkeypatch):
+    from concurrent.futures import Future, ThreadPoolExecutor
+    from mana_agent.coding.read_share import SharedReadCache
+
+    class ObservedFuture(Future):
+        def result(self, timeout=None):
+            joined.set()
+            return super().result(timeout)
+
+    cache = SharedReadCache()
+    started, joined, release = threading.Event(), threading.Event(), threading.Event()
+    calls = []
+    key = cache.key(name="read_file", arguments={"path": "app.py"}, scope="app.py", authorization="same",
+                    worktree=str(tmp_path), revision="one")
+    monkeypatch.setattr("mana_agent.coding.read_share.Future", ObservedFuture)
+
+    def read():
+        calls.append("physical")
+        started.set()
+        assert release.wait(5)
+        return {"ok": True, "content": "old revision"}
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        owner = pool.submit(cache.reuse_or_run, key, read)
+        try:
+            assert started.wait(5)
+            waiter = pool.submit(cache.reuse_or_run, key, read)
+            assert joined.wait(5)
+            cache.invalidate(worktree=str(tmp_path), paths=["app.py"])
+        finally:
+            release.set()
+        assert owner.result(timeout=5)["error_code"] == "STALE_SOURCE_OBSERVATION"
+        assert waiter.result(timeout=5)["error_code"] == "STALE_SOURCE_OBSERVATION"
+    assert calls == ["physical"]
 
 
 def test_external_modification_invalidates_reuse(supervised_tools):

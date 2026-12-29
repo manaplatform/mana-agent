@@ -14,10 +14,11 @@ from mana_agent.integrations.codex.event_adapter import adapt_codex_event
 from mana_agent.services.execution_event_hub import ExecutionEventHub
 
 
-def test_backend_selection_requires_codex_enabled() -> None:
-    assert resolve_coding_backend(SimpleNamespace(mana_codex_enabled=True)).backend == "codex"
-    with pytest.raises(CodingBackendConfigurationError, match="MANA_CODEX_ENABLED is false"):
-        resolve_coding_backend(SimpleNamespace(mana_codex_enabled=False))
+def test_unconfigured_backend_selects_internal() -> None:
+    assert resolve_coding_backend(SimpleNamespace(mana_codex_enabled=False)).backend == "internal"
+    with pytest.raises(CodingBackendConfigurationError, match="MANA_INTERNAL_CODING_ENABLED is false"):
+        resolve_coding_backend(SimpleNamespace(mana_internal_coding_enabled=False))
+    assert resolve_coding_backend(SimpleNamespace(mana_coding_backend="external")).backend == "external"
 
 
 def test_explicit_disabled_codex_configuration_is_rejected() -> None:

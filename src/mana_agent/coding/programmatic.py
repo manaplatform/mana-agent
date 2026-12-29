@@ -18,8 +18,11 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, Future, wait
 from contextvars import ContextVar
+from functools import partial
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from itertools import islice
 from pathlib import Path as FilePath
 from typing import Any, Sequence
@@ -32,6 +35,17 @@ from mana_agent.tools.contracts import ToolContract, coding_tool_contracts
 
 logger = logging.getLogger(__name__)
 _invocation_mode = ContextVar("coding_tool_invocation_mode", default="direct")
+_COORDINATION_TOOLS = frozenset({
+    INVESTIGATE, "repo_batch_search", "batch_search_files", "repo_batch_read", "batch_read_files",
+    "consult_peer", "analyze_tool_output",
+    "approval_request", "request_user_approval", "wait_for_approval",
+})
+
+
+@dataclass(frozen=True)
+class _PendingToolResult:
+    future: Future
+    project: Callable[[], dict[str, Any]]
 
 
 def operation_fingerprint(tool_name: str, arguments: dict[str, Any]) -> str:
@@ -179,6 +193,8 @@ class ToolExecutionDispatcher:
         self.model = model
         self.provider = provider
         self.llm = llm
+        self.native_tool_workers = None
+        self.native_observation_inbox = None
         from mana_agent.repository_evidence.observations import SOURCE_OUTPUT_BYTES
         self.source_output_bytes = SOURCE_OUTPUT_BYTES
         from mana_agent.coding.scheduler import OperationReadCache
@@ -373,6 +389,36 @@ class ToolExecutionDispatcher:
         finally:
             _invocation_mode.reset(token)
 
+    def publish_undispatched(self, name: str, call_id: str, result: dict) -> None:
+        """Publish a host decision without manufacturing a ToolRunner execution receipt."""
+        from mana_agent.coding.runtime_observations import observation_grant
+        from mana_agent.multi_agent.communication.broadcast import BroadcastEvent, BroadcastScope
+
+        activity = self.runner.authority.activity
+        if activity is None or activity.broadcast_hub is None or not activity.root_task_id:
+            return
+        hub = activity.broadcast_hub
+        reason = result.get("error_code")
+        if reason not in {"DEPENDENCY_FAILED", "WAITING_FOR_APPROVAL", "CANCELLED", "TOOL_GROUP_TIMEOUT",
+                          "SCOPED_EVIDENCE_REQUIRED", "INVALID_TOOL_DEPENDENCIES", "TOOL_NOT_AUTHORIZED",
+                          "TOOL_NOT_OFFERED", "SELECTION_CONTEXT_CHANGED", "BUDGET_EXCEEDED"}:
+            reason = "SELECTION_REJECTED"
+        status = "skipped" if reason == "DEPENDENCY_FAILED" else "blocked" if reason == "WAITING_FOR_APPROVAL" else (
+            "cancelled" if reason in {"CANCELLED", "TOOL_GROUP_TIMEOUT"} else "rejected"
+        )
+        with activity.publication():
+            hub.publish(BroadcastEvent(
+                event_id=f"tool-not-dispatched:{activity.task_id}:{activity.attempt_generation}:{call_id}",
+                producer="coding", task_id=activity.task_id, attempt_id=activity.attempt_id,
+                attempt_generation=activity.attempt_generation, owner=self.runner.authority.actor_id,
+                scope=BroadcastScope(hub.workspace_id, activity.root_task_id, assignment_id=activity.task_id),
+                sequence=0, topic="tool.result", event_type="tool.not_dispatched", priority="terminal",
+                correlation_id=call_id, causation_id=call_id, revision="", payload_ref="", status=status,
+                required_grant=observation_grant(activity.root_task_id),
+                payload={"tool": name if name in self.tool_contracts else "", "executed": 0, "reason": reason,
+                         "parent_task_id": activity.parent_task_id},
+            ))
+
     def _exact_search_sources(self, key: tuple) -> tuple:
         """A directory's matching files do not attest to the rest of its search scope."""
         from mana_agent.repository_evidence.observations import source_digest
@@ -387,7 +433,8 @@ class ToolExecutionDispatcher:
 
     def dispatch(self, tool_name: str, arguments: dict[str, Any], *, call_id: str = "",
                  _cached_result: dict[str, Any] | None = None, _cached_source_revision: str = "",
-                 approval_id: str = "") -> dict[str, Any]:
+                 approval_id: str = "", _defer: bool = False,
+                 _timeout: float | None = None) -> dict[str, Any] | _PendingToolResult:
         """Submit exactly one selected operation to the deterministic worker."""
         from mana_agent.multi_agent.agents.tool_runner_agent import ExecutionAuthorityError
         name = str(tool_name or "").replace(".", "_")
@@ -471,6 +518,25 @@ class ToolExecutionDispatcher:
                 return execute_once(selected_arguments)
             if name in self.extra_tools or tool_name in self.extra_tools:
                 return execute_once(selected_arguments)
+            if name in {"git_status", "git_diff", "git_branch", "git_log", "git_show"}:
+                from mana_agent.coding.read_share import GIT_DIFF, GIT_HISTORY, STAGED, WORKING_TREE, cache_for
+                from mana_agent.multi_agent.tools.git_tools import git_read_revision
+
+                revision = git_read_revision(self.repo_root)
+                if not revision:
+                    return execute_once(selected_arguments)
+                view = {"git_log": GIT_HISTORY, "git_show": GIT_HISTORY, "git_diff": (
+                    STAGED if selected_arguments.get("staged") else GIT_DIFF
+                )}.get(name, WORKING_TREE)
+                cache = cache_for(str(self.repo_root))
+                key = cache.key(
+                    name=name, arguments=selected_arguments, scope=str(selected_arguments.get("path") or "."),
+                    authorization=self._authorization_id(), worktree=str(self.repo_root), revision=revision,
+                    source_view=view, conversation_id=self._conversation_id(),
+                )
+                # Worktree changes can occur without an index update. Join only
+                # concurrently requested identical reads, never a previous turn.
+                return cache.reuse_or_run(key, lambda: execute_once(selected_arguments), retain=False)
             if name in {"shell", "run_command", "run_script_once"}:
                 reused_shell = self._reuse_shell_source(selected_arguments)
                 if reused_shell is not None:
@@ -484,6 +550,8 @@ class ToolExecutionDispatcher:
                 semantic_key = ("semantic", action_identity(name, selected_arguments))
                 with self._read_locks.setdefault(semantic_key, threading.Lock()):
                     if count_admitted:
+                        from mana_agent.coding.read_share import SEARCH, cache_for
+
                         versions = self._exact_search_sources(search_key)
                         identity = operation_fingerprint(name, selected_arguments)
                         with self._search_lock:
@@ -491,7 +559,24 @@ class ToolExecutionDispatcher:
                             prior = self._current_search_results.get(identity)
                             if versions and prior and versions == prior[0]:
                                 return {**prior[1], "cache_hit": True, "reused": True}
-                        result = execute_once(selected_arguments)
+                        if versions:
+                            shared = cache_for(str(self.repo_root))
+                            key = shared.key(
+                                name=name, arguments=selected_arguments, scope=",".join(path for path, _ in versions),
+                                authorization=self._authorization_id(), worktree=str(self.repo_root),
+                                revision=str(versions), source_view=SEARCH, conversation_id=self._conversation_id(),
+                            )
+
+                            def execute_current_search():
+                                result = execute_once(selected_arguments)
+                                if versions != self._exact_search_sources(search_key):
+                                    return {"ok": False, "stale": True, "error_code": "STALE_SOURCE_OBSERVATION",
+                                            "error": "The selected source changed during the search."}
+                                return result
+
+                            result = shared.reuse_or_run(key, execute_current_search)
+                        else:
+                            result = execute_once(selected_arguments)
                         if (versions and result.get("ok") and not result.get("truncated")
                                 and result.get("search_status") in {"matches", "no_matches"}
                                 and versions == self._exact_search_sources(search_key)):
@@ -530,64 +615,128 @@ class ToolExecutionDispatcher:
             if self.read_cache is None:
                 return execute_once(selected_arguments)
             return execute_once(selected_arguments)
+        def project(obtain_result):
+            try:
+                return self._project_dispatch_result(obtain_result(), name, arguments, policy.effect)
+            except (ExecutionAuthorityError, ValueError) as exc:
+                return self._dispatch_error(exc)
+
         try:
-            from mana_agent.multi_agent.agents.tool_runner_agent import model_result
-            from mana_agent.tool_runtime.gateway import invoke_admitted
+            from mana_agent.tool_runtime.gateway import invoke_admitted, schedule_admitted
+
             if not count_admitted and callable(charge):
                 charge()
-            result = invoke_admitted(self.runner, name, arguments, execute, call_id=cid, decision_id=cid,
-                timeout_seconds=float(arguments.get("timeout") or 120), invocation_mode=_invocation_mode.get())
-            if policy.effect == "mutation" or result.mutations:
-                self.invalidate_searches()
-                self.utility_observations.reset(mutated=True)
-            if result.mutations:
-                changed = [path for mutation in result.mutations for path in (mutation.path, mutation.old_path) if path]
-                try:
-                    from mana_agent.coding.read_share import invalidate_worktree
-                    invalidate_worktree(str(self.repo_root), None if any(
-                        mutation.status == "unknown" for mutation in result.mutations) else changed)
-                except Exception:
-                    pass
-            if self.read_cache is not None and result.mutations:
-                if any(mutation.status == "unknown" for mutation in result.mutations):
-                    self.read_cache.clear()
-                else:
-                    self.read_cache.invalidate_paths({
-                        path for mutation in result.mutations for path in (mutation.path, mutation.old_path) if path
-                    })
-            if self._structural_cache is not None and result.mutations:
-                if any(mutation.status == "unknown" for mutation in result.mutations):
-                    self._structural_cache.clear()
-                else:
-                    self._structural_cache.invalidate({
-                        path for mutation in result.mutations for path in (mutation.path, mutation.old_path) if path
-                    })
-            compact = getattr(self, "compact_results", False)
-            observation = model_result(result, self.runner.authority, compact=compact)
-            from mana_agent.repository_evidence.observations import exact_source_rows
-
-            for row in exact_source_rows(name, result.result):
-                if self.read_cache is not None:
-                    self.read_cache.remember_source(row)
-                self._remember_shared_source(row, tool_name=name, observation=observation)
-            if (compact and name == "repo_search" and str(arguments.get("query", "")).isidentifier()
-                    and not arguments.get("regex") and len(observation.get("matches") or ()) > 1
-                    and self.is_tool_allowed("find_symbols")):
-                observation["navigation_hint"] = (
-                    "These are text occurrences. For a declaration, use find_symbols in a matching file or "
-                    "package. Use read_symbol with the qualified name to read only its body."
-                )
-            if self.utility_mode != "disabled":
-                try:
-                    from mana_agent.tool_runtime.utility import observation_from_receipt
-
-                    payload = observation if isinstance(observation, dict) else {}
-                    self.utility_observations.observe(observation_from_receipt(name, arguments, payload))
-                except Exception:
-                    pass
-            return observation
+            scheduling = self.native_tool_workers is not None and name not in _COORDINATION_TOOLS
+            options = {"call_id": cid, "decision_id": cid,
+                       "timeout_seconds": _timeout if _timeout is not None else float(arguments.get("timeout") or 120),
+                       "invocation_mode": _invocation_mode.get()}
+            if not scheduling:
+                if _defer:
+                    raise ValueError("Batch children require deterministic worker admission")
+                return project(lambda: invoke_admitted(self.runner, name, arguments, execute, **options))
+            if _defer:
+                future = schedule_admitted(self.native_tool_workers, self.runner, name, arguments, execute,
+                                           defer=True, **options)
+                return _PendingToolResult(future, partial(project, future.result))
+            return project(lambda: schedule_admitted(
+                self.native_tool_workers, self.runner, name, arguments, execute, **options,
+            ))
         except (ExecutionAuthorityError, ValueError) as exc:
-            return {"ok": False, "error_code": "SANDBOX_VIOLATION" if self.workspace.sandbox == "readOnly" else "EXECUTION_AUTHORITY_REJECTED", "error": str(exc)}
+            return self._dispatch_error(exc)
+
+    def _dispatch_error(self, exc: Exception) -> dict[str, Any]:
+        code = "SANDBOX_VIOLATION" if self.workspace.sandbox == "readOnly" else "EXECUTION_AUTHORITY_REJECTED"
+        return {"ok": False, "error_code": code, "error": str(exc)}
+
+    def _project_dispatch_result(self, result, name, arguments, effect) -> dict[str, Any]:
+        from mana_agent.multi_agent.agents.tool_runner_agent import model_result
+
+        if effect == "mutation" or result.mutations:
+            self.invalidate_searches()
+            self.utility_observations.reset(mutated=True)
+        if result.mutations:
+            changed = [path for mutation in result.mutations for path in (mutation.path, mutation.old_path) if path]
+            try:
+                from mana_agent.coding.read_share import invalidate_worktree
+                invalidate_worktree(str(self.repo_root), None if any(
+                    mutation.status == "unknown" for mutation in result.mutations) else changed)
+            except Exception:
+                pass
+        if self.read_cache is not None and result.mutations:
+            if any(mutation.status == "unknown" for mutation in result.mutations):
+                self.read_cache.clear()
+            else:
+                self.read_cache.invalidate_paths({
+                    path for mutation in result.mutations for path in (mutation.path, mutation.old_path) if path
+                })
+        if self._structural_cache is not None and result.mutations:
+            if any(mutation.status == "unknown" for mutation in result.mutations):
+                self._structural_cache.clear()
+            else:
+                self._structural_cache.invalidate({
+                    path for mutation in result.mutations for path in (mutation.path, mutation.old_path) if path
+                })
+        compact = getattr(self, "compact_results", False)
+        observation = model_result(result, self.runner.authority, compact=compact)
+        from mana_agent.repository_evidence.observations import exact_source_rows
+
+        for row in exact_source_rows(name, result.result):
+            if self.read_cache is not None:
+                self.read_cache.remember_source(row)
+            self._remember_shared_source(row, tool_name=name, observation=observation)
+        if (compact and name == "repo_search" and str(arguments.get("query", "")).isidentifier()
+                and not arguments.get("regex") and len(observation.get("matches") or ()) > 1
+                and self.is_tool_allowed("find_symbols")):
+            observation["navigation_hint"] = (
+                "These are text occurrences. For a declaration, use find_symbols in a matching file or "
+                "package. Use read_symbol with the qualified name to read only its body."
+            )
+        if self.utility_mode != "disabled":
+            try:
+                from mana_agent.tool_runtime.utility import observation_from_receipt
+
+                payload = observation if isinstance(observation, dict) else {}
+                self.utility_observations.observe(observation_from_receipt(name, arguments, payload))
+            except Exception:
+                pass
+        return observation
+
+    def settle_children(self, calls, *, deadline: float | None = None, max_pending: int | None = None):
+        """Admit each selected child, then observe completion in settlement order."""
+        from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
+
+        parent = current_operation()
+        if parent and parent.request.deadline:
+            parent_end = time.monotonic() + (parent.request.deadline - datetime.now(timezone.utc)).total_seconds()
+            deadline = min(deadline, parent_end) if deadline is not None else parent_end
+        items = iter(enumerate(calls))
+        pending = {}
+        exhausted = False
+        queue_limit = max(1, min(max_pending if max_pending is not None else 100, 100))
+        try:
+            while not exhausted or pending:
+                while not exhausted and len(pending) < queue_limit:
+                    item = next(items, None)
+                    if item is None:
+                        exhausted = True
+                        break
+                    index, (name, arguments, call_id) = item
+                    remaining = deadline - time.monotonic() if deadline is not None else None
+                    if remaining is not None and remaining <= 0:
+                        yield index, {"ok": False, "error_code": "BATCH_DEADLINE_EXCEEDED", "executed": 0}
+                        continue
+                    child = self.dispatch(name, arguments, call_id=call_id, _defer=True, _timeout=remaining)
+                    if isinstance(child, _PendingToolResult):
+                        pending[child.future] = (index, child.project)
+                    else:
+                        yield index, child
+                if pending:
+                    completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in completed:
+                        index, project = pending.pop(future)
+                        yield index, project()
+        finally:
+            wait(pending)
 
     def execute_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """Execute a tool locally and return a JSON-serializable dict (alias for dispatch)."""
@@ -610,12 +759,11 @@ class ToolExecutionDispatcher:
     def _authorization_id(self) -> str:
         from mana_agent.coding.read_share import authorization_identity
 
-        actor = ""
-        if self.runner is not None:
-            actor = str(getattr(self.runner.authority, "actor_id", "") or "")
+        activity = getattr(getattr(self.runner, "authority", None), "activity", None)
         return authorization_identity(
             worktree=str(self.repo_root), sandbox=str(self.workspace.sandbox or ""),
-            scope=self._authorization_scope(), conversation_id=self._conversation_id(), actor_id="",
+            scope=self._authorization_scope(), conversation_id=self._conversation_id(),
+            root_task_id=getattr(activity, "root_task_id", "") or self.task_id,
         )
 
     def _source_identity(self, path: str, *, source_view: str = "working_tree"):
@@ -692,7 +840,8 @@ class ToolExecutionDispatcher:
                 continue
             index.note_delta({**payload, "worktree": str(self.repo_root), "authorization_scope": authorization})
 
-    def _remember_shared_source(self, row: dict, *, tool_name: str, observation: dict | None = None) -> None:
+    def _remember_shared_source(self, row: dict, *, tool_name: str, observation: dict | None = None,
+                                publish: bool = True) -> None:
         from mana_agent.coding.read_share import SourceObservation, WORKING_TREE, path_authorized
         from mana_agent.repository_evidence.observations import source_revision
 
@@ -754,6 +903,8 @@ class ToolExecutionDispatcher:
         symbol = stamp.get("symbol") or row.get("symbol")
         if isinstance(symbol, str) and symbol and not empty:
             index.remember_symbol(identity, symbol, stored.start_line, stored.end_line)
+        if not publish:
+            return
         try:
             from mana_agent.multi_agent.communication.broadcast import publish_board_change
             activity = getattr(getattr(self.runner, "authority", None), "activity", None)
@@ -794,6 +945,8 @@ class ToolExecutionDispatcher:
                 if reused is not None:
                     return reused
             version = selected_file_versions(self.repo_root, paths) if paths else None
+            if version is None:
+                return execute_once(arguments)
             shared = cache_for(str(self.repo_root))
             share_key = shared.key(
                 name=name, arguments=arguments, scope=",".join(paths) or ".",
@@ -810,8 +963,10 @@ class ToolExecutionDispatcher:
                     if cached is not None:
                         return {**cached, "cache_hit": True, "reused": True}
                 result = execute_once(arguments)
-                if (self.read_cache is not None and version is not None
-                        and version == selected_file_versions(self.repo_root, paths)):
+                if version != selected_file_versions(self.repo_root, paths):
+                    return {"ok": False, "stale": True, "error_code": "STALE_SOURCE_OBSERVATION",
+                            "error": "The selected source changed during the read."}
+                if self.read_cache is not None:
                     self.read_cache.put(name, cache_args, result, set(paths))
                 return result
 
@@ -902,16 +1057,71 @@ class ToolExecutionDispatcher:
         finally:
             reset_source_reuse(tokens)
 
+    def _batch_search_children(self, name: str, args: dict[str, Any], parent_call: str) -> dict[str, Any]:
+        from mana_agent.tools.repository import _selected_discovery_scope
+        from mana_agent.tools.repository_search import SEARCH_TIMEOUT_SECONDS
+
+        patterns = args.get("patterns") or []
+        if len(patterns) > 50:
+            return {"ok": False, "error_code": "BATCH_LIMIT_EXCEEDED", "limit": 50, "executed": 0}
+        rows = []
+        operations = {}
+        deadline = time.monotonic() + SEARCH_TIMEOUT_SECONDS
+
+        for index, pattern in enumerate(patterns):
+            row = {"index": index, "query": str(pattern.get("query") or ""),
+                   "glob": str(pattern.get("glob") or "**/*"), "regex": bool(pattern.get("regex")),
+                   "matches": [], "truncated": False}
+            rows.append(row)
+            try:
+                _selected_discovery_scope(pattern)
+            except (TypeError, ValueError) as exc:
+                row.update(ok=False, error=str(exc), error_code="INVALID_DISCOVERY_SELECTION",
+                           search_status="invalid_selection")
+                continue
+            selection = {**pattern, "limit": int(pattern.get("limit") or (50 if name == "batch_search_files" else 20))}
+            operations[index] = ("repo_search", selection, f"{parent_call}:search:{index}")
+        positions = list(operations)
+        for offset, result in self.settle_children(operations.values(), deadline=deadline):
+            rows[positions[offset]].update(result)
+        errors = [row for row in rows if not row["ok"]]
+        result = {"ok": not errors, "results": rows, "errors": errors,
+                  "summary": f"{sum(len(row['matches']) for row in rows)} matching lines across {len(rows)} queries"
+                             + (f", {len(errors)} failed" if errors else "")}
+        if name == "batch_search_files":
+            result["total_queries"] = len(rows)
+        return result
+
+    @staticmethod
+    def _limit_batch_read_row(row: dict[str, Any], limit: int) -> None:
+        content = row.get("content")
+        if not isinstance(content, str) or len(content.encode("utf-8")) <= limit:
+            return
+        retained = []
+        remaining = max(0, limit)
+        for line in content.splitlines(keepends=True):
+            size = len(line.encode("utf-8"))
+            if size > remaining:
+                break
+            remaining -= size
+            retained.append(line)
+        end = int(row.get("start_line") or 1) + len(retained) - 1
+        bounded = "".join(retained)
+        row.update(content=bounded, end_line=end, next_start_line=end + 1, complete=False, partial=True,
+                   truncated=True, content_truncated=True, bytes_read=len(bounded.encode("utf-8")))
+        if isinstance(row.get("source_evidence"), dict):
+            row["source_evidence"] = {**row["source_evidence"], "excerpt": bounded[:12000],
+                                      "end_line": end if retained else None,
+                                      "start_line": row.get("start_line") if retained else None}
+
     def _execute_builtin_tool(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
-        from mana_agent.multi_agent.agents.tool_runner_agent import assert_tool_runner
+        from mana_agent.multi_agent.agents.tool_runner_agent import assert_tool_runner, current_operation
         assert_tool_runner(tool_name)
         from mana_agent.tools.apply_patch import PatchFormatError, combine_disjoint_patches, safe_apply_patch
         from mana_agent.tools.edit_file import safe_edit_file, safe_multi_edit_file
         from mana_agent.tools.repository import (
             apply_patch_batch,
             execute_repository_discovery,
-            git_diff,
-            git_status,
             list_repository_directories,
             run_script_once,
             verify_project,
@@ -1038,6 +1248,9 @@ class ToolExecutionDispatcher:
                                         {"ok": True, "snapshot": snapshot}, {snapshot.path})
             return result
 
+        elif name in {"repo_batch_search", "batch_search_files"} and self.native_tool_workers is not None:
+            return self._batch_search_children(name, args, current_operation().request.tool_call_id)
+
         elif name in {"list_files", "repo_search", "repo_batch_search", "batch_search_files", "batch_list_files"}:
             return execute_repository_discovery(self.repo_root, name, args)
 
@@ -1047,11 +1260,15 @@ class ToolExecutionDispatcher:
                 return {"ok": False, "error_code": "EMPTY_FILE_SELECTION",
                         "error": "Select at least one repository-relative file path in files.",
                         "files": [], "errors": [], "total_files": 0, "successful_count": 0, "truncated": False}
+            if self.native_tool_workers is not None and len(selected_files) > 100:
+                return {"ok": False, "error_code": "BATCH_LIMIT_EXCEEDED", "limit": 100, "executed": 0}
             room = min(self.source_output_bytes, int(args.get("max_bytes") or self.source_output_bytes))
             cap = min(room, int(args.get("max_bytes_per_file") or room))
             rows = []
             seen = set()
-            for selected in selected_files[:100]:
+            pending = {}
+            parent_call = current_operation().request.tool_call_id
+            for index, selected in enumerate(selected_files[:100]):
                 if not isinstance(selected, (str, dict)):
                     rows.append({"ok": False, "path": "", "error": "Select a path or a file range object"})
                     continue
@@ -1065,12 +1282,26 @@ class ToolExecutionDispatcher:
                 if identity in seen:
                     continue
                 seen.add(identity)
+                if self.native_tool_workers is not None:
+                    child = {key: value for key, value in {"path": path, "start_line": start, "end_line": end}.items()
+                             if value is not None}
+                    pending[len(rows)] = ("read_file", child, f"{parent_call}:read:{index}")
+                    rows.append({"path": path})
+                    continue
                 try:
                     row = self._read_source(path, start_line=start, end_line=end, max_chars=min(room, cap))
                 except (OSError, ValueError) as exc:
                     row = {"ok": False, "path": path, "error": str(exc)}
                 rows.append(row)
                 room -= row.get("bytes_read", 0)
+            if pending:
+                positions = list(pending)
+                for index, row in self.settle_children(pending.values(), max_pending=args.get("concurrency")):
+                    position = positions[index]
+                    rows[position] = {**rows[position], **row}
+                for row in rows:
+                    self._limit_batch_read_row(row, min(room, cap))
+                    room -= row.get("bytes_read", 0)
             errors = [row for row in rows if not row["ok"]]
             return {"ok": not errors, "files": rows, "errors": [
                 {"path": row["path"], "error": row["error"]} for row in errors],
@@ -1331,26 +1562,25 @@ class ToolExecutionDispatcher:
             res = verify_project(self.repo_root)
             return json.loads(res) if isinstance(res, str) else res
 
-        elif name == "git_status":
-            res = git_status(self.repo_root)
-            return json.loads(res) if isinstance(res, str) else res
-
-        elif name == "git_diff":
-            path = str(args.get("path") or "")
-            res = git_diff(self.repo_root, path=path)
-            return json.loads(res) if isinstance(res, str) else res
-
         elif name.startswith("git_") or tool_name.startswith("git."):
-            from mana_agent.multi_agent.tools.git_tools import execute_tool as execute_git_tool
+            from contextlib import nullcontext
+            from mana_agent.multi_agent.tools.git_tools import (
+                GitRiskLevel, classify_git_risk, execute_tool as execute_git_tool, selected_read,
+            )
             requested_root = args.get("repo_path")
             if requested_root and FilePath(str(requested_root)).expanduser().resolve() != self.repo_root:
                 raise ValueError("Git repository differs from the assigned workspace")
             git_args = {**args, "repo_path": self.repo_root}
-            res = execute_git_tool(tool_name, git_args, repo_path=self.repo_root, action_context={
-                "parent_task_id": self.task_id or "internal-coding",
-                "actor": "user",
-                "originating_agent": "internal_coding",
-            })
+            policy = self.runner.authority.policies[name]
+            read_only = policy.effect == "read_only" or (
+                name == "git_generic" and classify_git_risk(args.get("args") or []) is GitRiskLevel.READ_ONLY
+            )
+            with selected_read() if read_only else nullcontext():
+                res = execute_git_tool(tool_name, git_args, repo_path=self.repo_root, action_context={
+                    "parent_task_id": self.task_id or "internal-coding",
+                    "actor": "user",
+                    "originating_agent": "internal_coding",
+                })
             return res if isinstance(res, dict) else (json.loads(res) if isinstance(res, str) else {"ok": True, "result": res})
 
         elif name.startswith("document_"):
@@ -1562,7 +1792,7 @@ class ProgrammaticExecutionSession:
             payload={"call_id": program_id, "line_count": len(code.splitlines())},
         ))
 
-    def handle_function_call(self, item: dict[str, Any], *, approval_id: str = "") -> dict[str, Any]:
+    def handle_function_call(self, item: dict[str, Any], *, approval_id: str = "", prepared_result=None) -> dict[str, Any]:
         """Execute client-side function call requested by the running program and format function_call_output."""
         call_id = str(item.get("call_id") or "")
         tool_name = str(item.get("name") or "")
@@ -1605,10 +1835,10 @@ class ProgrammaticExecutionSession:
         t0 = time.perf_counter()
         mode_token = _invocation_mode.set("programmatic" if caller_prog_id else "direct")
         try:
-            if approval_id:
-                result = self.dispatcher.dispatch(tool_name, arguments, call_id=call_id, approval_id=approval_id)
-            else:
-                result = self.dispatcher.dispatch(tool_name, arguments, call_id=call_id)
+            result = prepared_result(tool_name, arguments, call_id) if prepared_result is not None else None
+            if result is None:
+                options = {"approval_id": approval_id} if approval_id else {}
+                result = self.dispatcher.dispatch(tool_name, arguments, call_id=call_id, **options)
         finally:
             _invocation_mode.reset(mode_token)
         duration_ms = int((time.perf_counter() - t0) * 1000)
