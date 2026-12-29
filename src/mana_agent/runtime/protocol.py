@@ -24,7 +24,7 @@ class Parameters(BaseModel):
 
 class Request(Parameters):
     id: Identifier
-    method: Annotated[str, Field(pattern=r"^[a-z]+(?:\.[a-z]+)+$")]
+    method: Annotated[str, Field(pattern=r"^[a-z]+(?:\.[a-z]+(?:_[a-z]+)*)+$")]
     params: dict
 
 

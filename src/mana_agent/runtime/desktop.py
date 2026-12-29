@@ -21,6 +21,7 @@ from mana_agent.config.inference_provider import credentials_from_mapping, resol
 from mana_agent.config.provider_registry import PROVIDERS, qualify_model_id
 from mana_agent.config.settings import Settings
 from mana_agent.config.user_config import load_effective_settings, resolve_local_user_id
+from mana_agent.connectors.browser.session import default_browser_manager
 from mana_agent.gateway import AgentChatGateway, ChatGatewayConfig
 from mana_agent.gateway.entry_routing import EntryRoutingControl, EntryRoutingError
 from mana_agent.llm.discovery import ModelDiscoveryService
@@ -35,6 +36,7 @@ from mana_agent.sessions import SessionService
 from mana_agent.sessions.migration import LegacyConversationMigration
 from mana_agent.utils.redaction import redact_secrets
 from mana_agent.utils.tool_results import json_safe_tool_payload
+from mana_agent.workspaces.models import SessionRecord
 
 _ENTRY_ROUTING_TIMEOUT_SECONDS = 45
 MAX_ACTIVE_TURNS = 4
@@ -48,7 +50,7 @@ class SessionTitle(BaseModel):
 
 class DesktopRuntime:
     def __init__(self, activity_sink=None) -> None:
-        self.sessions = SessionService()
+        self.sessions = SessionService(browser_closer=lambda session: default_browser_manager().close(session))
         self.projects = self.sessions.workspaces.store
         self.hub = get_execution_event_hub()
         self._selected_projects: dict[str, Path] = {}
@@ -246,16 +248,16 @@ class DesktopRuntime:
             gateway_lock = self._gateway_locks.setdefault(params.session, threading.RLock())
         # Also exclude older clients whose turn holds only the checkout lock.
         with gateway_lock, workspace_writer(root), session_writer(params.session):
-            self._session(params, include_archived=True)
+            record = self._session(params, include_archived=True)
             if any(task.session_id == params.session
                    for task in LocalExecutionStore(mana_home() / "execution").list_tasks(incomplete_only=True)):
                 raise WorkspaceBusyError("Resolve this session's unfinished tasks before deleting it.")
             with self._lock:
                 gateway = self._gateways.get(params.session)
             if gateway is None:
-                config = ChatGatewayConfig(session_id=params.session, memory_user_id=resolve_local_user_id())
-                gateway = AgentChatGateway(root, config=config)
-            gateway.delete_session(params.session)
+                self._delete_idle_session(root, record)
+            else:
+                gateway.delete_session(params.session)
             with self._lock:
                 self._gateways.pop(params.session, None)
                 self._preferences.pop(params.session, None)
@@ -263,6 +265,24 @@ class DesktopRuntime:
                 self._preview.pop(params.session, None)
                 self._title_attempted.discard(params.session)
         return {"deleted": True}
+
+    def _delete_idle_session(self, root: Path, record: SessionRecord) -> None:
+        from mana_agent.integrations.codex.runtime_environment import cleanup_codex_session_home
+        from mana_agent.memory.service import MemoryService
+
+        memory = MemoryService(
+            root=root, session_id=record.session_id, workspace_id=record.workspace_id,
+            repository_id=record.primary_repository_id, user_id=resolve_local_user_id(),
+            enable_compatibility=False,
+        )
+        try:
+            self.sessions.delete(record.session_id, memory_service=memory)
+            cleanup_codex_session_home(record.primary_repository_id, record.session_id)
+        finally:
+            try:
+                memory.close_blocking()
+            except Exception as exc:
+                logger.warning("Desktop session memory close failed (%s)", type(exc).__name__)
 
     def session_events(self, params: p.Events) -> list[dict]:
         self._session(params)

@@ -267,6 +267,19 @@ pending approvals.
 
 ### Desktop smoke regressions
 
+Run 52396006694 reported the same three smoke failures on Linux, macOS, and
+Windows. Registered Tools loaded repository evidence lazily and hit a
+Python 3.12 import error. The frame validator rejected the underscore in
+`settings.model_capabilities`, which closed the sidecar during model selection.
+Deleting a chat without a live gateway used to start model routing and failed
+without an eligible provider. The idle deletion path uses the session service
+with scoped memory and Codex cleanup. The project writer, session fence, and
+unfinished-task check still govern deletion. [CI run](https://github.com/manaplatform/mana-agent/actions/runs/52396006694)
+
+After building with `npm --prefix apps/desktop run build`, run
+`npm --prefix apps/desktop run test:e2e -- integrations.spec.ts model-selector.spec.ts run-responsiveness.spec.ts`
+with `MANA_DESKTOP_PYTHON` pointing to the Python 3.12 runtime under test.
+
 The macOS smoke tests opened projects and reached **Open shell**, but the
 terminal view never appeared. The locked node-pty 1.1.0 release ships its
 macOS `spawn-helper` prebuilds without execute permission. Desktop's

@@ -6,6 +6,12 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-29 — Repository evidence. Define `SourceSnapshot` before the
+  retained-source context variable so Python 3.10 through 3.13 can import
+  the module during test collection and lazy runtime loading. Verify with
+  `python3.12 -m pytest -q tests/coding/test_source_coverage.py tests/runtime/test_desktop_protocol.py`.
+  [Source reuse regression](docs/regressions/cross-tool-source-reuse.md#python-310-through-313-imports).
+
 - 2026-12-29 — Configuration. Fix the false "Shared settings changed" error
   when saving after switching inference providers, such as to xAI, in the
   configuration TUI. The draft now keeps an independent snapshot of the
@@ -390,6 +396,13 @@ All notable repository changes should be recorded here.
   Use the [P2 reproduction commands](docs/evals/p2-runtime.md#offline-validation).
 
 ### Desktop
+
+- 2026-12-29 — Accept the registered `settings.model_capabilities` method
+  in sidecar frames and delete idle chats through the session service without
+  starting model routing. The idle path still clears scoped memory and
+  durable Codex state. After `npm --prefix apps/desktop run build`, verify with
+  `npm --prefix apps/desktop run test:e2e -- integrations.spec.ts model-selector.spec.ts run-responsiveness.spec.ts`.
+  [Desktop smoke regressions](docs/electron-desktop.md#desktop-smoke-regressions).
 
 - 2026-12-25 — Retry transient Windows model-cache replacements and serialize
   cache updates. Check that a delayed OpenAI catalog reaches the cache while

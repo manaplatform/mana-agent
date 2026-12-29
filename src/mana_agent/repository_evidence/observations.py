@@ -15,6 +15,20 @@ from mana_agent.repository_evidence.models import (
 )
 
 SOURCE_OUTPUT_BYTES = 48_000
+
+
+@dataclass(frozen=True)
+class SourceSnapshot:
+    checkout: Path
+    path: str
+    revision: tuple[int, ...]
+    data: bytes
+    digest: str
+
+    def matches(self, root: Path, path: str, revision: tuple[int, ...]) -> bool:
+        return self.checkout == root and self.path == path and self.revision == revision
+
+
 _retained_lookup: ContextVar[Callable[[str], tuple[dict, ...]] | None] = ContextVar(
     "retained_source_lookup", default=None,
 )
@@ -58,18 +72,6 @@ def cached_source_snapshot(root: Path, path: str) -> SourceSnapshot | None:
         data = reconstructed["content"].encode("utf-8")
         return SourceSnapshot(root, path, revision, data, reconstructed["sha256"])
     return None
-
-
-@dataclass(frozen=True)
-class SourceSnapshot:
-    checkout: Path
-    path: str
-    revision: tuple[int, ...]
-    data: bytes
-    digest: str
-
-    def matches(self, root: Path, path: str, revision: tuple[int, ...]) -> bool:
-        return self.checkout == root and self.path == path and self.revision == revision
 
 
 def read_directory(root: Path, path: str = ".") -> dict:

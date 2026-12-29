@@ -112,6 +112,9 @@ draft.save()
     })
 
     await settingsProvider.selectOption('nvidia')
+    await expect.poll(() => requests.includes('nvidia'), {
+      ...sidecarWait, message: 'The catalog fixture should receive an authenticated NVIDIA request',
+    }).toBe(true)
     await expect(main.locator('option[value="nvidia/fixture-main"]')).toHaveCount(1, sidecarWait)
     await expect(main.locator('option[value="fixture-openai-live"]')).toHaveCount(0)
     await expect(main).toHaveValue('')

@@ -125,6 +125,15 @@ commands. After the admitted operation ends, coverage ingestion also keeps
 the snapshot already stored on the assignment read cache so a later
 `read_symbol` can reuse it.
 
+## Python 3.10 through 3.13 imports
+
+The retained-source context variable referenced `SourceSnapshot` before the
+class was defined. Python 3.10 through 3.13 evaluated that annotation during
+import, interrupting pytest collection and the Desktop Registered Tools
+request. Define the snapshot class before registering the context variable.
+Verify the import and the registered tool response with
+`python3.12 -m pytest -q tests/coding/test_source_coverage.py tests/runtime/test_desktop_protocol.py`.
+
 ## Verification
 
 User-owned:
