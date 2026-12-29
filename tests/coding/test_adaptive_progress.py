@@ -4,6 +4,43 @@ from mana_agent.coding.adaptive_progress import AdaptiveProgress, action_identit
 from mana_agent.coding.models import ISOLATED_CHECK_TOOL
 
 
+def test_semantic_progress_replay_uses_pinned_adaptive_import(monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+
+    from mana_agent.coding import adaptive
+    from scripts import benchmark_semantic_progress as benchmark
+
+    legacy_policy = b"""from mana_agent.coding.adaptive import EVIDENCE_NEED, REPOSITORY_EVIDENCE_TOOLS
+
+class AdaptiveProgress:
+    identity_field = EVIDENCE_NEED
+    source_tools = REPOSITORY_EVIDENCE_TOOLS
+"""
+    legacy_adaptive = b'EVIDENCE_NEED = "evidence_need"\nREPOSITORY_EVIDENCE_TOOLS = frozenset({"read_file"})\n'
+    revision = benchmark.BASELINE
+    sources = {
+        f"{revision}:src/mana_agent/coding/adaptive.py": legacy_adaptive,
+        f"{revision}:{benchmark.POLICY_PATH}": legacy_policy,
+    }
+
+    def read_pinned_source(argv, *, cwd):
+        assert argv[:2] == ["git", "show"] and cwd == benchmark.ROOT
+        return sources[argv[2]]
+
+    monkeypatch.setattr(benchmark, "subprocess", SimpleNamespace(check_output=read_pinned_source))
+    monkeypatch.setattr(adaptive, "EVIDENCE_NEED", "candidate-only", raising=False)
+    live_tools = adaptive.REPOSITORY_EVIDENCE_TOOLS
+
+    legacy, digest = benchmark.baseline_progress()
+
+    assert legacy.identity_field == "evidence_need"
+    assert legacy.source_tools == frozenset({"read_file"})
+    assert digest == hashlib.sha256(legacy_policy).hexdigest()
+    assert adaptive.EVIDENCE_NEED == "candidate-only"
+    assert adaptive.REPOSITORY_EVIDENCE_TOOLS is live_tools
+
+
 def test_realtime_recovery_renews_guidance_without_exhausting_valid_actions():
     progress = AdaptiveProgress()
     for cycle in range(4):

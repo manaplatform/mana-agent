@@ -6,6 +6,14 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-30 — Semantic progress evaluation. Load the historical scorer's
+  adaptive contract from the pinned baseline commit so both receipt replays
+  can start after the live runtime removes legacy annotations.
+  User verification is
+  `venv/bin/python -m pytest -q tests/coding/test_adaptive_progress.py::test_semantic_progress_replay_uses_pinned_adaptive_import`
+  and the two [semantic progress replay commands](docs/evals/p0-e1.md#reproduce-the-comparison).
+  [Failed evaluation job](https://github.com/manaplatform/mana-agent/actions/runs/52636899923/job/162888802611?pr=207).
+
 - 2026-12-30 — Realtime Internal AUTO and DEBUG. Keep Main's advisory
   reviews in the background and isolate sensitive decisions to their
   protected tool nodes. Prioritize required inference on contended
