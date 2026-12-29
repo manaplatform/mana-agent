@@ -170,6 +170,37 @@ Computer Control uses a separate save action under **Tools & Permissions**
 and becomes available when a session is open. The **About** page reports the
 installed Desktop and Core versions.
 
+### Provider URLs and legacy custom connections
+
+In **Models & Providers**, changing the inference provider used to refresh the
+catalog without exposing the saved API URL. OpenAI and the custom
+OpenAI-compatible provider shared the same URL and credential slots. An
+installation configured with QwenCloud could therefore show QwenCloud's catalog
+under OpenAI, and replacing the OpenAI settings could overwrite the custom
+connection. OpenRouter also supports its own explicit URL override, which the
+old Desktop settings could read but could not edit.
+
+Desktop now shows the selected provider's URL, offers its standard URL when
+available, and saves URL changes independently of model assignments and keys.
+The native confirmation identifies the destination for the saved key. The
+shared settings recognize an older custom selection or the exact QwenCloud
+Token Plan URL in the old OpenAI slot and preserve that pair in the custom
+slots on related settings writes. Existing named-provider overrides can be
+restored in Settings. The credential's original storage tier is retained
+when preserving a legacy pair. [Provider configuration](05-configuration.md#provider-urls-and-saved-keys)
+
+**Do not reintroduce** a shared credential slot for OpenAI and the custom
+provider. Model refresh and inference must use the selected provider's saved
+connection, and a URL edit must preserve its stored key. The regression tests
+cover URL isolation, saved-key reuse, invalid and stale edits, and legacy
+migration. Verification is user-owned.
+
+```sh
+venv/bin/python -m pytest -q tests/runtime/test_desktop_settings_and_stream.py tests/runtime/test_provider_credentials.py tests/test_configuration_session.py
+npm --prefix apps/desktop run build
+MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- settings.spec.ts -g 'edits and restores API URLs'
+```
+
 ### Settings draft and native shell regressions
 
 The previous settings screen used the workspace content column. Its computer

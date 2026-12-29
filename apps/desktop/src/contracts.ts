@@ -35,7 +35,7 @@ export type ExecutionScope = SessionScope & { turn: string }
 export type Approval = SessionScope & { request: string; kind: 'transactional' | 'server' | 'api'; approve: boolean }
 export type Health = { ready: boolean; git: boolean; codex: boolean; desktopVersion: string; coreVersion: string }
 export type Settings = {
-  providers: { id: string; label: string; configured: boolean }[]
+  providers: { id: string; label: string; configured: boolean; base_url: string; default_base_url: string }[]
   provider: string; model: string; approval: string; coding_engine: string
 }
 export type CatalogModel = { id: string; capabilities: string[] }
@@ -193,6 +193,7 @@ export type DesktopAPI = {
   preferences(): Promise<RuntimePreferences>
   configureRuntime(values: RuntimePreferences): Promise<{ saved?: boolean }>
   saveCredential(provider: string, key: string): Promise<{ saved?: boolean }>
+  saveProviderUrl(values: { provider: string; base_url: string; previous_base_url: string }): Promise<{ saved: boolean }>
   integration<K extends keyof IntegrationMethods>(method: K, params: IntegrationMethods[K][0]): Promise<IntegrationMethods[K][1]>
   menuEvent(listener: (action: string) => void): () => void
 }

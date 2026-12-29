@@ -12,13 +12,14 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from time import monotonic
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
 
 from mana_agent.chat.activity import safe_text
 from mana_agent.chat.attachments import AttachmentStore, ChatAttachment, DEFAULT_MAX_FILE_SIZE_BYTES
 from mana_agent.config.inference_provider import credentials_from_mapping, resolve_inference_connection
-from mana_agent.config.provider_registry import PROVIDERS, qualify_model_id
+from mana_agent.config.provider_registry import PROVIDERS, provider_credential_env_names, qualify_model_id
 from mana_agent.config.settings import Settings
 from mana_agent.config.user_config import load_effective_settings, resolve_local_user_id
 from mana_agent.connectors.browser.session import default_browser_manager
@@ -42,6 +43,20 @@ _ENTRY_ROUTING_TIMEOUT_SECONDS = 45
 MAX_ACTIVE_TURNS = 4
 _UNTITLED = {"", "New chat", "New conversation"}
 logger = logging.getLogger(__name__)
+
+
+def _provider_base_url(value: str) -> str:
+    value = value.strip()
+    if len(value) <= 2048 and not any(ord(char) < 33 or char.isspace() or char in "\\?#" for char in value):
+        try:
+            endpoint = urlsplit(value)
+            if (endpoint.scheme in {"http", "https"} and endpoint.hostname
+                    and endpoint.username is None and endpoint.password is None
+                    and (endpoint.port is None or endpoint.port > 0)):
+                return value.rstrip("/")
+        except ValueError:
+            pass
+    return ""
 
 
 class SessionTitle(BaseModel):
@@ -789,9 +804,12 @@ class DesktopRuntime:
 
     def settings_read(self, params: p.Parameters) -> dict:
         settings = load_effective_settings()
-        providers = [{"id": item.id, "label": item.display_name,
-                      "configured": bool(str(settings.get(item.api_key_env) or "").strip())}
-                     for item in PROVIDERS.all()]
+        providers = []
+        for item in PROVIDERS.all():
+            api_key, base_url = credentials_from_mapping(settings, provider=item.id)
+            providers.append({"id": item.id, "label": item.display_name, "configured": bool(api_key.strip()),
+                              "base_url": _provider_base_url(base_url),
+                              "default_base_url": item.default_base_url})
         if not self._catalog_warmup_started and any(item["configured"] for item in providers):
             with self._lock:
                 if not self._catalog_warmup_started and not self._closing:
@@ -803,9 +821,30 @@ class DesktopRuntime:
                 "approval": settings.get("MANA_AGENT_APPROVAL_MODE"),
                 "coding_engine": settings.get("MANA_CODING_BACKEND")}
 
-    def settings_models(self, params: p.ModelCatalogRequest) -> dict:
-        from urllib.parse import urlsplit
+    def settings_provider_url(self, params: p.ProviderURL) -> dict:
+        from mana_agent.config.provider_credentials import CredentialStoreUnavailable
+        from mana_agent.config.user_config import save_user_config
 
+        base_url = _provider_base_url(params.base_url)
+        if not base_url:
+            raise ValueError("Enter an HTTP or HTTPS API base URL without credentials, a query, or a fragment.")
+        provider = PROVIDERS.get(params.provider)
+        _, base_key = provider_credential_env_names(provider.id)
+        with self._lock:
+            if self._active:
+                raise WorkspaceBusyError("Finish the current run before changing the provider API URL.")
+            settings = load_effective_settings()
+            _, stored_url = credentials_from_mapping(settings, provider=provider.id)
+            if _provider_base_url(stored_url) != params.previous_base_url:
+                raise ValueError("The provider API URL changed. Reload provider settings before saving.")
+            try:
+                save_user_config({base_key: base_url}, expected={base_key: settings.get(base_key)})
+            except CredentialStoreUnavailable as exc:
+                raise ValueError(str(exc)) from None
+            self._drop_idle_gateways()
+        return {"saved": True}
+
+    def settings_models(self, params: p.ModelCatalogRequest) -> dict:
         from mana_agent.config.catalog_service import ModelCatalogService, ProviderValidationError
         from mana_agent.config.model_catalog import ModelPurpose, filter_models
 
@@ -813,16 +852,9 @@ class DesktopRuntime:
         api_key, base_url = credentials_from_mapping(load_effective_settings(), provider=provider.id)
         if not api_key.strip():
             raise ValueError(f"Save a provider key for {provider.display_name} in Settings to fetch its models.")
-        try:
-            endpoint = urlsplit(base_url)
-            valid_endpoint = (
-                endpoint.scheme in {"http", "https"} and endpoint.hostname and not endpoint.username
-                and not endpoint.password and not endpoint.query and not endpoint.fragment
-            )
-        except ValueError:
-            valid_endpoint = False
-        if not valid_endpoint:
-            raise ValueError(f"Set a valid {provider.display_name} base URL in mana-agent configure.")
+        base_url = _provider_base_url(base_url)
+        if not base_url:
+            raise ValueError(f"Set a valid {provider.display_name} API base URL in Settings to fetch its models.")
         try:
             # The shared catalog may try four endpoints within the Desktop IPC deadline.
             descriptors = ModelCatalogService().refresh(

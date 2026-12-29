@@ -128,7 +128,7 @@ def observed_activity(title: str):
 
 def activity_protected_text(settings: Any) -> tuple[str, ...]:
     values = (str(getattr(settings, name, "") or "") for name in (
-        "openai_api_key", "openrouter_api_key", "nvidia_api_key", "anthropic_api_key",
+        "openai_api_key", "custom_api_key", "openrouter_api_key", "nvidia_api_key", "anthropic_api_key",
         "xai_api_key", "mana_github_token", "mana_api_token",
     ))
     return tuple(value for value in values if len(value) >= 8)

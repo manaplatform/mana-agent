@@ -79,9 +79,7 @@ def configure_model_provider(current: dict[str, object], *, force_refresh: bool 
             default=str(current.get("OPENAI_CHAT_MODEL") or DEFAULT_USER_CONFIG["OPENAI_CHAT_MODEL"]),
         )
         return {
-            "MANA_AI_PROVIDER": "custom",
-            "OPENAI_API_KEY": str(current.get("OPENAI_API_KEY") or ""),
-            "OPENAI_BASE_URL": str(current.get("OPENAI_BASE_URL") or ""),
+            "MANA_AI_PROVIDER": str(current.get("MANA_AI_PROVIDER") or DEFAULT_USER_CONFIG["MANA_AI_PROVIDER"]),
             "OPENAI_CHAT_MODEL": main,
             "LLM_MODEL": main,
             "MODEL_LEVEL_3_HIGH_REASONING": main,
@@ -91,12 +89,12 @@ def configure_model_provider(current: dict[str, object], *, force_refresh: bool 
     _, default_url = PROVIDER_DEFAULTS[provider]
     base_url = text_input(
         f"{definition.display_name} base URL",
-        f"{definition.display_name} OpenAI-compatible API base URL:",
+        f"{definition.display_name} API base URL:",
         default=str(current.get(base_env) or default_url or definition.default_base_url),
     )
     api_key = secret_input(
         f"{definition.display_name} API key",
-        f"Enter {definition.api_key_env}. It will not be printed back:",
+        f"Enter {definition.api_key_env}. Leave it blank to keep the saved key.",
     )
     values: dict[str, object] = {
         "MANA_AI_PROVIDER": provider,
@@ -210,10 +208,8 @@ def refresh_model_list(*, console: Console | None = None) -> None:
     current = load_effective_settings(include_env=True)
     provider = str(current.get("MANA_AI_PROVIDER") or "openai")
     api_key, base_url = credentials_from_mapping(current, provider=provider)
-    if not base_url:
-        base_url = PROVIDERS.get(provider).default_base_url or "https://api.openai.com/v1"
-    base_url = validate_base_url(base_url)
     try:
+        base_url = validate_base_url(base_url)
         models = load_or_fetch_models(
             provider=provider,
             base_url=base_url,
@@ -233,8 +229,7 @@ def _save_selected_models() -> None:
     current = load_effective_settings(include_env=True)
     provider = str(current.get("MANA_AI_PROVIDER") or "openai")
     api_key, base_url = credentials_from_mapping(current, provider=provider)
-    if not base_url:
-        base_url = PROVIDERS.get(provider).default_base_url or "https://api.openai.com/v1"
+    base_url = validate_base_url(base_url)
     save_effective_user_config(
         validate_config_values(
             choose_models(

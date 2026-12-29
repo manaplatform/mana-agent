@@ -154,6 +154,57 @@ test('Desktop settings retain drafts, guard history, and keep project state', as
   }
 })
 
+test('Desktop edits and restores API URLs for each provider', async () => {
+  test.setTimeout(90_000)
+  const scratch = await mkdtemp(join(tmpdir(), 'mana-provider-url-'))
+  const home = join(scratch, 'mana-home')
+  const packaged = process.env.MANA_DESKTOP_E2E_EXECUTABLE
+  let application
+  try {
+    await mkdir(home)
+    await writeFile(join(home, 'config.toml'), 'OPENAI_BASE_URL = "https://proxy.example.test/v1"\n')
+    application = await electron.launch({
+      executablePath: packaged,
+      chromiumSandbox: Boolean(process.env.MANA_DESKTOP_E2E_PATH),
+      args: [...(packaged ? [] : ['.']), `--user-data-dir=${join(scratch, 'electron')}`],
+      env: desktopEnvironment({ MANA_HOME: home }),
+    })
+    await application.evaluate(({ dialog }) => {
+      dialog.showMessageBox = async () => ({ response: 1, checkboxChecked: false })
+    })
+    const page = await application.firstWindow()
+    await page.getByRole('button', { name: 'Settings', exact: true }).click()
+    await page.getByRole('link', { name: 'Models & Providers', exact: true }).click()
+    const provider = page.getByLabel('Inference provider', { exact: true })
+    const url = page.getByLabel('API base URL', { exact: true })
+    const save = page.getByRole('button', { name: 'Save API URL', exact: true })
+
+    await expect(url).toHaveValue('https://proxy.example.test/v1', sharedSettings)
+    await provider.selectOption('custom')
+    await expect(url).toHaveValue('')
+    await url.fill('https://custom.example.test/compatible-mode/v1')
+    await save.click()
+    await expect(page.getByText('API base URL saved.', { exact: true })).toBeVisible()
+
+    await provider.selectOption('openrouter')
+    await expect(url).toHaveValue('https://openrouter.ai/api/v1')
+    await provider.selectOption('openai')
+    await expect(url).toHaveValue('https://proxy.example.test/v1')
+    await page.getByRole('button', { name: 'Use default URL', exact: true }).click()
+    await expect(url).toHaveValue('https://api.openai.com/v1')
+    await save.click()
+    await expect(page.getByText('API base URL saved.', { exact: true })).toBeVisible()
+
+    await page.reload()
+    await expect(url).toHaveValue('https://api.openai.com/v1', sharedSettings)
+    await provider.selectOption('custom')
+    await expect(url).toHaveValue('https://custom.example.test/compatible-mode/v1')
+  } finally {
+    await application?.close()
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
+
 test('Desktop settings fit wide, compact, and mobile viewports in light and dark', async () => {
   test.setTimeout(90_000)
   const scratch = await mkdtemp(join(tmpdir(), 'mana-settings-responsive-'))

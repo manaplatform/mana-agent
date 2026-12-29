@@ -6,6 +6,14 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-29 — Provider configuration. Desktop shows and edits the selected
+  provider's API base URL, restores named-provider defaults on request, and
+  refreshes models with the existing key. Custom OpenAI-compatible
+  connections have independent URL and key storage, with preservation for
+  legacy custom settings. User verification is
+  `venv/bin/python -m pytest -q tests/runtime/test_desktop_settings_and_stream.py tests/runtime/test_provider_credentials.py tests/test_configuration_session.py`.
+  [Desktop regression and UI verification](docs/electron-desktop.md#provider-urls-and-legacy-custom-connections).
+
 - 2026-12-29 — Repository evidence. Define `SourceSnapshot` before the
   retained-source context variable so Python 3.10 through 3.13 can import
   the module during test collection and lazy runtime loading. Verify with

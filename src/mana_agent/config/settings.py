@@ -89,6 +89,8 @@ class Settings(BaseSettings):
     spirit: dict[str, Any] | str = Field(default_factory=dict, alias="spirit")
     openai_api_key: str = Field(default="", alias="OPENAI_API_KEY")
     openai_base_url: str | None = Field(default=None, alias="OPENAI_BASE_URL")
+    custom_api_key: str = Field(default="", alias="CUSTOM_API_KEY")
+    custom_base_url: str = Field(default="", alias="CUSTOM_BASE_URL")
     openrouter_api_key: str = Field(default="", alias="OPENROUTER_API_KEY")
     openrouter_base_url: str = Field(
         default="https://openrouter.ai/api/v1", alias="OPENROUTER_BASE_URL"

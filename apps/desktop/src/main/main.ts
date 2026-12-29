@@ -221,6 +221,33 @@ ipcMain.handle('mana:credential', async (event, provider: unknown, key: unknown)
   return runtime.call('settings.credential', { provider, key })
 })
 
+ipcMain.handle('mana:settings:provider-url', async (event, values: unknown) => {
+  verifySender(event)
+  const params = object(values)
+  const { provider, base_url, previous_base_url } = params
+  if (typeof provider !== 'string' || !idPattern.test(provider) ||
+      typeof base_url !== 'string' || base_url.length > 2048 ||
+      typeof previous_base_url !== 'string' || previous_base_url.length > 2048) {
+    throw new Error('Enter a valid provider API base URL.')
+  }
+  let endpoint: URL
+  try {
+    endpoint = new URL(base_url)
+    if (!/^https?:\/\//i.test(base_url) || /[\s\\?#]/.test(base_url) || endpoint.username || endpoint.password) {
+      throw new Error()
+    }
+  } catch {
+    throw new Error('Enter an HTTP or HTTPS API base URL without credentials, a query, or a fragment.')
+  }
+  const confirmation = await dialog.showMessageBox(window, {
+    type: 'question', message: 'Save this provider API base URL?',
+    detail: `Mana-Agent will use ${base_url} for ${provider} with its saved key, if configured.`,
+    buttons: ['Cancel', 'Save API URL'], defaultId: 0, cancelId: 0,
+  })
+  if (confirmation.response !== 1) return { saved: false }
+  return runtime.call('settings.provider_url', { provider, base_url, previous_base_url })
+})
+
 ipcMain.handle('mana:version', (event) => {
   verifySender(event)
   return updates.version

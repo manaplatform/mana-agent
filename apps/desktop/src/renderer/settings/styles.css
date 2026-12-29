@@ -223,6 +223,8 @@ button.settings-provider-action { grid-area: action; min-height: 30px; padding: 
 }
 .settings-credential .settings-row { border-top: 0; }
 .settings-credential .settings-buttons { justify-content: flex-end; }
+.settings-provider-url { display: grid; width: 100%; min-width: 0; gap: 8px; }
+.settings-provider-url .settings-buttons { justify-content: flex-end; }
 .settings-catalog {
   display: flex;
   flex-wrap: wrap;

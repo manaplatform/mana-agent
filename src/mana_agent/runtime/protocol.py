@@ -57,6 +57,12 @@ class Credential(Parameters):
     key: str = Field(min_length=1, max_length=4096, repr=False)
 
 
+class ProviderURL(Parameters):
+    provider: Identifier
+    base_url: str = Field(min_length=1, max_length=2048, repr=False)
+    previous_base_url: str = Field(max_length=2048, repr=False)
+
+
 Revision = Annotated[str, Field(pattern=r"^(?:[a-f0-9]{64})?$")]
 CredentialKind = Literal["provider", "web", "external", "mcp"]
 GitHubSource = Literal["token", "gh_cli", "environment", "reference"]
@@ -295,6 +301,7 @@ METHODS = {
     "settings.models": ModelCatalogRequest,
     "settings.model_capabilities": ModelCapabilitiesRequest,
     "settings.credential": Credential,
+    "settings.provider_url": ProviderURL,
     "settings.preferences": Parameters,
     "settings.configure": RuntimePreferences,
     "tools.catalog": Parameters,

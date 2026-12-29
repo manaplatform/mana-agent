@@ -211,6 +211,24 @@ When no saved user config exists, the CLI prints the Mana banner first, then sta
 - Configure web and GitHub search providers.
 - Save a masked config summary for review.
 
+### Provider URLs and saved keys
+
+In Desktop, open **Settings → Models & Providers**, select an **Inference
+provider**, and edit **API base URL**. **Use default URL** fills in the named
+provider's standard endpoint. Confirm **Save API URL** to update the endpoint
+and reload its model catalog with its saved key. Then choose the model
+assignments and save the shared settings. In the configuration TUI, use the
+**Provider** tab and leave the key input empty to reuse the saved key.
+
+Choose **OpenAI-compatible provider** for QwenCloud and other compatible
+endpoints. Its settings are `CUSTOM_BASE_URL` and `CUSTOM_API_KEY`. OpenAI
+and the other named providers each keep their own URL and key. On an older
+installation, a legacy custom connection is available with its original URL
+and key, and Mana saves the pair separately when you change that configuration.
+If OpenAI or OpenRouter still displays a QwenCloud URL from an earlier setup,
+restore that provider's default URL. Confirm that its saved key is for the
+destination you select, and update the key if it belongs to QwenCloud.
+
 ### xAI (Grok)
 
 1. Create an API key in the [xAI Console](https://console.x.ai/).
@@ -325,7 +343,7 @@ Use `--no-interactive` in CI or scripts:
 mana-agent --no-interactive chat --root-dir .
 ```
 
-In non-interactive mode, Mana-Agent does not open menus or prompts. Commands that require model configuration fail clearly if the selected provider's key is missing (`OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `NVIDIA_API_KEY`, `ANTHROPIC_API_KEY`, or `XAI_API_KEY`).
+In non-interactive mode, Mana-Agent does not open menus or prompts. Commands that require model configuration fail clearly if the selected provider's key is missing (`OPENAI_API_KEY`, `CUSTOM_API_KEY`, `OPENROUTER_API_KEY`, `NVIDIA_API_KEY`, `ANTHROPIC_API_KEY`, or `XAI_API_KEY`).
 
 ## Memory providers
 

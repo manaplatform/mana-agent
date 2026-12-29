@@ -141,19 +141,54 @@ function Models({ editor, providers, providerError, retryProviders, onCredential
   const [hasKey, setHasKey] = useState(false)
   const [saving, setSaving] = useState(false)
   const [feedback, setFeedback] = useState<FeedbackValue>()
+  const [urlDrafts, setUrlDrafts] = useState<Record<string, string>>({})
+  const [savingUrl, setSavingUrl] = useState(false)
+  const [urlFeedback, setUrlFeedback] = useState<FeedbackValue>()
   const keyInput = useRef<HTMLInputElement>(null)
   const { draft, catalog, capabilities, savedModels } = editor
+  const allProviders = providers ?? noProviders
+  const hasUrlDraft = allProviders.some((item) => item.id in urlDrafts && urlDrafts[item.id] !== item.base_url)
   useLayoutEffect(() => {
-    onCredentialDirty(hasKey)
+    onCredentialDirty(hasKey || hasUrlDraft)
     return () => onCredentialDirty(false)
-  }, [hasKey, onCredentialDirty])
+  }, [hasKey, hasUrlDraft, onCredentialDirty])
   useEffect(() => { if (editing && keyInput.current?.getClientRects().length) keyInput.current.focus() }, [editing])
   if (!draft) return null
 
-  const allProviders = providers ?? noProviders
   const selected = allProviders.find(({ id }) => id === draft.provider)
   const credential = allProviders.find(({ id }) => id === editing)
+  const apiUrl = selected ? urlDrafts[selected.id] ?? selected.base_url : ''
+  const urlChanged = !!selected && apiUrl !== selected.base_url
+  const busy = saving || savingUrl || editor.saving
   const refreshModels = () => { catalog.refresh(); capabilities.refresh() }
+
+  const editUrl = (value: string) => {
+    if (!selected) return
+    setUrlDrafts((previous) => ({ ...previous, [selected.id]: value }))
+    setUrlFeedback(undefined)
+  }
+
+  const saveUrl = async () => {
+    const baseUrl = apiUrl.trim()
+    if (!selected || !baseUrl || baseUrl === selected.base_url || busy) return
+    setSavingUrl(true)
+    setUrlFeedback(undefined)
+    try {
+      const { saved } = await window.mana.saveProviderUrl({
+        provider: selected.id, base_url: baseUrl, previous_base_url: selected.base_url,
+      })
+      if (!saved) return
+      refreshModels()
+      try {
+        await retryProviders()
+        setUrlDrafts(({ [selected.id]: _savedUrl, ...remaining }) => remaining)
+        setUrlFeedback({ tone: 'success', text: 'API base URL saved.' })
+      } catch {
+        setUrlFeedback({ tone: 'neutral', text: 'API base URL saved. Refresh provider status to see the change.' })
+      }
+    } catch (error) { setUrlFeedback({ tone: 'error', text: errorMessage(error) }) }
+    finally { setSavingUrl(false) }
+  }
 
   const openCredential = (id: string) => {
     if (id === editing) {
@@ -207,7 +242,7 @@ function Models({ editor, providers, providerError, retryProviders, onCredential
             {provider.configured ? 'Key saved' : 'Not configured'}
           </span>
           <Button type="button" className="settings-provider-action" aria-label={(provider.configured ? 'Manage ' : 'Connect ') + provider.label}
-            aria-expanded={editing === provider.id} disabled={saving || editor.saving}
+            aria-expanded={editing === provider.id} disabled={busy}
             onClick={() => openCredential(provider.id)}>
             {provider.configured ? 'Manage' : 'Connect'}
           </Button>
@@ -216,7 +251,7 @@ function Models({ editor, providers, providerError, retryProviders, onCredential
       {credential && <div className="settings-credential">
         <Row label={credential.label + ' key'} htmlFor="settings-provider-key">
           <input key={credential.id} id="settings-provider-key" ref={keyInput} type="password" autoComplete="off"
-            aria-label="Provider key" maxLength={4096} disabled={saving || editor.saving}
+            aria-label="Provider key" maxLength={4096} disabled={busy}
             onChange={(event) => setHasKey(!!event.target.value.trim())}
             onKeyDown={(event) => {
               if (event.key === 'Enter') { event.preventDefault(); void saveCredential() }
@@ -224,7 +259,7 @@ function Models({ editor, providers, providerError, retryProviders, onCredential
         </Row>
         <div className="settings-buttons">
           <Button type="button" disabled={saving} onClick={closeCredential}>Cancel credential edit</Button>
-          <Button type="button" variant="default" disabled={!hasKey || saving || editor.saving}
+          <Button type="button" variant="default" disabled={!hasKey || busy}
             onClick={() => void saveCredential()}>Save credential</Button>
         </div>
       </div>}
@@ -232,17 +267,40 @@ function Models({ editor, providers, providerError, retryProviders, onCredential
     </Section>
     <Section title="Model assignments">
       <Row label="Inference provider" htmlFor="settings-inference-provider" description="The provider supplies the catalog for all three roles.">
-        <select id="settings-inference-provider" value={draft.provider} disabled={saving || editor.saving || !allProviders.length}
-          aria-describedby="settings-inference-provider-description" onChange={(event) => editor.selectProvider(event.target.value)}>
+        <select id="settings-inference-provider" value={draft.provider} disabled={busy || !allProviders.length}
+          aria-describedby="settings-inference-provider-description" onChange={(event) => {
+            setUrlFeedback(undefined)
+            editor.selectProvider(event.target.value)
+          }}>
           {!selected && <option value={draft.provider}>{draft.provider}</option>}
           {allProviders.map((provider) => <option key={provider.id} value={provider.id}>{provider.label}</option>)}
         </select>
       </Row>
+      {selected && <Row label="API base URL" htmlFor="settings-provider-url"
+        description={selected.configured ? 'Mana-Agent uses the saved key for this provider.' : 'Connect this provider to save an API key.'}>
+        <div className="settings-provider-url">
+          <input id="settings-provider-url" type="url" value={apiUrl} autoComplete="off" maxLength={2048}
+            aria-describedby="settings-provider-url-description"
+            placeholder="https://api.example.com/v1" disabled={busy} onChange={(event) => editUrl(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') { event.preventDefault(); void saveUrl() }
+            }} />
+          <div className="settings-buttons">
+            {selected.default_base_url && apiUrl !== selected.default_base_url &&
+              <Button type="button" disabled={busy} onClick={() => editUrl(selected.default_base_url)}>Use default URL</Button>}
+            {urlChanged && <Button type="button" disabled={busy} onClick={() => editUrl(selected.base_url)}>Cancel URL edit</Button>}
+            <Button type="button" disabled={!urlChanged || !apiUrl.trim() || busy} onClick={() => void saveUrl()}>
+              Save API URL
+            </Button>
+          </div>
+          <Feedback value={savingUrl ? { tone: 'neutral', text: 'Saving API base URL…' } : urlFeedback} />
+        </div>
+      </Row>}
       <div className="settings-catalog">
         <p role="status" data-tone={catalog.error ? 'error' : undefined}>
           {catalog.loading ? 'Fetching models…' : catalog.error || (catalog.models.length ? '' : 'No compatible models discovered.')}
         </p>
-        <Button type="button" disabled={!draft.provider || saving || editor.saving || catalog.loading} onClick={refreshModels}>
+        <Button type="button" disabled={!draft.provider || busy || catalog.loading} onClick={refreshModels}>
           <RefreshCw size={14} aria-hidden="true" /> Refresh models
         </Button>
       </div>
@@ -254,7 +312,7 @@ function Models({ editor, providers, providerError, retryProviders, onCredential
             <ModelSelect id={id} describedBy={id + '-description' + (diagnostic ? ' ' + id + '-diagnostic' : '')}
               label={label} value={draft[role]} select={(value) => editor.set(role, value)} models={catalog.models}
               savedValue={savedModels?.[role]} showCapabilities={false}
-              placeholder={role === 'model' ? 'Select a model' : 'Use Main model'} disabled={saving || editor.saving} />
+              placeholder={role === 'model' ? 'Select a model' : 'Use Main model'} disabled={busy} />
             {diagnostic && <p id={id + '-diagnostic'} role="status">{diagnostic}</p>}
           </div>
         </Row>

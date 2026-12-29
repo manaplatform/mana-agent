@@ -118,7 +118,7 @@ class ProviderRegistry:
                 display_name="OpenAI-compatible provider",
                 auth_method=AuthenticationMethod.API_KEY,
                 default_base_url="",
-                api_key_env="OPENAI_API_KEY",
+                api_key_env="CUSTOM_API_KEY",
                 custom=True,
                 codex_transport=CodexTransport.RESPONSES_BRIDGE,
             ),
@@ -287,4 +287,6 @@ def provider_credential_env_names(provider: str) -> tuple[str, str]:
         return "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"
     if provider_id == "xai":
         return "XAI_API_KEY", "XAI_BASE_URL"
+    if provider_id == "custom":
+        return "CUSTOM_API_KEY", "CUSTOM_BASE_URL"
     return "OPENAI_API_KEY", "OPENAI_BASE_URL"
