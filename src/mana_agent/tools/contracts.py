@@ -1104,6 +1104,7 @@ def coding_tool_registrations() -> list[ToolRegistration]:
             effect='read_only', repository=False, surfaces=frozenset(('coding',)),
             description=("Recover retained source by path and optional line range in this assignment. "
                          "For an exact artifact, copy the artifact_ref from a current tool result. "
+                         "Use observation_event_id with offset and limit for an authorized sibling result page. "
                          "Other selectors include evidence ID, symbol, task, operation, or diagnostic text. "
                          "Current source is checked before reuse."),
             schema=lambda: CodingContextSelection.model_json_schema(),

@@ -15,7 +15,7 @@ from threading import Event, RLock
 from typing import Any, Callable
 import logging
 
-from mana_agent.coding.supervision import CodingReviewDecision, StallReviewDecision
+from mana_agent.coding.supervision import CodingReviewDecision, CodingReviewError, StallReviewDecision
 
 logger = logging.getLogger(__name__)
 
@@ -78,10 +78,17 @@ class BackgroundCodingReview:
                     return latest
             context = copy_context()
             if point in BACKGROUND_POINTS:
+                self._queued.pop(point, None)
                 executor = self._advisory_executors[point]
                 if point == "stalled" and "mission" in self._advisory_stops:
                     self._advisory_stops["mission"].set()
                 stop = self._advisory_stops[point] = Event()
+                previous = self._current.get(point)
+                if previous is not None:
+                    finished = self._futures.pop(previous, None)
+                    self._points.pop(previous, None)
+                    if finished is not None and not finished.cancelled() and finished.exception() is None:
+                        self._delivered.discard(finished.result().review_id)
                 self._current[point] = key
             else:
                 # A required review takes priority over the same Main model's
@@ -107,12 +114,16 @@ class BackgroundCodingReview:
                 raise RuntimeError(f"No in-flight Main {point} review")
         else:
             future = self.start(point, observation)
-        decision = future.result()
-        with self._lock:
-            self._delivered.add(decision.review_id)
-        return decision
+        return future.result()
 
     def drain(self) -> list[tuple[str, CodingReviewDecision]]:
+        with self._lock:
+            if not any(
+                point not in self._queued and future.done() and not future.cancelled()
+                and future.exception() is None and future.result().review_id not in self._delivered
+                for point, key in self._current.items() if (future := self._futures.get(key)) is not None
+            ):
+                return []
         ready = self._ingest_broadcast()
         with self._lock:
             seen = {decision.review_id for _, decision in ready}
@@ -181,9 +192,14 @@ class BackgroundCodingReview:
         })
         try:
             decision = self._review(point, observation)
-        except Exception:
+            if stop is not None and stop.is_set():
+                raise RuntimeError("Advisory review was superseded")
+            schema = StallReviewDecision if point == "stalled" else CodingReviewDecision
+            if not isinstance(decision, schema):
+                raise CodingReviewError(f"Main returned a response outside the {point} review contract")
+        except Exception as error:
             if point in ADVISORY_POINTS and not self._closed and not stop.is_set():
-                logger.debug("Advisory Main review did not produce usable guidance", exc_info=True)
+                logger.debug("Advisory Main review did not produce usable guidance (%s)", type(error).__name__)
                 self._publish("review.unavailable", {
                     "point": point,
                     "coding_task_id": self.coding_task_id,

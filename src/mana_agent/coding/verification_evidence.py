@@ -103,6 +103,10 @@ def pytest_selects_files(argv: Sequence[str], cwd: str, tests: Sequence[str]) ->
     return selectors is not None and all(_within_selectors(path, selectors or (cwd,)) for path in tests)
 
 
+def is_vitest_file(path: str) -> bool:
+    return bool(_VITEST_TEST_FILE.search(path))
+
+
 def _vitest_selectors(args: Sequence[str], cwd: str) -> tuple[str, ...] | None:
     if not args or args[0] != "run":
         return None

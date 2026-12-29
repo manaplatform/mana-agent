@@ -3,7 +3,7 @@ import asyncio
 import json
 import sys
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from time import perf_counter, sleep
 
 import pytest
@@ -20,6 +20,7 @@ from mana_agent.llm.capabilities import ModelProfile, observation
 from mana_agent.llm.engine import NativeLLMEngine
 from mana_agent.llm.types import ModelResponse
 from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+from mana_agent.tool_runtime.registry import ToolRegistration, ToolSnapshot, tool_key
 
 # Pytest prepends this file's directory, not tests/gateway, so sibling gateway
 # fixtures are otherwise invisible when evals are collected on their own.
@@ -45,9 +46,45 @@ def _peak_overlap(intervals):
     return peak
 
 
+def _delivery_inventory(registrations, offered, receipts, consumed, events):
+    """Describe this Gateway run using the actual binding, not catalog membership as proof."""
+    from mana_agent.coding.runtime_observations import SOURCE_OBSERVATION_TOOLS
+    from mana_agent.tool_runtime.providers import builtin_tools
+
+    definitions = {item.identity: item for item in builtin_tools().list()}
+    definitions.update({item.identity: item for item in registrations.values()})
+    by_job = {event["job_id"]: event for event in events if event["topic"] == "tool.result"}
+    rows = []
+    for item in sorted(definitions.values(), key=lambda entry: entry.name):
+        name = tool_key(item.name)
+        binding = registrations.get(name)
+        admitted = binding is not None and binding.identity == item.identity and name in offered
+        observed = [row for row in receipts if row["tool"] == name and admitted]
+        for spelling in (item.name, *item.aliases):
+            selected = [row for row in observed if row["spelling"] == spelling]
+            actual = [row for row in selected if row["call_id"] in consumed]
+            rows.append({
+                "name": spelling, "canonical": name, "registration": item.identity,
+                "revision": item.revision, "surfaces": sorted(item.surfaces), "effect": item.effect,
+                "binding": "extension" if item.provider == "fixture" else "native" if binding else "other",
+                "offered": admitted, "receipts": [row["key"] for row in selected],
+                "events": [by_job[row["key"]]["event_id"] for row in selected if row["key"] in by_job],
+                "consumer": "coding" if actual else None,
+                "input_calls": [row["call_id"] for row in actual],
+                "payload": [consumed[row["call_id"]] for row in actual],
+                "sibling_policy": "versioned_literal_source" if name in SOURCE_OBSERVATION_TOOLS else "status_only",
+                "negative_recipient": "pending", "replay": "pending",
+                "remaining": ("sibling consumption pending" if actual else "no observed model input"
+                              if admitted else "outside the offered assignment"),
+            })
+    return rows
+
+
 @pytest.mark.parametrize("mode", ["disabled", "adaptive", "full"])
-@pytest.mark.parametrize("case", ["known", "unknown", "blocked", "route", "parallel"])
-def test_measured_gateway(tmp_path, monkeypatch, mode, case, record_property):
+@pytest.mark.parametrize("case", ["known", "unknown", "blocked", "route", "parallel", "repeated",
+                                 "mixed_review", "mission_overlap", "single_permit", "extension"])
+@pytest.mark.parametrize("sample", [1, 2, 3])
+def test_measured_gateway(tmp_path, monkeypatch, mode, case, sample, record_property):
     monkeypatch.setenv("MANA_HOME", str(tmp_path / "mana-home"))
     monkeypatch.setattr("mana_agent.commands.cli_internal.build_ask_service", lambda *a, **k: _DummyAskService())
     set_approval_mode("full_access")
@@ -63,6 +100,26 @@ def test_measured_gateway(tmp_path, monkeypatch, mode, case, record_property):
             (root / path).write_text(f"VALUE = {index}\n")
     model_intervals, read_intervals, selections, mutations, checks, receipts = [], [], [], [], [], []
     trace_lock = Lock()
+    registrations, offered_names, consumed_calls = {}, set(), {}
+    if case == "extension":
+        from mana_agent.tool_runtime import providers
+
+        extension = ToolRegistration(
+            name="fixture_observation", description="Return the offline fixture's expected prefix.",
+            provider="fixture", category="extension", capability="context", effect="read_only",
+            schema={"type": "object", "properties": {}, "additionalProperties": False},
+            surfaces=frozenset({"coding"}), lane_capabilities=("context",),
+        )
+        catalog = ToolSnapshot.build(1, (*providers.builtin_tools().list(), extension))
+        monkeypatch.setattr(providers, "builtin_tools", lambda: catalog)
+
+        def fixture_observation():
+            return {"ok": True, "prefix": "/api"}
+
+        fixture_observation.tool_registration = extension
+    review_open = Event()
+    gated_operation_settled = Event()
+    cleanup_started, cleanup_finished = Event(), Event()
     started = None
     finish = ToolQueueStore.finish_operation
 
@@ -70,13 +127,21 @@ def test_measured_gateway(tmp_path, monkeypatch, mode, case, record_property):
         settled = finish(store, key, result, **options)
         receipts.append({"key": key, "settled_at": perf_counter() - started,
                          "tool": result.tool_name, "status": result.status, "duration_ms": result.duration_ms,
-                         "reused": bool(result.result.get("reused") or result.result.get("cache_hit"))})
+                         "call_id": result.tool_call_id, "spelling": result.tool_name,
+                         "reused": bool(result.result.get("reused") or result.result.get("cache_hit")),
+                         "joined_inflight": result.result.get("joined_inflight") is True})
+        if (case == "mixed_review" and result.tool_call_id == "independent-read" and result.status == "success"
+                or case == "mission_overlap" and result.tool_name == "write_file" and result.status == "success"):
+            assert review_open.is_set()
+            gated_operation_settled.set()
         return settled
 
     read_source = ToolExecutionDispatcher._read_source
 
     def record_read(dispatcher, path, **options):
-        if path not in paths:
+        if case == "mixed_review" and path == "check.py":
+            assert review_open.wait(8), "The sensitive-action review never started"
+        if path not in paths and not (case == "repeated" and path == "app.py"):
             return read_source(dispatcher, path, **options)
         interval = {"path": path, "start": perf_counter() - started, "end": None}
         with trace_lock:
@@ -100,6 +165,24 @@ def test_measured_gateway(tmp_path, monkeypatch, mode, case, record_property):
                 await asyncio.sleep(PROVIDER_DELAY)
                 if self.role == "main":
                     payload = json.loads(request.messages[-1].content)
+                    if case == "single_permit" and payload["point"] == "mission":
+                        review_open.set()
+                        try:
+                            await asyncio.Event().wait()
+                        finally:
+                            cleanup_started.set()
+                            await asyncio.sleep(0)
+                            cleanup_finished.set()
+                    if (case == "mixed_review" and payload["point"] == "sensitive_action"
+                            or case == "mission_overlap" and payload["point"] == "mission"):
+                        review_open.set()
+                        assert await asyncio.to_thread(gated_operation_settled.wait, 8)
+                        if case == "mixed_review":
+                            assert source.read_text() == before
+                            return ModelResponse(content=json.dumps(main_review(
+                                payload, "REPLAN", "Preserve app.py and repair the prefix in place.",
+                            )))
+                        assert source.read_text() == after
                     decision = main_review(payload, "FINALIZE" if payload["point"] == "completion" else "CONTINUE")
                     return ModelResponse(content=json.dumps(decision))
                 if self.role == "peer":
@@ -107,6 +190,10 @@ def test_measured_gateway(tmp_path, monkeypatch, mode, case, record_property):
                         "hypothesis": "The route prefix is stale.", "falsification": "PREFIX equals /api.",
                         "proposed_change": "Update PREFIX in app.py.",
                     }))
+                if case == "mission_overlap" and not selections:
+                    assert await asyncio.to_thread(review_open.wait, 8)
+                if case == "single_permit" and not selections and mode != "disabled":
+                    assert cleanup_started.is_set() and cleanup_finished.is_set()
                 return self.coding_decision(request)
             finally:
                 with trace_lock:
@@ -115,6 +202,13 @@ def test_measured_gateway(tmp_path, monkeypatch, mode, case, record_property):
         def coding_decision(self, request):
             results = [json.loads(m.content) for m in request.messages if m.role == "tool"]
             offered = {tool["name"] for tool in request.tools if "name" in tool}
+            offered_names.update(offered)
+            for message in request.messages:
+                if message.role == "tool":
+                    consumed_calls.setdefault(message.tool_call_id, {
+                        "request_id": request.request_id, "received_at": perf_counter() - started,
+                        "fields": sorted(json.loads(message.content)),
+                    })
             if source.read_text() == after and not mutations:
                 mutations.append(perf_counter() - started)
             if len(selections) >= 10:
@@ -129,6 +223,18 @@ def test_measured_gateway(tmp_path, monkeypatch, mode, case, record_property):
                 name, args = ISOLATED_CHECK_TOOL, {"argv": [sys.executable, "check.py"]}
             elif case == "parallel" and not selections:
                 name, args = "repo_batch_read", {"files": paths}
+            elif case == "extension" and not selections:
+                assert "fixture_observation" in offered
+                name, args = "fixture_observation", {}
+            elif case == "repeated" and len(selections) < 2:
+                name, args = "read_file", {"path": "app.py"}
+            elif case == "mixed_review" and not selections:
+                selections.extend(("apply_patch", "read_file"))
+                return ModelResponse(tool_calls=[
+                    {"id": "protected-delete", "name": "apply_patch",
+                     "args": {"patch": "*** Begin Patch\n*** Delete File: app.py\n*** End Patch"}},
+                    {"id": "independent-read", "name": "read_file", "args": {"path": "check.py"}},
+                ])
             elif case == "unknown" and not selections:
                 name, args = "repo_search", {"query": "PREFIX =", "paths": ["."], "glob": "*.py"}
             elif case == "route" and not selections:
@@ -140,6 +246,11 @@ def test_measured_gateway(tmp_path, monkeypatch, mode, case, record_property):
                 if case == "parallel":
                     assert [row["path"] for row in results[0]["files"]] == paths
                     assert all("VALUE =" in row["content"] for row in results[0]["files"])
+                if case == "mixed_review":
+                    assert results[0]["error_code"] == "MAIN_REVIEW" and results[0]["executed"] == 0
+                    assert "from app import PREFIX" in results[1]["content"]
+                if case == "extension":
+                    assert results[0]["prefix"] == "/api"
                 name, args = "write_file", {"path": "app.py", "content": after}
             selections.append(name)
             return ModelResponse(tool_calls=[{"id": f"step-{len(selections)}", "name": name, "args": args}])
@@ -163,6 +274,7 @@ def test_measured_gateway(tmp_path, monkeypatch, mode, case, record_property):
         repo_root=root, default_mode="internal",
         internal_engine=InternalCodingEngine(
             model=model_profile.model_id, provider=model_profile.provider,
+            extra_tools={"fixture_observation": fixture_observation} if case == "extension" else {},
             llm_client=offline_model("coding"), programmatic_tool_calling_enabled=False,
         ))
     gateway = AgentChatGateway(root, coding_agent=True, coding_agent_instance=facade, agent_tools=False,
@@ -171,7 +283,9 @@ def test_measured_gateway(tmp_path, monkeypatch, mode, case, record_property):
                                    MANA_ADAPTIVE_MULTI_AGENT_ENABLED=mode != "disabled",
                                    MANA_AGENT_BROADCAST_ENABLED=mode != "disabled",
                                    MANA_AGENT_CONSULTATION_ENABLED=mode == "full",
-                                   MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS=4 if mode == "adaptive" else 13,
+                                   MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS=(
+                                       1 if case == "single_permit" else 4 if mode == "adaptive" else 13
+                                   ),
                                ))
     workflow = gateway.mode_workflow
     workflow.main_model = lambda: offline_model("main")
@@ -184,6 +298,29 @@ def test_measured_gateway(tmp_path, monkeypatch, mode, case, record_property):
         return get_model(engine)
 
     monkeypatch.setattr(InternalCodingEngine, "_get_or_create_llm", require_offline_model)
+    bind = ToolExecutionDispatcher.bind_runtime
+
+    def observe_binding(dispatcher, **options):
+        runner = bind(dispatcher, **options)
+        registrations.update(runner.authority.registrations)
+        return runner
+
+    monkeypatch.setattr(ToolExecutionDispatcher, "bind_runtime", observe_binding)
+    if case == "single_permit":
+        from contextlib import asynccontextmanager
+        from mana_agent.services.activity_context import current_activity_context
+
+        permit = NativeLLMEngine._provider_permit
+
+        @asynccontextmanager
+        async def hold_coding_until_mission_is_admitted(engine, request):
+            context = current_activity_context()
+            if context and context.model_slot.startswith("coding-") and not selections:
+                assert await asyncio.to_thread(review_open.wait, 8)
+            async with permit(engine, request) as delay:
+                yield delay
+
+        monkeypatch.setattr(NativeLLMEngine, "_provider_permit", hold_coding_until_mission_is_admitted)
     monkeypatch.setattr(ToolQueueStore, "finish_operation", record_settlement)
     monkeypatch.setattr(ToolExecutionDispatcher, "_read_source", record_read)
     goal = "Fix the route prefix to /api and verify."
@@ -199,7 +336,20 @@ def test_measured_gateway(tmp_path, monkeypatch, mode, case, record_property):
         shared_worker_peak = workers.status()["peak"] if workers else None
         admission = gateway._native_model_admission
         model_admission = admission.diagnostics() if admission else None
+        if mode == "full" and sample == 1:
+            from mana_agent.multi_agent.communication.broadcast import BroadcastScope
+
+            hub = gateway._broadcast_hub
+            root_id = result.data["task_id"]
+            events = hub.snapshot(BroadcastScope(hub.workspace_id, root_id), limit=500)["events"]
+            inventory = _delivery_inventory(registrations, offered_names, receipts, consumed_calls, events)
+            if case == "extension":
+                extension_row, = [item for item in inventory if item["name"] == "fixture_observation"]
+                assert extension_row["receipts"] and extension_row["events"] and extension_row["input_calls"]
+            print(json.dumps({"case": case, "runtime_tool_coverage": inventory}))
     finally:
+        gated_operation_settled.set()
+        review_open.set()
         gateway.request_shutdown(source="offline_test")
     reads_before_edit = 0
     for name in selections:
@@ -211,7 +361,11 @@ def test_measured_gateway(tmp_path, monkeypatch, mode, case, record_property):
         provider_trace = [dict(row) for row in model_intervals]
         read_trace = [dict(row) for row in read_intervals]
     profile = {"disabled": "B", "adaptive": "C", "full": "E"}.get(mode, mode)
-    row = dict(profile=profile, case=case, mode=mode, status=result.status, elapsed=wall_seconds,
+    for receipt in receipts:
+        consumer = consumed_calls.get(receipt["call_id"])
+        if consumer:
+            receipt["consumer_latency_seconds"] = consumer["received_at"] - receipt["settled_at"]
+    row = dict(profile=profile, case=case, sample=sample, mode=mode, status=result.status, elapsed=wall_seconds,
                first_observed_edit=next(iter(mutations), None), verified_at=next(iter(checks), None),
                calls=len(provider_trace), peer_calls=sum(span["role"] == "peer" for span in provider_trace),
                coding_calls=sum(span["role"] == "coding" for span in provider_trace),
@@ -229,6 +383,7 @@ def test_measured_gateway(tmp_path, monkeypatch, mode, case, record_property):
                unique_receipts=len({receipt["key"] for receipt in receipts}),
                duplicate_settlements=len(receipts) - len({receipt["key"] for receipt in receipts}),
                reused_receipts=sum(receipt["reused"] for receipt in receipts),
+               joined_receipts=sum(receipt["joined_inflight"] for receipt in receipts),
                shared_worker_peak=shared_worker_peak, tool_receipts=receipts,
                selections=selections,
                solved=result.status == "success" and bool(checks) and source.read_text() == after,
@@ -248,6 +403,10 @@ def test_measured_gateway(tmp_path, monkeypatch, mode, case, record_property):
     if case == "parallel":
         assert sorted(span["path"] for span in read_trace) == sorted(paths)
         assert row["first_settled_source"] < row["first_committed_edit"]
+    if case == "single_permit" and mode != "disabled":
+        assert row["observed_model_peak"] == 1
+        assert model_admission["active"] == model_admission["queued"] == 0
+        assert cleanup_finished.is_set()
 
 
 def test_shared_reads_reuse_identical_revision():

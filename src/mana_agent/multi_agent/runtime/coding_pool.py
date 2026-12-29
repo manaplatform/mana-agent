@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from contextvars import copy_context
 from dataclasses import dataclass, field
 from graphlib import TopologicalSorter
@@ -48,6 +50,7 @@ class CodingPool:
         self._changed = Condition(self._lock)
         self._revision = 0
         self._routes: dict[str, dict] = {}
+        self._tools_load: Counter[str] = Counter()
         self.capacity = RunCapacity(executor_workers=self.config.executor_workers)
         self._ensure_slots()
 
@@ -122,6 +125,28 @@ class CodingPool:
 
     def tools_slot_for_agent(self, agent_id: str) -> ToolsSlot | None:
         return next((slot for slot in self.capacity.tools if slot.agent_id == agent_id), None)
+
+    @contextmanager
+    def reserve_tools_slot(self, requested: str = ""):
+        """Distribute unpinned analysis across equivalent configured routes."""
+        with self._lock:
+            if requested:
+                slot = requested
+            else:
+                choices = [item for item in self.config.slot_assignments() if item.role == "tools"]
+                baseline = choices[0] if choices else None
+                equivalent = [item.slot_id for item in choices
+                              if (item.model, item.provider) == (baseline.model, baseline.provider)
+                              and item.eligible and self._routes.get(item.slot_id, {}).get("eligible", True)]
+                slot = min(equivalent, key=self._tools_load.__getitem__) if equivalent else "tools-1"
+            self._tools_load[slot] += 1
+        try:
+            yield slot
+        finally:
+            with self._lock:
+                self._tools_load[slot] -= 1
+                if not self._tools_load[slot]:
+                    del self._tools_load[slot]
 
     def status(self) -> dict[str, Any]:
         with self._lock:

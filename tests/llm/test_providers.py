@@ -658,9 +658,13 @@ def test_responses_stream_preserves_ids_and_checks_completed_arguments(base_url,
             yield {"type": "response.function_call_arguments.done", "sequence_number": 3, "output_index": 0, "arguments": '{"value":"a"}'}
             final = {**item, "arguments": '{"value":"a"}', "status": "completed"}
             yield {"type": "response.output_item.done", "sequence_number": 4, "output_index": 0, "item": final}
-            assert handed_off == (["call"] if finalizes_early else [])
-            yield {"type": "response.completed", "sequence_number": 5, "response": {
-                "status": "completed", "output": [final]}}
+            second = {**item, "id": "item-2", "call_id": "call-2"}
+            yield {"type": "response.output_item.added", "sequence_number": 5, "output_index": 1, "item": second}
+            second = {**second, "arguments": '{"value":"a"}', "status": "completed"}
+            yield {"type": "response.output_item.done", "sequence_number": 6, "output_index": 1, "item": second}
+            assert handed_off == (["call", "call-2"] if finalizes_early else [])
+            yield {"type": "response.completed", "sequence_number": 7, "response": {
+                "status": "completed", "output": [final, second]}}
         async def close(self):
             self.closed = True
     stream = Stream()
@@ -680,6 +684,7 @@ def test_responses_stream_preserves_ids_and_checks_completed_arguments(base_url,
     events = asyncio.run(collect())
     assert [event.call_id for event in events if event.type == "tool.arguments.delta"] == ["call", "call"]
     assert events[-1].response.tool_calls[0].args == {"value": "a"}
+    assert [call.id for call in events[-1].response.tool_calls] == ["call", "call-2"]
     assert stream.closed
 
 

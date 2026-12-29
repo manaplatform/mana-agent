@@ -586,7 +586,9 @@ def test_gateway_initializes_effective_native_capacity(tmp_path: Path, monkeypat
         "MANA_AGENT_CONSULTATION_ENABLED": enabled,
         "MANA_AGENT_BROADCAST_ENABLED": enabled,
     }
-    gateway = AgentChatGateway(tmp_path / "project", coding_agent=False, agent_tools=False,
+    project = tmp_path / "project"
+    project.mkdir()
+    gateway = AgentChatGateway(project, coding_agent=False, agent_tools=False,
                                settings=Settings(**options))
     try:
         profile = gateway._team_profile
@@ -1000,7 +1002,7 @@ def test_gateway_uses_codex_shim_without_legacy_coding_workers(
             auto_execute_plan=True,
             # Stale MANA_CODEX_MODEL pin must not be reported as the runtime
             # coding model; the log must show the resolved/routed model.
-            settings=Settings(MANA_CODEX_MODEL="codex-test-model"),
+            settings=Settings(MANA_CODING_BACKEND="external", MANA_CODEX_MODEL="codex-test-model"),
         )
 
     ctx = gw.get_rich_context()
@@ -1036,7 +1038,7 @@ def test_gateway_rejects_disabled_codex_when_coding_agent_is_enabled(
             agent_tools=True,
             tool_worker_process=False,
             auto_execute_plan=False,
-            settings=Settings(MANA_CODEX_ENABLED=False, OPENAI_API_KEY="test-key"),
+            settings=Settings(MANA_CODING_BACKEND="external", MANA_CODEX_ENABLED=False, OPENAI_API_KEY="test-key"),
         )
 
 

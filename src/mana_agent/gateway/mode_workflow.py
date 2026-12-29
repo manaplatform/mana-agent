@@ -244,8 +244,16 @@ class ModeWorkflow:
                 return task
         return None
 
+    @contextmanager
+    def _state_write(self):
+        # Tool publication already holds the supervisor fence. Take it first
+        # here too, before TaskBoard writes can reacquire it under _state_lock.
+        supervisor = getattr(current_activity_context(), "supervisor", None)
+        with supervisor.store.locked() if supervisor else nullcontext(), self._state_lock:
+            yield
+
     def _persist(self, task_id: str, state: dict) -> None:
-        with self._state_lock:
+        with self._state_write():
             self._persist_locked(task_id, state)
 
     def _persist_locked(self, task_id: str, state: dict) -> None:
@@ -1165,7 +1173,8 @@ class ModeWorkflow:
                 "This is a stalled review. independent_assignments must be empty. Select exactly one directive. "
                 "START_EDIT names the concrete target and required behavior when current context suffices. "
                 "CHECK_ONE_FACT states the missing fact and how the answer changes the proposed patch. "
-                "BLOCKED identifies a concrete unavailable prerequisite or required user decision. "
+                "BLOCKED identifies a concrete unavailable prerequisite or required user decision and the "
+                "wake_condition that would let the Coder continue. "
                 "Give a specific objective, target, reason and summary. Never reply with an option letter "
                 "such as CONTINUE: C or CONTINUE: A. Inspect implementation_readiness and source_coverage. "
                 "When current source already supports the assigned edit, issue START_EDIT with a specific "
@@ -1373,6 +1382,8 @@ class ModeWorkflow:
         from mana_agent.execution.steering import SteeringCoordinator
         from mana_agent.gateway.lanes import registered_lane_capabilities
         from mana_agent.repository_evidence.tasks import assignment_for
+        from mana_agent.tool_runtime.providers import builtin_tools
+        from mana_agent.tool_runtime.registry import tool_key
         from mana_agent.tools.contracts import ToolContract
 
         child = self.board.get_task(child_id)
@@ -1566,7 +1577,11 @@ class ModeWorkflow:
             admitted = supervision.get("mission_review") or {}
             if admitted.get("mission_digest") != mission:
                 observation = {"routing_decision": state["coding_decision"]}
-                review_coding.start("mission", observation)
+                try:
+                    review_coding.start("mission", observation)
+                except RuntimeError:
+                    emit_activity("coding.progress", title="Main mission review unavailable", status="warning",
+                                  operation_id=f"{child_id}:mission:{mission}")
                 # Coding can start while Main considers a split. The engine accepts
                 # delegation only at an unmutated, settled decision boundary.
             if admitted:
@@ -1594,9 +1609,14 @@ class ModeWorkflow:
                       "legacy_tool_allowance_reached": self._remaining_tools(state) <= 2}
         caps = set(self.lane.inspect_task(child_id).capabilities)
         profile = self._team_profile()
-        # Mirror validate_tool_permission's context-only exemption for registered
-        # advisory tools. Normal ToolRunner and lane authorization still apply.
+        # Mirror the lane's context exemption for advisory tools and read-only
+        # context extensions. ToolRunner still checks the assigned implementation.
         context_tools = {"context_read_artifact", CONSULT_PEER_TOOL, ANALYZE_TOOL_OUTPUT}
+        context_tools.update(
+            tool_key(tool.name) for tool in builtin_tools().list(surface="coding")
+            if tool.category == "extension" and tool.capability == "context"
+            and tool.effect == "read_only" and not tool.repository
+        )
         allowed = frozenset(name for name, required in registered_lane_capabilities().items()
                             if (required <= caps and name != "verify_project")
                             or (name in context_tools and required == {"context"}))
@@ -1649,6 +1669,7 @@ class ModeWorkflow:
                     "validate_adaptive_completion": lambda: self._adaptive_checks(
                         state, root, write=write, child_id=child_id),
                     "review_coding": review_coding, "advisory_inbox": inbox, "coding_actor_id": state.get("coding_actor_id", ""),
+                    "wait_for_sibling_source": bool(state.get("adaptive_pool_child")),
                     "max_no_progress_cycles": config.max_no_progress_cycles,
                     "resume_coding_action": action_response})
             if review_coding:
@@ -1673,7 +1694,7 @@ class ModeWorkflow:
         finally:
             if review_coding:
                 review_coding.close()
-                with self._state_lock:
+                with self._state_write():
                     pending = supervision.get("pending_reviews") or {}
                     obsolete = [key for key, review in pending.items() if review["point"] in {"mission", "stalled"}]
                     for key in obsolete:
@@ -1908,31 +1929,34 @@ class ModeWorkflow:
                             )
                     except (ArtifactAccessError, FileNotFoundError, ValueError):
                         receipt["result_availability"] = "retained result unavailable in this scope"
-                slot_id = arguments.get("slot_id") or "tools-1"
-                try:
-                    model = self._advisory_model(AgentRole.TOOL, slot_id, child_id)
-                except Exception:
-                    return {"ok": False, "error_code": "TOOLS_SLOT_UNAVAILABLE", "advisory": True}
-                analyzer = None
-                if model is not None and callable(getattr(model, "decide_sync", None)):
-                    def analyzer(question, attached):
-                        schema = {
-                            "title": "ToolsAnalysis",
-                            "type": "object",
-                            "properties": {
-                                "interpretation": {"type": "string"},
-                                "proposed_next_operation": {"type": "string"},
-                            },
-                            "required": ["interpretation"],
-                        }
-                        with activity_scope(replace(current_activity_context(), model_slot=slot_id)):
-                            decision = model.decide_sync(
-                                [SystemMessage(content="Interpret a settled tool receipt. Do not execute tools."),
-                                 UserMessage(content=f"{question}\nReceipt: {attached}")],
-                                schema,
-                            )
-                        return decision if isinstance(decision, dict) else {"interpretation": str(decision)}
-                return analyze_tool_output(arguments, receipt=receipt, analyzer=analyzer, config=profile)
+                requested = arguments.get("slot_id") or ""
+                pool = getattr(self.gateway, "_coding_pool", None)
+                reservation = pool.reserve_tools_slot(requested) if pool is not None else nullcontext(requested or "tools-1")
+                with reservation as slot_id:
+                    try:
+                        model = self._advisory_model(AgentRole.TOOL, slot_id, child_id)
+                    except Exception:
+                        return {"ok": False, "error_code": "TOOLS_SLOT_UNAVAILABLE", "advisory": True}
+                    analyzer = None
+                    if model is not None and callable(getattr(model, "decide_sync", None)):
+                        def analyzer(question, attached):
+                            schema = {
+                                "title": "ToolsAnalysis",
+                                "type": "object",
+                                "properties": {
+                                    "interpretation": {"type": "string"},
+                                    "proposed_next_operation": {"type": "string"},
+                                },
+                                "required": ["interpretation"],
+                            }
+                            with activity_scope(replace(current_activity_context(), model_slot=slot_id)):
+                                decision = model.decide_sync(
+                                    [SystemMessage(content="Interpret a settled tool receipt. Do not execute tools."),
+                                     UserMessage(content=f"{question}\nReceipt: {attached}")],
+                                    schema,
+                                )
+                            return decision if isinstance(decision, dict) else {"interpretation": str(decision)}
+                    return analyze_tool_output({**arguments, "slot_id": slot_id}, receipt=receipt, analyzer=analyzer, config=profile)
 
             canonical = builtin_tools().resolve(ANALYZE_TOOL_OUTPUT)
             if canonical is not None:
@@ -2317,7 +2341,7 @@ class ModeWorkflow:
             return
         from mana_agent.coding.verification_evidence import qualifies_for_completion
         from mana_agent.coding.verification_intelligence import (
-            mutations_from_receipts, recommend_verification, verification_assessment,
+            mutations_from_receipts, recommend_verification, verification_assessment, vitest_verification_requests,
         )
 
         versions = state.get("adaptive_source_versions", state.get("adaptive_file_versions", {}))
@@ -2377,6 +2401,14 @@ class ModeWorkflow:
         if missing and not receipts:
             detail += (f" Run the relevant test runner through {ISOLATED_CHECK_TOOL} with literal argv and the package "
                        "cwd. Shell results alone do not attest current coverage.")
+        skipped = sorted(set(missing) & set(assessment["skipped_tests"]))
+        if skipped:
+            detail += (f" Skipped cases prevent whole-file coverage in {', '.join(skipped[:12])}. "
+                       "If the required cases cannot run, report the specific blocker.")
+        requests = vitest_verification_requests(root, [path for path in missing if path not in skipped])
+        if requests:
+            detail += f" Suggested {ISOLATED_CHECK_TOOL} arguments for missing Vitest files "
+            detail += json.dumps(requests[:3], ensure_ascii=False) + "."
         raise ValueError("Completion requires passing focused verification against the current changes. "
                          + assessment["sufficiency_reason"] + detail)
 

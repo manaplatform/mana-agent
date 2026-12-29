@@ -17,6 +17,18 @@ def test_identical_reads_share_one_underlying_call():
     assert reused["cache_hit"] is True
 
 
+def test_same_search_with_different_output_limits_keeps_distinct_results():
+    cache = SharedReadCache()
+    selected = {"paths": ["app.py"], "query": "handler"}
+    scope = {"name": "repo_search", "scope": "app.py", "authorization": "same",
+             "worktree": "/wt", "revision": "1"}
+    shorter = cache.key(arguments={**selected, "limit": 1}, **scope)
+    longer = cache.key(arguments={**selected, "limit": 10}, **scope)
+    cache.reuse_or_run(shorter, lambda: {"ok": True, "matches": ["first"]})
+    result = cache.reuse_or_run(longer, lambda: {"ok": True, "matches": ["first", "second"]})
+    assert result["matches"] == ["first", "second"]
+
+
 def test_invalidated_inflight_read_does_not_restore_stale_entry():
     from threading import Event, Thread
     from mana_agent.coding.read_share import SharedReadCache

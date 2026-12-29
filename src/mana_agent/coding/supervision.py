@@ -131,6 +131,10 @@ class CodingReviewDecision(StrictModel):
             raise PydanticCustomError("main_review_delegation", "Only mission review can return independent assignments.")
         if getattr(self, "directive", None) == "START_EDIT" and not request.write_allowed:
             raise PydanticCustomError("main_review_read_only", "Select a directive available to a read-only assignment.")
+        if getattr(self, "directive", None) == "BLOCKED":
+            wake = self.wake_condition.strip()
+            if len(wake) < 8 or _GENERIC_REVIEW.fullmatch(wake):
+                raise PydanticCustomError("main_review_wake", "Name the observation or event that would resolve the blocker.")
 
         from mana_agent.chat.activity import safe_text
         from mana_agent.utils.redaction import redact_secrets
@@ -162,6 +166,7 @@ class StallReviewDecision(CodingReviewDecision):
     reason: str = Field(min_length=8, max_length=600)
     summary: str = Field(min_length=8, max_length=1200)
     missing_fact: str = Field(default="", max_length=600)
+    wake_condition: str = Field(default="", max_length=600, description="For BLOCKED, name what would let Coding resume.")
     evidence_refs: tuple[str, ...] = Field(default=(), max_length=12)
     source_revision: str = Field(default="", max_length=128)
     independent_assignments: tuple[IndependentAssignment, ...] = Field(default=(), max_length=0)
@@ -190,8 +195,9 @@ class StallReviewDecision(CodingReviewDecision):
             questions = " Questions: " + "; ".join(question.prompt for question in self.questions)
         refs = f" Evidence: {', '.join(self.evidence_refs)}." if self.evidence_refs else ""
         revision = f" Revision: {self.source_revision}." if self.source_revision else ""
+        wake = f" Resume when: {self.wake_condition}." if self.wake_condition else ""
         return (f"{self.directive} [{self.target}] {self.objective} — {self.reason}. "
-                f"{self.summary}{fact}{questions}{refs}{revision}")
+                f"{self.summary}{fact}{questions}{refs}{revision}{wake}")
 
 
 def requires_sensitive_review(name: str, arguments: dict, policy: OperationPolicy) -> bool:

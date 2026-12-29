@@ -820,6 +820,7 @@ def test_native_investigation_report_uses_typed_validation(native_profile, monke
     monkeypatch.setattr(coding, "_build_tool_definitions", lambda dispatcher: [])
     session = ProgrammaticExecutionSession(task_id="task", dispatcher=SimpleNamespace(
         dispatch=lambda *args, **kwargs: pytest.fail("A terminal report must never dispatch a tool"),
+        native_observation_inbox=None,
     ))
 
     async def run():

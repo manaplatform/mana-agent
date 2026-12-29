@@ -127,6 +127,8 @@ def action_has_recoverable_result(store, context, action, *, task_id, attempt_ge
 
 def restore_pending_tools(dispatcher, saved: dict, history: list) -> tuple[list, list[dict]]:
     """Complete the provider's existing tool turn in order before another model request."""
+    from mana_agent.coding.runtime_observations import WAIT_FOR_SOURCE
+
     runner = dispatcher.runner
     authority = runner.authority
     activity = authority.activity
@@ -156,6 +158,10 @@ def restore_pending_tools(dispatcher, saved: dict, history: list) -> tuple[list,
                 continue
             call = manifest["calls"][call_id]
             name, args = call["name"], call["arguments"]
+            if (name == provider_call.name == WAIT_FOR_SOURCE and call["mode"] == "direct"
+                    and args == provider_call.args and not provider_call.caller and len(pending) == 1):
+                prepared.append((provider_call, call, None, None))
+                continue
             if (name != tool_key(provider_call.name) or not dispatcher.is_tool_allowed(name)):
                 raise PermissionError("The current assignment cannot recover the selected tool")
             bound = runner.request(name, args, call_id=call_id, decision_id=call_id, invocation_mode=call["mode"])
@@ -181,7 +187,10 @@ def restore_pending_tools(dispatcher, saved: dict, history: list) -> tuple[list,
     replies, operations = [], []
     for provider_call, call, policy, row in prepared:
         call_id, name, args = provider_call.id, call["name"], call["arguments"]
-        if row and row["status"] in _TERMINAL_RESULTS:
+        if name == WAIT_FOR_SOURCE:
+            result = {"ok": False, "executed": 0, "error_code": "INTERRUPTED_OBSERVATION_WAIT",
+                      "error": "The prior wait ended with its assignment attempt. Use the current scoped observations."}
+        elif row and row["status"] in _TERMINAL_RESULTS:
             result = _restore_result(row, activity, runner.workspace_id, dispatcher.repo_root, policy.effect)
         elif ((row is None or row["status"] in _UNSTARTED) and call["can_resume_read"]
               and call["mode"] == "direct" and policy.repository and policy.effect == "read_only"

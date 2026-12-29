@@ -670,7 +670,9 @@ def test_native_investigation_completes_with_one_direct_report(tmp_path, monkeyp
         dispatched.append((tool, arguments, call_id))
         return {"ok": True, "content": "value = 1"}
 
-    session = ProgrammaticExecutionSession(task_id="task", dispatcher=SimpleNamespace(dispatch=dispatch), max_tool_calls=5)
+    session = ProgrammaticExecutionSession(
+        task_id="task", dispatcher=SimpleNamespace(dispatch=dispatch, native_observation_inbox=None), max_tool_calls=5,
+    )
     engine = InternalCodingEngine(model="fixture", provider="openai")
     monkeypatch.setattr(engine, "_should_use_programmatic", lambda: programmatic)
     monkeypatch.setattr(engine, "_workspace_instruction", lambda workspace: "Inspect the assigned source.")

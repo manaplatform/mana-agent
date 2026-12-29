@@ -20,6 +20,11 @@ class _Request:
     advisory_stop: Event | None = None
     admitted: bool = False
 
+    @property
+    def role(self) -> str:
+        role = self.slot.partition("-")[0]
+        return role if role in {"main", "coding", "tools"} else "unassigned"
+
 
 class ModelAdmission:
     """Fair admission with independent global and provider/model limits."""
@@ -31,6 +36,9 @@ class ModelAdmission:
         self._queued: list[_Request] = []
         self._active: set[_Request] = set()
         self._peak = 0
+        self._active_roles: Counter[str] = Counter()
+        self._peak_roles: Counter[str] = Counter()
+        self._admitted_roles: Counter[str] = Counter()
 
     def _waiting_reason(self, request: _Request, active: set[_Request] | None = None) -> str:
         active = self._active if active is None else active
@@ -71,6 +79,9 @@ class ModelAdmission:
             request.admitted = True
             self._active.add(request)
             self._peak = max(self._peak, len(self._active))
+            self._active_roles[request.role] += 1
+            self._peak_roles[request.role] = max(self._peak_roles[request.role], self._active_roles[request.role])
+            self._admitted_roles[request.role] += 1
             request.ready.get_loop().call_soon_threadsafe(self._signal, request.ready)
 
     def _preempt_advice(self, request: _Request) -> None:
@@ -118,6 +129,7 @@ class ModelAdmission:
             with self._lock:
                 if request.admitted:
                     self._active.remove(request)
+                    self._active_roles[request.role] -= 1
                 else:
                     self._queued.remove(request)
                 self._refill()
@@ -132,4 +144,7 @@ class ModelAdmission:
                 "limit": self.limit, "queued": len(self._queued), "active": len(self._active), "peak": self._peak,
                 "waiting_reasons": dict(Counter(self._waiting_reason(job) or "admission" for job in self._queued)),
                 "active_slots": sorted({job.slot for job in self._active if job.slot}),
+                "active_by_role": dict(self._active_roles),
+                "peak_by_role": dict(self._peak_roles),
+                "admissions_by_role": dict(self._admitted_roles),
             }

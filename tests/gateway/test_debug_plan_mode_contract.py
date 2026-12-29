@@ -315,17 +315,20 @@ def test_sensitive_action_review_requests_one_decision_repair(coding_with_main_r
 
     gateway, workflow, configure, reviews, calls = coding_with_main_review
     seen = []
+    mission_seen = Event()
 
     class RepairingMain(NativeLLMEngine):
         def __init__(self):
             self.model = "main-test-model"
             self.provider = "test-provider"
+            self.timeout = 5
 
         def decide_sync(self, messages, schema, **options):
             proposal = json.loads(messages[-1].content)
             seen.append((proposal["point"], options.get("repair_decision")))
             reviews.append(proposal)
             if proposal["point"] == "mission":
+                mission_seen.set()
                 return main_review(proposal, "CONTINUE")
             assert proposal["point"] == "sensitive_action"
             return main_review(proposal, "REPLAN", "Preserve the file and reconsider the change.")
@@ -336,13 +339,17 @@ def test_sensitive_action_review_requests_one_decision_repair(coding_with_main_r
         workflow.main_model = RepairingMain
         return original_start(*args, **kwargs)
 
+    def observe_history(name, _messages):
+        if name == "apply_patch":
+            assert mission_seen.wait(5)
+
     monkeypatch.setattr(workflow, "start", start)
     patch = "*** Begin Patch\n*** Delete File: app.py\n*** End Patch"
     result = configure([
         ("apply_patch", {"patch": patch}),
         (CODING_RESULT_TOOL, {"disposition": "blocked", "summary": "No authorized repair found.",
                              "blocker_kind": "repository"}),
-    ], lambda proposal: main_review(proposal, "CONTINUE"))
+    ], lambda proposal: main_review(proposal, "CONTINUE"), observe_history=observe_history)
     assert result.status == "error"
     assert ("sensitive_action", True) in seen
     assert all(repair is True for _, repair in seen)
@@ -428,11 +435,21 @@ def test_native_sensitive_action_repairs_request_bound_review(
     assert not workflow.lane.execution_supervisor.store.actions_for_task(sensitive[0]["coding_task_id"])
 
 
-def test_main_coding_review_escalates_settled_stall(coding_with_main_review):
+def test_main_coding_review_escalates_settled_stall(coding_with_main_review, monkeypatch):
+    from mana_agent.coding.background_review import BackgroundCodingReview
     from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
 
     gateway, _, configure, reviews, _ = coding_with_main_review
     gateway._autonomous_controller.config = AutonomousExecutionConfig(max_no_progress_cycles=1)
+    original_start = BackgroundCodingReview.start
+
+    def start(self, point, observation):
+        future = original_start(self, point, observation)
+        if point == "stalled":
+            future.result(timeout=5)
+        return future
+
+    monkeypatch.setattr(BackgroundCodingReview, "start", start)
 
     def decide(proposal):
         if proposal["point"] == "stalled":
@@ -1124,6 +1141,7 @@ def test_adaptive_coding_identifies_timed_out_receipt_before_resuming(mode_gatew
 
     gateway, workflow = mode_gateway
     child = SimpleNamespace(task_id="coding-child")
+    saved = SimpleNamespace(attempt_generation=1)
     receipt = {
         "tool_name": "run_command", "operation_id": "command-call", "status": "timed_out",
         "mutations": [{"path": "app.py", "status": "unknown"}],
@@ -1139,11 +1157,11 @@ def test_adaptive_coding_identifies_timed_out_receipt_before_resuming(mode_gatew
     monkeypatch.setattr(workflow.lane.execution_supervisor.store, "actions_for_task", lambda _task_id: [action])
     match = "run_command action action-timeout is outcome_unknown after a tool timeout"
     with pytest.raises(PermissionError, match=match):
-        workflow._start_adaptive_child(None, child, object(), {}, gateway.root, True)
+        workflow._start_adaptive_child(None, child, saved, {}, gateway.root, True)
 
     action.request_state = ActionRequestState.RECONCILED
     with pytest.raises(PermissionError, match="checkpoint has no saved result for run_command action action-timeout"):
-        workflow._start_adaptive_child(None, child, object(), {}, gateway.root, True)
+        workflow._start_adaptive_child(None, child, saved, {}, gateway.root, True)
 
 
 def test_adaptive_coding_filters_ignored_command_artifacts(mode_gateway, monkeypatch):
@@ -2384,10 +2402,10 @@ def test_adaptive_coding_explicit_deadline_stops_checkpointing_without_retry(mod
         nonlocal now
         if boundary != "adaptive_coding_tools":
             return checkpoint(task_id, boundary=boundary, **kwargs)
-        if saved_checkpoints:
+        if model.calls == 2:
             now = supervisor.get_task(task_id).deadline_at
         saved = checkpoint(task_id, boundary=boundary, **kwargs)
-        saved_checkpoints.append(saved)
+        saved_checkpoints.append((now, saved))
         return saved
 
     monkeypatch.setattr(workflow.lane, "checkpoint", checkpoint_at_deadline)
@@ -2439,8 +2457,9 @@ def test_adaptive_coding_explicit_deadline_stops_checkpointing_without_retry(mod
         assert durable.state == ExecutionState.FAILED
         assert not durable.lease_token
         assert workflow.lane.inspect_task(expired_id).state == LaneTaskState.TIMED_OUT
-    assert saved_checkpoints == [supervisor.get_task(child.task_id).checkpoint_id]
-    assert saved_checkpoints[0]
+    assert all(saved_at < now for saved_at, _ in saved_checkpoints)
+    last_checkpoint_id = saved_checkpoints[-1][1]
+    assert last_checkpoint_id and last_checkpoint_id == supervisor.get_task(child.task_id).checkpoint_id
     assert "/task resume" not in workflow.describe(workflow.board.get_task(task_id)).message
     retry = workflow.retry(task_id)
     assert retry.data["error_code"] == "DEADLINE_EXPIRED"
@@ -2644,6 +2663,41 @@ def mode_gateway(tmp_path):
 
     lane.set_human_resume_dispatcher(resume)
     return gateway, workflow
+
+
+def test_workflow_persistence_takes_supervisor_fence_before_state_lock(mode_gateway, monkeypatch):
+    from contextlib import contextmanager
+    from mana_agent.services.activity_context import ActivityContext, activity_scope
+
+    _, workflow = mode_gateway
+    supervisor = workflow.lane.execution_supervisor
+    task = workflow.board.create_task(title="Parallel coding")
+    store_lock = supervisor.store.locked
+    state_lock = workflow._state_lock
+    fenced = Event()
+
+    @contextmanager
+    def track_fence():
+        with store_lock():
+            outer = not fenced.is_set()
+            fenced.set()
+            try:
+                yield
+            finally:
+                if outer:
+                    fenced.clear()
+
+    @contextmanager
+    def check_order():
+        assert fenced.is_set(), "A concurrent tool can hold the supervisor fence while waiting for state"
+        with state_lock:
+            yield
+
+    monkeypatch.setattr(supervisor.store, "locked", track_fence)
+    monkeypatch.setattr(workflow, "_state_lock", check_order())
+    with activity_scope(ActivityContext("session", "turn", task_id=task.task_id, supervisor=supervisor)):
+        workflow._persist(task.task_id, {"phase": "executing"})
+    assert workflow.board.get_task(task.task_id).mode_workflow["phase"] == "executing"
 
 
 @pytest.mark.parametrize("outcome", ["completed", "backend_error", "outside_scope"])
@@ -5672,10 +5726,12 @@ def test_adaptive_coding_uses_scoped_structural_discovery_and_retained_range(mod
             return self
 
         async def generate(self, messages, *, continuation):
+            receipts = {message.tool_call_id: json.loads(message.content)
+                        for message in messages if message.role == "tool"}
             if self.index == 0:
                 name, args = "find_symbols", {"paths": ["app.py"], "query": "basket"}
             elif self.index == 1:
-                result = json.loads(messages[-1].content)
+                result = receipts["structure-1"]
                 hit, = result["symbols"]
                 assert hit["parent"] == "Checkout"
                 assert hit["qualified_name"] == "Checkout.accepts_empty_basket"
@@ -5684,20 +5740,20 @@ def test_adaptive_coding_uses_scoped_structural_discovery_and_retained_range(mod
                 name, args = "read_symbol", {"path": hit["file"], "symbol": hit["qualified_name"],
                                             "sha256": hit["sha256"]}
             elif self.index == 2:
-                result = json.loads(messages[-1].content)
+                result = receipts["structure-2"]
                 assert result["coverage"] == "complete_symbol"
                 assert "progress_notice" not in result
                 name, args = "context_read_artifact", {"artifact_ref": result["artifact_ref"], "path": "app.py",
                                                       "line_start": 3, "line_end": 3}
             elif self.index == 3:
-                result = json.loads(messages[-1].content)
+                result = receipts["structure-3"]
                 assert result["reused"] and result["freshness"] == "current"
                 assert result["content"].strip() == "return True"
                 name, args = "edit_file", {"path": "app.py", "old_string": "return True", "new_string": "return False"}
             elif self.index == 4:
                 name, args = ISOLATED_CHECK_TOOL, {"argv": ["python", "check.py"]}
             else:
-                assert json.loads(messages[-1].content)["passed"]
+                assert receipts["structure-5"]["passed"]
                 name, args = CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Repaired the empty basket check."}
             self.index += 1
             assert name in self.offered
@@ -5968,8 +6024,8 @@ def test_p1_e0_host_completion_with_real_verification(mode_gateway, monkeypatch,
         assert len(check["verified_scope"]) > 1
 
 
-@pytest.mark.parametrize("change_config_after_check", [False, True])
-def test_vitest_coverage_at_native_completion(mode_gateway, monkeypatch, change_config_after_check):
+@pytest.mark.parametrize("scenario", ["passing", "stale-config", "premature-completion", "skipped"])
+def test_vitest_coverage_at_native_completion(mode_gateway, monkeypatch, scenario):
     from mana_agent.coding.facade import UnifiedCodingAgentFacade
     from mana_agent.coding.internal_engine import InternalCodingEngine
     from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
@@ -5979,7 +6035,9 @@ def test_vitest_coverage_at_native_completion(mode_gateway, monkeypatch, change_
     package = root / "apps/api"
     (package / "src").mkdir(parents=True)
     (package / "tests").mkdir()
-    (root / "package.json").write_text('{"devDependencies":{"vitest":"3.2.7"}}')
+    (root / "package.json").write_text('{"scripts":{"test":"pnpm -r test"}}')
+    (root / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    (package / "package.json").write_text('{"devDependencies":{"vitest":"3.2.7"}}')
     source = "apps/api/src/provider.ts"
     required = "apps/api/tests/provider.test.ts"
     (root / source).write_text("export const capability = false;\n")
@@ -5996,11 +6054,12 @@ def test_vitest_coverage_at_native_completion(mode_gateway, monkeypatch, change_
         assert adapter.argv == argv and adapter.cwd == package
         assert (root / source).read_text() == "export const capability = true;\n"
         checks.append(adapter.cwd)
+        skipped = scenario == "skipped"
         return {"ok": True, "returncode": 0, "stdout": "\n".join([
             f" RUN  v3.2.7 {package}",
-            " ✓ tests/provider.test.ts (1 test) 4ms",
+            " ✓ tests/provider.test.ts (2 tests | 1 skipped) 4ms" if skipped else " ✓ tests/provider.test.ts (1 test) 4ms",
             " Test Files  1 passed (1)",
-            "      Tests  1 passed (1)",
+            "      Tests  1 passed | 1 skipped (2)" if skipped else "      Tests  1 passed (1)",
         ])}
 
     monkeypatch.setattr("mana_agent.coding.programmatic.execute_coding_shell_action", execute_fixture)
@@ -6010,20 +6069,29 @@ def test_vitest_coverage_at_native_completion(mode_gateway, monkeypatch, change_
 
         async def generate(self, messages, *, continuation):
             self.turn += 1
-            if self.turn == 1:
+            if scenario == "premature-completion" and self.turn == 2:
+                return ModelResponse(tool_calls=[{"id": "premature", "name": CODING_RESULT_TOOL,
+                    "args": {"disposition": "complete", "summary": "Checked the provider."}}])
+            if scenario == "premature-completion" and self.turn == 3:
+                feedback = json.loads(next(msg.content for msg in messages if msg.role == "tool"
+                                           and msg.tool_call_id == "premature"))
+                assert feedback["error_code"] == "CODING_RESULT_REJECTED"
+                assert json.dumps([{"cwd": "apps/api", "argv": argv}]) in feedback["error"]
+            turn = self.turn - int(scenario == "premature-completion" and self.turn > 2)
+            if turn == 1:
                 name, args = "write_file", {"path": source, "content": "export const capability = true;\n"}
-            elif self.turn == 2:
+            elif turn == 2:
                 name, args = ISOLATED_CHECK_TOOL, {"argv": argv, "cwd": "apps/api"}
-            elif self.turn == 3:
-                if change_config_after_check:
+            elif turn == 3:
+                if scenario == "stale-config":
                     config.write_text("export default { test: { include: [] } };\n")
                 name, args = CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Checked the provider."}
             else:
-                assert change_config_after_check
                 observed = [json.loads(msg.content) for msg in messages if msg.role == "tool"]
-                assert any("Verification inputs changed" in row.get("error", "") for row in observed)
+                reason = "Verification inputs changed" if scenario == "stale-config" else "Skipped cases prevent"
+                assert any(reason in row.get("error", "") for row in observed)
                 name, args = CODING_RESULT_TOOL, {
-                    "disposition": "blocked", "blocker_kind": "repository", "summary": "The test config changed.",
+                    "disposition": "blocked", "blocker_kind": "repository", "summary": "Coverage is incomplete.",
                 }
             return ModelResponse(tool_calls=[{"id": f"vitest-{self.turn}", "name": name, "args": args}])
 
@@ -6031,13 +6099,16 @@ def test_vitest_coverage_at_native_completion(mode_gateway, monkeypatch, change_
         internal_engine=InternalCodingEngine(llm_client=Model(), programmatic_tool_calling_enabled=False))
     result = workflow.start("session", "Enable and verify the provider capability.", mode="auto",
                             repair=True, workflow=workflow_choice())
-    assert result.data.get("goal_satisfied") is (not change_config_after_check), result.message
+    accepted = scenario in {"passing", "premature-completion"}
+    assert result.data.get("goal_satisfied") is accepted, result.message
     assert checks == [package]
     receipt, = result.data["verification"]
     assert receipt["test_execution"]["framework"] == "vitest"
-    assert receipt["verified_scope"] == [required]
+    assert receipt["verified_scope"] == ([] if scenario == "skipped" else [required])
     assert {required, "apps/api/vitest.config.mts"} <= receipt["input_versions"].keys()
     assessment = result.data["verification_assessment"]
-    assert assessment["sufficient"] is (not change_config_after_check)
-    if change_config_after_check:
+    assert assessment["sufficient"] is accepted
+    if scenario == "stale-config":
         assert assessment["outcome_classification"] == "stale"
+    if scenario == "skipped":
+        assert assessment["missing_required_scope"] == [required]

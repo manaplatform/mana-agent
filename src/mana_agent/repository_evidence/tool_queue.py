@@ -169,13 +169,30 @@ class ToolQueueStore:
             (key, request.task_id, request.tool_call_id, status, request.agent_id, json.dumps(payload), "operation"),
         )
 
-    def submit_operation(self, request, *, broadcast_hub=None):
+    def submit_operation(self, request, *, broadcast_hub=None, read_key=""):
+        key, _ = self.admit_operation(request, broadcast_hub=broadcast_hub, read_key=read_key)
+        return key
+
+    def admit_operation(self, request, *, broadcast_hub=None, read_key=""):
+        """Choose the producer and record each caller in the same workspace transaction."""
         key = self.operation_key(request)
         payload = self._operation_payload(request)
+        producer = ""
         with self.db.transaction() as conn:
+            if read_key:
+                existing = conn.execute(
+                    """SELECT job_id FROM tool_queue_jobs
+                       WHERE kind='operation' AND status IN ('ready','claimed','running')
+                         AND json_extract(payload, '$.read_key') = ?""", (read_key,),
+                ).fetchone()
+                if existing:
+                    producer = existing["job_id"]
+                    payload["joined_producer"] = producer
+                else:
+                    payload["read_key"] = read_key
             self._insert_operation(conn, key, request, payload, "ready")
             self._stage_job(conn, broadcast_hub, key, payload, "ready")
-        return key
+        return key, producer
 
     def _advance_operation(self, request, previous, status, *, broadcast_hub=None):
         key = self.operation_key(request)
@@ -346,6 +363,9 @@ class ToolQueueStore:
                     result.task_id, result.operation_id, result.attempt_generation, result.attempt_id):
                 raise EvidenceConflict("Tool result does not belong to the admitted operation attempt")
             payload["result"] = result.model_dump(mode="json", exclude={"result", "mutations"})
+            if payload.get("joined_producer"):
+                payload["result"]["joined_producer"] = payload["joined_producer"]
+                payload["result"]["joined_inflight"] = result.result.get("joined_inflight") is True
             payload["result"]["mutations"] = [item.model_dump(exclude={"diff"}) for item in result.mutations]
             if sharing is not None:
                 payload["observation"] = sharing
@@ -373,6 +393,7 @@ class ToolQueueStore:
             "trace_complete": result.trace_complete,
             "parent_task_id": result.parent_task_id,
             "reused": bool(result.result.get("reused") or result.result.get("cache_hit")),
+            "joined_inflight": result.result.get("joined_inflight") is True,
             "outcome": str(result.result.get("retrieval_status") or result.result.get("search_status") or ""),
             "result_artifacts": artifacts,
         }

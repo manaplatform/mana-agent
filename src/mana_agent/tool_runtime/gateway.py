@@ -116,17 +116,33 @@ def invoke_admitted(runner, name, arguments, implementation, *, call_id, decisio
 
 
 def schedule_admitted(workers, runner, name, arguments, implementation, *, call_id, decision_id,
-                      timeout_seconds=120, invocation_mode: str | None = None, defer: bool = False):
+                      timeout_seconds=120, invocation_mode: str | None = None, defer: bool = False,
+                      read_output_bytes: int | None = None):
     request = runner.request(name, arguments, call_id=call_id, decision_id=decision_id,
                              timeout_seconds=timeout_seconds, invocation_mode=invocation_mode)
-    runner.submit_job(request)
-    def execute():
+
+    def execute(producer=""):
         try:
-            return runner.execute(request, implementation, queued=True)
+            selected = implementation
+            if producer:
+                selected = lambda _: runner.consume_joined_read(request, producer)
+            return runner.execute(request, selected, queued=True)
         except BaseException:
             runner.abandon_job(request)
             raise
 
+    if read_output_bytes is not None and name in {"read_file", "repo_search"}:
+        read_key = runner.shared_read_key(request, output_bytes=read_output_bytes)
+        if read_key:
+            from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+            future = workers.schedule_read(
+                ToolQueueStore.operation_key(request),
+                lambda: runner.admit_job(request, read_key=read_key)[1],
+                execute, lambda: runner.abandon_job(request),
+            )
+            return future if defer else future.result()
+    runner.submit_job(request)
     if not defer:
         return workers.run(execute)
     try:

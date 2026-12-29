@@ -16,18 +16,20 @@ Main can declare dependencies between assignments. A dependent assignment
 becomes runnable only after its predecessors complete successfully. An
 approval pause leaves unrelated assignments eligible.
 The native supervisor still checks sensitive operations and completion.
-Broadcast mission and stall reviews run independently of those checks. A
-required review can supersede an in-flight advisory request on the same
-Main slot across assignments. The advisory keeps its permit until the
-cancelled inference releases it. Late advice
+Mission and stall reviews run in the background. A newer stall observation
+can supersede older advice. When required work needs an occupied global,
+provider, or slot permit, admission requests cooperative cancellation of
+the optional review that prevents it from starting. That review keeps the
+permit until inference and cancellation cleanup settle. Late advice
 must still match the active attempt and current revision. A review delivered
 while Coding awaits inference enters the next decision after the complete
 assistant and tool result group. A resumed checkpoint can restore that order
 only when the saved Main decision and original provider fingerprint match.
 
 Stalled reviews use START_EDIT, CHECK_ONE_FACT or BLOCKED with a target,
-objective, reason and summary. CONTINUE: C, CONTINUE: A, and other generic
-stall replies are rejected. CHECK_ONE_FACT must name one missing fact.
+objective, reason and summary. Generic replies and option letters are rejected.
+CHECK_ONE_FACT names one missing fact. BLOCKED names what would allow
+progress to resume. Both offer guidance to Coding at a settled boundary.
 Mission reviews keep the CodingReviewDecision fields and do not return those
 stall directives. Only mission reviews may split the task.
 Advisory review failures do not stop authorized Coding work. A stale advisory
@@ -91,6 +93,11 @@ the model routes or unavailability it has observed for them.
 
 Activity remains in the existing Activity and Coding Activity panels.
 Broadcast notifications never grant tool authority.
+Review rows label background mission and stall work separately from waits
+for a sensitive operation or final acceptance. A required review fences
+its operation and downstream dependencies. Independent scoped reads can
+settle while it runs. Provider request events include the model slot and
+review identity where applicable.
 Optional board deltas use the active Gateway's Broadcast setting and the
 child's mission scope. Required Main review signals use the internal review
 channel to support action and completion gates.
@@ -121,7 +128,20 @@ recipient can access the tool and the original file inputs and producer
 attempt are current. For sibling delivery, the current implementation
 requires literal file inputs with a verifiable revision and a retained
 result body for source content. Other authorized outcomes can carry a
-historical status. A skipped selection has a separate `tool.not_dispatched`
+historical status. For a complete retained result above the inline ceiling,
+the recipient receives its observation ID and can fetch pages with
+`context_read_artifact`. Each page is checked against the current producer,
+recipient and source versions. A page is partial JSON.
+
+A supervised split Coding assignment can select `wait_for_sibling_source`
+when progress depends on a sibling's result for one literal file. It waits
+at a provider boundary without an inference or tool permit. Committed results
+wake the assignment and are checked against the current source and grants
+before being returned. The provider receives a result for the original
+wait call. An interrupted attempt resumes with an explicit interrupted
+result and can still consume the current scoped inbox.
+
+A skipped selection has a separate `tool.not_dispatched`
 event with zero executions. The original provider receives its own ordered
 tool results. Independent approval waits suspend their own child and resume
 through the exact inbox claim. Verified siblings are integrated from their
@@ -129,10 +149,12 @@ supervisor results. If siblings are still running, receipt of an approval
 wakes the coordinator and resubmits the matching branch as soon as its
 dependencies, scope and slot allow it.
 
-On the OpenAI Responses endpoint, a completed function item can start a
-bounded, authorized literal-file read or search before the response ends.
-The first eligible call is checked again against current input versions at
-consumption. Other transports retain their normal complete-turn boundary.
+On the direct OpenAI Responses endpoint, an ordered prefix of completed
+function items can start bounded, authorized literal-file reads or searches
+before the response ends. A preceding effect or dependency ends early
+dispatch. The completed response must preserve every finalized call, and
+source versions are checked again at consumption. Other transports retain
+their normal complete-turn boundary.
 [Responses function calling and streaming](https://developers.openai.com/api/docs/guides/function-calling#streaming)
 
 The Gateway task inspection surface lists current native jobs, lease age,
@@ -179,8 +201,8 @@ latency separately on an authorized run. No live speedup has been established.
 2. Let in-flight coding assignments settle or cancel through the existing
    supervisor. Do not replay mutations or paid model calls.
 3. Resume through the original gateway owner and the saved Coding child.
-4. Default lane concurrency remains 2 coding jobs / 2 subagents unless an
-   operator override is still present in `MANA_LANE_CONTRACTS`.
+4. Keep the existing `MANA_LANE_GLOBAL_WORKER_LIMIT` and explicit
+   `MANA_LANE_CONTRACTS` overrides unless the operator changes them.
 
 Adaptive execution and consultation can be disabled independently.
 

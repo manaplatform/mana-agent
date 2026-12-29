@@ -171,8 +171,8 @@ def supervised_tools(tmp_path, monkeypatch):
     return root, supervisor, parent, start_task(parent.task_id)
 
 
-@pytest.mark.parametrize("case", ["allowed", "changed", "denied", "foreign"])
-def test_durable_native_job_and_scoped_sibling_observation(supervised_tools, case):
+@pytest.mark.parametrize("case", ["allowed", "paged", "changed", "denied", "foreign", "joined", "revoked_join"])
+def test_durable_native_job_and_scoped_sibling_observation(supervised_tools, monkeypatch, case):
     from mana_agent.coding.runtime_observations import NativeObservationInbox
     from mana_agent.multi_agent.communication.broadcast import BroadcastScope, hub_for
     from mana_agent.multi_agent.taskboard.taskboard import TaskBoard
@@ -207,6 +207,58 @@ def test_durable_native_job_and_scoped_sibling_observation(supervised_tools, cas
 
     marker = "UNIQUE_NATIVE_BROADCAST_OBSERVATION"
     (root / "app.py").write_text(f"VALUE = '{marker}'\n")
+    if case in {"joined", "revoked_join"}:
+        from mana_agent.coding.scheduler import NativeToolWorkers
+        from mana_agent.tool_runtime.gateway import schedule_admitted
+
+        workers = NativeToolWorkers(2)
+        started, release = threading.Event(), threading.Event()
+        physical = []
+
+        def source(args):
+            physical.append(args["path"])
+            started.set()
+            assert release.wait(5)
+            return {"ok": True, "content": (root / args["path"]).read_text()}
+
+        def submit(context, actor, call_id):
+            with activity_scope(context):
+                runner = dispatcher_for(context, actor).runner
+                if case == "revoked_join" and call_id == "consumer-read":
+                    consume = runner.consume_joined_read
+
+                    def revoke_before_read(request, producer_key):
+                        board.update_task(producer.task_id, owner_agent_id=recipient.agent_id)
+                        return consume(request, producer_key)
+
+                    monkeypatch.setattr(runner, "consume_joined_read", revoke_before_read)
+                return schedule_admitted(
+                    workers, runner, "read_file", {"path": "app.py"}, source,
+                    call_id=call_id, decision_id=call_id, defer=True, read_output_bytes=16000,
+                )
+
+        try:
+            first = submit(producer, owner, "producer-read")
+            assert started.wait(5)
+            second = submit(receiver, recipient, "consumer-read")
+            assert workers.status()["active"] == 1
+            assert workers.submit(lambda: "free").result(timeout=5) == "free"
+            release.set()
+            assert first.result(timeout=5).status == "success"
+            reply = second.result(timeout=5)
+            assert physical == ["app.py"]
+            assert reply.tool_call_id == "consumer-read"
+            receipt, = store.operation_receipts(receiver.task_id)
+            assert receipt["joined_producer"].endswith(":producer-read")
+            if case == "joined":
+                assert reply.result["joined_inflight"] and marker in reply.result["content"]
+                assert receipt["joined_inflight"]
+            else:
+                assert reply.result["error_code"] == "SHARED_READ_UNAVAILABLE"
+        finally:
+            release.set()
+            workers.shutdown()
+        return
     with activity_scope(producer):
         dispatcher = dispatcher_for(producer, owner)
         runner = dispatcher.runner
@@ -220,8 +272,12 @@ def test_durable_native_job_and_scoped_sibling_observation(supervised_tools, cas
             store.claim_operation(forged, broadcast_hub=hub)
         result = runner.execute(request, lambda args: dispatcher._execute_builtin_tool("repo_search", args), queued=True)
         assert result.result["matches"][0]["text"].find(marker) >= 0
-    assert [row["event_type"] for row in hub.snapshot(BroadcastScope(hub.workspace_id, parent.root_task_id))["events"]
-            if row.get("job_id") == key] == ["job.ready", "job.claimed", "job.running", "tool.settled"]
+    recorded = [row for row in hub.snapshot(BroadcastScope(hub.workspace_id, parent.root_task_id))["events"]
+                if row.get("job_id") == key]
+    assert [row["event_type"] for row in recorded] == ["job.ready", "job.claimed", "job.running", "tool.settled"]
+    result_id = recorded[-1]["event_id"]
+    if case == "paged":
+        monkeypatch.setattr("mana_agent.coding.runtime_observations.INLINE_SOURCE_BYTES", 128)
     if case == "changed":
         (root / "app.py").write_text("VALUE = 'updated'\n")
     with activity_scope(receiver):
@@ -232,13 +288,26 @@ def test_durable_native_job_and_scoped_sibling_observation(supervised_tools, cas
         try:
             observations = list(inbox.drain())
             assert not list(inbox.drain())
+            if case == "paged":
+                observation, = observations
+                assert observation["page_available"] and "result" not in observation
+                chunks = []
+                offset = 0
+                while offset is not None:
+                    page = inbox.read_page(result_id, offset=offset, limit=128)
+                    assert page["ok"] and len(page["result_page"]) <= 128
+                    chunks.append(page["result_page"])
+                    offset = page["next_offset"]
+                assert marker in json.loads("".join(chunks))["matches"][0]["text"]
+            elif case != "allowed":
+                assert inbox.read_page(result_id, offset=0, limit=128)["error_code"] == "OBSERVATION_PAGE_UNAVAILABLE"
         finally:
             inbox.close()
     if case == "allowed":
         observation, = observations
         assert marker in observation["result"]["matches"][0]["text"]
         assert observation["producer_task_id"] == producer.task_id
-    else:
+    elif case != "paged":
         assert observations == []
 
 
@@ -281,7 +350,7 @@ def test_native_restart_restores_settled_read_and_requeues_unstarted_read(
     supervisor.transition(old.task_id, ExecutionState.FAILED, reason="Offline fixture lost the worker")
     retry = supervisor.retry(old.task_id, RecoveryDecision(
         decision_id="recover-tools", task_id=old.task_id, action=RecoveryAction.RETRY,
-        retry_category=RetryCategory.MODEL, reason="Recover the authorized turn", same_task_retry_authorized=True,
+        retry_category=RetryCategory.LEASE_LOSS, reason="Recover the authorized turn", same_task_retry_authorized=True,
         safe_to_continue=True,
     ))
     monkeypatch.setattr(supervisor, "clock", lambda: retry.retry_not_before + timedelta(seconds=1))

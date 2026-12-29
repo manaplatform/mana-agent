@@ -20,6 +20,9 @@ class CodingContextSelection(BaseModel):
         "Exact artifact_ref from this coding session and checkout. For source lookup by path or lines, "
         "omit this field. A source sha256 is a file version, not an artifact reference."
     ))
+    observation_event_id: str = Field(default="", max_length=160, description=(
+        "Exact event ID from a sibling result with page_available. Use only offset and limit with this selector."
+    ))
     evidence_id: str = Field(default="", max_length=100)
     revision: int | None = Field(default=None, ge=1)
     path: str = Field(default="", max_length=500)

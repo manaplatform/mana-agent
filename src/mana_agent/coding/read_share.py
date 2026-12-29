@@ -15,7 +15,7 @@ import copy
 import hashlib
 import json
 
-from mana_agent.coding.adaptive_progress import action_identity
+from mana_agent.human_inbox.models import canonical_digest
 
 
 WORKING_TREE = "working_tree"
@@ -93,6 +93,7 @@ class ReadShareKey:
     revision: str
     source_view: str = WORKING_TREE
     conversation_id: str = ""
+    paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -140,17 +141,19 @@ class SharedReadCache:
 
     def key(self, *, name: str, arguments: dict[str, Any], scope: str, authorization: str,
             worktree: str, revision: str, source_view: str = WORKING_TREE,
-            conversation_id: str = "") -> ReadShareKey:
+            conversation_id: str = "", paths=()) -> ReadShareKey:
         return ReadShareKey(
-            action_identity(name, arguments), scope, authorization, worktree, revision,
-            source_view, conversation_id,
+            canonical_digest([name, arguments]), scope, authorization, worktree, revision,
+            source_view, conversation_id, tuple(paths),
         )
 
     @staticmethod
-    def _reuse(result: dict[str, Any]) -> dict[str, Any]:
+    def _reuse(result: dict[str, Any], *, joined: bool = False) -> dict[str, Any]:
         result = copy.deepcopy(result)
         if result.get("ok"):
             result.update(cache_hit=True, shared_read=True, reused=True)
+            if joined:
+                result["joined_inflight"] = True
         return result
 
     def reuse_or_run(self, key: ReadShareKey, runner: Callable[[], dict[str, Any]], *,
@@ -170,7 +173,7 @@ class SharedReadCache:
             if result.get("ok"):
                 with self._lock:
                     self.hits += 1
-            return self._reuse(result)
+            return self._reuse(result, joined=True)
         try:
             result = runner()
         except BaseException as exc:
@@ -197,7 +200,7 @@ class SharedReadCache:
 
     def invalidate(self, *, worktree: str, paths: list[str] | None = None) -> None:
         def affected(key):
-            return key.worktree == worktree and (not paths or set(paths).intersection(key.scope.split(",")))
+            return key.worktree == worktree and (not paths or set(paths).intersection(key.paths or key.scope.split(",")))
 
         with self._lock:
             for key in [key for key in self._ready if affected(key)]:
@@ -397,7 +400,6 @@ class SourceCoverageIndex:
 
     def single_flight(self, key: tuple, runner: Callable[[], dict[str, Any]]) -> dict[str, Any]:
         with self._lock:
-            generation = self._generation
             waiter = self._inflight.get(key)
             if waiter is None:
                 waiter = Event()
@@ -411,20 +413,16 @@ class SourceCoverageIndex:
             return runner()
         try:
             result = runner()
-        except Exception:
+        finally:
             with self._lock:
-                event = self._inflight.pop(key, None)
-            if event is not None:
-                event.set()
-            raise
-        with self._lock:
-            current = self._generation == generation
-            event = self._inflight.pop(key, None)
-            self.misses += 1
-        if event is not None:
-            event.set()
+                current = self._inflight.get(key) is waiter
+                if current:
+                    del self._inflight[key]
+                self.misses += 1
+            waiter.set()
         if not current:
-            return runner()
+            return {"ok": False, "stale": True, "error_code": "STALE_SOURCE_OBSERVATION",
+                    "error": "The selected source was invalidated while the read was in flight."}
         return result
 
     def invalidate(self, *, worktree: str, paths: list[str] | None = None) -> None:
@@ -440,7 +438,11 @@ class SourceCoverageIndex:
                 if key[0] == worktree and (not paths or key[1] in paths):
                     del self._discovered[key]
             for key in list(self._inflight):
-                if key and key[0] == worktree and (not paths or (len(key) > 1 and key[1] in paths)):
+                if not key or key[0] != worktree:
+                    continue
+                scope = key[1] if len(key) > 1 else ()
+                targets = scope if isinstance(scope, tuple) else (scope,)
+                if not paths or set(paths).intersection(targets):
                     event = self._inflight.pop(key, None)
                     if event is not None:
                         event.set()

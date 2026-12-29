@@ -73,3 +73,42 @@ def test_pending_broadcast_advice_never_delays_a_gate_or_shutdown(tmp_path, advi
     hub = hub_for(tmp_path)
     events = hub.snapshot(BroadcastScope(hub.workspace_id, "root"))["events"]
     assert [row["payload"]["point"] for row in events if row["event_type"] == "review.decided"] == [gate]
+
+
+def test_stall_advice_uses_latest_observation_while_mission_is_held(tmp_path):
+    mission_started, release_mission = Event(), Event()
+    first_stall, release_first_stall, latest_stall = Event(), Event(), Event()
+    revisions = []
+
+    def review(point, observation):
+        revision = observation["revision"]
+        if point == "mission":
+            mission_started.set()
+            assert release_mission.wait(5)
+        elif revision == 1:
+            revisions.append(revision)
+            first_stall.set()
+            assert release_first_stall.wait(5)
+        else:
+            revisions.append(revision)
+            latest_stall.set()
+        return CodingReviewDecision(review_id=f"{point}-{revision}", action=ContinuationAction.CONTINUE,
+                                    summary="Review of the requested scope", questions=())
+
+    coordinator = BackgroundCodingReview(review, root=tmp_path, task_id="root", coding_task_id="child")
+    try:
+        mission = coordinator.start("mission", {"revision": 1})
+        assert mission_started.wait(5)
+        stall = coordinator.start("stalled", {"revision": 1})
+        assert first_stall.wait(5)
+        coordinator.start("stalled", {"revision": 2})
+        coordinator.start("stalled", {"revision": 3})
+        release_first_stall.set()
+        with pytest.raises(RuntimeError, match="superseded"):
+            stall.result(timeout=5)
+        assert latest_stall.wait(5)
+        assert revisions == [1, 3] and not mission.done()
+    finally:
+        release_first_stall.set()
+        release_mission.set()
+        coordinator.close()

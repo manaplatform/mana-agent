@@ -661,7 +661,7 @@ def hub_for(root: str | Path = ".", *, db: WorkspaceDatabase | None = None) -> B
 def publish_board_change(*, root: str | Path, producer: str, topic: str, event_type: str,
                          task_id: str, root_task_id: str, payload: dict[str, Any],
                          revision: str = "", priority: str = "progress",
-                         assignment_id: str = "") -> BroadcastEvent | None:
+                         assignment_id: str = "", discover_workspace: bool = True) -> BroadcastEvent | None:
     from mana_agent.services.activity_context import current_activity_context
 
     activity = current_activity_context()
@@ -671,7 +671,11 @@ def publish_board_change(*, root: str | Path, producer: str, topic: str, event_t
     if not enabled:
         return None
     scoped = activity if activity and activity.task_id == task_id else None
-    hub = scoped.broadcast_hub if scoped and scoped.broadcast_hub is not None else hub_for(root)
+    hub = scoped.broadcast_hub if scoped else None
+    if hub is None:
+        hub = hub_for(root) if discover_workspace else existing_hub(root)
+    if hub is None:
+        return None
     root_task_id = (scoped.root_task_id if scoped else "") or root_task_id or task_id
     event = BroadcastEvent(
         event_id=f"evt-{uuid4().hex}",

@@ -241,15 +241,27 @@ def test_two_distinct_replies_arrive_before_and_after_slow_peer(tmp_path, monkey
         service.shutdown()
 
 
-def test_consultation_recovery_excludes_checkpointed_reply(tmp_path, monkeypatch):
+@pytest.mark.parametrize("condition", ["active", "source_changed", "owner_revoked"])
+def test_consultation_recovery_excludes_checkpointed_reply(tmp_path, monkeypatch, condition):
+    from dataclasses import replace
+    from datetime import timedelta
+    from mana_agent.execution_supervisor.models import ExecutionState, RecoveryAction, RecoveryDecision, RetryCategory
+    from mana_agent.execution_supervisor.config import ExecutionSupervisorConfig
+    from mana_agent.execution_supervisor.supervisor import ExecutionSupervisor
     from mana_agent.multi_agent.communication.broadcast import BroadcastHub
     from mana_agent.services.activity_context import ActivityContext, activity_scope
 
     _enable(monkeypatch)
     board = TaskBoard(tmp_path)
-    task = board.create_task(title="Edit", user_request="fix 404")
     registry = AgentRegistry()
     owner = registry.find_by_role(AgentRole.CODING)
+    supervisor = ExecutionSupervisor(ExecutionSupervisorConfig(root=tmp_path / "execution", startup_recovery=False))
+    execution = supervisor.create_task(workspace_path=tmp_path)
+    task = board.create_task(task_id=execution.task_id, title="Edit", user_request="fix 404",
+                             owner_agent_id=owner.agent_id)
+    supervisor.queue(task.task_id)
+    attempt, lease = supervisor.acquire_lease(task.task_id, owner=owner.agent_id)
+    supervisor.start(task.task_id, attempt_id=attempt.attempt_id, lease_token=lease)
     hub = BroadcastHub(tmp_path, db=board.store.db)
     later = Event()
     active = ConsultationService(tmp_path, board, registry=registry)
@@ -264,8 +276,10 @@ def test_consultation_recovery_excludes_checkpointed_reply(tmp_path, monkeypatch
 
     active.peer_solver = solve
     args = {"question": "Why 404?", "goal": "fix", "missing_fact": "path"}
-    with activity_scope(ActivityContext("session", "execution", task_id=task.task_id,
-                                       root_task_id=task.root_task_id, attempt_generation=1, broadcast_hub=hub)):
+    activity = ActivityContext("session", "execution", task_id=task.task_id, root_task_id=task.root_task_id,
+                               attempt_id=attempt.attempt_id, attempt_generation=attempt.attempt_generation,
+                               lease_token=lease, supervisor=supervisor, broadcast_hub=hub)
+    with activity_scope(activity):
         try:
             active.bind_consumer(owner_agent_id=owner.agent_id, task_id=task.task_id)
             first = active.consult(args, owner_agent_id=owner.agent_id, task_id=task.task_id, revision="v1")
@@ -276,18 +290,33 @@ def test_consultation_recovery_excludes_checkpointed_reply(tmp_path, monkeypatch
             later.set()
             active.shutdown()
 
+    supervisor.transition(task.task_id, ExecutionState.FAILED, reason="Offline fixture lost its worker")
+    retry = supervisor.retry(task.task_id, RecoveryDecision(
+        decision_id="resume-consultation", task_id=task.task_id, action=RecoveryAction.RETRY,
+        retry_category=RetryCategory.LEASE_LOSS, reason="Resume scoped consultation observations",
+        safe_to_continue=True, same_task_retry_authorized=True,
+    ))
+    monkeypatch.setattr(supervisor, "clock", lambda: retry.retry_not_before + timedelta(seconds=1))
+    supervisor.release_retry(task.task_id)
+    replacement, lease = supervisor.acquire_lease(task.task_id, owner=owner.agent_id)
+    supervisor.start(task.task_id, attempt_id=replacement.attempt_id, lease_token=lease)
     restarted = BroadcastHub(tmp_path, db=board.store.db)
     resumed = ConsultationService(tmp_path, board, registry=registry)
-    resumed.current_revision = lambda: "v1"
-    with activity_scope(ActivityContext("session", "resume", task_id=task.task_id,
-                                       root_task_id=task.root_task_id, attempt_generation=2,
-                                       broadcast_hub=restarted)):
+    resumed.current_revision = lambda: "v2" if condition == "source_changed" else "v1"
+    if condition == "owner_revoked":
+        board.update_task(task.task_id, owner_agent_id="another-owner")
+    with activity_scope(replace(activity, attempt_id=replacement.attempt_id, lease_token=lease,
+                                broadcast_hub=restarted, attempt_generation=replacement.attempt_generation)):
         try:
             resumed.bind_consumer(owner_agent_id=owner.agent_id, task_id=task.task_id)
             resumed.restore_consumed([first_id])
-            reply, = resumed.drain()
-            assert reply["advice"]["reply_id"] != first_id
-            assert reply["advice"]["request_id"] == first["request_id"]
+            replies = list(resumed.drain())
+            if condition == "active":
+                reply, = replies
+                assert reply["advice"]["reply_id"] != first_id
+                assert reply["advice"]["request_id"] == first["request_id"]
+            else:
+                assert not replies
             assert not list(resumed.drain())
         finally:
             resumed.shutdown()

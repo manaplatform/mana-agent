@@ -477,6 +477,7 @@ class InternalCodingEngine(CodingEngine):
 
                     dispatcher.native_observation_inbox = NativeObservationInbox(
                         dispatcher, activity, cursor=int(saved_context.get("native_observation_cursor") or 0),
+                        waited=saved_context.get("native_observation_waited") or (),
                     )
                 reviewer = getattr(self, "review_coding", None)
                 if usage_estimates_only and callable(reviewer) and not callable(getattr(reviewer, "drain", None)):
@@ -814,6 +815,7 @@ class InternalCodingEngine(CodingEngine):
         from mana_agent.human_inbox.models import canonical_digest
         from mana_agent.coding.verification_evidence import verification_evidence
         from mana_agent.coding.supervision import CodingReviewError, requires_sensitive_review
+        from mana_agent.coding.runtime_observations import WAIT_FOR_SOURCE, source_wait_tool
         from mana_agent.coding.working_context import (
             coverage_observation, implementation_readiness, working_context_summary,
         )
@@ -873,6 +875,8 @@ class InternalCodingEngine(CodingEngine):
         result_model = RealtimeCodingResult if usage_estimates_only else AdaptiveCodingResult
         if adaptive_mode:
             tool_defs.append(result_tool(result_model))
+            if session.dispatcher.native_observation_inbox is not None and getattr(self, "wait_for_sibling_source", False):
+                tool_defs.append(source_wait_tool())
         if adaptive_mode:
             for entry in tool_defs:
                 function = entry["function"]
@@ -884,7 +888,9 @@ class InternalCodingEngine(CodingEngine):
                     function["description"] = (
                         "Find text or a regular expression in repo-relative paths or a targeted filename glob."
                     )
-                if usage_estimates_only and function["name"] not in {CODING_RESULT_TOOL, INVESTIGATE, INVESTIGATION_REPORT_TOOL}:
+                if usage_estimates_only and function["name"] not in {
+                    CODING_RESULT_TOOL, INVESTIGATE, INVESTIGATION_REPORT_TOOL, WAIT_FOR_SOURCE,
+                }:
                     schema = function["parameters"]
                     function["parameters"] = {**schema, "properties": {
                         **schema.get("properties", {}),
@@ -899,7 +905,7 @@ class InternalCodingEngine(CodingEngine):
 
         def bind_tools(definitions):
             if use_programmatic:
-                direct_tools = {INVESTIGATION_REPORT_TOOL, INVESTIGATE, CODING_RESULT_TOOL}
+                direct_tools = {INVESTIGATION_REPORT_TOOL, INVESTIGATE, CODING_RESULT_TOOL, WAIT_FOR_SOURCE}
                 if any(entry["function"]["name"] == "navigate_symbol" and "lsp" in
                        entry["function"]["parameters"].get("properties", {}).get("backend", {}).get("enum", ())
                        for entry in definitions):
@@ -1212,6 +1218,7 @@ class InternalCodingEngine(CodingEngine):
                     "native_scheduling_ledger": scheduling_ledger.checkpoint(),
                     "native_consultation_reply_ids": sorted(consultation_reply_ids),
                     "native_observation_cursor": observation_inbox.cursor if observation_inbox else 0,
+                    "native_observation_waited": sorted(observation_inbox.waited) if observation_inbox else [],
                     "native_action_wait": action_wait,
                     "native_dispatch": native_dispatch if session.state.native_pending_calls else None,
                     "adaptive_source_changes": source_changes,
@@ -2271,6 +2278,50 @@ class InternalCodingEngine(CodingEngine):
                 continue
 
             tool_calls = raw_tool_calls
+            if any(call.get("name") == WAIT_FOR_SOURCE for call in tool_calls):
+                from mana_agent.coding.native_recovery import dispatch_checkpoint
+                from mana_agent.multi_agent.tools.operation_policy import validate_arguments
+
+                messages.append(getattr(response, "message", None) or AssistantMessage(content="", tool_calls=tool_calls))
+                call = tool_calls[0]
+                allowed_wait = (len(tool_calls) == 1 and call.get("name") == WAIT_FOR_SOURCE
+                                and WAIT_FOR_SOURCE in offered_names and observation_inbox is not None and not call.get("caller")
+                                and not protocol_pending and not protocol_events)
+                result = {"ok": False, "error_code": "SELECT_AUTHORIZED_OBSERVATION_WAIT_ALONE", "executed": 0}
+                if allowed_wait:
+                    arguments = call.get("args") or {}
+                    try:
+                        validate_arguments(arguments, source_wait_tool()["function"]["parameters"], redact_keys=True)
+                    except (TypeError, ValueError):
+                        result = {"ok": False, "error_code": "INVALID_OBSERVATION_WAIT", "executed": 0}
+                    else:
+                        native_dispatch = dispatch_checkpoint(session.dispatcher.runner, tool_calls, None)
+                        if not checkpoint():
+                            emit_activity("coding.progress", title="Waiting for sibling source", status="running",
+                                          operation_id=call["id"], metadata={"phase": "observation_wait"})
+                            try:
+                                result = await observation_inbox.wait_for_source(**arguments, cancelled=cancel_ev)
+                            except asyncio.CancelledError:
+                                emit_activity("coding.progress", title="Sibling source wait cancelled", status="cancelled",
+                                              operation_id=call["id"])
+                                raise
+                            emit_activity("coding.progress", title="Sibling source wait settled",
+                                          status="success" if result["ok"] else "failed",
+                                          operation_id=call["id"], metadata={"reason_code": result.get("error_code")})
+                for selected in tool_calls:
+                    observed = result
+                    if prepared_read is not None and selected["id"] in prepared_read.reads:
+                        observed = await settled_thread(prepared_read.project, selected["name"],
+                                                        selected.get("args") or {}, selected["id"])
+                    observation = observed.get("observation")
+                    observation_id = observation.get("event_id") if isinstance(observation, dict) else None
+                    messages.append(ToolResultMessage(content=json.dumps(observed, ensure_ascii=False),
+                                                      tool_call_id=selected["id"], caller=selected.get("caller"),
+                                                      message_id=f"shared-observation:{observation_id}" if observation_id else None))
+                session.state.native_pending_calls = []
+                checkpoint()
+                turn += 1
+                continue
             if not tool_calls and continuation is not None:
                 # The receipt covers the assistant reply too, including a text-only
                 # debugging report that will resume through the research handoff.
@@ -2549,7 +2600,8 @@ class InternalCodingEngine(CodingEngine):
                     })
                 except CodingReviewError as error:
                     review_errors[call_id] = error
-                    return {"ok": False, "executed": 0, "error_code": "MAIN_REVIEW_UNAVAILABLE", "error": str(error)}
+                    return {"ok": False, "executed": 0, "error_code": "MAIN_REVIEW_UNAVAILABLE",
+                            "error": safe_text(str(error), protected=activity.protected_text if activity else ())}
                 if decision.action is ContinuationAction.CONTINUE:
                     return None
                 if terminal := decision.terminal_coding_result():

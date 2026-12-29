@@ -87,6 +87,51 @@ corrected Main review as action approval.
 venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'sensitive_action or fences_a_destructive'
 ```
 
+## A required review stopped native AUTO after a provider response
+
+Session `session_5d95d89de9dc4d0c9a52` recorded this stop on
+2026-12-29 UTC. The root was `task_20261230_000001`, the Coding child
+was `task_20261230_000002`, and the turn was `turn-5a91a6b4c6f3`.
+Both tasks were in attempt generation 1. The startup log and native
+stack trace identify Internal Coding and OpenAI `gpt-6-luna` for
+Main and Coding. The records used in this investigation do not
+establish the loaded commit, provider transport, or effective permit
+limits for this turn.
+
+| UTC | Observed event |
+| --- | --- |
+| 22:05:43.523 | Mission review opened. Model work started 163 ms later, before the review settled at 22:05:46.553. |
+| 22:11:41.880 | The last observed stall review opened. |
+| 22:11:45.861 | The last patch settled successfully while the stall review's provider request was still active. |
+| 22:11:47.069 | Coding started another provider request. The previous review's provider request returned at 22:11:47.557. |
+| 22:11:52.493 | Coding's provider request returned. |
+| 22:11:52.592 | Sensitive-action review opened after that provider turn. |
+| 22:11:56.482 | The provider returned the sensitive-action review response after 3.80 seconds. |
+| 22:11:56.487 | Gateway validation rejected review `dc7812bcffc9…` with `ValueError`. The native loop failed and verification remained pending. |
+
+The traceback follows the tool-group-wide `review_selected_action` wait
+through `BackgroundCodingReview.wait` into Gateway decision validation.
+The log records only the exception class for that rejection. The exact
+invalid field and the composition of the last selected group are unproven.
+The observed turn proves concurrent Coding work during advisory review and
+a stop at a required gate. It does not demonstrate advisory permit
+starvation. The source also exposed a synchronous stall fallback and
+inference admission that did not give ordinary required Coding requests
+priority over advisory work on a constrained route.
+
+Gateway review setup now runs with the background request. The
+dependency scheduler waits for sensitive decisions at individual nodes.
+Independent authorized reads can settle while a protected node waits.
+The provider still gets one ordered result per original call. Required
+approval, source and lease validation, and final acceptance remain
+binding. Advisory decisions are consumed at settled boundaries.
+
+The AUTO and DEBUG barriers, setup and cleanup cases, and results
+from the shared admission path belong to the
+[full runtime acceptance gate](realtime-broadcast-traceability.md#full-runtime-acceptance).
+Execution is pending. No matched post-change runtime measurements
+are recorded.
+
 ## Late mission guidance broke the destructive-action test
 
 GitHub Actions job `162488769844` failed the `replan` case with a
@@ -96,8 +141,8 @@ mission guidance after the correlated `MAIN_REVIEW` result, so the fake
 Coder could try to decode prose and raise before returning its next decision.
 
 The test now holds the mission review until sensitive-action review starts.
-It checks that the patch's result reports `REPLAN` and zero executions with
-mission guidance following it. It also checks that the Coder's next decision
+It checks that the patch's result reports `REPLAN` and zero executions.
+It also checks that the Coder's next decision
 supplies the reported blocker, the file survives, and the supervisor records
 no action for the patch. The invalid and stale review cases still check that
 the Coder stops and the patch never executes.
@@ -128,11 +173,11 @@ Coding owner, keeps a missing owner ID fail-closed, binds the engine to the
 activity registry when present, and gives `mode_gateway` the same execution
 registry production uses. Compound DEBUG children inherit the parent
 `gateway:multi_task` owner, so investigation must resolve that gateway
-identity to Coding rather than treating it as a live Coding actor. Mission
-review failures stay fail-closed; only stall reviews remain advisory.
+identity to Coding rather than treating it as a live Coding actor. Required
+review failures fence the affected action or completion.
 
 Do not treat TaskBoard, lane, gateway, or Main placeholders as Coding agent
-IDs, and do not swallow a failed Main mission review as advisory guidance.
+IDs. A failed advisory review emits unavailable status and provides no guidance.
 
 User-owned verification:
 

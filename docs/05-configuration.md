@@ -579,10 +579,19 @@ MANA_CODING_SLOTS=4
 MANA_TOOLS_MODEL_SLOTS=8
 MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS=13
 MANA_AGENT_MAX_CONCURRENT_TOOLS=8
+MANA_LANE_GLOBAL_WORKER_LIMIT=8
+MANA_CODING_BACKEND=internal
 MANA_CONSULTATION_MAX_ROUNDS=1
 MANA_CONSULTATION_MAX_PEERS=2
 MANA_CONSULTATION_DEADLINE_SECONDS=60
 ```
+
+Model permits apply at inference admission. Lower operator and provider
+limits still govern. When optional Main advice occupies a permit required
+by ready foreground work, the runtime requests cancellation and admits
+the required request after cleanup. Tool workers have their own capacity.
+An explicitly pinned Tools slot keeps its configured route. Unpinned
+analysis can use another equivalent configured slot.
 
 ## Adaptive model routing
 

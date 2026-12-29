@@ -299,6 +299,32 @@ def test_inflight_invalidation_does_not_repopulate_current_cache(tmp_path):
     assert index.lookup(identity, 1, 1) is None
 
 
+@pytest.mark.parametrize("changed", ["app.py", "different.py"])
+def test_source_flight_is_not_reexecuted_after_invalidation(tmp_path, changed):
+    from concurrent.futures import ThreadPoolExecutor
+
+    index = SourceCoverageIndex()
+    started, release = threading.Event(), threading.Event()
+    attempts = []
+
+    def runner():
+        attempts.append("read")
+        started.set()
+        assert release.wait(5)
+        return {"ok": True, "content": "observed"}
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        future = worker.submit(index.single_flight, (str(tmp_path), ("app.py",)), runner)
+        try:
+            assert started.wait(5)
+            index.invalidate(worktree=str(tmp_path), paths=[changed])
+        finally:
+            release.set()
+        result = future.result(timeout=5)
+    assert attempts == ["read"]
+    assert result["ok"] is (changed == "different.py")
+
+
 def test_equivalent_inflight_read_is_not_replayed_after_invalidation(tmp_path, monkeypatch):
     from concurrent.futures import Future, ThreadPoolExecutor
     from mana_agent.coding.read_share import SharedReadCache

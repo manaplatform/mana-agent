@@ -453,6 +453,11 @@ class NativeLLMEngine:
         record_current("model.call", {"boundary": "native_inference", "provider": request.provider,
             "model": request.model, "task_id": request.task_id, "request_id": request.request_id,
             "usage": response.usage.model_dump(), "latency_seconds": time.perf_counter() - started})
+        observation_ids = list(dict.fromkeys(
+            message.message_id.removeprefix("shared-observation:")
+            for message in request.messages if (message.message_id or "").startswith("shared-observation:")
+        ))[-32:]
+        observation_metadata = {"shared_observation_ids": observation_ids} if observation_ids else {}
         _emit_inference_activity("model.completed", title="Model responded", status="success", operation_id=request.request_id,
                       telemetry={
                           "usage": response.usage.model_dump(exclude_unset=True),
@@ -465,7 +470,7 @@ class NativeLLMEngine:
                           ).encode()).hexdigest(),
                       },
                       duration_ms=int((time.perf_counter() - started) * 1000),
-                      metadata={"provider": request.provider, "model": request.model,
+                      metadata={"provider": request.provider, "model": request.model, **observation_metadata,
                                 "duration_ms": int((time.perf_counter() - started) * 1000),
                                 "first_response_ms": first_response_ms, "first_token_ms": first_token_ms,
                                 "first_finalized_tool_ms": first_finalized_tool_ms})

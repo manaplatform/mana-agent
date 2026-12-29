@@ -35,7 +35,7 @@ import threading
 import time
 from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from enum import Enum
@@ -70,6 +70,7 @@ class NativeToolWorkers:
         self._queue_delay = 0.0
         self._dispatch_idle = 0.0
         self._dispatch_idle_at = None
+        self._read_flights: dict[str, Future] = {}
 
     def _observe_capacity(self, now):
         if self._dispatch_idle_at is not None:
@@ -129,6 +130,65 @@ class NativeToolWorkers:
         if _native_tool_worker.get() is self:
             return operation()
         return self.submit(operation).result()
+
+    def schedule_read(self, job_id, admit, execute, abandon):
+        """Attach followers to a durable producer without parking a tool worker."""
+        context = copy_context()
+        result = Future()
+        with self._lock:
+            if job_id in self._read_flights:
+                raise ValueError("The selected read is already admitted under this operation ID")
+            self._read_flights[job_id] = result
+
+        def forget(_):
+            with self._lock:
+                self._read_flights.pop(job_id, None)
+
+        result.add_done_callback(forget)
+        try:
+            producer = admit()
+        except BaseException as exc:
+            result.set_exception(exc)
+            raise
+
+        def settle(worker):
+            try:
+                value = worker.result()
+            except BaseException as exc:
+                result.set_exception(exc)
+            else:
+                result.set_result(value)
+
+        def ready(_=None):
+            if not result.set_running_or_notify_cancel():
+                context.run(abandon)
+                return
+            if _native_tool_worker.get() is self and not producer:
+                try:
+                    result.set_result(execute(producer))
+                except BaseException as exc:
+                    result.set_exception(exc)
+                return
+            try:
+                worker = context.run(self.submit, partial(execute, producer))
+            except RuntimeError as exc:
+                try:
+                    context.run(abandon)
+                finally:
+                    result.set_exception(exc)
+            else:
+                worker.add_done_callback(settle)
+
+        with self._lock:
+            pending = self._read_flights.get(producer)
+        if pending is None:
+            ready()
+        elif _native_tool_worker.get() is self:
+            # A nested operation must never wait on its own worker pool.
+            ready()
+        else:
+            pending.add_done_callback(ready)
+        return result
 
     def status(self) -> dict[str, int]:
         with self._lock:

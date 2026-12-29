@@ -6,6 +6,18 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-30 — Realtime Internal AUTO and DEBUG. Keep Main's advisory
+  reviews in the background and isolate sensitive decisions to their
+  protected tool nodes. Prioritize required inference on contended
+  routes and distinguish background review from provider and gate
+  waits. Wake a scoped Coding assignment from a committed sibling
+  result and page complete retained results through the existing
+  context tool. Respect material read options and source invalidation
+  when sharing work. Admit eligible finalized Responses reads in
+  provider order and report actual role admissions.
+  The exact user-owned command and outstanding evidence are in the
+  [full-runtime acceptance gate](docs/regressions/realtime-broadcast-traceability.md#full-runtime-acceptance).
+
 - 2026-12-30 — TUI startup and activity journals. Use the shared reentrant
   file fence for session writes and activity persistence. Log the startup
   stage, exception type, and source location when first-turn setup fails.

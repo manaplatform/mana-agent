@@ -401,7 +401,8 @@ class ToolExecutionDispatcher:
         reason = result.get("error_code")
         if reason not in {"DEPENDENCY_FAILED", "WAITING_FOR_APPROVAL", "CANCELLED", "TOOL_GROUP_TIMEOUT",
                           "SCOPED_EVIDENCE_REQUIRED", "INVALID_TOOL_DEPENDENCIES", "TOOL_NOT_AUTHORIZED",
-                          "TOOL_NOT_OFFERED", "SELECTION_CONTEXT_CHANGED", "BUDGET_EXCEEDED"}:
+                          "TOOL_NOT_OFFERED", "SELECTION_CONTEXT_CHANGED", "BUDGET_EXCEEDED",
+                          "MAIN_REVIEW", "MAIN_REVIEW_UNAVAILABLE"}:
             reason = "SELECTION_REJECTED"
         status = "skipped" if reason == "DEPENDENCY_FAILED" else "blocked" if reason == "WAITING_FOR_APPROVAL" else (
             "cancelled" if reason in {"CANCELLED", "TOOL_GROUP_TIMEOUT"} else "rejected"
@@ -565,6 +566,7 @@ class ToolExecutionDispatcher:
                                 name=name, arguments=selected_arguments, scope=",".join(path for path, _ in versions),
                                 authorization=self._authorization_id(), worktree=str(self.repo_root),
                                 revision=str(versions), source_view=SEARCH, conversation_id=self._conversation_id(),
+                                paths=(path for path, _ in versions),
                             )
 
                             def execute_current_search():
@@ -634,6 +636,8 @@ class ToolExecutionDispatcher:
                 if _defer:
                     raise ValueError("Batch children require deterministic worker admission")
                 return project(lambda: invoke_admitted(self.runner, name, arguments, execute, **options))
+            if name not in self.extra_tools and not _cached_result and not _cached_source_revision:
+                options["read_output_bytes"] = self.source_output_bytes
             if _defer:
                 future = schedule_admitted(self.native_tool_workers, self.runner, name, arguments, execute,
                                            defer=True, **options)
@@ -913,7 +917,7 @@ class ToolExecutionDispatcher:
                 root=self.repo_root, producer="coding", topic="coding",
                 event_type="coding.source_coverage", task_id=self.task_id or "internal-coding",
                 root_task_id=root_task_id,
-                payload=index.publish_delta(stored), revision=digest,
+                payload=index.publish_delta(stored), revision=digest, discover_workspace=False,
             )
         except Exception:
             pass
@@ -949,11 +953,12 @@ class ToolExecutionDispatcher:
                 return execute_once(arguments)
             shared = cache_for(str(self.repo_root))
             share_key = shared.key(
-                name=name, arguments=arguments, scope=",".join(paths) or ".",
+                name=name, arguments={"arguments": arguments, "source_output_bytes": self.source_output_bytes},
+                scope=",".join(paths) or ".",
                 authorization=self._authorization_id(), worktree=str(self.repo_root),
-                revision=str(version or ""), conversation_id=self._conversation_id(),
+                revision=str(version or ""), conversation_id=self._conversation_id(), paths=paths,
             )
-            flight_key = (str(self.repo_root), ",".join(paths), str(version or ""), self._authorization_id())
+            flight_key = (str(self.repo_root), tuple(paths), str(version or ""), self._authorization_id())
 
             def read_once():
                 if self.read_cache is not None and version is not None:
@@ -1149,7 +1154,18 @@ class ToolExecutionDispatcher:
             operation = current_operation()
             outcome = "failed"
             try:
-                result = retrieve_coding_context(operation, CodingContextSelection.model_validate(args))
+                selection = CodingContextSelection.model_validate(args)
+                if selection.observation_event_id:
+                    if (self.native_observation_inbox is None or set(selection.model_dump(exclude_defaults=True))
+                            - {"observation_event_id", "offset", "limit"}):
+                        raise ArtifactScopeError("Observation pages require an active scoped recipient and a page selector")
+                    operation.validate_live()
+                    result = self.native_observation_inbox.read_page(
+                        selection.observation_event_id, offset=selection.offset, limit=selection.limit,
+                    )
+                    operation.validate_live()
+                else:
+                    result = retrieve_coding_context(operation, selection)
                 outcome = "retrieved" if result.get("ok") else "unavailable"
                 return result
             except ArtifactScopeError:

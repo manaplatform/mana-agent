@@ -8,6 +8,7 @@ from time import perf_counter
 
 import pytest
 
+from mana_agent.coding.background_review import BackgroundCodingReview
 from mana_agent.coding.facade import UnifiedCodingAgentFacade
 from mana_agent.coding.internal_engine import InternalCodingEngine
 from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
@@ -62,6 +63,17 @@ def test_feedback_responsive_coding_replay(mode_gateway, monkeypatch, case):
     monkeypatch.setattr("mana_agent.services.activity_context.emit_activity", activity)
     monkeypatch.setattr("mana_agent.observability.events.emit", activity)
     monkeypatch.setenv("MANA_TOOL_UTILITY_MODE", "disabled")
+    if case == "recovery":
+        original_start = BackgroundCodingReview.start
+
+        def start(self, point, observation):
+            future = original_start(self, point, observation)
+            if point == "stalled":
+                # Make the offline Main response available before the scripted edit.
+                future.result(timeout=5)
+            return future
+
+        monkeypatch.setattr(BackgroundCodingReview, "start", start)
 
     class Main:
         provider = "offline-fixture"

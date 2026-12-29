@@ -952,6 +952,38 @@ def recommend_verification(
     )
 
 
+def vitest_verification_requests(root: Path, missing: Sequence[str]) -> list[dict[str, Any]]:
+    """Describe whole-file checks using the nearest package, without running scripts."""
+    from mana_agent.coding.verification_evidence import is_vitest_file, test_report_selects_files
+
+    packages = defaultdict(list)
+    for name in missing:
+        path = PurePosixPath(name)
+        if not is_vitest_file(name) or path.is_absolute() or ".." in path.parts:
+            continue
+        for directory in path.parents:
+            manifest = root / directory / "package.json"
+            if manifest.is_file():
+                if manifest.resolve() == manifest:
+                    packages[directory].append(path)
+                break
+
+    requests = []
+    for directory, files in packages.items():
+        package = root / directory
+        if "vitest" not in discover_frameworks(package).frameworks:
+            continue
+        pnpm = any((root / parent / "pnpm-lock.yaml").is_file() for parent in (directory, *directory.parents))
+        runner = ["pnpm", "exec", "vitest", "run"] if pnpm else ["npx", "vitest", "run"]
+        for start in range(0, len(files), _SELECTED_LIMIT):
+            group = files[start:start + _SELECTED_LIMIT]
+            argv = [*runner, *(path.relative_to(directory).as_posix() for path in group)]
+            cwd = directory.as_posix()
+            if test_report_selects_files(argv, cwd, "vitest", [str(path) for path in group]):
+                requests.append({"cwd": cwd, "argv": argv})
+    return requests
+
+
 def _execution(receipt: Mapping[str, Any]) -> dict[str, Any]:
     """Summarize host-observed identities. Covered paths require bound inputs."""
     from mana_agent.coding.verification_evidence import test_report_selects_files

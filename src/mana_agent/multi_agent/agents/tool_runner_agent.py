@@ -640,8 +640,10 @@ class ToolRunnerAgent:
             return False
         task = authority.taskboard.store.repository.get_task_or_none(request["task_id"])
         actor = request["requested_by_agent_id"]
-        return bool(task and task.root_task_id == context.root_task_id and
-                    actor in {task.owner_agent_id, *task.assigned_agent_ids, *task.assigned_subagent_ids})
+        return bool(task and task.root_task_id == context.root_task_id
+                    and request["tool_name"] not in task.forbidden_tools
+                    and (not task.allowed_tools or request["tool_name"] in task.allowed_tools)
+                    and actor in {task.owner_agent_id, *task.assigned_agent_ids, *task.assigned_subagent_ids})
 
     def validate_observation_recipient(self, producer_request: dict[str, Any], arguments: dict[str, Any],
                                        *, source_content: bool = True) -> None:
@@ -659,10 +661,15 @@ class ToolRunnerAgent:
 
     def submit_job(self, request: ToolOperationRequest) -> str:
         """Register authorized work before it competes for a worker."""
+        return self.admit_job(request)[0]
+
+    def admit_job(self, request: ToolOperationRequest, *, read_key="") -> tuple[str, str]:
         from mana_agent.repository_evidence.tool_queue import ToolQueueStore
 
         authority = self.authority
-        self._validate_request(request)
+        policy = self._validate_request(request)
+        if read_key and (policy.effect != "read_only" or not policy.repository):
+            raise ExecutionAuthorityError("Only repository observations can share an execution")
         context = authority.activity
         if context is None or authority.taskboard is None:
             raise ExecutionAuthorityError("Native tool jobs require a supervised TaskBoard assignment")
@@ -670,9 +677,73 @@ class ToolRunnerAgent:
         running.validate_live()
         store = ToolQueueStore(authority.taskboard.store.db)
         with context.publication():
-            key = store.submit_operation(request, broadcast_hub=context.broadcast_hub)
-        running.emit("tool.requested", status="queued")
-        return key
+            key, producer = store.admit_operation(request, broadcast_hub=context.broadcast_hub, read_key=read_key)
+        running.emit("tool.requested", status="queued", joined_producer=producer)
+        return key, producer
+
+    def shared_read_key(self, request: ToolOperationRequest, *, output_bytes: int) -> str:
+        """Use the effective binding, excluding the caller's retry and attempt identities."""
+        from mana_agent.coding.runtime_observations import literal_source_versions
+        from mana_agent.human_inbox.models import canonical_digest
+        from mana_agent.tool_runtime.providers import builtin_tools
+
+        authority = self.authority
+        context = authority.activity
+        if (not context or not context.broadcast_hub or not context.supervisor or not authority.taskboard
+                or not context.conversation_id or not context.repository_id
+                or request.tool_name not in {"read_file", "repo_search"}
+                or authority.registrations.get(request.tool_name) is not builtin_tools().resolve(request.tool_name)):
+            return ""
+        versions = literal_source_versions(Path(request.workspace_root), request.tool_name, request.arguments)
+        if not versions or not self.observation_authority_is_current():
+            return ""
+        task = authority.taskboard.get_task(request.task_id)
+        actor = authority.registry.agents[authority.actor_id]
+        return canonical_digest([
+            authority.taskboard.store.db.workspace_id, context.repository_id, context.conversation_id,
+            request.root_task_id, request.workspace_root, authority.workspace.sandbox, "working_tree",
+            request.tool_identity, request.registration_revision, request.invocation_mode, request.arguments,
+            versions, output_bytes, sorted(authority.coding_assignment.get("allowed_scope") or ()),
+            sorted(task.allowed_tools or ()), sorted(task.forbidden_tools or ()), sorted(actor.allowed_tools or ()),
+            sorted(str(value) for value in actor.capabilities), context.protected_text,
+        ])
+
+    def consume_joined_read(self, request: ToolOperationRequest, producer: str) -> dict:
+        from mana_agent.coding.runtime_observations import literal_source_versions
+        from mana_agent.context_cost.artifact_store import ArtifactAccessError, ContextArtifactStore
+        from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+        context = self.authority.activity
+        receipt = ToolQueueStore(self.authority.taskboard.store.db).retained_observation(
+            producer, root_task_id=request.root_task_id,
+        )
+        unavailable = {"ok": False, "executed": 0, "error_code": "SHARED_READ_UNAVAILABLE",
+                       "error": "The producer has no current authorized complete result. Reconcile its receipt."}
+        if not receipt:
+            return unavailable
+        origin, result, sharing = receipt
+        refs = result.get("output_references", {}).get("result", [])
+        if (result["status"] != "success" or not result.get("trace_complete") or len(refs) != 1
+                or not refs[0].get("reference") or origin["workspace_root"] != request.workspace_root
+                or origin["tool_name"] != request.tool_name or sharing.get("arguments") != request.arguments
+                or not self.producer_observation_is_current(origin)):
+            return unavailable
+        try:
+            self.validate_observation_recipient(origin, request.arguments)
+            body, content_type = ContextArtifactStore().verified_content(
+                refs[0]["reference"], session_id=context.conversation_id,
+                repository_id=context.repository_id, workspace_id=self.workspace_id,
+            )
+            raw = json.loads(body)
+            if (content_type != "execution/result" or not isinstance(raw, dict) or not raw.get("ok")
+                    or raw.get("truncated") or not self.producer_observation_is_current(origin)
+                    or sharing["source_versions"] != literal_source_versions(
+                        Path(request.workspace_root), request.tool_name, request.arguments)):
+                return unavailable
+            self.validate_observation_recipient(origin, request.arguments)
+        except (ArtifactAccessError, OSError, ValueError):
+            return unavailable
+        return {**raw, "reused": True, "cache_hit": True, "joined_inflight": True, "executed": 0}
 
     def abandon_job(self, request: ToolOperationRequest) -> None:
         from mana_agent.repository_evidence.tool_queue import ToolQueueStore

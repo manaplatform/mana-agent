@@ -110,6 +110,20 @@ def test_tools_analysis_cannot_execute_commands(monkeypatch):
     assert result["counts_as_progress"] is False
 
 
+def test_unpinned_tools_requests_use_free_equivalent_slots():
+    from mana_agent.config.agent_broadcast import AgentBroadcastConfig
+
+    config = AgentBroadcastConfig(tools_slots=3, tools_model="tool",
+                                  slot_overrides={"tools-3": {"model": "pinned", "provider": "other"}})
+    pool = CodingPool(AgentRegistry(), config=config)
+    with pool.reserve_tools_slot() as first, pool.reserve_tools_slot() as second:
+        assert (first, second) == ("tools-1", "tools-2")
+        with pool.reserve_tools_slot("tools-3") as pinned:
+            assert pinned == "tools-3"
+    with pool.reserve_tools_slot() as next_slot:
+        assert next_slot == "tools-1"
+
+
 def test_consultation_tools_are_registered_but_optional():
     names = {item.name for item in coding_tool_registrations()}
     assert "consult_peer" in names
@@ -330,6 +344,8 @@ def test_consultation_changes_the_next_action_on_repeated_404(mode_gateway, monk
 
 
 def test_four_independent_assignments_use_coding_slots(mode_gateway, monkeypatch):
+    from mana_agent.coding.background_review import BackgroundCodingReview
+
     gateway, workflow = mode_gateway
     set_approval_mode("full_access")
     _flags(monkeypatch, MANA_ADAPTIVE_MULTI_AGENT_ENABLED=True, MANA_CODING_SLOTS=4,
@@ -345,6 +361,15 @@ def test_four_independent_assignments_use_coding_slots(mode_gateway, monkeypatch
     active = {"now": 0, "max": 0}
     from threading import Event
     two_running = Event()
+    original_start = BackgroundCodingReview.start
+
+    def start(self, point, observation):
+        future = original_start(self, point, observation)
+        if point == "mission":
+            future.result(timeout=10)
+        return future
+
+    monkeypatch.setattr(BackgroundCodingReview, "start", start)
 
     class Main:
         provider = "offline-fixture"
@@ -372,6 +397,7 @@ def test_four_independent_assignments_use_coding_slots(mode_gateway, monkeypatch
                 text = "\n".join(str(getattr(m, "content", "")) for m in messages)
                 if "Update four independent modules." in text:
                     with lock:
+                        assert not operations, "The mission review did not delegate the four assignments"
                         operations.append(("list_files", {}))
                         key = f"initial-{len(operations)}"
                     return ModelResponse(tool_calls=[{"id": key, "name": "list_files", "args": {"path": "."}}])
@@ -618,6 +644,7 @@ def test_pool_approval_resumes_only_the_waiting_assignment(mode_gateway, monkeyp
 
 def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(tmp_path, monkeypatch):
     from threading import Event
+    from mana_agent.coding.runtime_observations import WAIT_FOR_SOURCE
     from mana_agent.config.settings import Settings
     from mana_agent.gateway import AgentChatGateway
     from mana_agent.multi_agent.communication.broadcast import BroadcastHub
@@ -633,7 +660,7 @@ def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(tm
     marker = "sibling_value_from_committed_tool_output"
     (root / "fast.py").write_text(f"VALUE = '{marker}'\n")
     set_approval_mode("full_access")
-    slow_started, held_model, fast_committed, consumed, followup_started, release = (Event() for _ in range(6))
+    slow_started, held_model, recipient_waiting, consumed, followup_started, release = (Event() for _ in range(6))
     counters = {}
     trace_lock = Lock()
 
@@ -643,17 +670,21 @@ def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(tm
         if kwargs.get("scope") == ("slow.py",):
             slow_started.set()
             assert release.wait(8), "A slow search settled without a sibling starting follow-up work"
+        if kwargs.get("scope") == ("fast.py",):
+            assert recipient_waiting.wait(8), "The recipient did not yield its inference permit"
+            assert held_model.wait(8)
         return search(*args, **kwargs)
 
     monkeypatch.setattr(repository, "repo_search", controlled_search)
-    notify = BroadcastHub.notify_committed
+    subscribe = BroadcastHub.subscribe
 
-    def committed(self, event):
-        notify(self, event)
-        if event.event_type == "tool.settled" and event.correlation_id == "fast-search":
-            fast_committed.set()
+    def observe_wait(self, subscription, callback=None):
+        identity = subscribe(self, subscription, callback)
+        if subscription.subscriber_id.endswith(":wake"):
+            recipient_waiting.set()
+        return identity
 
-    monkeypatch.setattr(BroadcastHub, "notify_committed", committed)
+    monkeypatch.setattr(BroadcastHub, "subscribe", observe_wait)
     from mana_agent.coding.programmatic import ToolExecutionDispatcher
 
     execute = ToolExecutionDispatcher._execute_builtin_tool
@@ -706,8 +737,8 @@ def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(tm
                     for path in ("fast", "slow", "other", "spare")
                 ])
             if index == 0 and target == "b":
-                assert fast_committed.wait(8)
-                return select("read_file", {"path": "b.py"})
+                assert slow_started.wait(8)
+                return select(WAIT_FOR_SOURCE, {"tool": "repo_search", "path": "fast.py"})
             if index == 0 and target == "c":
                 held_model.set()
                 assert release.wait(8)
@@ -715,9 +746,9 @@ def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(tm
             if index == first_write:
                 value = 2
                 if target == "b":
-                    sibling = [m for m in messages if (m.message_id or "").startswith("shared-observation:")]
-                    observed = next(m.content for m in sibling if marker in m.content)
-                    assert "producer_task_id" in observed
+                    observed = next(json.loads(m.content)["observation"] for m in messages if m.role == "tool"
+                                    and m.tool_call_id == "b-0")
+                    assert observed["producer_task_id"] and marker in json.dumps(observed["result"])
                     value = marker
                     consumed.set()
                 return select("write_file", {"path": f"{target}.py", "content": f"VALUE = {value!r}\n"})
