@@ -11,6 +11,15 @@ from typing import Any, Mapping, Sequence
 
 from mana_agent.coding.models import ISOLATED_CHECK_TOOL
 
+
+class CompletionVerificationRequired(ValueError):
+    """A valid completion proposal still needs current qualifying checks."""
+
+    def __init__(self, message: str, *, evidence_revision: str) -> None:
+        super().__init__(message)
+        self.evidence_revision = evidence_revision
+
+
 _PYTEST_ITEM = re.compile(r"^(.+?\.py)::.+?\s+(PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)(?:\s|$)")
 _PYTEST_TOTAL = re.compile(r"^=+\s+(.+?)\s+in\s+\d+(?:\.\d+)?s\s+=+$")
 _PYTEST_COUNTS = re.compile(r"(\d+)\s+(passed|failed|errors?|skipped|xfailed|xpassed|deselected)\b")

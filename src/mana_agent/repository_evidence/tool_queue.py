@@ -173,7 +173,7 @@ class ToolQueueStore:
         key, _ = self.admit_operation(request, broadcast_hub=broadcast_hub, read_key=read_key)
         return key
 
-    def admit_operation(self, request, *, broadcast_hub=None, read_key=""):
+    def admit_operation(self, request, *, broadcast_hub=None, read_key="", read_owner_retired=None):
         """Choose the producer and record each caller in the same workspace transaction."""
         key = self.operation_key(request)
         payload = self._operation_payload(request)
@@ -181,10 +181,15 @@ class ToolQueueStore:
         with self.db.transaction() as conn:
             if read_key:
                 existing = conn.execute(
-                    """SELECT job_id FROM tool_queue_jobs
+                    """SELECT job_id, status, payload FROM tool_queue_jobs
                        WHERE kind='operation' AND status IN ('ready','claimed','running')
                          AND json_extract(payload, '$.read_key') = ?""", (read_key,),
                 ).fetchone()
+                if existing and read_owner_retired is not None:
+                    previous = json.loads(existing["payload"])
+                    if not previous.get("result") and read_owner_retired(previous["request"]):
+                        self._expire_operation(conn, existing["job_id"], existing["status"], previous, broadcast_hub)
+                        existing = None
                 if existing:
                     producer = existing["job_id"]
                     payload["joined_producer"] = producer
@@ -269,9 +274,12 @@ class ToolQueueStore:
                 "attempt_generation": request["attempt_generation"],
                 "started_at": result.get("started_at") or payload.get("started_at"),
                 "duration_ms": result.get("duration_ms"), "lease_expires_at": lease.get("expires_at"),
+                "joined_producer": payload.get("joined_producer") or "",
+                "joined_inflight": result.get("joined_inflight") is True,
                 "heartbeat_age_ms": max(0, round((now - datetime.fromisoformat(heartbeat)).total_seconds() * 1000))
                 if heartbeat and row["status"] in {"claimed", "running"} else None,
                 "blocked_reason": "approval" if row["status"] == "waiting_approval" else
+                                  "shared_read_producer" if row["status"] == "ready" and payload.get("joined_producer") else
                                   payload.get("termination_reason", ""),
             })
         return jobs
@@ -329,9 +337,20 @@ class ToolQueueStore:
         return candidates[max(candidates)]
 
     def expire_unstarted_operation(self, row: dict, *, current_generation: int, broadcast_hub=None) -> None:
+        if row["status"] not in {"ready", "claimed"}:
+            raise EvidenceConflict("Only an unstarted operation can expire here")
+        self._expire_retired_operation(row, current_generation, broadcast_hub)
+
+    def expire_abandoned_read(self, row: dict, *, current_generation: int, broadcast_hub=None) -> None:
+        if (row["status"] != "running" or not row.get("read_key")
+                or row["request"]["tool_name"] not in {"read_file", "repo_search"}):
+            raise EvidenceConflict("Only an abandoned shared repository read can expire after starting")
+        self._expire_retired_operation(row, current_generation, broadcast_hub)
+
+    def _expire_retired_operation(self, row, current_generation, broadcast_hub):
         request = row["request"]
-        if request["attempt_generation"] >= current_generation or row["status"] not in {"ready", "claimed"}:
-            raise EvidenceConflict("Only a retired, unstarted operation can expire")
+        if request["attempt_generation"] >= current_generation:
+            raise EvidenceConflict("An active attempt cannot expire during recovery")
         key = row["job_key"]
         with self.db.transaction() as conn:
             prior = conn.execute(
@@ -341,14 +360,20 @@ class ToolQueueStore:
             if prior is None:
                 raise EvidenceConflict("Retired operation changed before recovery")
             payload = json.loads(prior["payload"])
-            if payload["request_digest"] != row["request_digest"]:
+            if (payload["request_digest"] != row["request_digest"]
+                    or payload.get("read_key") != row.get("read_key") or payload.get("result")):
                 raise EvidenceConflict("Retired operation differs from the recovery receipt")
-            payload["termination_reason"] = "The supervisor retired the attempt before tool execution"
-            conn.execute(
-                "UPDATE tool_queue_jobs SET status='expired',payload=?,row_version=row_version+1 "
-                "WHERE job_id=? AND status=?", (json.dumps(payload), key, row["status"]),
-            )
-            self._stage_job(conn, broadcast_hub, key, payload, "expired")
+            self._expire_operation(conn, key, row["status"], payload, broadcast_hub)
+
+    def _expire_operation(self, conn, key, status, payload, broadcast_hub):
+        payload["termination_reason"] = ("The supervisor retired the attempt during a shared read"
+                                         if status == "running"
+                                         else "The supervisor retired the attempt before tool execution")
+        conn.execute(
+            "UPDATE tool_queue_jobs SET status='expired',payload=?,row_version=row_version+1 "
+            "WHERE job_id=? AND status=?", (json.dumps(payload), key, status),
+        )
+        self._stage_job(conn, broadcast_hub, key, payload, "expired")
 
     def finish_operation(self, key, result, *, broadcast_hub=None, sharing=None):
         with self.db.transaction() as conn:

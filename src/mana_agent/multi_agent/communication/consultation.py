@@ -119,6 +119,7 @@ class ConsultationService:
         self._delivered: set[str] = set()
         self._replay_cursor = 0
         self._replay_subscription = None
+        self.validate_source_citation: Callable[[str], bool] | None = None
         self._records: list[dict[str, Any]] = []
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mana-advice")
         self._pending = {}
@@ -179,15 +180,47 @@ class ConsultationService:
             return False
         try:
             validate_assignment(self.taskboard, task_id)
+            receipt_refs = [item for item in citations if item.startswith("receipt:")]
+            if any(self.validate_source_citation is None or not self.validate_source_citation(item)
+                   for item in receipt_refs):
+                return False
+            board_refs = [item for item in citations if not item.startswith("receipt:")]
+            if not board_refs:
+                return True
             linked = [EvidenceRef.model_validate(row) for row in task.evidence_refs]
             board = self.taskboard.evidence_board(root=self.root, repository_id=task.primary_repository_id)
-            for citation in citations:
+            for citation in board_refs:
                 matches = [ref for ref in linked if citation == f"{ref.evidence_id}:{ref.revision}"]
                 if len(matches) != 1 or not board.get(matches[0]).usable:
                     return False
         except (KeyError, ValueError, OSError):
             return False
         return True
+
+    def _recorded_rounds(self, request: ConsultationRequest) -> tuple[int, int]:
+        context = current_activity_context()
+        subscription = self._replay_subscription
+        if context is None or context.supervisor is None or subscription is None:
+            return 0, 0
+        attempts = set(context.supervisor.get_task(request.task_id).attempt_ids)
+        rounds, peers, cursor = 0, 0, 0
+        while rounds < self.config.consultation_rounds:
+            page = context.broadcast_hub.inbox_page(
+                subscription.agent_id, root_task_id=subscription.scope.root_task_id,
+                after=cursor, topic="consultation", limit=64,
+            )
+            for event in page["events"]:
+                if (event["event_type"] != "consultation.requested" or event["task_id"] != request.task_id
+                        or event["attempt_id"] == context.attempt_id or event["attempt_id"] not in attempts
+                        or event["owner"] != request.owner_agent_id):
+                    continue
+                rounds += 1
+                if event["causation_id"] == request.fingerprint:
+                    peers += len(event["payload"].get("peers", ()))
+            if cursor == page["cursor"]:
+                break
+            cursor = page["cursor"]
+        return rounds, peers
 
     def drain(self):
         with self._lock:
@@ -236,6 +269,7 @@ class ConsultationService:
                 if event["correlation_id"] in self._open:
                     continue
                 if (event["task_id"] != context.task_id or event["attempt_id"] not in prior_attempts
+                        or event["owner"] != subscription.agent_id
                         or revision != event["revision"]):
                     continue
                 origin = context.supervisor.store.get_attempt(event["attempt_id"])
@@ -245,11 +279,14 @@ class ConsultationService:
                 request_id = event["correlation_id"]
                 requested = hub.subscribed_event(subscription.subscriber_id, f"consultation.requested:{request_id}")
                 if (not requested or requested["attempt_id"] != event["attempt_id"]
+                        or requested["owner"] != event["owner"]
                         or requested["causation_id"] != event["causation_id"] or requested["revision"] != revision):
                     continue
                 details = requested["payload"]
                 try:
-                    if datetime.fromisoformat(details["deadline"]) <= self.clock():
+                    deadline = datetime.fromisoformat(details["deadline"])
+                    accepted_at = datetime.fromisoformat(event["created_at"])
+                    if accepted_at > deadline:
                         continue
                 except (KeyError, TypeError, ValueError):
                     continue
@@ -317,6 +354,9 @@ class ConsultationService:
             return None, False, {"ok": False, "error_code": "CONSULTATION_DISABLED",
                                  "error": "Peer consultation is disabled for this run."}
         request = self._build_request(arguments, owner_agent_id=owner_agent_id, task_id=task_id, revision=revision)
+        if not self._current_citations(task_id, request.evidence_refs):
+            return None, False, {"ok": False, "error_code": "CONSULTATION_EVIDENCE_UNAVAILABLE",
+                                 "continue_locally": True}
         key = (task_id, owner_agent_id, request.fingerprint)
         with self._lock:
             if self._closed:
@@ -330,17 +370,22 @@ class ConsultationService:
                     return existing, True, None
             used = self._peer_counts.get(key, 0)
             round_key = (task_id, owner_agent_id)
-            if self._rounds.get(round_key, 0) >= config.consultation_rounds:
+            rounds = self._rounds.get(round_key, 0)
+            if rounds >= config.consultation_rounds:
                 return None, False, {"ok": False, "error_code": "CONSULTATION_ROUND_LIMIT",
                                      "continue_locally": True}
-            if used >= config.consultation_peers:
+            recorded, invited = self._recorded_rounds(request)
+            if rounds + recorded >= config.consultation_rounds:
+                return None, False, {"ok": False, "error_code": "CONSULTATION_ROUND_LIMIT",
+                                     "continue_locally": True}
+            if used + invited >= config.consultation_peers:
                 return None, False, {"ok": False, "error_code": "CONSULTATION_PEER_LIMIT",
                                      "continue_locally": True}
             if len(self._pending) >= 2:
                 return None, False, {"ok": False, "error_code": "CONSULTATION_BUSY", "continue_locally": True}
-            request.peers = request.peers[:config.consultation_peers - used]
+            request.peers = request.peers[:config.consultation_peers - used - invited]
             self._peer_counts[key] = used + len(request.peers)
-            self._rounds[round_key] = self._rounds.get(round_key, 0) + 1
+            self._rounds[round_key] = rounds + 1
             self._open[request.request_id] = request
             self._by_fingerprint[key] = request.request_id
             request.first_waiters = int(wait_for_first)
@@ -349,7 +394,15 @@ class ConsultationService:
 
     def _current(self, request: ConsultationRequest) -> bool:
         revision = getattr(self, "current_revision", None)
-        return revision is None or revision() == request.revision
+        if revision is not None and revision() != request.revision:
+            return False
+        context = current_activity_context()
+        if context is None or context.supervisor is None:
+            return True
+        task = self.taskboard.get_task(request.task_id)
+        return (context.task_id == task.task_id and context.root_task_id == task.root_task_id
+                and request.owner_agent_id in {task.owner_agent_id, *task.assigned_agent_ids,
+                                               *task.assigned_subagent_ids})
 
     def _collect(self, request: ConsultationRequest) -> None:
         reason = "no_peer"
@@ -399,7 +452,8 @@ class ConsultationService:
 
     def _accept_reply(self, request, peer, reply):
         with self._lock:
-            if request.closed or not self._current(request):
+            accepted_at = self.clock()
+            if request.closed or accepted_at > request.deadline or not self._current(request):
                 return
             request.settled_peers += 1
             validated = None
@@ -417,7 +471,7 @@ class ConsultationService:
             validated["request_id"] = request.request_id
             validated["reply_id"] = f"{request.request_id}:{peer}"
             first = not request.replies
-            now = self.clock().isoformat()
+            now = accepted_at.isoformat()
             request.last_reply_at = now
             if first:
                 request.first_reply_at = now
@@ -599,6 +653,7 @@ class ConsultationService:
                 revision=request.revision,
                 payload_ref="",
                 required_grant=grant,
+                owner=request.owner_agent_id,
                 payload={"request_id": request.request_id, "status": request.status,
                          "fingerprint": request.fingerprint,
                          "invited": len(request.peers), "settled": request.settled_peers,
@@ -607,6 +662,8 @@ class ConsultationService:
                 delivery="direct",
                 recipients=(request.owner_agent_id,),
             )
+            if reply:
+                event.created_at = request.last_reply_at
             with context.publication() if context else nullcontext():
                 with hub.db.transaction() as conn:
                     if event_type == "consultation.requested":
@@ -650,7 +707,7 @@ def consultation_registration() -> ToolRegistration:
                 "requested_outcome": {"type": "string"},
                 "blocker_fingerprint": {"type": "string"},
                 "evidence_refs": {"type": "array", "maxItems": 12, "items": {"type": "string"},
-                                  "description": "Current assignment evidence IDs with their exact revision, ID:revision."},
+                                  "description": "Current consultation_evidence_ref values from tool results or exact Evidence Board ID:revision."},
                 "ruled_out": {"type": "array", "items": {"type": "string"}},
                 "peer_agent_id": {"type": "string"},
                 "wait_for_first": {"type": "boolean"},

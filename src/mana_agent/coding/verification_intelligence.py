@@ -31,7 +31,7 @@ _SKIP_DIRS = frozenset({
     ".mypy_cache", ".pytest_cache", ".ruff_cache", "dist", "build", "target", ".tox",
 })
 _TEST_NAME = re.compile(
-    r"(^test_.*|.*_test|.*\.test|.*\.spec|.*Test|test.*)\.(py|js|jsx|ts|tsx|go|rs|java|php)$",
+    r"(.*_test|.*\.test|.*\.spec|.*Test|test.*)\.(?:py|[cm]?[jt]sx?|go|rs|java|php)$",
     re.I,
 )
 _SECURITY = re.compile(
@@ -242,7 +242,12 @@ def _is_test_path(path: str) -> bool:
 
 
 def _is_runnable_test_path(path: str) -> bool:
-    return _is_test_path(path) and PurePosixPath(path).name not in {"__init__.py", "conftest.py"}
+    file = PurePosixPath(path)
+    if file.name in {"__init__.py", "conftest.py"} or not _is_test_path(path):
+        return False
+    # Test directories also contain fixtures, support modules, and data.
+    # Cargo additionally discovers Rust integration targets directly in tests/.
+    return bool(_TEST_NAME.fullmatch(file.name) or file.suffix == ".rs" and file.parent.name == "tests")
 
 
 def classify_changes(
@@ -971,16 +976,31 @@ def vitest_verification_requests(root: Path, missing: Sequence[str]) -> list[dic
     requests = []
     for directory, files in packages.items():
         package = root / directory
-        if "vitest" not in discover_frameworks(package).frameworks:
+        try:
+            manifest = json.loads(_read_text(package / "package.json"))
+        except ValueError:
+            continue
+        if not isinstance(manifest, dict):
+            continue
+        scripts = manifest.get("scripts")
+        test_script = str(scripts.get("test", "")) if isinstance(scripts, dict) else ""
+        dependencies = (manifest.get("dependencies"), manifest.get("devDependencies"))
+        if not any(isinstance(deps, dict) and "vitest" in deps for deps in dependencies) and not re.search(
+                r"\bvitest\b", test_script):
             continue
         pnpm = any((root / parent / "pnpm-lock.yaml").is_file() for parent in (directory, *directory.parents))
         runner = ["pnpm", "exec", "vitest", "run"] if pnpm else ["npx", "vitest", "run"]
+        # Only suggest a declared, literal prerequisite. Never forward shell text.
+        build = re.fullmatch(r"(pnpm|npm)\s+(?:run\s+)?build\s*&&\s*vitest\s+run", test_script.strip())
         for start in range(0, len(files), _SELECTED_LIMIT):
             group = files[start:start + _SELECTED_LIMIT]
             argv = [*runner, *(path.relative_to(directory).as_posix() for path in group)]
             cwd = directory.as_posix()
             if test_report_selects_files(argv, cwd, "vitest", [str(path) for path in group]):
-                requests.append({"cwd": cwd, "argv": argv})
+                request = {"cwd": cwd, "argv": argv}
+                if build and scripts.get("build"):
+                    request["setup_argv"] = [[build[1], "build"] if build[1] == "pnpm" else ["npm", "run", "build"]]
+                requests.append(request)
     return requests
 
 

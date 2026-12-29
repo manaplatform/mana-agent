@@ -616,6 +616,7 @@ class ToolRunnerAgent:
         return policy
 
     def observation_authority_is_current(self) -> bool:
+        from mana_agent.execution_supervisor.errors import StaleLeaseError
         from mana_agent.repository_evidence.tasks import validate_assignment
 
         authority = self.authority
@@ -624,10 +625,13 @@ class ToolRunnerAgent:
         node = authority.registry.agents.get(authority.actor_id)
         if node is None or node.state == AgentState.DONE or node.role != AgentRole.CODING:
             return False
-        with authority.activity.publication():
-            validate_assignment(authority.taskboard, authority.task_id, expected=authority.coding_assignment)
-            task = authority.taskboard.get_task(authority.task_id)
-            return authority.actor_id in {task.owner_agent_id, *task.assigned_agent_ids, *task.assigned_subagent_ids}
+        try:
+            with authority.activity.publication():
+                validate_assignment(authority.taskboard, authority.task_id, expected=authority.coding_assignment)
+                task = authority.taskboard.get_task(authority.task_id)
+                return authority.actor_id in {task.owner_agent_id, *task.assigned_agent_ids, *task.assigned_subagent_ids}
+        except (StaleLeaseError, PermissionError, KeyError, ValueError):
+            return False
 
     def producer_observation_is_current(self, request: dict[str, Any]) -> bool:
         authority = self.authority
@@ -676,8 +680,28 @@ class ToolRunnerAgent:
         running = RunningOperation(request, authority, self)
         running.validate_live()
         store = ToolQueueStore(authority.taskboard.store.db)
+
+        def read_owner_retired(previous):
+            from mana_agent.execution_supervisor.models import TERMINAL_STATES
+
+            supervisor = context.supervisor
+            if (supervisor is None or previous["root_task_id"] != request.root_task_id
+                    or previous["workspace_root"] != request.workspace_root
+                    or previous["tool_name"] != request.tool_name):
+                return False
+            attempt = supervisor.store.get_attempt(previous["attempt_id"])
+            task = supervisor.store.get_task_or_none(previous["task_id"])
+            if (task is None or attempt is None or attempt.task_id != task.task_id
+                    or attempt.attempt_id not in task.attempt_ids
+                    or attempt.generation != previous["attempt_generation"]):
+                return False
+            return (task.attempt_generation > attempt.generation or task.state in TERMINAL_STATES
+                    or bool(task.lease_expires_at and task.lease_expires_at <= supervisor.clock()))
+
         with context.publication():
-            key, producer = store.admit_operation(request, broadcast_hub=context.broadcast_hub, read_key=read_key)
+            key, producer = store.admit_operation(
+                request, broadcast_hub=context.broadcast_hub, read_key=read_key, read_owner_retired=read_owner_retired,
+            )
         running.emit("tool.requested", status="queued", joined_producer=producer)
         return key, producer
 
@@ -694,8 +718,11 @@ class ToolRunnerAgent:
                 or request.tool_name not in {"read_file", "repo_search"}
                 or authority.registrations.get(request.tool_name) is not builtin_tools().resolve(request.tool_name)):
             return ""
+        self._validate_request(request)
+        if not self.observation_authority_is_current():
+            return ""
         versions = literal_source_versions(Path(request.workspace_root), request.tool_name, request.arguments)
-        if not versions or not self.observation_authority_is_current():
+        if not versions:
             return ""
         task = authority.taskboard.get_task(request.task_id)
         actor = authority.registry.agents[authority.actor_id]
@@ -705,7 +732,7 @@ class ToolRunnerAgent:
             request.tool_identity, request.registration_revision, request.invocation_mode, request.arguments,
             versions, output_bytes, sorted(authority.coding_assignment.get("allowed_scope") or ()),
             sorted(task.allowed_tools or ()), sorted(task.forbidden_tools or ()), sorted(actor.allowed_tools or ()),
-            sorted(str(value) for value in actor.capabilities), context.protected_text,
+            sorted(str(value) for value in actor.capabilities), _protected_text(authority),
         ])
 
     def consume_joined_read(self, request: ToolOperationRequest, producer: str) -> dict:
@@ -744,6 +771,41 @@ class ToolRunnerAgent:
         except (ArtifactAccessError, OSError, ValueError):
             return unavailable
         return {**raw, "reused": True, "cache_hit": True, "joined_inflight": True, "executed": 0}
+
+    def consultation_source_is_current(self, reference: str) -> bool:
+        from mana_agent.coding.runtime_observations import literal_source_versions
+        from mana_agent.human_inbox.models import canonical_digest
+        from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+        authority = self.authority
+        context = authority.activity
+        try:
+            _, generation_text, revision, operation_id = reference.split(":", 3)
+            generation = int(generation_text)
+            if (not context or not context.supervisor or not context.conversation_id
+                    or not 0 < generation <= context.attempt_generation
+                    or not self.observation_authority_is_current()):
+                return False
+            store = ToolQueueStore(authority.taskboard.store.db)
+            receipt = store.retained_observation(
+                f"{context.task_id}:{generation}:{operation_id}", root_task_id=context.root_task_id,
+            )
+            if receipt is None:
+                return False
+            request, result, sharing = receipt
+            attempt = context.supervisor.store.get_attempt(request["attempt_id"])
+            active = context.supervisor.get_task(context.task_id)
+            if (not sharing or not result.get("trace_complete") or result["status"] != "success"
+                    or request["requested_by_agent_id"] != authority.actor_id
+                    or request["workspace_root"] != str(authority.workspace.worktree_path.resolve())
+                    or attempt is None or attempt.task_id != context.task_id
+                    or attempt.generation != generation or attempt.attempt_id not in active.attempt_ids):
+                return False
+            self.validate_observation_recipient(request, sharing["arguments"])
+            current = literal_source_versions(Path(request["workspace_root"]), request["tool_name"], sharing["arguments"])
+            return current == sharing["source_versions"] and revision == canonical_digest(current)
+        except (KeyError, ValueError, OSError):
+            return False
 
     def abandon_job(self, request: ToolOperationRequest) -> None:
         from mana_agent.repository_evidence.tool_queue import ToolQueueStore
@@ -1104,6 +1166,12 @@ class ToolRunnerAgent:
                 sharing = {"arguments": share_args, "source_versions": source_before}
             with context.publication() if context else nullcontext():
                 queue_store.finish_operation(operation_key, result, broadcast_hub=broadcast_hub, sharing=sharing)
+            if sharing and result.trace_complete and result.status == "success":
+                from mana_agent.coding.runtime_observations import source_receipt_reference
+
+                result.result["consultation_evidence_ref"] = source_receipt_reference(
+                    request.attempt_generation, request.operation_id, sharing["source_versions"],
+                )
         from mana_agent.repository_evidence.observations import FILE_EVIDENCE_READS
 
         managed_evidence = self.authority.taskboard is not None and context is not None and context.attempt_id

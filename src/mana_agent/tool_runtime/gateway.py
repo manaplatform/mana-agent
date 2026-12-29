@@ -117,7 +117,7 @@ def invoke_admitted(runner, name, arguments, implementation, *, call_id, decisio
 
 def schedule_admitted(workers, runner, name, arguments, implementation, *, call_id, decision_id,
                       timeout_seconds=120, invocation_mode: str | None = None, defer: bool = False,
-                      read_output_bytes: int | None = None):
+                      read_output_bytes: int | None = None, charge_join=None):
     request = runner.request(name, arguments, call_id=call_id, decision_id=decision_id,
                              timeout_seconds=timeout_seconds, invocation_mode=invocation_mode)
 
@@ -125,7 +125,10 @@ def schedule_admitted(workers, runner, name, arguments, implementation, *, call_
         try:
             selected = implementation
             if producer:
-                selected = lambda _: runner.consume_joined_read(request, producer)
+                def selected(_):
+                    if charge_join is not None:
+                        charge_join()
+                    return runner.consume_joined_read(request, producer)
             return runner.execute(request, selected, queued=True)
         except BaseException:
             runner.abandon_job(request)

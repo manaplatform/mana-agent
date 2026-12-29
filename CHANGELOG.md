@@ -11,12 +11,23 @@ All notable repository changes should be recorded here.
   protected tool nodes. Prioritize required inference on contended
   routes and distinguish background review from provider and gate
   waits. Wake a scoped Coding assignment from a committed sibling
-  result and page complete retained results through the existing
-  context tool. Respect material read options and source invalidation
-  when sharing work. Admit eligible finalized Responses reads in
-  provider order and report actual role admissions.
+  result and page large or fragmented retained results through the
+  existing context tool. Use a durable producer for equivalent literal
+  reads and searches, release retired owners, and recheck access and
+  source versions at reuse. Fence consultation evidence on resume.
+  Admit eligible finalized Responses reads in provider order and report
+  actual role admissions. Keep an unmet verification prerequisite separate
+  from a malformed completion proposal so Coding can select a qualifying
+  check after correcting the proposal shape.
   The exact user-owned command and outstanding evidence are in the
   [full-runtime acceptance gate](docs/regressions/realtime-broadcast-traceability.md#full-runtime-acceptance).
+
+- 2026-12-30 — Runtime recovery. Preserve the active coding lease when an
+  approval response is replayed. Use the durable event timestamp when checking
+  whether a consultation reply arrived before its deadline. Let in-flight
+  SQLite operations release their connections safely during workspace shutdown.
+  User verification is
+  `venv/bin/python -m pytest -q tests/gateway/test_lane_coordinator.py tests/multi_agent/test_consultation.py tests/persistence/test_persistence_concurrency_and_performance.py`.
 
 - 2026-12-30 — TUI startup and activity journals. Use the shared reentrant
   file fence for session writes and activity persistence. Log the startup

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from mana_agent.coding.programmatic import operation_fingerprint
-from mana_agent.coding.runtime_observations import literal_source_versions
+from mana_agent.coding.runtime_observations import literal_source_versions, source_receipt_reference
 from mana_agent.context_cost.artifact_store import ArtifactAccessError, ContextArtifactStore
 from mana_agent.execution_supervisor.models import ActionRequestState
 from mana_agent.llm.messages import ToolResultMessage
@@ -182,6 +182,16 @@ def restore_pending_tools(dispatcher, saved: dict, history: list) -> tuple[list,
             if row and row["status"] in _UNSTARTED - {"expired"}:
                 store.expire_unstarted_operation(row, current_generation=activity.attempt_generation,
                                                  broadcast_hub=activity.broadcast_hub)
+            if row and row["status"] == "running" and row.get("read_key"):
+                request = row["request"]
+                task = activity.supervisor.get_task(activity.task_id)
+                origin = activity.supervisor.store.get_attempt(request["attempt_id"])
+                if (origin is None or origin.task_id != task.task_id or origin.attempt_id not in task.attempt_ids
+                        or origin.generation != request["attempt_generation"]
+                        or policy.effect != "read_only" or not policy.repository):
+                    raise PermissionError("Cannot establish the retired shared read's owner")
+                store.expire_abandoned_read(row, current_generation=activity.attempt_generation,
+                                            broadcast_hub=activity.broadcast_hub)
             prepared.append((provider_call, call, policy, row))
 
     replies, operations = [], []
@@ -192,13 +202,13 @@ def restore_pending_tools(dispatcher, saved: dict, history: list) -> tuple[list,
                       "error": "The prior wait ended with its assignment attempt. Use the current scoped observations."}
         elif row and row["status"] in _TERMINAL_RESULTS:
             result = _restore_result(row, activity, runner.workspace_id, dispatcher.repo_root, policy.effect)
+        elif row and (row["status"] == "running" or row["status"] == "expired" and row.get("started_at")):
+            result = {"ok": False, "error_code": "INTERRUPTED_READ",
+                      "error": "The retired attempt started this read but left no settled result."}
         elif ((row is None or row["status"] in _UNSTARTED) and call["can_resume_read"]
               and call["mode"] == "direct" and policy.repository and policy.effect == "read_only"
               and name in _RESTARTABLE_TOOLS and not saved.get("native_dispatch_checkout_changed")):
             result = dispatcher.dispatch(name, args, call_id=call_id)
-        elif row and row["status"] == "running":
-            result = {"ok": False, "error_code": "INTERRUPTED_READ",
-                      "error": "The retired attempt started this read but left no settled result."}
         else:
             result = {"ok": False, "executed": 0, "error_code": "TOOL_NOT_DISPATCHED",
                       "error": "The tool did not run. Select any still required action based on current evidence."}
@@ -231,6 +241,10 @@ def _restore_result(row: dict, activity, workspace_id: str, root: Path, effect: 
         versions = literal_source_versions(root, name, observation.get("arguments") or {})
         if not versions or observation.get("source_versions") != versions:
             result = None
+        elif receipt["status"] == "success":
+            result["consultation_evidence_ref"] = source_receipt_reference(
+                row["request"]["attempt_generation"], receipt["operation_id"], versions,
+            )
     if not isinstance(result, dict):
         result = {"ok": effect != "read_only" and receipt["status"] == "success",
                   "result_available": False, "status": receipt["status"],

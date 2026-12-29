@@ -1,4 +1,4 @@
-"""Background Main review publishes and drains through the broadcast hub."""
+"""Background Main review delivers settled advice and publishes activity."""
 
 from threading import Event
 from concurrent.futures import ThreadPoolExecutor
@@ -6,12 +6,12 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from mana_agent.coding.background_review import BackgroundCodingReview
-from mana_agent.coding.supervision import CodingReviewDecision
+from mana_agent.coding.supervision import CodingReviewDecision, StallReviewDecision
 from mana_agent.execution.continuation_decision import ContinuationAction
 from mana_agent.multi_agent.communication.broadcast import BroadcastScope, hub_for
 
 
-def test_background_review_publishes_and_drains_from_broadcast(tmp_path):
+def test_background_review_publishes_activity_and_drains_settled_advice(tmp_path):
     started = Event()
     release = Event()
 
@@ -35,6 +35,7 @@ def test_background_review_publishes_and_drains_from_broadcast(tmp_path):
         drained = coordinator.drain()
         assert drained and drained[0][0] == "mission"
         assert drained[0][1].action is ContinuationAction.CONTINUE
+        assert not coordinator.drain()
         hub = hub_for(tmp_path)
         events = hub.snapshot(BroadcastScope(hub.workspace_id, "task-1"))["events"]
         assert {event["event_type"] for event in events} >= {"review.requested", "review.decided"}
@@ -92,6 +93,13 @@ def test_stall_advice_uses_latest_observation_while_mission_is_held(tmp_path):
         else:
             revisions.append(revision)
             latest_stall.set()
+        if point == "stalled":
+            return StallReviewDecision(
+                review_id=f"stall-{revision}", action=ContinuationAction.CONTINUE, directive="CHECK_ONE_FACT",
+                target="app.py", objective="Locate the failing assertion", reason="The latest source changed",
+                missing_fact="Which assertion fails on the new version?", summary="Inspect the current failure",
+                questions=(),
+            )
         return CodingReviewDecision(review_id=f"{point}-{revision}", action=ContinuationAction.CONTINUE,
                                     summary="Review of the requested scope", questions=())
 
@@ -101,12 +109,15 @@ def test_stall_advice_uses_latest_observation_while_mission_is_held(tmp_path):
         assert mission_started.wait(5)
         stall = coordinator.start("stalled", {"revision": 1})
         assert first_stall.wait(5)
-        coordinator.start("stalled", {"revision": 2})
-        coordinator.start("stalled", {"revision": 3})
+        replaced = coordinator.start("stalled", {"revision": 2})
+        latest = coordinator.start("stalled", {"revision": 3})
+        assert replaced.cancelled()
+        assert latest is coordinator.start("stalled", {"revision": 3})
         release_first_stall.set()
         with pytest.raises(RuntimeError, match="superseded"):
             stall.result(timeout=5)
         assert latest_stall.wait(5)
+        assert latest.result(timeout=5).review_id == "stall-3"
         assert revisions == [1, 3] and not mission.done()
     finally:
         release_first_stall.set()

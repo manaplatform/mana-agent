@@ -607,6 +607,101 @@ def test_gateway_initializes_effective_native_capacity(tmp_path: Path, monkeypat
         gateway.request_shutdown(source="offline_test")
 
 
+@pytest.mark.parametrize("model_limit,provider_limit,tool_limit,expected", [
+    (13, 13, 8, 13), (4, 13, 2, 4), (13, 2, 8, 2), (1, 13, 1, 1),
+])
+def test_gateway_admits_independent_role_and_worker_load(
+        tmp_path: Path, monkeypatch, model_limit, provider_limit, tool_limit, expected, record_property) -> None:
+    import asyncio
+    from threading import Event
+
+    from mana_agent.llm.capabilities import ModelProfile, observation
+    from mana_agent.llm.engine import NativeLLMEngine
+    from mana_agent.llm.messages import UserMessage
+    from mana_agent.llm.types import ModelResponse
+    from mana_agent.services.activity_context import ActivityContext, activity_scope, current_activity_context
+
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "mana-home"))
+    monkeypatch.setattr("mana_agent.commands.cli_internal.build_ask_service", lambda *a, **k: _DummyAskService())
+    project = tmp_path / "project"
+    project.mkdir()
+    gateway = AgentChatGateway(project, coding_agent=False, agent_tools=False, settings=Settings(
+        MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS=model_limit, MANA_AGENT_MAX_CONCURRENT_TOOLS=tool_limit,
+        MANA_LANE_PROVIDER_LIMITS={"openai": provider_limit},
+        MANA_AGENT_SLOT_OVERRIDES={role: {"model": "capacity-fixture", "provider": "openai"}
+                                  for role in ("main", "coding", "tools")},
+    ))
+    admission = gateway._native_model_admission
+    workers = gateway._native_tool_workers
+    worker_release = Event()
+    profile = ModelProfile(provider="openai", model_id="capacity-fixture", facts={
+        key: observation(value, source="provider", confidence=1)
+        for key, value in {"input_text": True, "output_text": True, "context_window": 65536,
+                           "max_output_tokens": 1024}.items()
+    })
+
+    async def exercise():
+        provider_release = asyncio.Event()
+        provider_entries, worker_entries = asyncio.Queue(), asyncio.Queue()
+        loop = asyncio.get_running_loop()
+
+        class OfflineAdapter:
+            async def generate(self, request):
+                provider_entries.put_nowait(current_activity_context().model_slot)
+                await provider_release.wait()
+                return ModelResponse(content=request.messages[-1].content)
+
+        adapter = OfflineAdapter()
+        model = NativeLLMEngine(provider="openai", model="capacity-fixture", api_key="fixture",
+                                base_url="https://example.invalid", endpoint="responses", adapter=adapter)
+        monkeypatch.setattr(model, "profile", lambda *args, **kwargs: profile)
+        slots = [entry.slot_id for entry in gateway._team_profile.slot_assignments() if entry.eligible]
+        assert len(slots) == 13
+
+        async def infer(slot):
+            context = ActivityContext("capacity-fixture", "capacity-fixture", model_admission=admission,
+                                      model_slot=slot)
+            with activity_scope(context):
+                return await model.generate([UserMessage(f"Independent offline input for {slot}")], stream=False)
+
+        def tool_work(number):
+            loop.call_soon_threadsafe(worker_entries.put_nowait, number)
+            assert worker_release.wait(8), "The runtime did not admit the expected parallel workload"
+            return number
+
+        requests = [asyncio.create_task(infer(slot)) for slot in slots]
+        jobs = [asyncio.wrap_future(workers.submit(lambda number=number: tool_work(number))) for number in range(8)]
+        try:
+            started = [await asyncio.wait_for(provider_entries.get(), 8) for _ in range(expected)]
+            started_workers = [await asyncio.wait_for(worker_entries.get(), 8) for _ in range(tool_limit)]
+            diagnostic = admission.diagnostics()
+            assert len(set(started)) == diagnostic["active"] == expected
+            assert len(set(started_workers)) == workers.status()["active"] == tool_limit
+            if expected == 13:
+                assert diagnostic["active_by_role"] == {"main": 1, "coding": 4, "tools": 8}
+            else:
+                reason = "provider_limit" if provider_limit < model_limit else "model_call_limit"
+                assert diagnostic["waiting_reasons"] == {reason: 13 - expected}
+            measurement = json.dumps({"model_limit": model_limit, "provider_limit": provider_limit,
+                                      "models": diagnostic, "workers": workers.status()})
+            record_property("gateway_capacity", measurement)
+            print(measurement)
+        finally:
+            provider_release.set()
+            worker_release.set()
+            settled = await asyncio.gather(*requests, *jobs, return_exceptions=True)
+        assert [row.content for row in settled[:13]] == [f"Independent offline input for {slot}" for slot in slots]
+        assert sorted(settled[13:]) == list(range(8))
+        assert admission.status() == {"active": 0, "queued": 0, "limit": model_limit, "peak": expected}
+        assert workers.status() == {"active": 0, "queued": 0, "limit": tool_limit, "peak": tool_limit}
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        worker_release.set()
+        gateway.request_shutdown(source="offline_test")
+
+
 def test_resumed_mcp_action_surfaces_its_result_in_chat_history(
     tmp_path: Path, monkeypatch
 ) -> None:

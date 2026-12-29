@@ -122,15 +122,43 @@ priority over advisory work on a constrained route.
 Gateway review setup now runs with the background request. The
 dependency scheduler waits for sensitive decisions at individual nodes.
 Independent authorized reads can settle while a protected node waits.
-The provider still gets one ordered result per original call. Required
-approval, source and lease validation, and final acceptance remain
-binding. Advisory decisions are consumed at settled boundaries.
+The provider still gets one ordered result per original call. A malformed
+sensitive-action decision leaves that action rejected with zero executions.
+If an independent operation settled in the same turn, Coding receives both
+results and can select its next authorized action. A solo invalid gate still
+stops at the declined action. Required approval, source and lease
+validation, and final acceptance remain binding. Advisory decisions are
+consumed at settled boundaries.
 
 The AUTO and DEBUG barriers, setup and cleanup cases, and results
 from the shared admission path belong to the
 [full runtime acceptance gate](realtime-broadcast-traceability.md#full-runtime-acceptance).
 Execution is pending. No matched post-change runtime measurements
 are recorded.
+
+## Later run exhausted the completion correction during verification
+
+The later native execution was `turn-1dfc826461d9` in
+`session_64ba46173019472398ad`, with root `task_20261230_000005` and
+Coding child `task_20261230_000006`. Main and Coding used OpenAI
+`gpt-6-luna`. The loaded commit, provider transport and permit limits are
+unconfirmed.
+
+| UTC | Observed event |
+| --- | --- |
+| 22:44:11.232 | A stall review opened. Main started inference at 22:44:11.567. |
+| 22:44:12.164 | Coding started its next inference while Main was active. Main delivered guidance at 22:44:19.320. |
+| 22:44:23.979 | Coding committed a patch. |
+| 22:44:32.295 | The host declined a verification selection with invalid arguments. Coding continued. |
+| 22:47:34.735 | The host rejected an invalid adjacent pair in the proposed wiring evidence. |
+| 22:48:05.364 | The corrected proposal lacked current passing coverage for ten required files. The shared terminal-rejection counter stopped Coding before any Main completion review. |
+
+`InternalCodingEngine._run_model_tool_loop` now distinguishes the
+Gateway's unmet verification prerequisite from malformed result data.
+Coding gets one correlated refusal for the current evidence revision and
+can select an authorized check. Repeating the same unverified proposal
+still fails closed. A successful proposal still goes through current
+receipt validation and the required Main completion review.
 
 ## Late mission guidance broke the destructive-action test
 

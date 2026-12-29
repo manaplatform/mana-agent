@@ -117,7 +117,7 @@ channel to support action and completion gates.
 | Memory | verified repair observer | scoped memory | none as authority | later assignments | source digest | invalidate stale |
 | Queues | ToolRunner | admitted owner | operation receipts | coding loop | attempt id | reconcile receipts |
 | Control | supervisor / user | supervisor | cancellation, permission | all scoped subscribers | attempt generation | settle in-flight work |
-| Main coding review | Main / control | coding assignment | `review.requested`, `review.decided` | Coder, Main | review id | drain broadcast snapshot |
+| Main coding review | Main / control | coding assignment | `review.requested`, `review.decided` | Coder, Main | review id | consume settled coordinator decisions and reconcile saved review records |
 
 Authoritative stores stay in place. Consumers take a scoped snapshot plus a
 revision cursor. Expired history rebuilds from current state.
@@ -128,10 +128,21 @@ recipient can access the tool and the original file inputs and producer
 attempt are current. For sibling delivery, the current implementation
 requires literal file inputs with a verifiable revision and a retained
 result body for source content. Other authorized outcomes can carry a
-historical status. For a complete retained result above the inline ceiling,
-the recipient receives its observation ID and can fetch pages with
-`context_read_artifact`. Each page is checked against the current producer,
-recipient and source versions. A page is partial JSON.
+historical status. Larger and fragmented retained results expose an
+observation ID for paging through `context_read_artifact`. Each page is
+checked against the current producer, recipient and source versions.
+It returns a JSON fragment and marks incomplete retained coverage.
+
+Equivalent literal `read_file` and `repo_search` calls from the same mission
+use one active producer job. Each selected call still has its own receipt.
+An in-process follower waits without using a worker, then checks the
+producer's receipt, scope and source before reusing it. A current caller
+can replace a read producer after the supervisor confirms its retirement.
+
+Coding can cite a current tool result's `consultation_evidence_ref`.
+The consultation collector checks each cited path revision and the
+admitted tool's scope before using the advice, including on resume.
+Recorded invitations count toward the assignment's consultation limits.
 
 A supervised split Coding assignment can select `wait_for_sibling_source`
 when progress depends on a sibling's result for one literal file. It waits

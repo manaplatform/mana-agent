@@ -1060,7 +1060,7 @@ class ModeWorkflow:
     ) -> CodingReviewDecision:
         from mana_agent.coding.supervision import (
             AdvisoryReviewUnavailable, CodingReviewDecision, CodingReviewError,
-            MAIN_CODING_SUPERVISION_INSTRUCTION, MainReviewRequest, StallReviewDecision,
+            MAIN_CODING_SUPERVISION_INSTRUCTION, MainReviewRequest, SensitiveReviewRejected, StallReviewDecision,
         )
         from mana_agent.coding.scheduler import dispatch_cancellation
         from mana_agent.llm.engine import NativeLLMEngine
@@ -1365,6 +1365,10 @@ class ModeWorkflow:
                 if advisory:
                     raise AdvisoryReviewUnavailable(
                         f"Main advisory {point} review was unusable ({type(exc).__name__}).{detail}"
+                    ) from None
+                if point == "sensitive_action" and isinstance(exc, (ValidationError, StructuredOutputError)):
+                    raise SensitiveReviewRejected(
+                        f"Main could not make a valid {point} decision ({type(exc).__name__}).{detail}"
                     ) from None
                 raise CodingReviewError(
                     f"Main could not make a valid {point} decision ({type(exc).__name__}).{detail} "
@@ -2339,7 +2343,7 @@ class ModeWorkflow:
     def _adaptive_checks(self, state, root, *, write, enforce=True, child_id=None):
         if not write:
             return
-        from mana_agent.coding.verification_evidence import qualifies_for_completion
+        from mana_agent.coding.verification_evidence import CompletionVerificationRequired, qualifies_for_completion
         from mana_agent.coding.verification_intelligence import (
             mutations_from_receipts, recommend_verification, verification_assessment, vitest_verification_requests,
         )
@@ -2392,10 +2396,17 @@ class ModeWorkflow:
             return receipts if enforce and child_id is not None else None
         if not enforce:
             return None
+        evidence_revision = canonical_digest([
+            current, assessment["missing_required_scope"], assessment["skipped_tests"],
+            assessment["outcome_classification"], bool(recommendation.get("requires_runtime")),
+        ])
         if (state.get("runtime_capability_change") and not recommendation.get("mandatory_tests")
                 and any(qualifies_for_completion(row) for row in receipts)
                 and not any(qualifies_for_completion(row, require_runtime=True) for row in receipts)):
-            raise ValueError("Run a check that exercises the changed runtime path. Static checks only cover syntax or types.")
+            raise CompletionVerificationRequired(
+                "Run a check that exercises the changed runtime path. Static checks only cover syntax or types.",
+                evidence_revision=evidence_revision,
+            )
         missing = assessment["missing_required_scope"]
         detail = f" Required without passing coverage ({len(missing)}): {', '.join(missing[:12])}." if missing else ""
         if missing and not receipts:
@@ -2409,8 +2420,11 @@ class ModeWorkflow:
         if requests:
             detail += f" Suggested {ISOLATED_CHECK_TOOL} arguments for missing Vitest files "
             detail += json.dumps(requests[:3], ensure_ascii=False) + "."
-        raise ValueError("Completion requires passing focused verification against the current changes. "
-                         + assessment["sufficiency_reason"] + detail)
+        raise CompletionVerificationRequired(
+            "Completion requires passing focused verification against the current changes. "
+            + assessment["sufficiency_reason"] + detail,
+            evidence_revision=evidence_revision,
+        )
 
     def _saved_investigation(self, task_id: str, child_id: str) -> tuple[TaskBoardItem, TaskRecord, SavedInvestigation] | None:
         child = self.board.store.repository.get_task_or_none(child_id) if child_id else None

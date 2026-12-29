@@ -5,7 +5,7 @@ import json
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from threading import Event
+from threading import Barrier, Event
 from typing import Any
 
 import pytest
@@ -153,8 +153,14 @@ def test_dependency_graph_execute_after_write() -> None:
 
 
 def test_parallel_executor_concurrent_execution() -> None:
-    # 4 independent reads with 0.05s delay each
-    dispatcher = MockDispatcher(execution_delays={"read_file": 0.05})
+    reads_started = Barrier(4, timeout=5)
+
+    class ConcurrentDispatcher(MockDispatcher):
+        def dispatch(self, tool_name, arguments, **kwargs):
+            reads_started.wait()
+            return super().dispatch(tool_name, arguments, **kwargs)
+
+    dispatcher = ConcurrentDispatcher()
     executor = ParallelToolExecutor(max_concurrency=4)
 
     tool_calls = [
@@ -169,19 +175,14 @@ def test_parallel_executor_concurrent_execution() -> None:
         if event_name == "tool.started" and "active_concurrency" in payload:
             observed_concurrency.append(payload["active_concurrency"])
 
-    t0 = time.perf_counter()
     results = asyncio.run(executor.execute_turn(graph, dispatcher, on_event=_event_handler))
-    elapsed = time.perf_counter() - t0
 
     assert len(results) == 4
     for res in results.values():
         assert res["status"] == "completed"
 
-    # Concurrency verification: verify multiple tasks were running concurrently
-    assert any(c > 1 for c in observed_concurrency)
-
-    # In parallel, total elapsed should not exceed serial time (with CI timing tolerance)
-    assert elapsed < 0.35
+    assert len(dispatcher.invocations) == 4
+    assert observed_concurrency == [1, 2, 3, 4]
 
 
 def test_parallel_executor_read_caching_and_write_invalidation() -> None:

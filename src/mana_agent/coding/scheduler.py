@@ -150,9 +150,12 @@ class NativeToolWorkers:
         except BaseException as exc:
             result.set_exception(exc)
             raise
+        result.add_done_callback(lambda done: context.run(abandon) if done.cancelled() else None)
 
         def settle(worker):
             try:
+                if worker.cancelled():
+                    context.run(abandon)
                 value = worker.result()
             except BaseException as exc:
                 result.set_exception(exc)
@@ -161,11 +164,10 @@ class NativeToolWorkers:
 
         def ready(_=None):
             if not result.set_running_or_notify_cancel():
-                context.run(abandon)
                 return
-            if _native_tool_worker.get() is self and not producer:
+            if _native_tool_worker.get() is self:
                 try:
-                    result.set_result(execute(producer))
+                    result.set_result(context.run(execute, producer))
                 except BaseException as exc:
                     result.set_exception(exc)
                 return

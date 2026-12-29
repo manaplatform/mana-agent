@@ -376,6 +376,17 @@ def test_recovered_human_resume_dispatches_only_the_matching_queued_branch(
     )
     assert dispatched.wait(timeout=1)
     coordinator.start(LaneReservation(coordinator.inspect_task(task_id)))
+    active = coordinator.inspect_task(task_id)
+    attempt_id, lease_token = active.supervisor_attempt_id, active.supervisor_lease_token
+    coordinator.resume_from_human_input(
+        task_id,
+        inbox_item_id="inbox-recovery-1",
+        checkpoint_id=checkpoint_id,
+        resume_claim_id="resume-claim-recovery-1",
+        structured_response={"operation": "approve"},
+    )
+    assert active.state is LaneTaskState.RUNNING
+    assert (active.supervisor_attempt_id, active.supervisor_lease_token) == (attempt_id, lease_token)
     assert not coordinator.dispatch_queued_human_resume(
         task_id,
         inbox_item_id="inbox-recovery-1",

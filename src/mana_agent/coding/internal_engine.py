@@ -114,7 +114,7 @@ def _evidence_result_fingerprint(result: Any) -> str | None:
             return {key: stable(item) for key, item in value.items() if key not in {
                 "cache_hit", "retained_detail_identity", "tool_execution", "operation_id", "execution_id",
                 "execution", "repository_evidence_refs", "repository_evidence_warning", "file_evidence",
-                "reused", "evidence",
+                "reused", "evidence", "consultation_evidence_ref", "joined_inflight", "executed",
                 "backend", "duration_ms", "returncode", "summary", "unavailable_executables",
                 "index", "query", "glob", "regex", "pattern", "artifact_ref", "files_parsed", "cache_hits", "backends",
                 "navigation_hint", "working_context", "reused_source_lines", "new_source_lines",
@@ -813,8 +813,8 @@ class InternalCodingEngine(CodingEngine):
             DecisionContext, ObservationStore, observation_from_receipt, resolve_utility_mode, score_tools,
         )
         from mana_agent.human_inbox.models import canonical_digest
-        from mana_agent.coding.verification_evidence import verification_evidence
-        from mana_agent.coding.supervision import CodingReviewError, requires_sensitive_review
+        from mana_agent.coding.verification_evidence import CompletionVerificationRequired, verification_evidence
+        from mana_agent.coding.supervision import CodingReviewError, SensitiveReviewRejected, requires_sensitive_review
         from mana_agent.coding.runtime_observations import WAIT_FOR_SOURCE, source_wait_tool
         from mana_agent.coding.working_context import (
             coverage_observation, implementation_readiness, working_context_summary,
@@ -1044,6 +1044,7 @@ class InternalCodingEngine(CodingEngine):
         advisory_inbox = getattr(self, "advisory_inbox", None)
         if advisory_inbox is not None and hasattr(advisory_inbox, "restore_consumed"):
             advisory_inbox.restore_consumed(consultation_reply_ids)
+            advisory_inbox.validate_source_citation = session.dispatcher.runner.consultation_source_is_current
 
         def record_consultation_replies(result):
             if not isinstance(result, dict):
@@ -2372,23 +2373,35 @@ class InternalCodingEngine(CodingEngine):
                                 continue
                         return outcome.model_dump_json()
                     except ValueError as exc:
-                        terminal_rejections += 1
+                        prerequisite_id = None
+                        if usage_estimates_only and isinstance(exc, CompletionVerificationRequired):
+                            prerequisite_id = f"verification-required:{exc.evidence_revision}"
+                            already_reported = any(entry.role == "tool" and entry.message_id == prerequisite_id
+                                                   for entry in messages)
+                        else:
+                            terminal_rejections += 1
+                            already_reported = terminal_rejections > 1
                         detail = (describe_decision_validation(exc, result_model.model_json_schema())
                                   if isinstance(exc, ValidationError) else str(exc))
+                        reason = "VERIFICATION_REQUIRED" if prerequisite_id else "CODING_RESULT_REJECTED"
                         emit_activity("coding.progress", title="Coding result rejected", summary=detail,
                                       status="rejected", task_id=task.task_id, backend=self.name,
                                       operation_id=f"coding-result-{task.task_id}-{turn}",
-                                      metadata={"reason_code": "CODING_RESULT_REJECTED"})
-                        if terminal_rejections > 1:
+                                      metadata={"reason_code": reason})
+                        if already_reported:
                             raise StructuredOutputError(f"Coding result was rejected after correction. {detail}") from None
                         if not usage_estimates_only and turn + 1 >= max_turns:
                             raise StructuredOutputError(f"No model turn remains to correct the coding result. {detail}") from None
                         messages.append(getattr(response, "message", None) or AssistantMessage(content="", tool_calls=tool_calls))
                         for requested in tool_calls:
                             messages.append(ToolResultMessage(content=json.dumps({
-                                "ok": False, "error_code": "CODING_RESULT_REJECTED", "error": detail,
-                            }), tool_call_id=requested["id"], caller=requested.get("caller")))
+                                "ok": False, "error_code": "CODING_RESULT_REJECTED",
+                                "reason_code": reason, "error": detail,
+                            }), tool_call_id=requested["id"], caller=requested.get("caller"),
+                                message_id=prerequisite_id))
                         session.state.native_pending_calls = []
+                        if prerequisite_id:
+                            checkpoint()
                         turn += 1
                         continue
                 if not tool_calls:
@@ -3035,10 +3048,15 @@ class InternalCodingEngine(CodingEngine):
 
             if adaptive_mode or investigation:
                 checkpoint()
+            independent_result = review_errors and parallel and any(
+                node.status == "completed" and cid not in gates and (node.result or {}).get("ok") is True
+                for cid, node in graph.nodes.items()
+            )
             for call in tool_calls:
                 call_id = call["id"]
-                if call_id in review_errors:
-                    raise review_errors[call_id]
+                if error := review_errors.get(call_id):
+                    if not (independent_result and isinstance(error, SensitiveReviewRejected)):
+                        raise error
                 if call_id in review_outcomes:
                     return json.dumps(review_outcomes[call_id], ensure_ascii=False)
             turn += 1

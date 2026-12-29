@@ -1,8 +1,10 @@
 """Concurrency, crash recovery, and large-workspace performance tests for SQLite persistence."""
 
 import concurrent.futures
+import sqlite3
 import time
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -52,6 +54,31 @@ def test_concurrent_task_writes(perf_workspace):
 
     events = repo.list_task_events(limit=100)
     assert len(events) == num_threads
+
+
+@pytest.mark.parametrize("operation", ["connect", "transaction"])
+def test_close_defers_active_connection_until_operation_finishes(perf_workspace, operation):
+    db, _ = perf_workspace
+    active, finish = Event(), Event()
+
+    def query():
+        with getattr(db, operation)() as conn:
+            active.set()
+            assert finish.wait(5)
+            assert conn.execute("SELECT 1").fetchone()[0] == 1
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            conn.execute("SELECT 1")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(query)
+        try:
+            assert active.wait(5)
+            db.close()
+            with pytest.raises(RuntimeError, match="closed"), db.connect():
+                pytest.fail("The closed database accepted another connection")
+        finally:
+            finish.set()
+        worker.result(timeout=5)
 
 
 def test_large_workspace_performance(perf_workspace):

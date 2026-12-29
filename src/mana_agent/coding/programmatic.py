@@ -638,6 +638,8 @@ class ToolExecutionDispatcher:
                 return project(lambda: invoke_admitted(self.runner, name, arguments, execute, **options))
             if name not in self.extra_tools and not _cached_result and not _cached_source_revision:
                 options["read_output_bytes"] = self.source_output_bytes
+                if count_admitted and callable(charge):
+                    options["charge_join"] = charge
             if _defer:
                 future = schedule_admitted(self.native_tool_workers, self.runner, name, arguments, execute,
                                            defer=True, **options)

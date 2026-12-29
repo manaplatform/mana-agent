@@ -241,7 +241,7 @@ def test_two_distinct_replies_arrive_before_and_after_slow_peer(tmp_path, monkey
         service.shutdown()
 
 
-@pytest.mark.parametrize("condition", ["active", "source_changed", "owner_revoked"])
+@pytest.mark.parametrize("condition", ["active", "resume_after_reply_deadline", "source_changed", "owner_revoked"])
 def test_consultation_recovery_excludes_checkpointed_reply(tmp_path, monkeypatch, condition):
     from dataclasses import replace
     from datetime import timedelta
@@ -303,6 +303,8 @@ def test_consultation_recovery_excludes_checkpointed_reply(tmp_path, monkeypatch
     restarted = BroadcastHub(tmp_path, db=board.store.db)
     resumed = ConsultationService(tmp_path, board, registry=registry)
     resumed.current_revision = lambda: "v2" if condition == "source_changed" else "v1"
+    if condition == "resume_after_reply_deadline":
+        resumed.clock = lambda: active.clock() + timedelta(minutes=5)
     if condition == "owner_revoked":
         board.update_task(task.task_id, owner_agent_id="another-owner")
     with activity_scope(replace(activity, attempt_id=replacement.attempt_id, lease_token=lease,
@@ -311,12 +313,15 @@ def test_consultation_recovery_excludes_checkpointed_reply(tmp_path, monkeypatch
             resumed.bind_consumer(owner_agent_id=owner.agent_id, task_id=task.task_id)
             resumed.restore_consumed([first_id])
             replies = list(resumed.drain())
-            if condition == "active":
+            if condition in {"active", "resume_after_reply_deadline"}:
                 reply, = replies
                 assert reply["advice"]["reply_id"] != first_id
                 assert reply["advice"]["request_id"] == first["request_id"]
             else:
                 assert not replies
             assert not list(resumed.drain())
+            if condition == "active":
+                again = resumed.schedule(args, owner_agent_id=owner.agent_id, task_id=task.task_id, revision="v1")
+                assert again["error_code"] == "CONSULTATION_ROUND_LIMIT"
         finally:
             resumed.shutdown()

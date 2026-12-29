@@ -47,33 +47,33 @@ runtime incident is documented with timestamps and review phases.
 | Requirement | Current implementation and remaining evidence |
 | --- | --- |
 | R01 | The branch remains `feat/realtime-broadcast-runtime`. Re-run the staged PLAN, AUTO, DEBUG and explicit Codex contracts together. |
-| R02 | A selected sibling source wait subscribes before rechecking the committed inbox and holds no model or tool permit. The updated Gateway barrier is unrun. Add combined missed-notification and resume evidence. |
+| R02 | A selected sibling source wait subscribes before rechecking committed results and holds no model or tool permit. The Gateway barrier covers normal notification and catch-up via outbox recovery. Interrupted recipient resume remains open. |
 | R03 | Gateway uses TaskBoard, ToolRunner, ToolQueueStore and the supervisor. Capture their identities in the same accepted Gateway run. |
 | R04 | Native job readiness and receipt events stage with their workspace transaction. The rollback and recovery fixtures are unrun. |
 | R05 | The DAG separates required review waits from worker permits. The native sibling wait adds one committed wake source. A unified runnable projection across all listed sources remains open. |
-| R06 | The pool exposes actual model slots and observed routes. Unpinned Tools analysis distributes work among equivalent configured slots. Full role exercise and degraded route evidence remain open. |
-| R07 | Scoped literal results reach native decisions and larger complete results have checked paging through `context_read_artifact`. More output classes and fragmented-result recovery remain open. |
-| R08 | Shared reads distinguish material arguments, output sizes, views, revision and mission scope. Disjoint invalidation no longer restarts a current source flight. Durable cross-assignment join ownership remains open. |
-| R09 | ToolQueueStore has transactional claim and attempt checks. Replacement, heartbeat expiry and old-worker effect and settlement evidence remain open. |
+| R06 | The pool exposes actual model slots and observed routes. Unpinned Tools analysis distributes work among equivalent configured slots. The Gateway admission fixture exercises configured role identities with held offline requests. Full mission-level and degraded-route evidence remain open. |
+| R07 | Scoped literal results reach native decisions. The observation reader pages large and fragmented retained bodies through `context_read_artifact`. Partial pages mark missing coverage. Other output classes and runtime proof remain open. |
+| R08 | ToolQueueStore selects one active producer for equivalent literal `read_file` and `repo_search` calls. Followers have separate receipts and recheck authority and source at delivery. Broader semantic joins and cross-process delivery remain open. |
+| R09 | ToolQueueStore has transactional claim and attempt checks and can expire a retired shared read. A supervised restart fixture exercises release of its producer identity. Heartbeat expiry and stale settlement need more end-to-end evidence. |
 | R10 | Existing retained range reuse and the CRLF regression remain in the gate. Compaction, cross-tool and historical boundaries need paired runtime evidence. |
-| R11 | Required reviews precede protected dispatch and retain ToolRunner approval. Checkpoint recovery distinguishes unstarted reads from uncertain effects. Worker-loss and ambiguous mutation evidence remain open. |
+| R11 | Required reviews precede protected dispatch and retain ToolRunner approval. Checkpoint recovery distinguishes unstarted reads from uncertain effects. A separate verification prerequisite keeps legitimate checks available after a malformed completion proposal. Worker-loss and ambiguous mutation evidence remain open. |
 | R12 | Queue receipts preserve approval, cancellation and settlement status. Unified blocker and wake reasons for every pending state remain open. |
 | R13 | The grouped review path preserves ordered provider results and emits typed dispatch refusals. The all-path outcome inventory still has gaps. |
 | R14 | Activity links model requests to review phase, review ID and slot. Full generation, owner and causal-field qualification across producers remains open. |
-| R15 | Broadcast rechecks registered callbacks against the durable tail. The missed-notification fixture is unrun and still needs an end-to-end Gateway replay. |
+| R15 | Broadcast rechecks registered callbacks against the durable tail. The Gateway test uses outbox recovery to advance a sibling on a committed result whose notification was lost. Restart-time consumer replay remains open. |
 | R16 | Stall reviews use target, objective, specific missing fact or blocker with a wake condition. Tools analysis attaches a scope-checked receipt excerpt. Downstream routes and result use need runtime evidence. |
 | R17 | Advisory guidance enters at a settled boundary. The selected wait receives one provider result with the same call ID. Hosted-provider, authority and replay barriers remain open. |
 | R18 | Direct Responses can release an ordered prefix of independent finalized reads. The complete response is checked against that prefix. Provider and ToolRunner regressions are unrun. |
 | R19 | The consultation collector retains incremental replies. The full Gateway first-reply and late-second-reply barriers remain open. |
 | R20 | Consultation retains attributed replies and close state. The combined conflict, obsolescence and timeout qualification remains open. |
-| R21 | Native checkpoints retain consumed reply IDs. Replay checks the supervisor attempt lineage, current owner and revision, and recorded request scope. The supervisor replay fixture is unrun. Full Gateway crash and resume, including all cited-source and mixed reply cases, remain open. |
+| R21 | Native checkpoints retain consumed reply IDs. Replay checks supervisor attempt lineage, current owner, request scope, and referenced source versions. The supervisor replay fixture is unrun. Full Gateway crash and resume with cited-source and mixed reply cases remains open. |
 | R22 | Native batch paths use the shared worker pool. All aliases, worker limits, per-item failures and alternate dispatch paths need qualification. |
-| R23 | Shared admission reserves contended permits for required work ahead of optional reviews and reports role admission and peak counts. Full role saturation and cleanup evidence remain open. |
+| R23 | The offline Gateway admission fixture holds real native adapter calls and workers at full and constrained limits and records actual slots and peak counts. It exercises the shared admission boundaries directly. Whole-mission saturation, route failures and cleanup remain open. |
 | R24 | Scoped sibling waits distinguish unavailable producer, expiration and cancellation. The whole-mission idle, dependency cycle and verified completion gate remains open. |
 | R25 | Coding schemas describe the optional source wait and artifact paging. Main prompts specify a wake condition for blockers. Role and extension coverage remains open. |
 | R26 | Configuration and startup defaults remain enabled with an Internal backend. First-turn and saved opt-out coverage across all surfaces is pending execution. |
 | R27 | Activity distinguishes background review, a protected action wait and Coding provider work. Before-and-after critical-path timing and full utilization traces remain open. |
-| R28 | The registry inventory lists effective paths and gaps. Per-registration authorized and negative downstream consumption and dynamic extension proof remain open. |
+| R28 | The evaluation generates an inventory from the runtime registry, actual bindings, tool receipts and correlated model inputs. A registered test extension exercises that path. Per-registration positive and negative sibling consumption still needs proof. |
 | R29 | The acceptance command includes repeated scripted Gateway cases for mission overlap, mixed review, repeated reads and the existing workloads. Full workload coverage and observed before-and-after timing remain open. |
 | R30 | The incident, runbook, coverage inventory and changelog record the local changes and rollback. Full qualification remains pending. |
 
@@ -115,10 +115,12 @@ records. Qualification requires all applicable R01–R30 evidence alongside
 the suite results. This command remains unexecuted.
 
 ```bash
-python -m pytest -q -s \
+venv/bin/python -m pytest -q -s \
   tests/gateway/test_debug_plan_mode_contract.py \
   tests/gateway/test_multidimensional_broadcast.py \
+  tests/gateway/test_coding_loop_replay.py \
   tests/gateway/test_chat_gateway.py::test_gateway_initializes_effective_native_capacity \
+  tests/gateway/test_chat_gateway.py::test_gateway_admits_independent_role_and_worker_load \
   tests/gateway/test_coding_performance_regressions.py \
   tests/coding/test_background_review.py \
   tests/test_internal_coding_engine_workflow.py::test_reconcile_late_mission_review_preserves_provider_receipt \

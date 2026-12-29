@@ -72,6 +72,10 @@ class CodingReviewError(RuntimeError):
     """The assignment cannot advance past a required Main decision."""
 
 
+class SensitiveReviewRejected(CodingReviewError):
+    """Main returned no valid decision for this protected tool call."""
+
+
 class AdvisoryReviewUnavailable(CodingReviewError):
     """Advisory Main guidance was stale, malformed, or otherwise unusable."""
 

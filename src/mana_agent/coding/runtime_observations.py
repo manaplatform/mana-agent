@@ -53,6 +53,12 @@ def literal_source_versions(root: Path, name: str, arguments: dict) -> dict[str,
     return selected_file_versions(root, paths)
 
 
+def source_receipt_reference(generation: int, operation_id: str, versions: dict[str, str]) -> str:
+    from mana_agent.human_inbox.models import canonical_digest
+
+    return f"receipt:{generation}:{canonical_digest(versions)}:{operation_id}"
+
+
 class NativeObservationInbox:
     """Scoped consumer of already executed operations. It never selects a tool."""
 
@@ -148,7 +154,8 @@ class NativeObservationInbox:
                                 or event["task_id"] == self.activity.task_id or event["status"] != "success"):
                             continue
                         observation = self._read(event, tool=tool, path=path)
-                        if observation is not None and ("result" in observation or observation.get("page_available")):
+                        if observation is not None and ("result" in observation
+                                                        or observation.get("complete_result_retained")):
                             self.waited.add(event["sequence"])
                             return {"ok": True, "executed": 0, "observation": observation}
                     if page["cursor"] == cursor:
@@ -232,6 +239,9 @@ class NativeObservationInbox:
             return None
         if ((request["task_id"], request["attempt_id"], request["attempt_generation"], request["tool_call_id"]) !=
                 (event["task_id"], event["attempt_id"], event["attempt_generation"], event["correlation_id"])
+                or request["requested_by_agent_id"] != event["owner"]
+                or request["decision_id"] != event["causation_id"]
+                or request["root_task_id"] != self.activity.root_task_id
                 or not self.dispatcher.is_tool_allowed(name)
                 or request["workspace_root"] != str(self.dispatcher.repo_root)
                 or event["status"] != result["status"]
@@ -247,26 +257,48 @@ class NativeObservationInbox:
             return None
         if result["status"] != "success":
             return self._status(event, request, result, validated=True)
-        references = result.get("output_references", {}).get("result", [])
-        if len(references) != 1 or not result.get("trace_complete"):
-            return self._status(event, request, result, validated=True, reason="incomplete_retained_result")
-        reference = references[0]
-        if not reference.get("reference"):
+        references = result.get("output_references", {}).get("result", ())
+        ranges = []
+        retained = total_bytes = 0
+        for reference in references:
+            if not reference.get("reference") or reference["offset"] != retained:
+                break
+            length = reference["length"]
+            ranges.append((retained, retained + length, reference["reference"]))
+            retained += length
+            total_bytes += reference["bytes"]
+        if not ranges:
             return self._status(event, request, result, validated=True, reason="missing_result_reference")
+        complete = len(ranges) == len(references) and result.get("trace_complete") is True
         base = {"event_id": event["event_id"], "tool": name, "producer_task_id": event["task_id"],
                 "operation_id": result["operation_id"], "source_versions": sharing["source_versions"]}
-        if page is None and int(reference.get("bytes") or 0) > INLINE_SOURCE_BYTES:
+        if page is None and (not complete or total_bytes > INLINE_SOURCE_BYTES):
             return {**base, "status": result["status"], "result_available": False, "page_available": True,
-                    "availability_reason": "retained_result_outside_inline_limit",
+                    "complete_result_retained": complete, "retained_characters": retained,
+                    "availability_reason": ("retained_result_outside_inline_limit" if complete
+                                            else "incomplete_retained_result"),
                     "retrieval": {"tool": "context_read_artifact", "observation_event_id": event["event_id"]}}
+        offset, limit = page if page is not None else (0, retained)
+        end = min(retained, offset + limit)
+        if offset > retained:
+            return None
         try:
-            raw, kind = ContextArtifactStore().verified_content(
-                reference["reference"], session_id=self.activity.conversation_id,
-                repository_id=self.activity.repository_id, workspace_id=self.runner.workspace_id,
-            )
+            store = ContextArtifactStore()
+            pieces = []
+            for start, stop, reference in ranges:
+                if stop <= offset or start >= end:
+                    continue
+                fragment, kind = store.verified_content(
+                    reference, session_id=self.activity.conversation_id,
+                    repository_id=self.activity.repository_id, workspace_id=self.runner.workspace_id,
+                )
+                if kind != "execution/result" or len(fragment) != stop - start:
+                    return None
+                pieces.append(fragment[max(0, offset - start):end - start])
+            raw = "".join(pieces)
         except (ArtifactAccessError, FileNotFoundError, ValueError):
             return None
-        if kind != "execution/result":
+        if len(raw) != end - offset:
             return None
         if self.hub.subscribed_event(self.subscription.subscriber_id, event["event_id"]) is None:
             return None
@@ -278,11 +310,9 @@ class NativeObservationInbox:
         except (OSError, ValueError):
             return None
         if page is not None:
-            offset, limit = page
-            end = min(len(raw), offset + limit)
-            return {**base, "result_page": raw[offset:end], "offset": offset,
-                    "next_offset": end if end < len(raw) else None, "total_characters": len(raw),
-                    "result_format": "partial_json"}
+            return {**base, "result_page": raw, "offset": offset,
+                    "next_offset": end if end < retained else None, "total_characters": retained if complete else None,
+                    "complete_result_retained": complete, "result_format": "partial_json"}
         try:
             result_body = json.loads(raw)
         except ValueError:
@@ -292,7 +322,8 @@ class NativeObservationInbox:
         for row in exact_source_rows(name, result_body):
             self.dispatcher._remember_shared_source(
                 row, tool_name=name, publish=False,
-                observation={"artifact_ref": reference["reference"], "operation_id": result["operation_id"]},
+                observation={"artifact_ref": ranges[0][2] if len(ranges) == 1 else "",
+                             "operation_id": result["operation_id"]},
             )
         return {**base, "result": result_body}
 

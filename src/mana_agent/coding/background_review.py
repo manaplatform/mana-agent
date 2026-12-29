@@ -1,9 +1,8 @@
-"""Background Main coding review with broadcast delivery.
+"""Background Main coding review with broadcast activity.
 
 Mission and stall reviews run off the Coder thread. Sensitive-action and
-completion reviews still settle before the gated step. Delivery uses the
-broadcast hub; in-process futures remain the wait path when a gate must
-observe the exact decision.
+completion reviews still settle before the gated step. The active assignment
+receives its validated decision directly from the coordinator.
 """
 
 from __future__ import annotations
@@ -55,9 +54,8 @@ class BackgroundCodingReview:
         self._futures: dict[str, Future] = {}
         self._points: dict[str, str] = {}
         self._delivered: set[str] = set()
-        self._queued: dict[str, tuple[Context, dict]] = {}
+        self._queued: dict[str, tuple[Context, dict, Future]] = {}
         self._current: dict[str, str] = {}
-        self._cursor = 0
         self._closed = False
 
     def start(self, point: str, observation: dict) -> Future:
@@ -71,30 +69,31 @@ class BackgroundCodingReview:
             if point in BACKGROUND_POINTS and any(
                     self._points.get(item) == point and not future.done()
                     for item, future in self._futures.items()):
+                queued = self._queued.get(point)
+                if queued is not None:
+                    if self._key(point, queued[1]) == key:
+                        return queued[2]
+                    queued[2].cancel()
                 self._advisory_stops[point].set()
-                self._queued[point] = (copy_context(), observation)
-                latest = self._latest(point)
-                if latest is not None:
-                    return latest
+                future = Future()
+                self._queued[point] = (copy_context(), observation, future)
+                return future
             context = copy_context()
             if point in BACKGROUND_POINTS:
-                self._queued.pop(point, None)
+                queued = self._queued.pop(point, None)
+                if queued is not None:
+                    queued[2].cancel()
                 executor = self._advisory_executors[point]
                 if point == "stalled" and "mission" in self._advisory_stops:
                     self._advisory_stops["mission"].set()
                 stop = self._advisory_stops[point] = Event()
-                previous = self._current.get(point)
-                if previous is not None:
-                    finished = self._futures.pop(previous, None)
-                    self._points.pop(previous, None)
-                    if finished is not None and not finished.cancelled() and finished.exception() is None:
-                        self._delivered.discard(finished.result().review_id)
-                self._current[point] = key
             else:
                 # A required review takes priority over the same Main model's
                 # outstanding advisory request. No gate waits on an advisory future.
                 for stop in self._advisory_stops.values():
                     stop.set()
+                for _, _, queued in self._queued.values():
+                    queued.cancel()
                 self._queued.clear()
                 executor = self._gate_executor
                 stop = None
@@ -102,6 +101,13 @@ class BackgroundCodingReview:
             self._futures[key] = future
             self._points[key] = point
             if point in BACKGROUND_POINTS:
+                previous = self._current.get(point)
+                if previous is not None:
+                    finished = self._futures.pop(previous)
+                    self._points.pop(previous)
+                    if not finished.cancelled() and finished.exception() is None:
+                        self._delivered.discard(finished.result().review_id)
+                self._current[point] = key
                 future.add_done_callback(self._start_queued)
             return future
 
@@ -117,27 +123,15 @@ class BackgroundCodingReview:
         return future.result()
 
     def drain(self) -> list[tuple[str, CodingReviewDecision]]:
+        ready = []
         with self._lock:
-            if not any(
-                point not in self._queued and future.done() and not future.cancelled()
-                and future.exception() is None and future.result().review_id not in self._delivered
-                for point, key in self._current.items() if (future := self._futures.get(key)) is not None
-            ):
-                return []
-        ready = self._ingest_broadcast()
-        with self._lock:
-            seen = {decision.review_id for _, decision in ready}
-            for key, future in self._futures.items():
-                point = self._points.get(key, "")
-                if (point not in BACKGROUND_POINTS or self._current.get(point) != key
-                        or point in self._queued or not future.done() or future.cancelled()):
+            for point, key in self._current.items():
+                future = self._futures[key]
+                if (point in self._queued or not future.done() or future.cancelled()
+                        or future.exception() is not None):
                     continue
-                if future.exception() is not None:
-                    if point in ADVISORY_POINTS:
-                        continue
-                    future.result()
                 decision = future.result()
-                if decision.review_id in self._delivered or decision.review_id in seen:
+                if decision.review_id in self._delivered:
                     continue
                 self._delivered.add(decision.review_id)
                 ready.append((point, decision))
@@ -173,6 +167,8 @@ class BackgroundCodingReview:
             self._closed = True
             for stop in self._advisory_stops.values():
                 stop.set()
+            for _, _, queued in self._queued.values():
+                queued.cancel()
             self._queued.clear()
         for executor in self._advisory_executors.values():
             executor.shutdown(wait=False, cancel_futures=True)
@@ -206,7 +202,9 @@ class BackgroundCodingReview:
                     "task_id": self.task_id,
                 })
                 raise
-            raise
+            if point in ADVISORY_POINTS or isinstance(error, CodingReviewError):
+                raise
+            raise CodingReviewError(f"Main could not make a valid {point} decision ({type(error).__name__}).") from None
         if stop is not None and stop.is_set():
             raise RuntimeError("Advisory review was superseded")
         self._publish("review.decided", {
@@ -226,44 +224,23 @@ class BackgroundCodingReview:
                 return
             for point in tuple(self._queued):
                 if not self.in_flight(point):
-                    context, observation = self._queued.pop(point)
-                    context.run(self.start, point, observation)
+                    context, observation, promised = self._queued.pop(point)
+                    if promised.set_running_or_notify_cancel():
+                        try:
+                            actual = context.run(self.start, point, observation)
+                        except RuntimeError as error:
+                            promised.set_exception(error)
+                        else:
+                            actual.add_done_callback(lambda done, result=promised: self._settle_queued(done, result))
 
-    def _ingest_broadcast(self) -> list[tuple[str, CodingReviewDecision]]:
-        try:
-            from mana_agent.multi_agent.communication.broadcast import BroadcastScope, hub_for
-            hub = hub_for(self.root)
-            snapshot = hub.snapshot(BroadcastScope(hub.workspace_id, self.root_task_id), after=self._cursor)
-        except Exception:
-            logger.debug("Main review broadcast snapshot skipped", exc_info=True)
-            return []
-        self._cursor = int(snapshot.get("cursor") or self._cursor)
-        ready: list[tuple[str, CodingReviewDecision]] = []
-        for event in snapshot.get("events") or ():
-            if event.get("event_type") != "review.decided":
-                continue
-            payload = event.get("payload") or {}
-            if payload.get("coding_task_id") != self.coding_task_id:
-                continue
-            point = str(payload.get("point") or "")
-            if point not in ADVISORY_POINTS:
-                continue
-            raw = payload.get("decision")
-            if not isinstance(raw, dict):
-                continue
-            if point == "stalled" and "directive" not in raw:
-                continue
-            schema = StallReviewDecision if point == "stalled" else CodingReviewDecision
-            decision = schema.model_validate(raw)
-            # Only deliver results belonging to this live assignment instance.
-            if self.settled(point) != decision:
-                continue
-            with self._lock:
-                if decision.review_id in self._delivered:
-                    continue
-                self._delivered.add(decision.review_id)
-            ready.append((point, decision))
-        return ready
+    @staticmethod
+    def _settle_queued(done, result):
+        if done.cancelled():
+            result.set_exception(RuntimeError("Advisory review was superseded"))
+        elif error := done.exception():
+            result.set_exception(error)
+        else:
+            result.set_result(done.result())
 
     def _publish(self, event_type: str, payload: dict[str, Any], *, causation_id: str = "") -> None:
         from mana_agent.multi_agent.communication.broadcast import publish_review

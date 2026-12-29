@@ -182,6 +182,46 @@ def test_main_coding_review_returns_completion_to_the_same_coder(coding_with_mai
     assert parent.mode_workflow["main_supervision"]["assignment"]["model"] == "main-test-model"
 
 
+@pytest.mark.parametrize("mode", ["auto", "debug"])
+@pytest.mark.parametrize("repeat_unverified", [False, True])
+def test_completion_can_address_missing_verification_after_a_shape_rejection(
+        coding_with_main_review, mode, repeat_unverified):
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+
+    _, _, configure, reviews, calls = coding_with_main_review
+    complete = (CODING_RESULT_TOOL, {"disposition": "complete", "summary": "The requested change is ready."})
+    observed = []
+
+    def decide(proposal):
+        if proposal["point"] == "completion":
+            assert proposal["checks"][-1]["passed"] is True
+            return main_review(proposal, "FINALIZE")
+        return main_review(proposal, "CONTINUE")
+
+    def observe_history(_name, messages):
+        observed[:] = [json.loads(msg.content) for msg in messages if msg.role == "tool"]
+
+    selections = [
+        ("write_file", {"path": "app.py", "content": "fixed\n"}),
+        (CODING_RESULT_TOOL, {"disposition": "complete", "summary": ""}),
+        complete,
+    ]
+    selections.extend([complete] if repeat_unverified else [
+        (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}), complete,
+    ])
+    result = configure(selections, decide, observe_history=observe_history, mode=mode)
+    assert [item["reason_code"] for item in observed if item.get("error_code") == "CODING_RESULT_REJECTED"] == [
+        "CODING_RESULT_REJECTED", "VERIFICATION_REQUIRED",
+    ]
+    assert len(calls) == len(selections)
+    if repeat_unverified:
+        assert result.status == "error" and "passing focused verification" in result.message
+        assert all(review["point"] != "completion" for review in reviews)
+    else:
+        assert result.status == "success", result.message
+        assert sum(review["point"] == "completion" for review in reviews) == 1
+
+
 @pytest.mark.parametrize("response", ["replan", "invalid", "stale"])
 def test_main_coding_review_fences_a_destructive_action(coding_with_main_review, monkeypatch, response):
     from mana_agent.coding.background_review import BackgroundCodingReview
@@ -705,7 +745,8 @@ def test_main_coding_review_runs_in_background_and_broadcast(coding_with_main_re
 
 
 @pytest.mark.parametrize("mode", ["auto", "debug"])
-def test_main_sensitive_review_only_fences_its_node(coding_with_main_review, monkeypatch, mode):
+@pytest.mark.parametrize("response", ["replan", "invalid"])
+def test_main_sensitive_review_only_fences_its_node(coding_with_main_review, monkeypatch, mode, response):
     from mana_agent.coding.models import CODING_RESULT_TOOL
     from mana_agent.coding.programmatic import ToolExecutionDispatcher
 
@@ -732,13 +773,17 @@ def test_main_sensitive_review_only_fences_its_node(coding_with_main_review, mon
         review_started.set()
         assert read_settled.wait(5), "The independent read did not settle during the sensitive review"
         assert target.read_text() == "before\n"
+        if response == "invalid":
+            return {**main_review(proposal, "CONTINUE"), "review_id": "unrelated-review"}
         return main_review(proposal, "REPLAN", "Preserve the application file.")
 
     def observe_history(name, messages):
         if name == CODING_RESULT_TOOL:
             results = [message for message in messages if message.role == "tool"]
             assert [message.tool_call_id for message in results] == ["coder-0", "coder-1"]
-            assert json.loads(results[0].content)["error_code"] == "MAIN_REVIEW"
+            rejected = json.loads(results[0].content)
+            assert rejected["error_code"] == ("MAIN_REVIEW_UNAVAILABLE" if response == "invalid" else "MAIN_REVIEW")
+            assert rejected["executed"] == 0
             assert "INDEPENDENT_RESULT = 17" in results[1].content
 
     result = configure([
@@ -6036,24 +6081,34 @@ def test_vitest_coverage_at_native_completion(mode_gateway, monkeypatch, scenari
     (package / "src").mkdir(parents=True)
     (package / "tests").mkdir()
     (root / "package.json").write_text('{"scripts":{"test":"pnpm -r test"}}')
+    (root / "tests").mkdir()
+    (root / "tests/provider-fixture.ts").write_text("export const expectedCapability = true;\n")
     (root / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
-    (package / "package.json").write_text('{"devDependencies":{"vitest":"3.2.7"}}')
+    (package / "package.json").write_text(json.dumps({
+        "devDependencies": {"vitest": "3.2.7"},
+        "scripts": {"build": "tsc", "test": "pnpm build && vitest run"},
+    }))
     source = "apps/api/src/provider.ts"
     required = "apps/api/tests/provider.test.ts"
     (root / source).write_text("export const capability = false;\n")
     (root / required).write_text(
         "import { expect, test } from 'vitest';\nimport { capability } from '../src/provider';\n"
-        "test('catalog', () => expect(capability).toBe(true));\n"
+        "import { expectedCapability } from '../../../tests/provider-fixture';\n"
+        "test('catalog', () => expect(capability).toBe(expectedCapability));\n"
     )
     config = package / "vitest.config.mts"
     config.write_text("export default {};\n")
     argv = ["pnpm", "exec", "vitest", "run", "tests/provider.test.ts"]
+    request = {"cwd": "apps/api", "argv": argv, "setup_argv": [["pnpm", "build"]]}
     checks = []
 
     def execute_fixture(_gateway, adapter, **_options):
-        assert adapter.argv == argv and adapter.cwd == package
+        assert adapter.cwd == package
         assert (root / source).read_text() == "export const capability = true;\n"
-        checks.append(adapter.cwd)
+        checks.append(adapter.argv)
+        if adapter.argv == request["setup_argv"][0]:
+            return {"ok": True, "returncode": 0}
+        assert adapter.argv == argv
         skipped = scenario == "skipped"
         return {"ok": True, "returncode": 0, "stdout": "\n".join([
             f" RUN  v3.2.7 {package}",
@@ -6076,12 +6131,12 @@ def test_vitest_coverage_at_native_completion(mode_gateway, monkeypatch, scenari
                 feedback = json.loads(next(msg.content for msg in messages if msg.role == "tool"
                                            and msg.tool_call_id == "premature"))
                 assert feedback["error_code"] == "CODING_RESULT_REJECTED"
-                assert json.dumps([{"cwd": "apps/api", "argv": argv}]) in feedback["error"]
+                assert json.dumps([request]) in feedback["error"]
             turn = self.turn - int(scenario == "premature-completion" and self.turn > 2)
             if turn == 1:
                 name, args = "write_file", {"path": source, "content": "export const capability = true;\n"}
             elif turn == 2:
-                name, args = ISOLATED_CHECK_TOOL, {"argv": argv, "cwd": "apps/api"}
+                name, args = ISOLATED_CHECK_TOOL, request
             elif turn == 3:
                 if scenario == "stale-config":
                     config.write_text("export default { test: { include: [] } };\n")
@@ -6101,8 +6156,9 @@ def test_vitest_coverage_at_native_completion(mode_gateway, monkeypatch, scenari
                             repair=True, workflow=workflow_choice())
     accepted = scenario in {"passing", "premature-completion"}
     assert result.data.get("goal_satisfied") is accepted, result.message
-    assert checks == [package]
+    assert checks == [*request["setup_argv"], argv]
     receipt, = result.data["verification"]
+    assert [row["exit_code"] for row in receipt["setup_receipts"]] == [0]
     assert receipt["test_execution"]["framework"] == "vitest"
     assert receipt["verified_scope"] == ([] if scenario == "skipped" else [required])
     assert {required, "apps/api/vitest.config.mts"} <= receipt["input_versions"].keys()

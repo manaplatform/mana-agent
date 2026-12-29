@@ -447,6 +447,7 @@ class WorkspaceDatabase:
 
         self._local = threading.local()
         self._all_connections: list[sqlite3.Connection] = []
+        self._active_connections: dict[sqlite3.Connection, int] = {}
         self._conn_lock = threading.Lock()
         self._closed = False
         self._init_db()
@@ -481,54 +482,70 @@ class WorkspaceDatabase:
             conn = self._create_connection()
             self._local.connection = conn
             self._local.tx_depth = 0
-            with self._conn_lock:
-                self._all_connections.append(conn)
+            self._all_connections.append(conn)
         return conn
 
     @contextmanager
-    def connect(self) -> Iterator[sqlite3.Connection]:
-        conn = self._get_connection()
+    def _borrow_connection(self) -> Iterator[sqlite3.Connection]:
+        with self._conn_lock:
+            conn = self._get_connection()
+            self._active_connections[conn] = self._active_connections.get(conn, 0) + 1
         try:
             yield conn
-        except Exception:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-            raise
+        finally:
+            with self._conn_lock:
+                self._active_connections[conn] -= 1
+                if not self._active_connections[conn]:
+                    self._active_connections.pop(conn)
+                    if self._closed:
+                        conn.close()
+                        self._all_connections.remove(conn)
+                        self._local.connection = None
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
-        conn = self._get_connection()
-        depth = getattr(self._local, "tx_depth", 0)
-        self._local.tx_depth = depth + 1
-        if depth == 0:
-            conn.execute("BEGIN IMMEDIATE;")
-            self._local.commit_callbacks = []
-        committed = False
-        try:
-            yield conn
-            if depth == 0:
-                conn.commit()
-                committed = True
-        except Exception:
-            if depth == 0:
+    def connect(self) -> Iterator[sqlite3.Connection]:
+        with self._borrow_connection() as conn:
+            try:
+                yield conn
+            except Exception:
                 try:
                     conn.rollback()
                 except Exception:
                     pass
-            raise
-        finally:
-            self._local.tx_depth = max(0, getattr(self._local, "tx_depth", 1) - 1)
+                raise
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        with self._borrow_connection() as conn:
+            depth = getattr(self._local, "tx_depth", 0)
             if depth == 0:
-                callbacks = self._local.commit_callbacks
+                conn.execute("BEGIN IMMEDIATE;")
                 self._local.commit_callbacks = []
-                if committed:
-                    for callback in callbacks:
-                        try:
-                            callback()
-                        except Exception:
-                            logger.warning("Workspace commit notification failed", exc_info=True)
+            self._local.tx_depth = depth + 1
+            committed = False
+            try:
+                yield conn
+                if depth == 0:
+                    conn.commit()
+                    committed = True
+            except Exception:
+                if depth == 0:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                raise
+            finally:
+                self._local.tx_depth = depth
+                if depth == 0:
+                    callbacks = self._local.commit_callbacks
+                    self._local.commit_callbacks = []
+                    if committed:
+                        for callback in callbacks:
+                            try:
+                                callback()
+                            except Exception:
+                                logger.warning("Workspace commit notification failed", exc_info=True)
 
     def after_commit(self, callback: Callable[[], None]) -> None:
         if not getattr(self._local, "tx_depth", 0):
@@ -543,21 +560,26 @@ class WorkspaceDatabase:
         if getattr(self._local, "tx_depth", 0):
             raise RuntimeError("Cannot close a workspace connection inside a transaction")
         with self._conn_lock:
+            if conn in self._active_connections:
+                raise RuntimeError("Cannot release an active workspace connection")
             if conn in self._all_connections:
                 conn.close()
                 self._all_connections.remove(conn)
         self._local.connection = None
 
     def close(self) -> None:
-        self._closed = True
         with self._conn_lock:
-            for conn in self._all_connections:
+            self._closed = True
+            # An active owner releases its connection after the last operation.
+            for conn in list(self._all_connections):
+                if conn in self._active_connections:
+                    continue
                 try:
                     conn.close()
                 except Exception:
                     pass
-            self._all_connections.clear()
-            if hasattr(self, "_local"):
+                self._all_connections.remove(conn)
+            if getattr(self._local, "connection", None) not in self._active_connections:
                 self._local.connection = None
                 self._local.tx_depth = 0
         with _DATABASES_LOCK:

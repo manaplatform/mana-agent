@@ -1162,6 +1162,12 @@ configuration inputs at completion. Whole-file coverage excludes filtered,
 truncated, incomplete, skipped and stale evidence. Each isolated receipt
 still requires a matching ToolRunner result.
 
+When those receipts are missing, the completion correction includes literal
+arguments for the affected Vitest package. For a package that declares a
+build before its Vitest run, the correction includes that prerequisite as
+`setup_argv`. Test fixtures and data files do not become required test files
+solely because they live in a test directory.
+
 Do not infer file coverage from exit status, recommendations, shell output
 alone, or skipped cases. The two Aria live-model cases in
 `active-intelligence.test.ts` and `tool-intelligence.test.ts` remain opt-in.

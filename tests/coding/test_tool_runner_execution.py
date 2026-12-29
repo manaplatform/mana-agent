@@ -171,7 +171,8 @@ def supervised_tools(tmp_path, monkeypatch):
     return root, supervisor, parent, start_task(parent.task_id)
 
 
-@pytest.mark.parametrize("case", ["allowed", "paged", "changed", "denied", "foreign", "joined", "revoked_join"])
+@pytest.mark.parametrize("case", ["allowed", "paged", "fragmented", "truncated", "changed",
+                                 "denied", "foreign", "joined", "revoked_join"])
 def test_durable_native_job_and_scoped_sibling_observation(supervised_tools, monkeypatch, case):
     from mana_agent.coding.runtime_observations import NativeObservationInbox
     from mana_agent.multi_agent.communication.broadcast import BroadcastScope, hub_for
@@ -207,6 +208,22 @@ def test_durable_native_job_and_scoped_sibling_observation(supervised_tools, mon
 
     marker = "UNIQUE_NATIVE_BROADCAST_OBSERVATION"
     (root / "app.py").write_text(f"VALUE = '{marker}'\n")
+    if case in {"fragmented", "truncated"}:
+        from mana_agent.multi_agent.agents.tool_runner_agent import RunningOperation
+
+        retain = RunningOperation.retain
+
+        def retain_result(operation, channel, data):
+            if channel != "result":
+                return retain(operation, channel, data)
+            retain(operation, channel, data[:64])
+            if case == "fragmented":
+                retain(operation, channel, data[64:])
+            else:
+                operation.omitted_bytes += len(data[64:].encode())
+                operation.trace_complete = False
+
+        monkeypatch.setattr(RunningOperation, "retain", retain_result)
     if case in {"joined", "revoked_join"}:
         from mana_agent.coding.scheduler import NativeToolWorkers
         from mana_agent.tool_runtime.gateway import schedule_admitted
@@ -272,11 +289,14 @@ def test_durable_native_job_and_scoped_sibling_observation(supervised_tools, mon
             store.claim_operation(forged, broadcast_hub=hub)
         result = runner.execute(request, lambda args: dispatcher._execute_builtin_tool("repo_search", args), queued=True)
         assert result.result["matches"][0]["text"].find(marker) >= 0
+        if case != "truncated":
+            reference = result.result["consultation_evidence_ref"]
+            assert runner.consultation_source_is_current(reference)
     recorded = [row for row in hub.snapshot(BroadcastScope(hub.workspace_id, parent.root_task_id))["events"]
                 if row.get("job_id") == key]
     assert [row["event_type"] for row in recorded] == ["job.ready", "job.claimed", "job.running", "tool.settled"]
     result_id = recorded[-1]["event_id"]
-    if case == "paged":
+    if case in {"paged", "fragmented", "truncated"}:
         monkeypatch.setattr("mana_agent.coding.runtime_observations.INLINE_SOURCE_BYTES", 128)
     if case == "changed":
         (root / "app.py").write_text("VALUE = 'updated'\n")
@@ -288,9 +308,10 @@ def test_durable_native_job_and_scoped_sibling_observation(supervised_tools, mon
         try:
             observations = list(inbox.drain())
             assert not list(inbox.drain())
-            if case == "paged":
+            if case in {"paged", "fragmented", "truncated"}:
                 observation, = observations
                 assert observation["page_available"] and "result" not in observation
+                assert observation["complete_result_retained"] is (case != "truncated")
                 chunks = []
                 offset = 0
                 while offset is not None:
@@ -298,7 +319,11 @@ def test_durable_native_job_and_scoped_sibling_observation(supervised_tools, mon
                     assert page["ok"] and len(page["result_page"]) <= 128
                     chunks.append(page["result_page"])
                     offset = page["next_offset"]
-                assert marker in json.loads("".join(chunks))["matches"][0]["text"]
+                if case == "truncated":
+                    assert not page["complete_result_retained"] and page["total_characters"] is None
+                    assert sum(map(len, chunks)) == 64
+                else:
+                    assert marker in json.loads("".join(chunks))["matches"][0]["text"]
             elif case != "allowed":
                 assert inbox.read_page(result_id, offset=0, limit=128)["error_code"] == "OBSERVATION_PAGE_UNAVAILABLE"
         finally:
@@ -307,13 +332,17 @@ def test_durable_native_job_and_scoped_sibling_observation(supervised_tools, mon
         observation, = observations
         assert marker in observation["result"]["matches"][0]["text"]
         assert observation["producer_task_id"] == producer.task_id
-    elif case != "paged":
+    elif case not in {"paged", "fragmented", "truncated"}:
         assert observations == []
+    if case == "changed":
+        with activity_scope(producer):
+            assert not runner.consultation_source_is_current(reference)
 
 
 @pytest.mark.parametrize("change_finished_source", [False, True])
+@pytest.mark.parametrize("started_shared_read", [False, True])
 def test_native_restart_restores_settled_read_and_requeues_unstarted_read(
-        supervised_tools, monkeypatch, change_finished_source):
+        supervised_tools, monkeypatch, change_finished_source, started_shared_read):
     from datetime import timedelta
     from mana_agent.coding.native_recovery import dispatch_checkpoint, restore_pending_tools
     from mana_agent.execution_supervisor.models import RecoveryAction, RecoveryDecision, RetryCategory
@@ -342,7 +371,14 @@ def test_native_restart_restores_settled_read_and_requeues_unstarted_read(
         first = runner.request("read_file", calls[0]["args"], call_id="finished", decision_id="finished")
         second = runner.request("read_file", calls[1]["args"], call_id="pending", decision_id="pending")
         runner.submit_job(first)
-        runner.submit_job(second)
+        if started_shared_read:
+            store = ToolQueueStore(board.store.db)
+            runner.admit_job(second, read_key="shared-source-fixture")
+            with old.publication():
+                store.claim_operation(second, broadcast_hub=hub)
+                store.begin_operation(second, queued=True, broadcast_hub=hub)
+        else:
+            runner.submit_job(second)
         runner.execute(first, lambda args: dispatcher._execute_builtin_tool("read_file", args), queued=True)
 
     if change_finished_source:
@@ -371,17 +407,30 @@ def test_native_restart_restores_settled_read_and_requeues_unstarted_read(
         messages, operations = restore_pending_tools(dispatcher, {
             "native_pending_calls": ["finished", "pending"], "native_dispatch": manifest,
         }, history)
-    assert executed == ["pending.py"]
+    assert executed == ([] if started_shared_read else ["pending.py"])
     assert [m.tool_call_id for m in messages[-2:]] == ["finished", "pending"]
     restored, resumed_result = (json.loads(m.content) for m in messages[-2:])
     assert restored["recovered_receipt"] and restored["execution"]["attempt_id"] == old.attempt_id
     assert restored.get("content") == (None if change_finished_source else "original\n")
-    assert resumed_result["content"] == "pending source\n"
+    if started_shared_read:
+        assert resumed_result["error_code"] == "INTERRUPTED_READ"
+    else:
+        assert resumed_result["content"] == "pending source\n"
     assert [row["call_id"] for row in operations] == ["finished", "pending"]
     retired = ToolQueueStore(board.store.db).recovery_operation(
         old.task_id, "pending", first_generation=old.attempt_generation, current_generation=new.attempt_generation,
     )
     assert retired["status"] == "expired"
+    if started_shared_read:
+        from mana_agent.repository_evidence.service import EvidenceConflict
+
+        with pytest.raises(EvidenceConflict):
+            store.begin_operation(second, queued=True, broadcast_hub=hub)
+        with activity_scope(resumed):
+            next_read = dispatcher.runner.request("read_file", calls[1]["args"], call_id="new", decision_id="new")
+            _, producer = dispatcher.runner.admit_job(next_read, read_key="shared-source-fixture")
+            assert not producer
+            dispatcher.runner.abandon_job(next_read)
 
 
 @pytest.mark.parametrize("change_source", [False, True])

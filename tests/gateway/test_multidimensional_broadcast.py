@@ -642,7 +642,8 @@ def test_pool_approval_resumes_only_the_waiting_assignment(mode_gateway, monkeyp
     assert sorted(result.data["changed_files"]) == ["app.py", "helper.py"]
 
 
-def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(tmp_path, monkeypatch):
+@pytest.mark.parametrize("miss_notification", [False, True])
+def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(tmp_path, monkeypatch, miss_notification):
     from threading import Event
     from mana_agent.coding.runtime_observations import WAIT_FOR_SOURCE
     from mana_agent.config.settings import Settings
@@ -685,6 +686,18 @@ def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(tm
         return identity
 
     monkeypatch.setattr(BroadcastHub, "subscribe", observe_wait)
+    if miss_notification:
+        notify = BroadcastHub.notify_committed
+        recovered = Event()
+
+        def lose_delivery(self, event):
+            if event.event_type == "tool.settled" and event.correlation_id == "fast-search":
+                self.recover()
+                recovered.set()
+                return
+            return notify(self, event)
+
+        monkeypatch.setattr(BroadcastHub, "notify_committed", lose_delivery)
     from mana_agent.coding.programmatic import ToolExecutionDispatcher
 
     execute = ToolExecutionDispatcher._execute_builtin_tool
@@ -775,6 +788,8 @@ def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(tm
         result = _approve_if_needed(workflow, result)
         assert result.status == "success", result.message
         assert followup_started.is_set()
+        if miss_notification:
+            assert recovered.is_set()
         assert (root / "b.py").read_text() == f"VALUE = {marker!r}\n"
     finally:
         release.set()
