@@ -634,16 +634,28 @@ def existing_hub(root: str | Path = ".") -> BroadcastHub | None:
         return _HUBS.get(_ROOT_DATABASES.get(Path(root).resolve()))
 
 
+def _bind_hub(root: Path, database: WorkspaceDatabase) -> BroadcastHub:
+    hub = _HUBS.get(database)
+    if hub is None:
+        hub = _HUBS[database] = BroadcastHub(root, db=database)
+    _ROOT_DATABASES[root] = database
+    return hub
+
+
 def hub_for(root: str | Path = ".", *, db: WorkspaceDatabase | None = None) -> BroadcastHub:
     key = Path(root).resolve()
     with _HUBS_LOCK:
-        database = db or _ROOT_DATABASES.get(key) or _workspace_database(key)
-        _ROOT_DATABASES[key] = database
-        hub = _HUBS.get(database)
-        if hub is None:
-            hub = BroadcastHub(key, db=database)
-            _HUBS[database] = hub
-        return hub
+        if db is not None:
+            return _bind_hub(key, db)
+        if key in _ROOT_DATABASES:
+            return _HUBS[_ROOT_DATABASES[key]]
+
+    # Workspace discovery can open the supervisor store. Holding the hub
+    # registry lock across that call would invert the lock order used by
+    # evidence publication. Recheck the binding after discovery.
+    discovered = _workspace_database(key)
+    with _HUBS_LOCK:
+        return _bind_hub(key, _ROOT_DATABASES.get(key, discovered))
 
 
 def publish_board_change(*, root: str | Path, producer: str, topic: str, event_type: str,

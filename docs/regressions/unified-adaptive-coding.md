@@ -1136,6 +1136,42 @@ Run both cases on Windows with the following command. The agent did not run it.
 python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k reconciles_workspace_drift_before_dispatch
 ```
 
+## Vitest results missing from the native completion gate
+
+In Aria task `task_20261229_000013`, Coding child
+`task_20261229_000014` ran the API suite through `shell`. The retained
+output from 2026-12-29 showed ten passing test files, 101 passing tests,
+and two skipped live-model cases. Earlier runs failed a multimodal case
+and Desktop typechecking. The task recorded no `verify_coding_change`
+receipts, so every required file lacked current passing coverage when
+completion was proposed. The message displayed eight of the ten missing
+files. The stored task is cancelled.
+
+The host also had no way to credit Vitest at the verification boundary.
+Framework discovery could recommend Vitest, but the receipt parser and
+completion matcher only recognized pytest. A shell exit code cannot attest
+per-file coverage or bind the run to the exact current verification inputs.
+
+For the Aria API, the Coding model can select `verify_coding_change` with
+`cwd` set to `apps/api`, literal argv `["pnpm", "exec", "vitest", "run"]`,
+and a setup command `["pnpm", "build"]` if the compiled API is needed.
+The default Vitest reporter supplies per-file rows and final counts.
+Mana-Agent checks that the counts agree, resolves the rows against the
+package cwd, and checks the current revisions of the test, source and
+configuration inputs at completion. Whole-file coverage excludes filtered,
+truncated, incomplete, skipped and stale evidence. Each isolated receipt
+still requires a matching ToolRunner result.
+
+Do not infer file coverage from exit status, recommendations, shell output
+alone, or skipped cases. The two Aria live-model cases in
+`active-intelligence.test.ts` and `tool-intelligence.test.ts` remain opt-in.
+
+User-owned Mana-Agent verification
+
+```bash
+venv/bin/python -m pytest -q tests/coding/test_verification_diagnostics.py tests/coding/test_verification_intelligence.py tests/gateway/test_debug_plan_mode_contract.py -k 'vitest or p1_e0_host'
+```
+
 ## Verification
 
 Run the focused regressions first.

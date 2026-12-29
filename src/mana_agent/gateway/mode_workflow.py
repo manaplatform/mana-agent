@@ -1052,12 +1052,13 @@ class ModeWorkflow:
     ) -> CodingReviewDecision:
         from mana_agent.coding.supervision import (
             AdvisoryReviewUnavailable, CodingReviewDecision, CodingReviewError,
-            MAIN_CODING_SUPERVISION_INSTRUCTION, StallReviewDecision,
+            MAIN_CODING_SUPERVISION_INSTRUCTION, MainReviewRequest, StallReviewDecision,
         )
         from mana_agent.coding.scheduler import dispatch_cancellation
-        from mana_agent.execution.continuation_decision import ContinuationAction
         from mana_agent.llm.engine import NativeLLMEngine
+        from mana_agent.llm.errors import StructuredOutputError, describe_decision_validation
         from mana_agent.llm.messages import SystemMessage, UserMessage
+        from pydantic import ValidationError
 
         parent, child = guard()
         if advisory_stop is not None and advisory_stop.is_set():
@@ -1172,11 +1173,13 @@ class ModeWorkflow:
             ),
             "sensitive_action": (
                 "This is a sensitive-action review. The review cannot authorize the action. "
+                "Leave independent_assignments empty. Summarize the decision without quoting the command or patch. "
                 "Return an empty questions list unless a material user decision is required. "
                 "A clarification question must omit choices for a free-text answer, or offer two or more choices."
             ),
             "completion": (
-                "This is a completion review. Return an empty questions list unless a material user "
+                "This is a completion review. Leave independent_assignments empty. "
+                "Return an empty questions list unless a material user "
                 "decision is required. A clarification question must omit choices for a free-text answer, "
                 "or offer two or more choices."
             ),
@@ -1198,6 +1201,26 @@ class ModeWorkflow:
         ]
         started = time.monotonic()
         metadata = {"phase": point, **supervision["assignment"]}
+        review_context = {"main_review_request": MainReviewRequest(
+            review_id, point, bool(observation.get("write_allowed")), protected,
+        )}
+        latest_rejection = ""
+
+        def rejection_detail(error: Exception) -> str:
+            if isinstance(error, ValidationError):
+                return describe_decision_validation(error, schema.model_json_schema())
+            if isinstance(error, StructuredOutputError):
+                return error.public_detail
+            return ""
+
+        def observe_rejection(index: int, error: Exception, final: bool) -> None:
+            nonlocal latest_rejection
+            latest_rejection = rejection_detail(error)
+            emit_activity("coding.progress", title="Main coding review rejected",
+                          status="rejected", operation_id=review_id, summary=latest_rejection,
+                          metadata={**metadata, "reason_code": "MAIN_REVIEW_DECISION_REJECTED",
+                                    "correction_index": index, "final": final})
+
         with self._activity(task_id, state, read_only=True):
             with current_activity_context().publication():
                 guard()
@@ -1218,36 +1241,26 @@ class ModeWorkflow:
                           operation_id=review_id, metadata={**metadata, "reason_code": "MAIN_REVIEW_STARTED"})
             try:
                 options = ({"decision_cancel": advisory_stop or dispatch_cancellation(),
-                            "repair_decision": True}
+                            "repair_decision": True, "validation_context": review_context,
+                            "on_decision_rejected": observe_rejection}
                            if isinstance(model, NativeLLMEngine) else {})
                 with activity_scope(replace(
                     current_activity_context(), model_slot="main-1",
                     model_advisory_stop=advisory_stop, required_model_review=not advisory,
                 )):
-                    decision = schema.model_validate(model.decide_sync(messages, schema, **options))
-                if (point == "mission" and len({job.local_id for job in decision.independent_assignments})
-                        != len(decision.independent_assignments)):
-                    raise ValueError("Duplicate coding assignment identity")
-                if point == "stalled" and decision.directive == "START_EDIT" and not observation.get("write_allowed"):
-                    raise ValueError("This assignment is read-only")
-                if decision.review_id != review_id:
-                    raise ValueError("review identity differs")
-                if point != "completion" and decision.action is ContinuationAction.FINALIZE:
-                    raise ValueError("completion has not been proposed")
+                    response = model.decide_sync(messages, schema, **options)
+                # Revalidate instances as data so injected clients cannot skip
+                # the request-bound checks by returning a prebuilt model.
+                if isinstance(response, CodingReviewDecision):
+                    response = response.model_dump(mode="json")
+                decision = schema.model_validate(response, context=review_context)
                 serialized = decision.model_dump(mode="json")
-                decision_text = json.dumps(serialized, ensure_ascii=False)
-                if (redact_secrets(serialized) != serialized
-                        or safe_text(decision_text, limit=None, protected=protected) != decision_text):
-                    raise ValueError("review contains protected data")
             except Exception as exc:
-                from pydantic import ValidationError
-                from mana_agent.llm.errors import describe_decision_validation
-
-                detail = ""
-                if isinstance(exc, ValidationError):
-                    detail = " " + describe_decision_validation(exc, schema.model_json_schema())
+                safe_detail = rejection_detail(exc) or latest_rejection
+                detail = f" {safe_detail}" if safe_detail else ""
                 emit_activity("coding.progress", title="Main coding review could not complete", status="failed",
-                              operation_id=review_id, metadata={**metadata, "reason_code": type(exc).__name__})
+                              operation_id=review_id, summary=safe_detail,
+                              metadata={**metadata, "reason_code": type(exc).__name__})
                 if advisory:
                     raise AdvisoryReviewUnavailable(
                         f"Main advisory {point} review was unusable ({type(exc).__name__}).{detail}"
@@ -2054,7 +2067,7 @@ class ModeWorkflow:
     def _verify_adaptive(self, task_id, child_id, root, state, command, *, approval_id=""):
         from mana_agent.coding.adaptive import AdaptiveVerificationCommand
         from mana_agent.coding.verification_evidence import (
-            check_identity, compare_check, pytest_arguments, pytest_input_paths, verification_kind,
+            check_identity, compare_check, test_command_framework, test_input_paths, verification_kind,
         )
         from mana_agent.coding.verification_intelligence import (
             discover_tests, mutations_from_receipts, recommend_verification, verification_assessment,
@@ -2070,9 +2083,9 @@ class ModeWorkflow:
         recommendation = recommend_verification(root, mutations_from_receipts(receipts))
         inputs = set(getattr(command, "inputs", ()))
         inputs.update(recommendation.frameworks.config_files)
-        if pytest_arguments(command.argv) is not None:
+        if test_command_framework(command.argv):
             tests = discover_tests(root, limit=4096)
-            inputs.update(pytest_input_paths(root, command.argv, command.cwd, tests))
+            inputs.update(test_input_paths(root, command.argv, command.cwd, tests))
             affected_sources = {mapping.source for mapping in recommendation.mappings if mapping.test in inputs}
             inputs.update(link.target for link in recommendation.dependencies if link.source in affected_sources
                           and link.resolution in {"confirmed", "static", "syntactic"}
@@ -2315,7 +2328,10 @@ class ModeWorkflow:
                 and not any(qualifies_for_completion(row, require_runtime=True) for row in receipts)):
             raise ValueError("Run a check that exercises the changed runtime path. Static checks only cover syntax or types.")
         missing = assessment["missing_required_scope"]
-        detail = f" Required without passing coverage: {', '.join(missing[:8])}." if missing else ""
+        detail = f" Required without passing coverage ({len(missing)}): {', '.join(missing[:12])}." if missing else ""
+        if missing and not receipts:
+            detail += (f" Run the relevant test runner through {ISOLATED_CHECK_TOOL} with literal argv and the package "
+                       "cwd. Shell results alone do not attest current coverage.")
         raise ValueError("Completion requires passing focused verification against the current changes. "
                          + assessment["sufficiency_reason"] + detail)
 

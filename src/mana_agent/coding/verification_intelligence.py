@@ -954,14 +954,14 @@ def recommend_verification(
 
 def _execution(receipt: Mapping[str, Any]) -> dict[str, Any]:
     """Summarize host-observed identities. Covered paths require bound inputs."""
-    from mana_agent.coding.verification_evidence import pytest_selects_files
+    from mana_agent.coding.verification_evidence import test_report_selects_files
 
     report = receipt.get("test_execution") or {}
     files = report.get("files") or {}
     ran = {"passed", "failed", "xpassed"}
     passed = sorted(path for path, counts in files.items() if counts.keys() == {"passed"})
     failed = sorted(path for path, counts in files.items() if counts.keys() & {"failed", "error", "xpassed"})
-    skipped = sorted(path for path, counts in files.items() if counts.keys() & {"skipped", "xfailed"})
+    skipped = sorted(path for path, counts in files.items() if counts.keys() & {"skipped", "xfailed", "todo"})
     bound = (receipt.get("input_versions") or {}) | (receipt.get("source_versions") or {})
     exit_code = receipt.get("exit_code")
     command_finished = ((exit_code == 0 and receipt.get("passed") is True
@@ -970,7 +970,8 @@ def _execution(receipt: Mapping[str, Any]) -> dict[str, Any]:
                         and receipt.get("expected", "pass") == "pass")
     complete = report.get("complete_files") or ()
     verified = []
-    if command_finished and pytest_selects_files(receipt.get("argv") or (), receipt.get("cwd", "."), complete):
+    if command_finished and test_report_selects_files(
+            receipt.get("argv") or (), receipt.get("cwd", "."), report.get("framework") or "", complete):
         verified = sorted(path for path in set(passed) & set(complete)
                           if bound.get(path) not in {None, "missing", "unavailable"})
     return {"selected_tests": report.get("selected_tests") or [],
@@ -1002,7 +1003,7 @@ def verification_assessment(
     source_versions: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     from mana_agent.coding.models import ISOLATED_CHECK_TOOL
-    from mana_agent.coding.verification_evidence import check_identity, pytest_arguments, qualifies_for_completion
+    from mana_agent.coding.verification_evidence import check_identity, qualifies_for_completion, test_command_framework
 
     scope = recommendation.as_dict() if isinstance(recommendation, VerificationRecommendation) else recommendation or {}
     required = set(scope.get("mandatory_tests") or ())
@@ -1042,9 +1043,9 @@ def verification_assessment(
             if relevant_sources <= bound_sources:
                 covered.add(path)
                 unresolved_failure.discard(path)
-        # Recognized pytest runs with missing per-test outcomes have unknown coverage.
+        # Recognized test runners with missing outcomes have unknown coverage.
         # Preserve project-specific acceptance commands for tasks without named tests.
-        reported = pytest_arguments(receipt["argv"]) is None or bool(execution["verified_scope"])
+        reported = not test_command_framework(receipt["argv"]) or bool(execution["verified_scope"])
         qualifies = (
             reported and qualifies_for_completion(receipt, require_runtime=bool(scope.get("requires_runtime")))
         )

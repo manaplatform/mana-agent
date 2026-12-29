@@ -44,7 +44,8 @@ REPOSITORY_INSPECTION_DESCRIPTION = (
 VERIFICATION_DESCRIPTION = (
     "Runs a focused check in the assigned checkout. Baseline records existing behavior, diagnostic tests a "
     "hypothesis, and acceptance checks the requested outcome. The command takes literal argv, a relative cwd, "
-    "and optional setup_argv. Pytest file outcomes are available with -v and whole-file or directory selectors."
+    "and optional setup_argv. Use whole-file or directory selectors, pytest -v, or Vitest run with the default "
+    "reporter from the package cwd, for example pnpm exec vitest run. Shell output alone cannot attest coverage."
 )
 
 

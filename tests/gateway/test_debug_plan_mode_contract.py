@@ -349,6 +349,83 @@ def test_sensitive_action_review_requests_one_decision_repair(coding_with_main_r
     assert len(calls) == 2
 
 
+@pytest.mark.parametrize(("invalid", "repair", "diagnostic"), [
+    ("identity", True, "Echo the exact review_id"),
+    ("phase", True, "other than FINALIZE"),
+    ("protected", True, "without quoting protected"),
+    ("identity", False, "Echo the exact review_id"),
+])
+def test_native_sensitive_action_repairs_request_bound_review(
+        coding_with_main_review, monkeypatch, invalid, repair, diagnostic):
+    from mana_agent.coding.models import CODING_RESULT_TOOL
+    from mana_agent.llm.capabilities import ModelProfile, observation
+    from mana_agent.llm.engine import NativeLLMEngine
+
+    gateway, workflow, configure, _, calls = coding_with_main_review
+    app = gateway.root / "app.py"
+    sensitive = []
+    secret = "sk-fixture-review-credential"
+
+    class Adapter:
+        async def generate(self, request):
+            proposal = json.loads(request.messages[1].content)
+            if proposal["point"] == "mission":
+                response = main_review(proposal, "CONTINUE")
+            else:
+                assert proposal["point"] == "sensitive_action"
+                assert app.read_text() == "before\n"
+                assert request.response_schema
+                sensitive.append(proposal)
+                response = main_review(proposal, "REPLAN", "Preserve app.py and reconsider the deletion.")
+                if len(sensitive) == 2:
+                    assert diagnostic in request.messages[-1].content
+                    assert secret not in request.messages[-1].content
+                if len(sensitive) == 1 or not repair:
+                    if invalid == "identity":
+                        response["review_id"] = "another-review"
+                    elif invalid == "phase":
+                        response["action"] = "FINALIZE"
+                    else:
+                        response["summary"] = f"The selected action mentions {secret}."
+            return ModelResponse(content=json.dumps(response))
+
+    model = NativeLLMEngine(provider="openai", model="fixture", api_key="fixture",
+                            base_url="https://fixture.invalid", endpoint="responses", adapter=Adapter())
+    profile = ModelProfile(provider=model.provider, model_id=model.model, facts={
+        name: observation(value, source="provider", confidence=1)
+        for name, value in {"input_text": True, "output_text": True, "tool_calling": True,
+                            "native_structured_output": True, "context_window": 65536,
+                            "max_output_tokens": 1024}.items()
+    })
+    monkeypatch.setattr(model, "profile", lambda *args, **kwargs: profile)
+    original_start = workflow.start
+
+    def start(*args, **kwargs):
+        workflow.main_model = lambda: model
+        return original_start(*args, **kwargs)
+
+    monkeypatch.setattr(workflow, "start", start)
+
+    def observe_history(name, messages):
+        if name == CODING_RESULT_TOOL:
+            receipt, = [msg for msg in messages if msg.role == "tool" and msg.tool_call_id == "coder-0"]
+            feedback = json.loads(receipt.content)
+            assert feedback["error_code"] == "MAIN_REVIEW" and feedback["decision"] == "REPLAN"
+            assert feedback["executed"] == 0
+
+    result = configure([
+        ("apply_patch", {"patch": "*** Begin Patch\n*** Delete File: app.py\n*** End Patch"}),
+        (CODING_RESULT_TOOL, {"disposition": "blocked", "summary": "Deletion was reconsidered.",
+                             "blocker_kind": "repository"}),
+    ], lambda proposal: main_review(proposal, "CONTINUE"), observe_history=observe_history)
+    assert result.status == "error" and secret not in result.message
+    assert len(sensitive) == 2 and sensitive[0]["review_id"] == sensitive[1]["review_id"]
+    assert len(calls) == (2 if repair else 1)
+    assert ("Deletion was reconsidered." if repair else diagnostic) in result.message
+    assert app.read_text() == "before\n"
+    assert not workflow.lane.execution_supervisor.store.actions_for_task(sensitive[0]["coding_task_id"])
+
+
 def test_main_coding_review_escalates_settled_stall(coding_with_main_review):
     from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
 
@@ -5834,3 +5911,78 @@ def test_p1_e0_host_completion_with_real_verification(mode_gateway, monkeypatch,
         assert check["skipped_tests"] == [required]
     if scenario == "auth-alternative":
         assert len(check["verified_scope"]) > 1
+
+
+@pytest.mark.parametrize("change_config_after_check", [False, True])
+def test_vitest_coverage_at_native_completion(mode_gateway, monkeypatch, change_config_after_check):
+    from mana_agent.coding.facade import UnifiedCodingAgentFacade
+    from mana_agent.coding.internal_engine import InternalCodingEngine
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+
+    gateway, workflow = mode_gateway
+    root = gateway.root
+    package = root / "apps/api"
+    (package / "src").mkdir(parents=True)
+    (package / "tests").mkdir()
+    (root / "package.json").write_text('{"devDependencies":{"vitest":"3.2.7"}}')
+    source = "apps/api/src/provider.ts"
+    required = "apps/api/tests/provider.test.ts"
+    (root / source).write_text("export const capability = false;\n")
+    (root / required).write_text(
+        "import { expect, test } from 'vitest';\nimport { capability } from '../src/provider';\n"
+        "test('catalog', () => expect(capability).toBe(true));\n"
+    )
+    config = package / "vitest.config.mts"
+    config.write_text("export default {};\n")
+    argv = ["pnpm", "exec", "vitest", "run", "tests/provider.test.ts"]
+    checks = []
+
+    def execute_fixture(_gateway, adapter, **_options):
+        assert adapter.argv == argv and adapter.cwd == package
+        assert (root / source).read_text() == "export const capability = true;\n"
+        checks.append(adapter.cwd)
+        return {"ok": True, "returncode": 0, "stdout": "\n".join([
+            f" RUN  v3.2.7 {package}",
+            " ✓ tests/provider.test.ts (1 test) 4ms",
+            " Test Files  1 passed (1)",
+            "      Tests  1 passed (1)",
+        ])}
+
+    monkeypatch.setattr("mana_agent.coding.programmatic.execute_coding_shell_action", execute_fixture)
+
+    class Model:
+        turn = 0
+
+        async def generate(self, messages, *, continuation):
+            self.turn += 1
+            if self.turn == 1:
+                name, args = "write_file", {"path": source, "content": "export const capability = true;\n"}
+            elif self.turn == 2:
+                name, args = ISOLATED_CHECK_TOOL, {"argv": argv, "cwd": "apps/api"}
+            elif self.turn == 3:
+                if change_config_after_check:
+                    config.write_text("export default { test: { include: [] } };\n")
+                name, args = CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Checked the provider."}
+            else:
+                assert change_config_after_check
+                observed = [json.loads(msg.content) for msg in messages if msg.role == "tool"]
+                assert any("Verification inputs changed" in row.get("error", "") for row in observed)
+                name, args = CODING_RESULT_TOOL, {
+                    "disposition": "blocked", "blocker_kind": "repository", "summary": "The test config changed.",
+                }
+            return ModelResponse(tool_calls=[{"id": f"vitest-{self.turn}", "name": name, "args": args}])
+
+    gateway._coding_agent = UnifiedCodingAgentFacade(repo_root=root, default_mode="internal",
+        internal_engine=InternalCodingEngine(llm_client=Model(), programmatic_tool_calling_enabled=False))
+    result = workflow.start("session", "Enable and verify the provider capability.", mode="auto",
+                            repair=True, workflow=workflow_choice())
+    assert result.data.get("goal_satisfied") is (not change_config_after_check), result.message
+    assert checks == [package]
+    receipt, = result.data["verification"]
+    assert receipt["test_execution"]["framework"] == "vitest"
+    assert receipt["verified_scope"] == [required]
+    assert {required, "apps/api/vitest.config.mts"} <= receipt["input_versions"].keys()
+    assessment = result.data["verification_assessment"]
+    assert assessment["sufficient"] is (not change_config_after_check)
+    if change_config_after_check:
+        assert assessment["outcome_classification"] == "stale"

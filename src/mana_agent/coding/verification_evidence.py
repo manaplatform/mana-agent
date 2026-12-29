@@ -5,6 +5,7 @@ from __future__ import annotations
 import posixpath
 import re
 import shlex
+from collections import Counter
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
 
@@ -18,17 +19,58 @@ _PYTEST_STATUS = {"PASSED": "passed", "FAILED": "failed", "ERROR": "error", "SKI
 _PYTEST_FORMAT_FLAGS = {"-v", "-vv", "--verbose", "-q", "--quiet", "--tb=no", "--tb=short", "--color=no"}
 _PYTEST_CONFIG = ("pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "pyproject.toml",
                   "tox.ini", "setup.cfg")
+_VITEST_RUN = re.compile(r"\s*RUN\s+v\d+\.\d+\.\d+\S*\s+.+")
+_VITEST_FILE = re.compile(
+    r" +([✓❯×↓]) (.+?) \((\d+) tests?((?: \| \d+ (?:failed|skipped|todo))*)\)"
+    r"(?: \d+(?:\.\d+)?(?:ms|s))?"
+)
+_VITEST_SUMMARY = re.compile(
+    r" *(Test Files|Tests) +((?:\d+ (?:passed|failed|skipped|todo))(?: \| \d+ (?:passed|failed|skipped|todo))*)"
+    r" \((\d+)\)"
+)
+_VITEST_COUNT = re.compile(r"(\d+) (passed|failed|skipped|todo)")
+_VITEST_TEST_FILE = re.compile(r"\.(?:test|spec)\.[cm]?[jt]sx?$")
+_VITEST_CONFIG = (
+    "package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "package-lock.json", "yarn.lock", "tsconfig.json",
+    *(f"{name}.{extension}" for name in ("vitest.config", "vitest.workspace", "vite.config")
+      for extension in ("js", "mjs", "cjs", "ts", "mts", "cts")),
+)
+
+
+def _executable(argv: Sequence[str]) -> str:
+    return PurePosixPath(argv[0].replace("\\", "/")).name.lower().removesuffix(".exe").removesuffix(".cmd")
 
 
 def pytest_arguments(argv: Sequence[str]) -> tuple[str, ...] | None:
     if not argv:
         return None
-    executable = PurePosixPath(argv[0].replace("\\", "/")).name.lower().removesuffix(".exe")
+    executable = _executable(argv)
     if executable in {"pytest", "py.test"}:
         return tuple(argv[1:])
     if re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", executable) and tuple(argv[1:3]) == ("-m", "pytest"):
         return tuple(argv[3:])
     return None
+
+
+def vitest_arguments(argv: Sequence[str]) -> tuple[str, ...] | None:
+    if not argv:
+        return None
+    executable = _executable(argv)
+    if executable in {"vitest", "vitest.mjs"}:
+        return tuple(argv[1:])
+    if executable in {"pnpm", "npm"} and tuple(argv[1:3]) == ("exec", "vitest"):
+        return tuple(argv[3:])
+    if executable in {"npx", "pnpm", "yarn"} and tuple(argv[1:2]) == ("vitest",):
+        return tuple(argv[2:])
+    return None
+
+
+def test_command_framework(argv: Sequence[str]) -> str:
+    if pytest_arguments(argv) is not None:
+        return "pytest"
+    if vitest_arguments(argv) is not None:
+        return "vitest"
+    return ""
 
 
 def _checkout_path(cwd: str, path: str) -> str | None:
@@ -61,6 +103,29 @@ def pytest_selects_files(argv: Sequence[str], cwd: str, tests: Sequence[str]) ->
     return selectors is not None and all(_within_selectors(path, selectors or (cwd,)) for path in tests)
 
 
+def _vitest_selectors(args: Sequence[str], cwd: str) -> tuple[str, ...] | None:
+    if not args or args[0] != "run":
+        return None
+    paths = []
+    for arg in args[1:]:
+        if arg in {"--no-color", "--reporter=default"}:
+            continue
+        if arg.startswith("-") or any(char in arg for char in "*?[]") or (path := _checkout_path(cwd, arg)) is None:
+            return None
+        paths.append(path)
+    return tuple(paths)
+
+
+def test_report_selects_files(argv: Sequence[str], cwd: str, framework: str, files: Sequence[str]) -> bool:
+    if framework == "pytest":
+        return pytest_selects_files(argv, cwd, files)
+    if framework == "vitest":
+        args = vitest_arguments(argv)
+        selectors = _vitest_selectors(args, cwd) if args is not None else None
+        return selectors is not None and all(_within_selectors(path, selectors or (cwd,)) for path in files)
+    return False
+
+
 def pytest_input_paths(root: Path, argv: Sequence[str], cwd: str, tests: Sequence[str]) -> set[str]:
     args = pytest_arguments(argv)
     if args is None:
@@ -74,6 +139,23 @@ def pytest_input_paths(root: Path, argv: Sequence[str], cwd: str, tests: Sequenc
     ancestors = {parent for path in directories for parent in (path, *path.parents)}
     inputs.update((path / name).as_posix() for path in ancestors for name in (*_PYTEST_CONFIG, "conftest.py", "__init__.py")
                   if (root / path).is_dir())
+    return inputs
+
+
+def test_input_paths(root: Path, argv: Sequence[str], cwd: str, tests: Sequence[str]) -> set[str]:
+    if pytest_arguments(argv) is not None:
+        return pytest_input_paths(root, argv, cwd, tests)
+    args = vitest_arguments(argv)
+    if args is None:
+        return set()
+    selectors = _vitest_selectors(args, cwd)
+    # Vitest selectors can match paths by substring. Bind all candidate files
+    # under cwd unless an exact file or directory selector is established.
+    inputs = {path for path in tests if _VITEST_TEST_FILE.search(path) and _within_selectors(path, (cwd,))}
+    if selectors and all((root / path).exists() for path in selectors):
+        inputs = {path for path in inputs if _within_selectors(path, selectors)}
+    directory = PurePosixPath(cwd)
+    inputs.update((path / name).as_posix() for path in (directory, *directory.parents) for name in _VITEST_CONFIG)
     return inputs
 
 
@@ -110,6 +192,57 @@ def pytest_observation(argv: Sequence[str], cwd: str, output: str, *, truncated:
                             and _within_selectors(path, selectors or (cwd,)))
     return {"framework": "pytest", "files": files, "collection_errors": sorted(collection_errors),
             "selected_tests": [path for path in selectors or () if path.endswith(".py")],
+            "selection_known": selectors is not None,
+            "coverage_status": "established" if complete_files else "incomplete" if files else "unknown",
+            "complete_files": complete_files}
+
+
+def vitest_observation(argv: Sequence[str], cwd: str, output: str, *, truncated: bool) -> dict[str, Any]:
+    """Reconcile complete default-reporter file rows with Vitest's final counts."""
+    args = vitest_arguments(argv)
+    if args is None:
+        return {}
+    selectors = _vitest_selectors(args, cwd)
+    files: dict[str, dict[str, int]] = {}
+    file_counts: Counter[str] = Counter()
+    test_counts: Counter[str] = Counter()
+    summaries = {}
+    banners = 0
+    valid = not truncated
+    for line in output.splitlines():
+        if _VITEST_RUN.fullmatch(line):
+            banners += 1
+        elif row := _VITEST_FILE.fullmatch(line):
+            mark, name, total, status = row.groups()
+            path = _checkout_path(cwd, name)
+            if path is None or not _VITEST_TEST_FILE.search(path) or path in files or len(files) >= 512:
+                valid = False
+                continue
+            counts = {key: int(count) for count, key in _VITEST_COUNT.findall(status)}
+            passed = int(total) - sum(counts.values())
+            if passed < 0 or mark == "✓" and (not passed or counts.get("failed")):
+                valid = False
+                continue
+            if passed:
+                counts["passed"] = passed
+            files[path] = counts
+            file_status = {"✓": "passed", "❯": "failed", "×": "failed", "↓": "skipped"}[mark]
+            file_counts[file_status] += 1
+            test_counts.update(counts)
+        elif summary := _VITEST_SUMMARY.fullmatch(line):
+            name, body, total = summary.groups()
+            counts = {key: int(count) for count, key in _VITEST_COUNT.findall(body)}
+            if name in summaries or int(total) != sum(counts.values()):
+                valid = False
+            summaries[name] = counts
+        elif re.fullmatch(r"\s*Errors\s+\d+ errors?", line):
+            valid = False
+    complete = (valid and banners == 1 and selectors is not None and bool(files)
+                and summaries.get("Test Files") == file_counts and summaries.get("Tests") == test_counts)
+    complete_files = sorted(path for path in files
+                            if complete and _within_selectors(path, selectors or (cwd,)))
+    return {"framework": "vitest", "files": files, "collection_errors": [],
+            "selected_tests": [path for path in selectors or () if _VITEST_TEST_FILE.search(path)],
             "selection_known": selectors is not None,
             "coverage_status": "established" if complete_files else "incomplete" if files else "unknown",
             "complete_files": complete_files}

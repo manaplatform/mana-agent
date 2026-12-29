@@ -148,16 +148,6 @@ class ExecutionStore(Protocol):
 
 
 
-_STORE_LOCKS_GUARD = threading.Lock()
-_STORE_PATH_LOCKS: dict[Path, threading.RLock] = {}
-
-
-def _thread_lock_for_store_path(path: Path) -> threading.RLock:
-    resolved = path.resolve()
-    with _STORE_LOCKS_GUARD:
-        return _STORE_PATH_LOCKS.setdefault(resolved, threading.RLock())
-
-
 def _acquire_file_lock(handle) -> None:
     if os.name == "nt":  # pragma: no cover - Windows CI
         handle.seek(0)
@@ -179,6 +169,45 @@ def _release_file_lock(handle) -> None:
         msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
     else:
         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+class _StorePathLock:
+    """One reentrant thread and file lock for a canonical store path."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._mutex = threading.RLock()
+        self._held = False
+
+    @contextmanager
+    def hold(self) -> Iterator[None]:
+        with self._mutex:
+            if self._held:
+                # Only the same thread can reenter the mutex. A second file
+                # descriptor would contend with this thread's existing lock.
+                yield
+                return
+            with self.path.open("r+b") as handle:
+                _acquire_file_lock(handle)
+                self._held = True
+                try:
+                    yield
+                finally:
+                    self._held = False
+                    _release_file_lock(handle)
+
+
+_STORE_LOCKS_GUARD = threading.Lock()
+_STORE_PATH_LOCKS: dict[Path, _StorePathLock] = {}
+
+
+def _lock_for_store_path(path: Path) -> _StorePathLock:
+    resolved = path.resolve()
+    with _STORE_LOCKS_GUARD:
+        lock = _STORE_PATH_LOCKS.get(resolved)
+        if lock is None:
+            lock = _STORE_PATH_LOCKS[resolved] = _StorePathLock(resolved)
+        return lock
 
 
 def _retry_on_permission_error(operation: Callable[[], T]) -> T:
@@ -225,9 +254,7 @@ class LocalExecutionStore:
                 self._lock_path.write_bytes(b"0")
         except OSError:
             pass
-        self._thread_lock = _thread_lock_for_store_path(self._lock_path)
-        self._lock_depth = 0
-        self._lock_handle = None
+        self._store_lock = _lock_for_store_path(self._lock_path)
         self._result_files_lock = threading.Lock()
         self._result_files: dict[str, _ResultFile] = {}
         self._coverage_cache: tuple[tuple, str] | None = None
@@ -242,21 +269,8 @@ class LocalExecutionStore:
 
     @contextmanager
     def locked(self) -> Iterator[None]:
-        with self._thread_lock:
-            if self._lock_depth == 0:
-                self._lock_handle = self._lock_path.open("r+b")
-                _acquire_file_lock(self._lock_handle)
-            self._lock_depth += 1
-            try:
-                yield
-            finally:
-                self._lock_depth -= 1
-                if self._lock_depth == 0 and self._lock_handle is not None:
-                    try:
-                        _release_file_lock(self._lock_handle)
-                    finally:
-                        self._lock_handle.close()
-                        self._lock_handle = None
+        with self._store_lock.hold():
+            yield
 
     @staticmethod
     def _atomic_write(path: Path, payload: dict) -> None:

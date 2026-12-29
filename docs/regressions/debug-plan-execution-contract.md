@@ -60,6 +60,33 @@ User-owned verification:
 venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'question_schema or single_choice_sensitive or decision_repair or fences_a_destructive'
 ```
 
+## Sensitive-action review rejected after a successful model response
+
+On 2026-12-30, task `task_20261230_000001` recorded a successful provider
+response for its latest sensitive-action review, then stopped with
+`Main could not make a valid sensitive_action decision (ValueError)`.
+The review stayed pending and no result was recorded for that proposed
+action. The persisted diagnostics do not identify the rejected field.
+
+Native Main already had one correction for schema errors. The gateway
+checked the review ID, action eligibility, and protected text after the
+inference layer had accepted the structured response. Those checks could
+therefore reject a valid JSON payload without using the correction.
+
+The review request now supplies expected identity, phase, and content
+constraints to the typed validation boundary. The same Main model can make
+one correction. Rejection reports contain an application-authored reason
+and omit the rejected values. The gateway still checks the original task
+attempt, checkout, current source, and ToolRunner approval before using a
+decision. A second invalid reply still blocks the action.
+
+Do not move review-request validation after model acceptance or treat a
+corrected Main review as action approval.
+
+```bash
+venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'sensitive_action or fences_a_destructive'
+```
+
 ## Late mission guidance broke the destructive-action test
 
 GitHub Actions job `162488769844` failed the `replan` case with a
@@ -884,6 +911,39 @@ venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py test
 ```
 
 The agent reviewed the diff. The fixtures and live incident replay remain unverified.
+
+## AUTO worktree execution store deadlock
+
+On 2026-12-30 the macOS Gateway suite stalled in
+`test_auto_uses_the_required_worktree_and_preserves_dirty_primary_checkout`.
+A process sample showed the pytest main thread blocked in `flock`. The
+process had two open descriptors for its temporary execution store's
+`.store.lock` and no other process held a descriptor. The AUTO task had
+created the worktree and was still active.
+
+Worktree evidence publication can initialize a workspace service while
+the outer execution publication holds the supervisor store lock. Each
+`LocalExecutionStore` instance shared the path's Python reentrant mutex but
+tracked its OS lock acquisition separately. The same thread could therefore
+reenter the mutex and then block on a second descriptor for the same file.
+
+The canonical path now owns both the reentrant mutex and its file lock
+state. The outermost entry holds the OS lock until it exits, including
+exception paths. Nested access through another instance uses the existing
+lock. Other threads and processes still wait for exclusive access.
+Broadcast also resolves new workspaces outside the hub registry lock,
+because discovery can open the supervisor store. After discovery it
+rechecks the registry and preserves any binding installed concurrently.
+
+Do not reintroduce per-instance OS lock ownership for a shared store path.
+The focused regression fails immediately on an attempted second OS
+acquisition and checks that an inner exception leaves the outer lock held.
+A second regression holds workspace discovery open while another thread
+registers the Gateway's workspace database.
+
+```bash
+venv/bin/python -m pytest -q tests/execution_supervisor/test_escrow_index.py tests/multi_agent/test_broadcast.py tests/gateway/test_debug_plan_mode_contract.py -k 'nested_store_instances or hub_registration or auto_uses_the_required_worktree'
+```
 
 ## Isolated verification before the first patch
 

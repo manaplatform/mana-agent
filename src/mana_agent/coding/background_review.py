@@ -9,7 +9,7 @@ observe the exact decision.
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextvars import ContextVar, copy_context
+from contextvars import Context, ContextVar, copy_context
 from pathlib import Path
 from threading import Event, RLock
 from typing import Any, Callable
@@ -45,15 +45,18 @@ class BackgroundCodingReview:
         self.task_id = task_id
         self.coding_task_id = coding_task_id
         self.root_task_id = root_task_id or task_id
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="main-coding-review")
+        self._advisory_executors = {
+            point: ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"main-coding-{point}")
+            for point in BACKGROUND_POINTS
+        }
         self._gate_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="main-coding-gate")
-        self._advisory_stop = Event()
+        self._advisory_stops: dict[str, Event] = {}
         self._lock = RLock()
         self._futures: dict[str, Future] = {}
         self._points: dict[str, str] = {}
-        self._observations: dict[str, dict] = {}
         self._delivered: set[str] = set()
-        self._queued: dict[str, dict] = {}
+        self._queued: dict[str, tuple[Context, dict]] = {}
+        self._current: dict[str, str] = {}
         self._cursor = 0
         self._closed = False
 
@@ -68,28 +71,36 @@ class BackgroundCodingReview:
             if point in BACKGROUND_POINTS and any(
                     self._points.get(item) == point and not future.done()
                     for item, future in self._futures.items()):
-                self._queued[point] = observation
+                self._advisory_stops[point].set()
+                self._queued[point] = (copy_context(), observation)
                 latest = self._latest(point)
                 if latest is not None:
                     return latest
             context = copy_context()
             if point in BACKGROUND_POINTS:
-                executor = self._executor
+                executor = self._advisory_executors[point]
+                if point == "stalled" and "mission" in self._advisory_stops:
+                    self._advisory_stops["mission"].set()
+                stop = self._advisory_stops[point] = Event()
+                self._current[point] = key
             else:
                 # A required review takes priority over the same Main model's
                 # outstanding advisory request. No gate waits on an advisory future.
-                self._advisory_stop.set()
+                for stop in self._advisory_stops.values():
+                    stop.set()
                 self._queued.clear()
-                self._advisory_stop = Event()
                 executor = self._gate_executor
-            stop = self._advisory_stop if point in BACKGROUND_POINTS else None
+                stop = None
             future = executor.submit(context.run, self._run, point, observation, stop)
             self._futures[key] = future
             self._points[key] = point
-            self._observations[key] = observation
+            if point in BACKGROUND_POINTS:
+                future.add_done_callback(self._start_queued)
             return future
 
     def wait(self, point: str, observation: dict | None = None) -> CodingReviewDecision:
+        if point in ADVISORY_POINTS:
+            raise ValueError("Advisory reviews can only be consumed after settlement")
         if observation is None:
             future = self._latest(point)
             if future is None:
@@ -102,13 +113,13 @@ class BackgroundCodingReview:
         return decision
 
     def drain(self) -> list[tuple[str, CodingReviewDecision]]:
-        self._start_queued()
         ready = self._ingest_broadcast()
         with self._lock:
             seen = {decision.review_id for _, decision in ready}
             for key, future in self._futures.items():
                 point = self._points.get(key, "")
-                if point not in BACKGROUND_POINTS or not future.done() or future.cancelled():
+                if (point not in BACKGROUND_POINTS or self._current.get(point) != key
+                        or point in self._queued or not future.done() or future.cancelled()):
                     continue
                 if future.exception() is not None:
                     if point in ADVISORY_POINTS:
@@ -123,9 +134,12 @@ class BackgroundCodingReview:
 
     def settled(self, point: str) -> CodingReviewDecision | None:
         with self._lock:
+            if point in ADVISORY_POINTS and point in self._queued:
+                return None
             matches = [
                 future for key, future in self._futures.items()
                 if self._points.get(key) == point and future.done() and not future.cancelled()
+                and (point not in ADVISORY_POINTS or self._current.get(point) == key)
             ]
         if not matches:
             return None
@@ -146,9 +160,11 @@ class BackgroundCodingReview:
     def close(self) -> None:
         with self._lock:
             self._closed = True
-            self._advisory_stop.set()
+            for stop in self._advisory_stops.values():
+                stop.set()
             self._queued.clear()
-        self._executor.shutdown(wait=False, cancel_futures=True)
+        for executor in self._advisory_executors.values():
+            executor.shutdown(wait=False, cancel_futures=True)
         self._gate_executor.shutdown(wait=False, cancel_futures=True)
 
     def __call__(self, point: str, observation: dict) -> CodingReviewDecision:
@@ -188,11 +204,14 @@ class BackgroundCodingReview:
         }, causation_id=decision.review_id)
         return decision
 
-    def _start_queued(self) -> None:
+    def _start_queued(self, _future: Future) -> None:
         with self._lock:
+            if self._closed:
+                return
             for point in tuple(self._queued):
                 if not self.in_flight(point):
-                    self.start(point, self._queued.pop(point))
+                    context, observation = self._queued.pop(point)
+                    context.run(self.start, point, observation)
 
     def _ingest_broadcast(self) -> list[tuple[str, CodingReviewDecision]]:
         try:

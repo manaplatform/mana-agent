@@ -6,6 +6,29 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-30 — Main coding review. Validate the review identity and action
+  before accepting the model's response so the existing correction can fix
+  a sensitive-action reply. Report the specific safe validation reason
+  while preserving the exact approval gate. User verification is
+  `venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'sensitive_action or fences_a_destructive'`.
+  [Sensitive-action validation regression](docs/regressions/debug-plan-execution-contract.md#sensitive-action-review-rejected-after-a-successful-model-response).
+
+- 2026-12-30 — Execution Supervisor. Reuse one reentrant OS file lock
+  across store instances opened by the same thread at the same path. This
+  removes the AUTO worktree test deadlock while keeping process exclusion.
+  Resolve the Broadcast workspace before taking the hub registry lock.
+  User verification is
+  `venv/bin/python -m pytest -q tests/execution_supervisor/test_escrow_index.py tests/multi_agent/test_broadcast.py tests/gateway/test_debug_plan_mode_contract.py -k 'nested_store_instances or hub_registration or auto_uses_the_required_worktree'`.
+  [Worktree execution store deadlock](docs/regressions/debug-plan-execution-contract.md#auto-worktree-execution-store-deadlock).
+
+- 2026-12-30 — Native AUTO/DEBUG verification. Record current whole-file
+  coverage from Vitest's default reporter when checks run through
+  `verify_coding_change`. Resolve nested package paths, bind runner inputs,
+  and explain how to obtain a qualifying receipt after shell-only checks.
+  User verification is
+  `venv/bin/python -m pytest -q tests/coding/test_verification_diagnostics.py tests/coding/test_verification_intelligence.py tests/gateway/test_debug_plan_mode_contract.py -k 'vitest or p1_e0_host'`.
+  [Aria Vitest completion regression](docs/regressions/unified-adaptive-coding.md#vitest-results-missing-from-the-native-completion-gate).
+
 - 2026-12-29 — Realtime Broadcast runtime. Record the full specification and
   acceptance coverage before implementation. Persist native tool settlement
   events with their receipts. Move Broadcast callbacks outside publication

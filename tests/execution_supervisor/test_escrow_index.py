@@ -15,6 +15,43 @@ def _result(result_id: str, task_id: str, **kwargs) -> EscrowResult:
     return EscrowResult(result_id=result_id, task_id=task_id, execution_id=kwargs.pop("execution_id", task_id), **kwargs)
 
 
+def test_nested_store_instances_share_the_os_lock_until_outer_exit(tmp_path, monkeypatch):
+    from mana_agent.execution_supervisor import store as store_module
+
+    first = LocalExecutionStore(tmp_path)
+    acquire = store_module._acquire_file_lock
+    release = store_module._release_file_lock
+    acquisitions = []
+    held = []
+
+    def acquire_once(handle):
+        # Fail immediately if the regression would block on the real OS lock.
+        assert not held, "Same-thread reentry opened a second store lock"
+        acquire(handle)
+        acquisitions.append(handle)
+        held.append(handle)
+
+    def release_once(handle):
+        assert held == [handle]
+        release(handle)
+        held.clear()
+
+    monkeypatch.setattr(store_module, "_acquire_file_lock", acquire_once)
+    monkeypatch.setattr(store_module, "_release_file_lock", release_once)
+    with first.locked():
+        second = LocalExecutionStore(tmp_path)
+        with pytest.raises(RuntimeError, match="inner operation failed"):
+            with second.locked():
+                second.save_result(_result("nested_result", "task_1"))
+                raise RuntimeError("inner operation failed")
+        assert held == acquisitions
+        assert len(acquisitions) == 1
+
+    assert not held and acquisitions[0].closed
+    assert first.lookup_results_for_task("task_1").results[0].result_id == "nested_result"
+    assert len(acquisitions) == 2 and acquisitions[1].closed
+
+
 def test_indexed_task_and_execution_lookup(tmp_path: Path) -> None:
     store = LocalExecutionStore(tmp_path)
     store.save_result(_result("result_1", "task_1", attempt_id="attempt_1"))

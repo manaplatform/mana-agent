@@ -32,19 +32,17 @@ class ModelAdmission:
         self._active: set[_Request] = set()
         self._peak = 0
 
-    def _can_start(self, request: _Request) -> bool:
-        return not self._waiting_reason(request)
-
-    def _waiting_reason(self, request: _Request) -> str:
-        if len(self._active) >= self.limit:
-            return "model_call_limit"
-        if request.slot and any(active.slot == request.slot for active in self._active):
+    def _waiting_reason(self, request: _Request, active: set[_Request] | None = None) -> str:
+        active = self._active if active is None else active
+        if request.slot and any(item.slot == request.slot for item in active):
             return "slot_in_use"
         for field in ("provider", "model"):
             value = getattr(request, field)
             cap = self.limits.get(value)
-            if cap is not None and sum(getattr(item, field) == value for item in self._active) >= cap:
+            if cap is not None and sum(getattr(item, field) == value for item in active) >= cap:
                 return f"{field}_limit"
+        if len(active) >= self.limit:
+            return "model_call_limit"
         return ""
 
     @staticmethod
@@ -53,16 +51,42 @@ class ModelAdmission:
             ready.set_result(None)
 
     def _refill(self) -> None:
-        for request in self._queued[:]:
-            if len(self._active) >= self.limit:
-                break
-            if not self._can_start(request):
+        required = [item for item in self._queued if item.advisory_stop is None]
+        advisory = [item for item in self._queued if item.advisory_stop is not None]
+        for request in [*required, *advisory]:
+            stop = request.advisory_stop
+            if stop is not None and stop.is_set():
+                request.ready.get_loop().call_soon_threadsafe(self._signal, request.ready)
                 continue
+            if self._waiting_reason(request):
+                if stop is None:
+                    self._preempt_advice(request)
+                continue
+            if stop is not None:
+                settled = {item for item in self._active if not (item.advisory_stop and item.advisory_stop.is_set())}
+                if any(item in self._queued and not self._waiting_reason(item, settled)
+                       and self._waiting_reason(item, settled | {request}) for item in required):
+                    continue
             self._queued.remove(request)
             request.admitted = True
             self._active.add(request)
             self._peak = max(self._peak, len(self._active))
             request.ready.get_loop().call_soon_threadsafe(self._signal, request.ready)
+
+    def _preempt_advice(self, request: _Request) -> None:
+        required = {item for item in self._active if item.advisory_stop is None}
+        if self._waiting_reason(request, required):
+            return
+        retained = {item for item in self._active if not (item.advisory_stop and item.advisory_stop.is_set())}
+        while reason := self._waiting_reason(request, retained):
+            blocker = next(item for item in retained - required if (
+                reason == "model_call_limit"
+                or reason == "slot_in_use" and item.slot == request.slot
+                or reason == "provider_limit" and item.provider == request.provider
+                or reason == "model_limit" and item.model == request.model
+            ))
+            blocker.advisory_stop.set()
+            retained.remove(blocker)
 
     @asynccontextmanager
     async def permit(self, provider: str, model: str, *, slot: str = "",
@@ -88,7 +112,7 @@ class ModelAdmission:
             if advisory_stop is not None and advisory_stop.is_set():
                 from mana_agent.llm.errors import InferenceCancelledError
 
-                raise InferenceCancelledError("The advisory request was superseded by a required review")
+                raise InferenceCancelledError("The advisory request yielded to required work")
             yield round((time.monotonic() - started) * 1000)
         finally:
             with self._lock:

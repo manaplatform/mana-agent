@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import re
+from dataclasses import dataclass, field
 from graphlib import TopologicalSorter
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, ValidationInfo, model_validator
+from pydantic_core import PydanticCustomError
 
 from mana_agent.agent.plan_service import Question
 from mana_agent.coding.models import ISOLATED_CHECK_TOOL
@@ -73,6 +76,14 @@ class AdvisoryReviewUnavailable(CodingReviewError):
     """Advisory Main guidance was stale, malformed, or otherwise unusable."""
 
 
+@dataclass(frozen=True)
+class MainReviewRequest:
+    review_id: str
+    point: ReviewPoint
+    write_allowed: bool
+    protected: tuple[str, ...] = field(repr=False)
+
+
 class IndependentAssignment(StrictModel):
     local_id: str = Field(min_length=1, max_length=64)
     goal: str = Field(min_length=1, max_length=2000)
@@ -93,9 +104,9 @@ class CodingReviewDecision(StrictModel):
         stall_fact = getattr(self, "directive", None) == "CHECK_ONE_FACT"
         if self.action is ContinuationAction.WAIT_FOR_USER:
             if not self.questions:
-                raise ValueError("WAIT_FOR_USER requires clarification questions.")
+                raise PydanticCustomError("main_review_questions", "WAIT_FOR_USER requires clarification questions.")
         elif self.questions and not stall_fact:
-            raise ValueError("Only WAIT_FOR_USER requires clarification questions.")
+            raise PydanticCustomError("main_review_questions", "Leave questions empty for this action.")
         if len({question.field_id for question in self.questions}) != len(self.questions):
             raise ValueError("Clarification field IDs must be unique.")
         if self.independent_assignments:
@@ -105,6 +116,32 @@ class CodingReviewDecision(StrictModel):
             if any(not graph.keys() >= set(parents) for parents in graph.values()):
                 raise ValueError("Coding dependencies must name assignments in this decision.")
             TopologicalSorter(graph).prepare()
+        return self
+
+    @model_validator(mode="after")
+    def check_review_request(self, info: ValidationInfo):
+        request = (info.context or {}).get("main_review_request")
+        if request is None:
+            return self
+        if self.review_id != request.review_id:
+            raise PydanticCustomError("main_review_identity", "Echo the exact review_id from the review request.")
+        if request.point != "completion" and self.action is ContinuationAction.FINALIZE:
+            raise PydanticCustomError("main_review_phase", "Choose an action other than FINALIZE at this review point.")
+        if request.point != "mission" and self.independent_assignments:
+            raise PydanticCustomError("main_review_delegation", "Only mission review can return independent assignments.")
+        if getattr(self, "directive", None) == "START_EDIT" and not request.write_allowed:
+            raise PydanticCustomError("main_review_read_only", "Select a directive available to a read-only assignment.")
+
+        from mana_agent.chat.activity import safe_text
+        from mana_agent.utils.redaction import redact_secrets
+
+        serialized = self.model_dump(mode="json")
+        text = json.dumps(serialized, ensure_ascii=False)
+        if redact_secrets(serialized) != serialized or safe_text(
+                text, limit=None, protected=request.protected) != text:
+            raise PydanticCustomError(
+                "main_review_protected_data", "Describe the decision without quoting protected or credential-like text."
+            )
         return self
 
     def terminal_coding_result(self) -> dict | None:

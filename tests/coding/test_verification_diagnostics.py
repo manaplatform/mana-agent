@@ -106,6 +106,37 @@ def test_verbose_pytest_captures_complete_comparable_inventory():
     assert "failure_coverage" not in incomplete
 
 
+@pytest.mark.parametrize("case", ["passing", "skipped", "filtered", "truncated", "missing_row", "unhandled_error"])
+def test_vitest_default_report_requires_complete_unfiltered_file_coverage(case):
+    from mana_agent.coding.verification_intelligence import verification_assessment
+
+    argv = ["pnpm", "exec", "vitest", "run", "tests/providers.test.ts"]
+    if case == "filtered":
+        argv += ["-t", "catalog"]
+    row = " \x1b[32m✓\x1b[0m tests/providers.test.ts (2 tests) 5ms"
+    totals = "      Tests  2 passed (2)"
+    if case == "skipped":
+        row = row.replace("2 tests", "2 tests | 1 skipped")
+        totals = "      Tests  1 passed | 1 skipped (2)"
+    output = "\n".join([
+        " RUN  v3.2.7 /repository/apps/api",
+        row if case != "missing_row" else "",
+        " Test Files  1 passed (1)",
+        totals,
+        "     Errors  1 error" if case == "unhandled_error" else "",
+    ])
+    report = command_observation(argv, output, passed=True, exit_code=0, cwd="apps/api",
+                                 capture_truncated=case == "truncated")
+    required = "apps/api/tests/providers.test.ts"
+    receipt = {"argv": argv, "cwd": "apps/api", "passed": True, "exit_code": 0,
+               "input_versions": {required: "test-source"}, **report}
+    assessment = verification_assessment([receipt], {"mandatory_tests": [required]})
+    assert assessment["sufficient"] is (case == "passing")
+    assert assessment["verified_scope"] == ([required] if case == "passing" else [])
+    if case == "skipped":
+        assert assessment["passed_tests"] == assessment["skipped_tests"] == [required]
+
+
 def test_comparable_failures_use_coverage_and_keep_locations():
     from mana_agent.coding.adaptive_progress import AdaptiveProgress, ProgressKind
     from mana_agent.coding.models import ISOLATED_CHECK_TOOL

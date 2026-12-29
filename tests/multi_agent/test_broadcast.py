@@ -62,6 +62,34 @@ def test_board_change_uses_gateway_setting_and_mission_scope(tmp_path, monkeypat
         assert event is None and rows == []
 
 
+def test_hub_registration_can_proceed_while_workspace_discovery_waits(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from mana_agent.multi_agent.communication import broadcast
+    from mana_agent.persistence.workspace_db import WorkspaceDatabase
+
+    discovered = WorkspaceDatabase("discovered", tmp_path / "discovered.db")
+    bound = WorkspaceDatabase("bound", tmp_path / "bound.db")
+    discovery_started, release_discovery = Event(), Event()
+
+    def discover(root):
+        assert root == tmp_path.resolve()
+        discovery_started.set()
+        assert release_discovery.wait(10)
+        return discovered
+
+    monkeypatch.setattr(broadcast, "_workspace_database", discover)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        lookup = pool.submit(broadcast.hub_for, tmp_path)
+        try:
+            assert discovery_started.wait(5)
+            hub = pool.submit(broadcast.hub_for, tmp_path, db=bound).result(timeout=5)
+        finally:
+            release_discovery.set()
+        assert lookup.result(timeout=5) is hub
+        assert hub.db is bound
+
+
 def test_machine_events_do_not_exhaust_discussion_budget(tmp_path):
     bus = MessageBus(tmp_path, max_messages_per_task=2)
     bus.send(task_id="task_1", from_agent_id="agent_a", to_agent_id="agent_b",
