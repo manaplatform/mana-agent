@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -24,10 +25,17 @@ class ConfigurationDraft:
     values: dict[str, Any] = field(default_factory=dict)
     removed_secrets: set[str] = field(default_factory=set)
 
+    def __post_init__(self) -> None:
+        # `original` is the baseline for change detection and the conflict
+        # check in save(), so in-place edits to nested tables in `values`
+        # must never reach it.
+        self.original = deepcopy(self.original)
+
     @classmethod
     def load(cls) -> "ConfigurationDraft":
         current = load_effective_settings(include_env=False)
-        return cls(original=dict(current), values=dict(current))
+        # Nested defaults are shared with DEFAULT_USER_CONFIG; detach them too.
+        return cls(original=current, values=deepcopy(current))
 
     @property
     def dirty(self) -> bool:
@@ -142,8 +150,8 @@ class ConfigurationDraft:
         new_identity = provider_identity(cleaned)
         if new_identity != old_identity:
             invalidate_model_cache()
-        self.original = load_effective_settings(include_env=False)
-        self.values = dict(self.original)
+        self.original = deepcopy(load_effective_settings(include_env=False))
+        self.values = deepcopy(self.original)
         self.removed_secrets.clear()
 
 

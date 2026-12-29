@@ -6,6 +6,14 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-29 — Configuration. Fix the false "Shared settings changed" error
+  when saving after switching inference providers, such as to xAI, in the
+  configuration TUI. The draft now keeps an independent snapshot of the
+  loaded settings, and real concurrent edits are still rejected. User
+  verification (not run by the agent) is
+  `venv/bin/python -m pytest -q tests/test_configuration_session.py tests/test_xai_provider.py::test_configuration_app_saves_switch_to_xai`.
+  [Provider switch conflict](docs/regressions/config-tui-provider-switch-false-conflict.md).
+
 - 2026-12-29 — Keep reused investigation assignments dispatchable after
   evidence updates, and make checkout verification observe same-size source
   repairs. Investigation reuse no longer treats a progress `row_version`

@@ -1,4 +1,14 @@
+from copy import deepcopy
+
+import pytest
+
 from mana_agent.config.session import ConfigurationDraft
+from mana_agent.config.user_config import (
+    DEFAULT_USER_CONFIG,
+    UserConfigError,
+    load_user_config,
+    save_user_config,
+)
 
 def test_provider_can_be_tested_before_any_model_is_selected():
     draft = ConfigurationDraft(original={},values={"OPENAI_CHAT_MODEL":"previous"})
@@ -33,3 +43,50 @@ def test_settings_offer_unclassified_discovered_models_without_selecting_one(mon
     assert app._inference_model_options([unknown, inactive], current="configured") == [
         ("Select an inference model", ""), ("org/model", "org/model"), ("configured · configured", "configured"),
     ]
+
+
+@pytest.mark.parametrize("persisted", [False, True])
+def test_in_place_nested_edits_keep_original_snapshot(monkeypatch, tmp_path, persisted):
+    monkeypatch.setenv("MANA_HOME", str(tmp_path))
+    defaults = deepcopy(DEFAULT_USER_CONFIG)
+    if persisted:
+        save_user_config({"live": defaults["live"], "media": defaults["media"]}, merge=False)
+
+    draft = ConfigurationDraft.load()
+    baseline = deepcopy(draft.original)
+    draft.values["live"]["realtime_model"] = "first-live-model"
+    draft.values["media"]["image"]["provider"] = "xai"
+
+    assert draft.original == baseline
+    assert DEFAULT_USER_CONFIG == defaults
+    assert draft.dirty
+    draft.save()
+    assert load_user_config()["live"]["realtime_model"] == "first-live-model"
+    assert load_user_config()["media"]["image"]["provider"] == "xai"
+    assert not draft.dirty
+
+    # The snapshot refreshed by save() must stay independent as well.
+    draft.values["live"]["realtime_model"] = "second-live-model"
+    assert draft.original["live"]["realtime_model"] == "first-live-model"
+    draft.save()
+    assert load_user_config()["live"]["realtime_model"] == "second-live-model"
+
+
+def test_constructed_draft_does_not_share_nested_tables():
+    shared = {"live": {"realtime_model": "saved-model"}}
+    draft = ConfigurationDraft(original=dict(shared), values=dict(shared))
+    draft.values["live"]["realtime_model"] = "edited-model"
+    assert draft.original["live"]["realtime_model"] == "saved-model"
+    assert draft.dirty
+
+
+def test_nested_edit_still_rejects_concurrent_change(monkeypatch, tmp_path):
+    monkeypatch.setenv("MANA_HOME", str(tmp_path))
+    save_user_config({"live": {"realtime_model": "saved-model"}}, merge=False)
+    draft = ConfigurationDraft.load()
+    draft.values["live"]["realtime_model"] = "stale-model"
+    save_user_config({"live": {"realtime_model": "concurrent-model"}})
+
+    with pytest.raises(UserConfigError, match="Shared settings changed"):
+        draft.save()
+    assert load_user_config()["live"]["realtime_model"] == "concurrent-model"
