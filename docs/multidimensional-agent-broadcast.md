@@ -52,6 +52,53 @@ The tool interpreter uses a scoped settled receipt and the requested Tools
 slot. Actual executions remain with ToolRunner. Slots are capacity, not
 guaranteed simultaneous calls.
 
+## Dynamic Coding assignments and result dependencies
+
+The realtime Internal AUTO and DEBUG Gateway can start with one Coding
+assignment and materialize additional TaskBoard children while the pool is
+running. Background Main stall decisions can submit follow-ups. Write-capable
+Coding assignments can select `submit_coding_followup` through ToolRunner.
+The host binds each accepted submission to its parent, decision, attempt and
+mission revision. A repeated identity and payload returns the existing
+admission. An update carries the current version and preserves the local ID
+and idempotency key. A claimed assignment retains its accepted specification.
+Conflicting identities, cycles, out-of-scope writes, unavailable slots and
+a full queue produce explicit rejections. The TaskBoard manifest
+and Broadcast wake event commit together. The scheduler also reconciles the
+manifest directly when it starts or resumes.
+
+The four Coding slots limit concurrent assignments. The coordinator assigns
+an unpinned child when it claims a slot and retains that owner on resume.
+Repository scope conflicts still serialize at the assignment and lane
+boundaries. A preselected isolated check can copy its bound inputs between
+ToolRunner writes and run against the private snapshot while Coding continues.
+An approval parks its branch. Other branches can run and any
+responses are routed to the exact saved child and inbox item.
+
+Use `depends_on` for verified predecessor completion. Use
+`after_observation` with a producer local ID, a result kind, a canonical
+registered tool, an outcome and exact selectors for early readiness. Selectors
+can include job or operation identity, a literal path, query, scope, symbol,
+line interval, Git view, verification criterion, observed effect and required
+result fields. Source intervals denote validated ranges. Search previews and
+ranked candidates retain their own provenance. Saved
+`after_observation_from` edges continue to accept a successful, current
+source body or registered projection from the named producer.
+
+The scheduler reads committed ToolQueueStore receipts by mission, producer,
+attempt and tool. ToolRunner rechecks the recipient and binding before
+attaching data to the model. A changed or inaccessible candidate can be
+replaced by another matching receipt. Pending approved actions revalidate
+their admission observation before resuming. Explicit sibling waits support
+the same typed selector. Large and fragmented bodies expose grant-checked
+character ranges through `context_read_artifact`.
+
+The Gateway checks the latest admission manifest and unsettled operations
+before closing admission under the mission's live supervisor fence. It
+integrates verified outcomes from all materialized children and applies the
+existing completion checks to the resulting checkout. Provider requests,
+reviews, approval grants and verification retain their existing owners.
+
 ## Defaults and configuration
 
 No team activation command is required. The Gateway resolves the profile on
@@ -233,6 +280,11 @@ latency separately on an authorized run. No live speedup has been established.
 Adaptive execution and consultation can be disabled independently.
 
 ## Do not reintroduce
+
+Keep the mission work set revisable until the Gateway closes admission.
+Require a typed receipt match to satisfy a precise dependency. Keep
+notification, delivery, action authorization and completion as distinct
+boundaries.
 
 Do not start a second MainAgent lifecycle on the gateway path. Do not spend
 the 24-message discussion budget on machine progress events. Do not treat

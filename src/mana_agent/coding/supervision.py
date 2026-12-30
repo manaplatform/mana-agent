@@ -5,14 +5,16 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from graphlib import TopologicalSorter
+from graphlib import CycleError, TopologicalSorter
 from typing import Literal
 
 from pydantic import Field, ValidationInfo, model_validator
 from pydantic_core import PydanticCustomError
 
+from mana_agent.agent.mode import VerificationCommand
 from mana_agent.agent.plan_service import Question
 from mana_agent.coding.models import ISOLATED_CHECK_TOOL
+from mana_agent.coding.observation_requirements import ObservationRequirement
 from mana_agent.coding.scheduler import host_read_only_command
 from mana_agent.execution.continuation_decision import ContinuationAction
 from mana_agent.execution_supervisor.models import StrictModel
@@ -94,9 +96,67 @@ class IndependentAssignment(StrictModel):
     files: tuple[str, ...] = ()
     acceptance_criteria: tuple[str, ...] = ()
     depends_on: tuple[str, ...] = Field(default=(), max_length=3)
+    after_observation: ObservationRequirement | None = None
+    slot_id: str = Field(default="", max_length=30)
+    effect: Literal["inherit", "read_only", "implementation", "verification"] = "inherit"
+    verification_criterion: str = Field(default="", max_length=300)
+    verification_command: VerificationCommand | None = None
     after_observation_from: str = Field(
         default="", max_length=64,
         description="A sibling assignment ID whose current shareable tool result is needed before this assignment starts.",
+    )
+
+    @model_validator(mode="after")
+    def check_observation(self):
+        if self.after_observation_from and self.after_observation:
+            raise ValueError("Choose one observation dependency")
+        if (self.effect == "verification") != bool(self.verification_criterion.strip()):
+            raise ValueError("A verification assignment requires its exact criterion")
+        if self.verification_command and (self.effect != "verification" or self.verification_command.uses_git_checkout):
+            raise ValueError("A selected verification command requires an isolated verification assignment")
+        return self
+
+    @property
+    def observation_producer(self):
+        return self.after_observation.producer if self.after_observation else self.after_observation_from
+
+
+SUBMIT_CODING_FOLLOWUP = "submit_coding_followup"
+
+
+class CodingFollowup(IndependentAssignment):
+    files: tuple[str, ...] = Field(min_length=1, max_length=32)
+    acceptance_criteria: tuple[str, ...] = Field(min_length=1, max_length=12)
+    idempotency_key: str = Field(min_length=1, max_length=96, pattern=r"^[a-zA-Z0-9_.-]+$")
+    effect: Literal["read_only", "implementation", "verification"] = Field(...)
+    expected_version: int = Field(default=0, ge=0, description="Current submission version when revising unclaimed work.")
+    withdraw: bool = Field(default=False, description="Withdraw the exact unclaimed submission at expected_version.")
+    priority: int = Field(default=0, ge=0, le=10)
+
+    @model_validator(mode="after")
+    def check_followup(self):
+        if not re.fullmatch(r"[a-zA-Z0-9_.-]+", self.local_id):
+            raise ValueError("Use a stable local ID consisting of letters, digits, period, dash or underscore")
+        if self.after_observation_from:
+            raise ValueError("New follow-ups must use an exact observation requirement")
+        if self.withdraw and not self.expected_version:
+            raise ValueError("Withdrawal requires the current submission version")
+        if not all(criterion.strip() for criterion in self.acceptance_criteria):
+            raise ValueError("Acceptance criteria must be concrete")
+        return self
+
+
+def coding_followup_registration():
+    from mana_agent.tool_runtime.registry import ToolRegistration
+
+    return ToolRegistration(
+        name=SUBMIT_CODING_FOLLOWUP, provider="coding", category="taskboard", capability="repository_write",
+        lane_capabilities=("repository_write",), effect="mutation", surfaces=frozenset({"coding"}),
+        description=("Submit scoped follow-up Coding work to the active mission. Use stable IDs. "
+                     "Name an existing assignment in depends_on for verified completion, or select an exact "
+                     "after_observation requirement. To revise unclaimed work, reuse both identities and supply "
+                     "the current expected_version. Host authorization and verification still apply."),
+        schema=CodingFollowup,
     )
 
 
@@ -119,14 +179,17 @@ class CodingReviewDecision(StrictModel):
             raise ValueError("Clarification field IDs must be unique.")
         if self.independent_assignments:
             graph = {
-                job.local_id: (*job.depends_on, *([job.after_observation_from] if job.after_observation_from else []))
+                job.local_id: (*job.depends_on, *([job.observation_producer] if job.observation_producer else []))
                 for job in self.independent_assignments
             }
             if len(graph) != len(self.independent_assignments):
                 raise ValueError("Coding assignment IDs must be unique.")
             if any(not graph.keys() >= set(parents) for parents in graph.values()):
                 raise ValueError("Coding dependencies must name assignments in this decision.")
-            TopologicalSorter(graph).prepare()
+            try:
+                TopologicalSorter(graph).prepare()
+            except CycleError as exc:
+                raise ValueError("Coding assignment dependencies contain a cycle") from exc
         return self
 
     @model_validator(mode="after")
@@ -171,6 +234,7 @@ class CodingReviewDecision(StrictModel):
 class StallReviewDecision(CodingReviewDecision):
     """The stalled response cannot hide advice inside delegation records."""
 
+    followup_assignments: tuple[CodingFollowup, ...] = Field(default=(), max_length=4)
     directive: Literal["START_EDIT", "CHECK_ONE_FACT", "BLOCKED"]
     target: str = Field(min_length=1, max_length=300, pattern=r"\S")
     objective: str = Field(min_length=8, max_length=600)
@@ -195,6 +259,8 @@ class StallReviewDecision(CodingReviewDecision):
             if len(fact) < 8 or _GENERIC_REVIEW.fullmatch(fact):
                 raise ValueError("CHECK_ONE_FACT requires one concrete missing fact")
         blocked = self.action in {ContinuationAction.BLOCKED, ContinuationAction.WAIT_FOR_USER}
+        if blocked and self.followup_assignments:
+            raise ValueError("A blocked review cannot submit follow-ups")
         if blocked != (self.directive == "BLOCKED") or self.action is ContinuationAction.FINALIZE:
             raise ValueError("Stall directive does not agree with continuation action")
         return self

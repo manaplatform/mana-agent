@@ -1,6 +1,7 @@
 """Mode-specific contracts for the supervised native tool loop."""
 
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import takewhile
 import json
 from pathlib import Path, PurePosixPath
@@ -49,6 +50,7 @@ VERIFICATION_DESCRIPTION = (
 )
 
 
+@lru_cache(maxsize=2)
 def verification_registration(*, read_only: bool = False):
     from mana_agent.tool_runtime.registry import ToolRegistration
 

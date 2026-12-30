@@ -4123,7 +4123,7 @@ class ExecutionSupervisor:
         except ConcurrentUpdateError:
             return None
 
-    def recover(self) -> RecoverySummary:
+    def recover(self, *, task_ids: set[str] | None = None) -> RecoverySummary:
         """Recover expired work deterministically; safe to invoke repeatedly."""
         started = time.perf_counter()
         summary = RecoverySummary()
@@ -4140,7 +4140,8 @@ class ExecutionSupervisor:
             pass
         if hasattr(self.store, "ensure_result_index"):
             self.store.ensure_result_index()
-        tasks = self.store.list_tasks()
+        tasks = (self.store.list_tasks() if task_ids is None
+                 else [task for identity in sorted(task_ids) if (task := self.store.get_task_or_none(identity))])
         incomplete_tasks = [task for task in tasks if task.state not in TERMINAL_STATES]
         review_required_tasks = [task for task in tasks if task.state is ExecutionState.RECOVERY_REVIEW_REQUIRED]
         make_checkpoint_snapshot = getattr(self.store, "recovery_checkpoints", None)
@@ -4578,11 +4579,10 @@ class ExecutionSupervisor:
                     summary.intervention_records.append(intervention)
                 continue
         summary.duration_seconds = time.perf_counter() - started
-        remaining = [
-            task.task_id
-            for task in self.store.list_tasks(incomplete_only=True)
-        ]
-        summary.unresolved = remaining
+        remaining = (self.store.list_tasks(incomplete_only=True) if task_ids is None
+                     else [task for identity in sorted(task_ids)
+                           if (task := self.store.get_task_or_none(identity)) and task.state not in TERMINAL_STATES])
+        summary.unresolved = [task.task_id for task in remaining]
         try:
             from mana_agent.observability.events import emit
             coverage = ""

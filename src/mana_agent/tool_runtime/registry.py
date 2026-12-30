@@ -77,6 +77,7 @@ class ToolRegistration:
     output_kind: OutputKind = "unknown"
     cancellation: str = "existing_policy"
     broadcast_fields: tuple[str, ...] = ()
+    observation_input_fields: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         for field_name in ("schema", "output", "error"):
@@ -94,10 +95,37 @@ class ToolRegistration:
                     or not set(fields) <= self.output_schema().get("properties", {}).keys()):
                 raise ValueError("Broadcast fields must name registered read-only result properties")
             object.__setattr__(self, "broadcast_fields", fields)
+        if self.observation_input_fields:
+            inputs = tuple(dict.fromkeys(self.observation_input_fields))
+            if (not self.repository or self.effect != "read_only" or not self.broadcast_fields or len(inputs) > 8
+                    or not set(inputs) <= self.input_schema().get("properties", {}).keys()):
+                raise ValueError("Observation input fields require a registered scoped repository read projection")
+            object.__setattr__(self, "observation_input_fields", inputs)
         if self.cost_class not in {"unknown", "cheap", "moderate", "expensive"}:
             object.__setattr__(self, "cost_class", "unknown")
         if self.output_kind not in {"unknown", "matches", "source", "candidates", "diagnostics", "mutation", "listing"}:
             object.__setattr__(self, "output_kind", "unknown")
+
+    @property
+    def observation_policy(self) -> str:
+        """First-party semantics or explicitly declared extension fields."""
+        if self.provider == "search" and self.name == "retrieve_repository_evidence":
+            return "evidence"
+        if self.category == "verify" and self.repository:
+            return "verification"
+        if self.repository and self.effect == "read_only":
+            if self.name in {"ls", "list_files"} and self.provider == "repository":
+                return "listing"
+            if self.category == "git":
+                return "git"
+            if self.name in {"read_file", "repo_search", "read_symbol", "find_symbols", "navigate_symbol",
+                             "call_graph", "repo_batch_read", "batch_read_files"}:
+                return "source"
+        if self.broadcast_fields:
+            return "projection"
+        if self.repository and self.effect in {"mutation", "command"}:
+            return self.effect
+        return "status"
 
     @property
     def identity(self) -> str:
@@ -157,6 +185,8 @@ class ToolRegistration:
             "cost_class": self.cost_class, "output_kind": self.output_kind, "cancellation": self.cancellation,
             "approval": self.approval, "repository": self.repository,
             "broadcast_fields": list(self.broadcast_fields),
+            "observation_policy": self.observation_policy,
+            "observation_input_fields": list(self.observation_input_fields),
         }
 
 

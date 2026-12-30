@@ -240,7 +240,12 @@ class ToolExecutionDispatcher:
         from mana_agent.tool_runtime.providers import builtin_tools
         from mana_agent.tool_runtime.registry import ToolRegistration, ToolSnapshot, tool_key
 
+        from mana_agent.coding.adaptive import verification_registration
+        from mana_agent.coding.supervision import SUBMIT_CODING_FOLLOWUP
+
         registrations = {tool_key(item.name): item for item in builtin_tools().list(surface="coding")}
+        if SUBMIT_CODING_FOLLOWUP not in self.extra_tools:
+            registrations.pop(SUBMIT_CODING_FOLLOWUP, None)
         if self.evidence_tools is not None:
             if self.evidence_tools.realtime:
                 for name in (INTEGRATE, "repository_evidence_get", "repository_evidence_query"):
@@ -252,7 +257,9 @@ class ToolExecutionDispatcher:
             declared = getattr(implementation, "tool_registration", None)
             registered = builtin_tools().resolve(name)
             if declared is not None and tool_key(declared.name) == name:
-                if name in registrations and declared is not registered:
+                snapshot_verifier = (name == ISOLATED_CHECK_TOOL and self.workspace.sandbox == "readOnly"
+                                     and declared is verification_registration(read_only=True))
+                if name in registrations and declared is not registered and not snapshot_verifier:
                     raise ValueError(f"An assignment extension cannot replace registered tool {name!r}")
                 registrations[name] = declared
                 continue
@@ -520,6 +527,9 @@ class ToolExecutionDispatcher:
             if name in self.extra_tools or tool_name in self.extra_tools:
                 return execute_once(selected_arguments)
             if name in {"git_status", "git_diff", "git_branch", "git_log", "git_show"}:
+                activity = self.runner.authority.activity
+                if activity and activity.broadcast_hub and self.native_tool_workers is not None:
+                    return execute_once(selected_arguments)
                 from mana_agent.coding.read_share import GIT_DIFF, GIT_HISTORY, STAGED, WORKING_TREE, cache_for
                 from mana_agent.multi_agent.tools.git_tools import git_read_revision
 
@@ -636,7 +646,9 @@ class ToolExecutionDispatcher:
                 if _defer:
                     raise ValueError("Batch children require deterministic worker admission")
                 return project(lambda: invoke_admitted(self.runner, name, arguments, execute, **options))
-            if name not in self.extra_tools and not _cached_result and not _cached_source_revision:
+            registration = self.runner.authority.registrations.get(name)
+            if ((name not in self.extra_tools or registration and registration.observation_input_fields)
+                    and not _cached_result and not _cached_source_revision):
                 options["read_output_bytes"] = self.source_output_bytes
                 if count_admitted and callable(charge):
                     options["charge_join"] = charge
@@ -888,6 +900,7 @@ class ToolExecutionDispatcher:
             total_lines=int(row.get("total_lines") or (end or 0)),
             producer=str(getattr(getattr(self.runner, "authority", None), "actor_id", "") or tool_name),
             observation_id=observation_id, artifact_ref=artifact_ref, bytes_read=row.get("bytes_read"),
+            byte_range=tuple(row["byte_range"]) if isinstance(row.get("byte_range"), (list, tuple)) else None,
         )
         index = self._coverage_index()
         generation = index.generation

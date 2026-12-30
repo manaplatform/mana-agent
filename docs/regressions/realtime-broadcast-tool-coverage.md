@@ -24,6 +24,24 @@ is outside the built-in count.
 | Host binding required | Catalog metadata is present. Execution requires a scoped implementation or applicable provider adapter. | A catalog entry alone supplies no model consumer. | No per-tool cross-agent proof is recorded. |
 | Other surface | Registration lists the actual supported surfaces. The native Coding binder does not select those tools from this projection. | A separately authorized native binding would need its own consumer proof. | No native replay guarantee is recorded. |
 
+## Effective sibling delivery on the dynamic runtime
+
+The inventory below retains the baseline surface and fixture counts. The
+dynamic runtime adds the host-bound `submit_coding_followup` registration.
+It produces an owner receipt and a mission admission wake. It cannot grant
+an effect from a raw message, peer proposal or untrusted result.
+
+| Effective policy | Path | Delivery boundary |
+| --- | --- | --- |
+| Source and discovery | Registry identifies bounded reads, batch read aliases, search and structural navigation. ToolRunner retains version-bound result fragments. | Current authorized bodies or a paging descriptor. An unversioned or unsupported source view has status delivery where the recipient has the tool binding. |
+| Listings | `ls` and `list_files` project registered fields and recheck bounded namespace versions. | Large or unversioned listings may have status delivery. |
+| Evidence retrieval | ToolRunner stages the redacted final `retrieve_repository_evidence` projection with its canonical settlement after drift checks and ingestion. | Candidate anchors, coverage and retained result fragments. A candidate or excerpt does not establish full-file coverage. |
+| Mutation and command | ToolRunner projects scoped changes or bounded diagnostics and correlates the enclosing supervisor action. | Current applied paths and hashes or settled diagnostic facts. Raw output remains owner-scoped. |
+| Verification | Checkout and isolated snapshot registrations expose bounded diagnostics and current input digests. | A failed check can satisfy a failed-result dependency. Completion verification still uses the supervisor-owned qualifying receipt. |
+| Git | Supported diff and history selections use Git metadata and, for scoped worktree diffs, a local source version. | Bounded scoped diff or view facts. Unversioned Git bodies and broad outputs remain owner-scoped. |
+| Dynamic and MCP bindings | Read-only registrations can declare bounded, schema-validated Broadcast fields. Repository bindings can also declare the literal file inputs used to prove read equivalence. | The consumer needs the exact current scoped binding. Undeclared, external and private artifact content has no shareable body. |
+| Denied, cancelled and skipped | ToolRunner or the native dispatcher records the terminal result or the undispatched status. | Status selectors can use an exact operation identity. Status never supplies source or verification content. |
+
 ## Registry snapshot
 
 | Tool | Registered aliases | Registry surfaces | Effect | Path | Proof source or gap |

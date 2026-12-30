@@ -6,6 +6,7 @@ import asyncio
 from contextlib import contextmanager
 from dataclasses import replace
 import json
+import re
 from pathlib import Path
 from threading import Event
 
@@ -21,16 +22,18 @@ SOURCE_OBSERVATION_TOOLS = frozenset({
 
 def source_wait_tool() -> dict:
     """The native continuation can suspend at a tool boundary without a worker."""
+    from mana_agent.coding.observation_requirements import ObservationRequirement
+
     return {"type": "function", "function": {
         "name": WAIT_FOR_SOURCE,
-        "description": ("Wait for a running sibling's current, authorized observation of a literal file. "
-                        "Select this alone only when useful work depends on that observation. "
-                        "It does not start a tool or ask the sibling to do work."),
+        "description": ("Wait for a sibling's current, authorized result. Select alone. "
+                        "Use a typed requirement for a particular result, or tool and path for a literal source read."),
         "parameters": {
-            "type": "object", "required": ["tool", "path"], "additionalProperties": False,
+            "type": "object", "additionalProperties": False,
             "properties": {
                 "tool": {"type": "string", "enum": sorted(SOURCE_OBSERVATION_TOOLS)},
                 "path": {"type": "string", "minLength": 1, "maxLength": 500},
+                "observation": ObservationRequirement.model_json_schema(),
             },
         },
     }}
@@ -54,6 +57,220 @@ def literal_source_versions(root: Path, name: str, arguments: dict) -> dict[str,
     return selected_file_versions(root, paths)
 
 
+def observation_input_versions(root: Path, registration, arguments: dict, *, repository_root=None) -> dict[str, str] | None:
+    """Fingerprint bounded inputs for sharing and exact execution joins."""
+    from mana_agent.tools.repository import selected_file_versions
+
+    policy = registration.observation_policy
+    name = registration.name
+    if registration.observation_input_fields:
+        return declared_input_versions(root, registration.observation_input_fields, arguments)
+    if policy in {"source", "evidence"}:
+        if arguments.get("backend") == "lsp" or arguments.get("repository_reason"):
+            return None
+        if name in SOURCE_OBSERVATION_TOOLS:
+            versions = literal_source_versions(root, name, arguments)
+            if versions:
+                return versions
+        paths = arguments.get("files") or arguments.get("paths")
+        if policy == "evidence" and arguments.get("mode") == "exact_path" and not paths:
+            paths = [arguments.get("query")]
+        versions = selected_file_versions(root, paths) if isinstance(paths, list) and 0 < len(paths) <= 32 else None
+        if versions or not paths or name in {"read_file", "read_symbol", "repo_batch_read", "batch_read_files"}:
+            return versions
+        return scoped_namespace_versions(root, paths, shallow=False, repository_root=repository_root)
+    if policy == "git":
+        from mana_agent.multi_agent.tools.git_tools import git_read_revision
+
+        if Path(root / (arguments.get("repo_path") or ".")).resolve() != root:
+            return None
+        revision = git_read_revision(root, repository_root=repository_root)
+        if not revision:
+            return None
+        if name == "git.diff" and arguments.get("path"):
+            paths = selected_file_versions(root, [arguments["path"]])
+            return {"@git": revision, **paths} if paths else None
+        if name == "git.log":
+            return {"@git": revision}
+        if name == "git.show" and re.fullmatch(r"(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})",
+                                                arguments.get("revision") or ""):
+            return {"@git": revision}
+        if name == "git.status":
+            namespace = scoped_namespace_versions(root, ["."], shallow=False, repository_root=repository_root)
+            return {"@git": revision, **namespace} if namespace else None
+        return None
+    if policy != "listing":
+        return None
+    # Listings are namespace observations. Include directory fingerprints so a
+    # newly created or removed entry invalidates an otherwise identical query.
+    paths = arguments.get("paths") or (["."] if name == "ls" or not arguments.get("glob") else [])
+    if not paths or arguments.get("repository_reason"):
+        return None
+    shallow = name == "ls" or (
+        paths == ["."] and arguments.get("glob", "**/*") == "**/*"
+        and not arguments.get("globs") and not arguments.get("exclude_dirs")
+    )
+    return scoped_namespace_versions(root, paths, shallow=shallow, directories_only=name == "ls",
+                                     repository_root=repository_root)
+
+
+def declared_input_versions(root, fields, arguments):
+    from mana_agent.tools.repository import selected_file_versions
+
+    paths = []
+    for field in fields:
+        selected = arguments.get(field)
+        if isinstance(selected, str) and selected:
+            paths.append(selected)
+        elif isinstance(selected, list) and selected and all(isinstance(path, str) for path in selected):
+            paths.extend(selected)
+        else:
+            return None
+    return selected_file_versions(root, paths) if 0 < len(paths) <= 16 else None
+
+
+def equivalent_read_arguments(registration, arguments):
+    """Normalize only defaults whose registered implementation has fixed semantics."""
+    defaults = {
+        "repo_search": {"glob": "**/*", "regex": False, "case_sensitive": True, "context": 0, "limit": 100},
+        "list_files": {"glob": "**/*", "limit": 200},
+        "git.diff": {"staged": False},
+        "git.log": {"limit": 10, "oneline": True},
+    }.get(registration.name, {})
+    return defaults | arguments
+
+
+def scoped_namespace_versions(root: Path, paths, *, shallow, directories_only=False, repository_root=None):
+    """Bound exact execution sharing to inputs with an enumerable namespace."""
+    from mana_agent.human_inbox.models import canonical_digest
+    from mana_agent.multi_agent.tools.git_tools import git_read_revision
+    from mana_agent.tools.repository import normalize_discovery_path
+
+    pending = list(paths)
+    if len(pending) > 32 or not all(isinstance(path, str) for path in pending):
+        return None
+    versions = {}
+    try:
+        while pending:
+            path = normalize_discovery_path(pending.pop(), allow_root_listing=True)
+            target = root / path
+            if target.resolve() != target or len(versions) >= 512:
+                return None
+            stat = target.stat()
+            versions[path] = (stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+            if target.is_dir() and (not shallow or path == "."):
+                for entry in target.iterdir():
+                    if len(pending) + len(versions) >= 512:
+                        return None
+                    if entry.name in {".git", ".mana"} or directories_only and not entry.is_dir():
+                        continue
+                    pending.append(entry.relative_to(root).as_posix())
+        ignore_versions = {}
+        for path in paths:
+            for parent in (root / path, *(root / path).parents):
+                if not parent.is_relative_to(root):
+                    break
+                ignore = parent / ".gitignore"
+                if ignore.is_symlink():
+                    return None
+                if ignore.is_file():
+                    stat = ignore.stat()
+                    ignore_versions[str(ignore)] = (stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns)
+        revision = git_read_revision(root, repository_root=repository_root)
+        if (root / ".git").exists() and not revision and not shallow:
+            return None
+        return {"@scope": canonical_digest([versions, ignore_versions, revision])}
+    except (OSError, ValueError):
+        return None
+
+
+def evidence_versions(root: Path, body: dict) -> dict[str, str] | None:
+    """Verify the published candidate anchors without turning rank into coverage."""
+    from mana_agent.repository_evidence.observations import source_digest, source_stamps
+
+    if body.get("stale") or body.get("repository_evidence_warning"):
+        return None
+    versions = {}
+    try:
+        for row in body.get("candidates", ()):
+            for stamp in source_stamps(row):
+                path, digest = stamp["path"], stamp["sha256"]
+                if path in versions and versions[path] != digest:
+                    return None
+                versions[path] = digest
+        if versions and all(source_digest(root, path) == digest for path, digest in versions.items()):
+            return versions
+    except (KeyError, OSError, ValueError):
+        pass
+    return None
+
+
+def result_selector(registration, result, body, sharing):
+    """Generate predicates from the same redacted representation the recipient can read."""
+    from mana_agent.repository_evidence.observations import exact_source_rows, source_rows, source_stamps
+
+    arguments = sharing.get("arguments", {})
+    visible = sharing.get("facts", body)
+    kind = "mutation" if visible.get("changes") else registration.observation_policy
+    paths = arguments.get("paths") or arguments.get("files") or ([arguments["path"]] if arguments.get("path") else [])
+    if kind == "listing" and not paths and not arguments.get("glob"):
+        paths = ["."]
+    rows = list(source_rows(body))
+    if kind == "evidence":
+        paths = list(sharing.get("evidence_versions") or paths)
+    if body.get("search_status") == "matches":
+        paths = list(dict.fromkeys(row["file"] for row in body.get("matches", ()) if row.get("file")))
+    changes = visible.get("changes", ())
+    inputs = visible.get("verification_inputs") or visible.get("command_inputs") or {}
+    paths = sorted(set(paths) | set(inputs) | {row["path"] for row in changes if row.get("path")})
+    fields = set(visible) - {"verification_inputs", "command_inputs"}
+    if inputs:
+        fields.update(("input_count", "input_digest"))
+    ranges = [list((stamp["path"], stamp["start_line"], stamp["end_line"]))
+              for row in exact_source_rows(registration.name, body) for stamp in source_stamps(row)
+              if type(stamp.get("start_line")) is int and type(stamp.get("end_line")) is int]
+    partial = bool(body.get("truncated") or body.get("model_context_truncated")
+                   or body.get("retrieval_status") == "partial" or visible.get("complete_changes") is False)
+    return {
+        "kind": kind, "outcome": "partial" if partial else (
+            body.get("search_status") or body.get("retrieval_status") or result.status),
+        "fields": sorted(fields), "paths": paths, "ranges": ranges[:128],
+        "scope": body.get("scope") or arguments.get("paths") or paths,
+        "query": arguments.get("query"), "partial": partial,
+        "reused": bool(body.get("reused") or body.get("cache_hit")),
+        "symbols": sorted({str(stamp["symbol"]) for row in rows for stamp in source_stamps(row) if stamp.get("symbol")}),
+        "source_view": visible.get("git_view", "working_tree" if registration.repository else ""),
+        "criteria": [visible[key] for key in ("criterion", "command_identity") if visible.get(key)],
+        "effects": [[row["path"], row["operation"]] for row in changes if row["status"] == "applied"],
+    }
+
+
+def versions_are_current(root: Path, registration, sharing: dict, *, repository_root=None) -> bool:
+    from mana_agent.repository_evidence.observations import source_digest
+
+    versions = sharing.get("source_versions")
+    if versions:
+        if registration is None:
+            fields = sharing.get("declared_input_fields") or ()
+            if not fields or versions != declared_input_versions(root, fields, sharing["arguments"]):
+                return False
+        elif versions != observation_input_versions(root, registration, sharing["arguments"], repository_root=repository_root):
+            return False
+    anchors = sharing.get("evidence_versions")
+    if checkout := sharing.get("evidence_checkout"):
+        from mana_agent.tools.hybrid_retrieval import _marker_digest
+        from mana_agent.tools.structural_analysis import checkout_marker
+
+        if checkout != _marker_digest(checkout_marker(root, repository_root)):
+            return False
+    try:
+        if anchors and any(source_digest(root, path) != digest for path, digest in anchors.items()):
+            return False
+    except (OSError, ValueError):
+        return False
+    return bool(versions or anchors)
+
+
 def source_receipt_reference(generation: int, operation_id: str, versions: dict[str, str]) -> str:
     from mana_agent.human_inbox.models import canonical_digest
 
@@ -73,15 +290,31 @@ def receipt_facts(registration, result, public_result: dict, *, arguments: dict,
             "git.log": "commit_history",
             "git.show": "selected_commit",
         }.get(registration.name, "repository_metadata")
-        return {"git_view": view, "exit_code": result.exit_code}
-    if registration.repository and registration.effect in {"command", "mutation"}:
+        facts = {"git_view": view, "exit_code": result.exit_code}
+        stdout = public_result.get("stdout")
+        if result.status == "success" and isinstance(stdout, str):
+            if view == "index_and_working_tree" and (arguments.get("porcelain") or arguments.get("short")):
+                facts["status_line_count"] = len(stdout.splitlines())
+            if view == "selected_commit" and arguments.get("revision"):
+                facts["selected_revision"] = arguments["revision"]
+            if view == "commit_history" and arguments.get("oneline", True):
+                facts["commits"] = [line.split()[0] for line in stdout.splitlines()[:32]
+                                    if re.match(r"^[a-fA-F0-9]{7,64} ", line)]
+        if (view == "working_tree_diff" or view == "index_diff") and arguments.get("path"):
+            if result.status == "success" and isinstance(stdout, str) and len(stdout.encode("utf-8")) <= 8000:
+                facts["diff"] = stdout
+        return facts
+    if registration.repository and (registration.effect in {"command", "mutation"} or registration.category == "verify"):
         mutations = public_result.get("mutations", ())
         changes = [{key: row.get(key) for key in ("path", "old_path", "operation", "status", "before_sha256", "after_sha256")}
                    for row in mutations[:32] if row.get("status") in {"applied", "rolled_back", "partial"}]
         if changes:
-            return {"changes": changes, "complete_changes": len(mutations) == len(changes)}
-        if registration.effect == "command" and action_id and result.exit_code is not None:
-            facts = {"exit_code": result.exit_code, "supervisor_action_id": action_id}
+            return {"changes": changes, "complete_changes": len(mutations) == len(changes),
+                    "supervisor_action_id": action_id} if action_id else {}
+        if result.exit_code is not None and (action_id or registration.category == "verify"):
+            facts = {"exit_code": result.exit_code}
+            if action_id:
+                facts["supervisor_action_id"] = action_id
             diagnostics = public_result.get("diagnostics")
             if isinstance(diagnostics, list):
                 facts["diagnostics"] = [
@@ -99,8 +332,74 @@ def receipt_facts(registration, result, public_result: dict, *, arguments: dict,
                     if 0 < len(versions) <= 128 and "unavailable" not in versions.values():
                         facts["verification_inputs"] = versions
                         facts["counts_as_verification"] = False
-            return facts
+                        for key in ("criterion", "command_identity", "passed", "verification_kind"):
+                            if key in public_result:
+                                facts[key] = public_result[key]
+            if action_id or facts.get("verification_inputs"):
+                return facts
     return {}
+
+
+def settlement_sharing(root, registration, result, body, arguments, source_before, *, action_id="",
+                       repository_root=None, command_inputs=None):
+    if registration is None or arguments is None:
+        return None
+    sharing = {"arguments": arguments}
+    policy = registration.observation_policy
+    if policy == "evidence" and result.status == "success":
+        if anchors := evidence_versions(root, body):
+            sharing["evidence_versions"] = anchors
+        if body.get("checkout_sha256"):
+            sharing["evidence_checkout"] = body["checkout_sha256"]
+        if sharing.get("evidence_versions"):
+            coverage = body.get("coverage") or {}
+            sharing["evidence_projection"] = {
+                "scope": body.get("scope", []),
+                "coverage": {key: coverage[key] for key in
+                             ("complete", "limitations", "eligible_files", "files_examined", "indexed_files")
+                             if key in coverage},
+                "candidates": [
+                    {key: row[key] for key in ("source_evidence", "target_evidence", "kind", "freshness", "resolution")
+                     if key in row}
+                    for row in body.get("candidates", ())[:12]
+                ],
+                "candidate_count": len(body.get("candidates", ())),
+            }
+            for row in sharing["evidence_projection"]["candidates"]:
+                for key in ("source_evidence", "target_evidence"):
+                    if isinstance(row.get(key), dict):
+                        row[key] = {field: value for field, value in row[key].items() if field != "excerpt"}
+    if (source_before and not body.get("stale") and not body.get("repository_evidence_warning")
+            and source_before == observation_input_versions(root, registration, arguments, repository_root=repository_root)):
+        sharing["source_versions"] = source_before
+        if registration.observation_input_fields:
+            sharing["declared_input_fields"] = registration.observation_input_fields
+    facts = receipt_facts(registration, result, body, arguments=arguments, action_id=action_id)
+    if facts and policy not in {"source", "evidence"}:
+        if policy == "command" and command_inputs and not facts.get("changes"):
+            facts["command_inputs"] = command_inputs
+        sharing.update(facts=facts, projection=bool(registration.broadcast_fields))
+    if policy in {"listing", "git"} and not sharing.get("source_versions"):
+        sharing.pop("facts", None)
+    if {"source_versions", "evidence_versions", "facts"} & sharing.keys():
+        sharing["selector"] = result_selector(registration, result, body, sharing)
+        return sharing
+    outcome = body.get("retrieval_status") or body.get("search_status")
+    if outcome:
+        return {"selector": {"outcome": "invalidated" if outcome == "stale" else outcome}}
+    return None
+
+
+def actionable_observation(observation, requirement=None):
+    if not observation:
+        return False
+    if requirement and requirement.kind != "status" and observation.get("historical"):
+        return False
+    if "result" in observation or observation.get("complete_result_retained") or observation.get("registered_projection"):
+        return True
+    if requirement is None:
+        return False
+    return "receipt_facts" in observation or requirement.kind == "status"
 
 
 def current_receipt_facts(root: Path, supervisor, request: dict, result: dict, facts: dict) -> dict | None:
@@ -119,11 +418,14 @@ def current_receipt_facts(root: Path, supervisor, request: dict, result: dict, f
                 or action.request_state not in {ActionRequestState.SUCCEEDED, ActionRequestState.FAILED,
                                                 ActionRequestState.RECONCILED}):
             return None
-    versions = facts.get("verification_inputs", {})
+    versions = facts.get("verification_inputs") or facts.get("command_inputs") or {}
     paths = {
         row["path"]: row.get("after_sha256") or "missing"
         for row in facts.get("changes", ()) if row["status"] == "applied" and row.get("path")
     }
+    for row in facts.get("changes", ()):
+        if row["status"] == "applied" and row.get("old_path") and row["old_path"] != row["path"]:
+            paths[row["old_path"]] = "missing"
     try:
         for path, expected in (paths | versions).items():
             target = root / relative_source(path)
@@ -140,7 +442,7 @@ def current_receipt_facts(root: Path, supervisor, request: dict, result: dict, f
     except (OSError, ValueError):
         return None
     if versions:
-        return {**{key: value for key, value in facts.items() if key != "verification_inputs"},
+        return {**{key: value for key, value in facts.items() if key not in {"verification_inputs", "command_inputs"}},
                 "input_count": len(versions), "input_digest": canonical_digest(versions)}
     return facts
 
@@ -148,21 +450,22 @@ def current_receipt_facts(root: Path, supervisor, request: dict, result: dict, f
 class AssignmentObservationReadiness:
     """A mission scheduler view of committed results. Only ToolRunner reads their contents."""
 
-    def __init__(self, hub, root_task_id, root, board, supervisor, sources, wake):
+    def __init__(self, hub, root_task_id, root, board, supervisor, wake, *,
+                 requirements=None, registry=None, mission_id=""):
         self.hub = hub
         self.root = root
         self.board = board
         self.supervisor = supervisor
-        self.sources = frozenset(sources)
+        self.requirements = requirements if requirements is not None else {}
+        self.registry = registry
         self.wake = wake
-        identity = f"{root_task_id}:assignment-readiness"
+        identity = f"{root_task_id}:{mission_id or root_task_id}:assignment-readiness"
         self.subscription = Subscription(
-            identity, identity, "main", frozenset({"tool.result"}), frozenset({"tool.settled"}),
+            identity, identity, "main", frozenset({"tool.result", "task"}),
+            frozenset({"tool.settled", "tool.waiting_approval", "tool.not_dispatched", "task.coding_admitted"}),
             BroadcastScope(hub.workspace_id, root_task_id),
             grants=frozenset({observation_grant(root_task_id), "broadcast.mission.read"}), wake_on_commit=True,
         )
-        self.cursor = 0
-        self.candidates = {}
 
     @contextmanager
     def listening(self):
@@ -176,13 +479,13 @@ class AssignmentObservationReadiness:
         def lifecycle(event):
             if (event.get("root_task_id") == sub.scope.root_task_id and event.get("type") in {
                 "task.updated", "task.cancelled", "task.failed", "task.completed", "worker.claimed",
-                "tool.receipt_committed", "approval.resolved",
+                "tool.receipt_committed", "approval.resolved", "task.heartbeat", "lease.expired",
             }):
                 self.wake()
 
         self.hub.register_identity(sub.agent_id, role=sub.role, grants=sub.grants)
         try:
-            self.hub.subscribe(sub, lambda event: self.wake() if event.task_id in self.sources else None)
+            self.hub.subscribe(sub, lambda _event: self.wake())
             if activity is not None and activity.conversation_id:
                 unsubscribe = get_execution_event_hub().subscribe(
                     activity.conversation_id, lifecycle, repository_id=activity.repository_id,
@@ -193,43 +496,157 @@ class AssignmentObservationReadiness:
                 unsubscribe()
             self.hub.unregister_identity(sub.agent_id)
 
-    def refresh(self):
-        sub = self.subscription
-        for page in self.hub.inbox_pages(
-            sub.agent_id, root_task_id=sub.scope.root_task_id, after=self.cursor, topic="tool.result",
-        ):
-            for event in page["events"]:
-                source = event["task_id"]
-                if source in self.sources and event["status"] == "success" and event["job_id"]:
-                    self.candidates.setdefault(source, []).append(event)
-            self.cursor = page["cursor"]
-
-    def ready_event(self, source, recipient):
+    def ready_event(self, source, recipient, *, excluded=(), event_id=""):
         from mana_agent.repository_evidence.tool_queue import ToolQueueStore
 
         task = self.board.get_task(recipient)
         producer = self.supervisor.store.get_task_or_none(source)
-        if producer is None or producer.cancellation_status:
+        producer_task = self.board.get_task(source)
+        requirement = self.requirements.get(recipient)
+        if (producer is None or producer.cancellation_status and (
+                not requirement or requirement.kind != "status")
+                or task.root_task_id != producer_task.root_task_id
+                or task.root_task_id != self.subscription.scope.root_task_id):
             return ""
+        actor = self.registry.agents.get(task.owner_agent_id) if self.registry is not None else None
+        if requirement and requirement.kind == "status" and requirement.operation_id and not requirement.job_id:
+            undispatched = f"tool-not-dispatched:{source}:{producer.attempt_generation}:{requirement.operation_id}"
+            event = self.hub.subscribed_event(self.subscription.subscriber_id, undispatched)
+            if (event and undispatched not in excluded and (not event_id or event_id == undispatched) and undispatched_matches(event, requirement)
+                    and event["attempt_id"] == producer.attempt_id
+                    and event["owner"] == producer_task.owner_agent_id
+                    and requirement.tool not in task.forbidden_tools
+                    and (not task.allowed_tools or requirement.tool in task.allowed_tools)
+                    and (not actor or not actor.allowed_tools or requirement.tool in actor.allowed_tools)):
+                return undispatched
+        from mana_agent.tool_runtime.providers import builtin_tools
+
         receipts = ToolQueueStore(self.hub.db)
-        for event in reversed(self.candidates.get(source, ())):
-            if (event["attempt_id"], event["attempt_generation"]) != (producer.attempt_id, producer.attempt_generation):
-                continue
-            saved = receipts.retained_observation(event["job_id"], root_task_id=self.subscription.scope.root_task_id)
-            if saved is None:
-                continue
-            request, result, sharing = saved
+        binding = builtin_tools().resolve(requirement.tool) if requirement else None
+        for event, request, result, sharing in receipts.observation_events(
+            root_task_id=task.root_task_id, producer=source, generation=producer.attempt_generation,
+            tool=requirement.tool if requirement else "", tool_identity=binding.identity if binding else "",
+            job_id=requirement.job_id if requirement else "", operation_id=requirement.operation_id if requirement else "",
+            query=requirement.query if requirement else "",
+        ):
             name = request["tool_name"]
-            if (name in task.forbidden_tools
-                    or task.allowed_tools and name not in task.allowed_tools
-                    or result["status"] != "success"):
+            if (event["event_id"] in excluded or event_id and event["event_id"] != event_id
+                    or not receipt_matches_event(event, request, result)
+                    or request["attempt_id"] != producer.attempt_id or request["workspace_root"] != str(self.root)
+                    or name in task.forbidden_tools or task.allowed_tools and name not in task.allowed_tools
+                    or name in producer_task.forbidden_tools
+                    or producer_task.allowed_tools and name not in producer_task.allowed_tools
+                    or request["requested_by_agent_id"] not in {
+                        producer_task.owner_agent_id, *producer_task.assigned_agent_ids, *producer_task.assigned_subagent_ids,
+                    }
+                    or actor and actor.allowed_tools and name not in actor.allowed_tools
+                    or self.hub.subscribed_event(self.subscription.subscriber_id, event["event_id"]) is None):
                 continue
-            if sharing.get("projection") and sharing.get("facts"):
+            if requirement and not requirement.matches(event, request, result, sharing):
+                continue
+            registration = observation_registration(name, request)
+            if registration and (registration.identity != request["tool_identity"]
+                                 or registration.revision != request["registration_revision"]
+                                 or request["invocation_mode"] not in registration.modes):
+                continue
+            if requirement and requirement.kind == "status":
                 return event["event_id"]
-            if (sharing.get("source_versions") and result.get("output_references", {}).get("result")
-                    and sharing["source_versions"] == literal_source_versions(self.root, name, sharing["arguments"])):
+            if not requirement and result["status"] != "success":
+                continue
+            if facts := sharing.get("facts"):
+                if sharing.get("projection"):
+                    if registration and not set(facts) <= set(registration.broadcast_fields):
+                        continue
+                    if not sharing.get("source_versions") or versions_are_current(
+                        self.root, registration, sharing, repository_root=self.hub.root,
+                    ):
+                        return event["event_id"]
+                elif requirement:
+                    if requirement.kind == "git" and not (registration and versions_are_current(
+                        self.root, registration, sharing, repository_root=self.hub.root,
+                    )):
+                        continue
+                    if requirement.kind == "command" and not facts.get("command_inputs"):
+                        continue
+                    projected = current_receipt_facts(self.root, self.supervisor, request, result, facts)
+                    if projected is not None and set(requirement.required_fields) <= projected.keys():
+                        return event["event_id"]
+            elif (registration and result["status"] == "success" and result.get("trace_complete")
+                    and result.get("output_references", {}).get("result")
+                    and versions_are_current(self.root, registration, sharing, repository_root=self.hub.root)):
                 return event["event_id"]
         return ""
+
+
+def undispatched_matches(event, requirement):
+    outcome = {"rejected": "denied", "blocked": "waiting_approval"}.get(event["status"], event["status"])
+    return (requirement.kind == "status" and not requirement.job_id
+            and requirement.operation_id == event["correlation_id"]
+            and requirement.tool == event["payload"].get("tool") and requirement.outcome == outcome)
+
+
+def observation_registration(name, request):
+    from mana_agent.coding.adaptive import verification_registration
+    from mana_agent.coding.models import ISOLATED_CHECK_TOOL
+    from mana_agent.tool_runtime.providers import builtin_tools
+
+    if name == ISOLATED_CHECK_TOOL and request["registration_revision"] == "1-snapshot":
+        return verification_registration(read_only=True)
+    return builtin_tools().resolve(name)
+
+
+def receipt_matches_event(event, request, result):
+    return (
+        (request["task_id"], request["attempt_id"], request["attempt_generation"], request["tool_call_id"])
+        == (event["task_id"], event["attempt_id"], event["attempt_generation"], event["correlation_id"])
+        and request["requested_by_agent_id"] == event["owner"]
+        and request["decision_id"] == event["causation_id"]
+        and result["status"] == event["status"]
+    )
+
+
+def result_artifact_ranges(result):
+    """Return the recorded fragments and the contiguous spans they cover."""
+    fragments, spans = [], []
+    references = result.get("output_references", {}).get("result", ())
+    for reference in references:
+        start = reference["offset"]
+        end = start + reference["length"]
+        if (not reference.get("reference") or start < 0 or end <= start
+                or fragments and start < fragments[-1][1]):
+            continue
+        fragments.append((start, end, reference["reference"], reference["bytes"]))
+        if spans and spans[-1][1] == start:
+            spans[-1][1] = end
+        else:
+            spans.append([start, end])
+    complete = bool(result.get("trace_complete") and len(fragments) == len(references)
+                    and len(spans) == 1 and spans[0][0] == 0)
+    return fragments, spans, complete
+
+
+def read_result_fragments(fragments, *, session_id, repository_id, workspace_id, offset, end):
+    from mana_agent.context_cost.artifact_store import ArtifactAccessError, ContextArtifactStore
+
+    artifacts = ContextArtifactStore()
+    parts = []
+    cursor = offset
+    try:
+        for start, stop, ref, _ in fragments:
+            if stop <= cursor or start >= end:
+                continue
+            if start > cursor:
+                return None
+            content, kind = artifacts.verified_content(
+                ref, session_id=session_id, repository_id=repository_id, workspace_id=workspace_id,
+            )
+            if kind != "execution/result" or len(content) != stop - start:
+                return None
+            parts.append(content[cursor - start:min(end, stop) - start])
+            cursor = min(end, stop)
+        return "".join(parts) if cursor == end else None
+    except (ArtifactAccessError, FileNotFoundError, ValueError):
+        return None
 
 
 class NativeObservationInbox:
@@ -259,15 +676,17 @@ class NativeObservationInbox:
         self.hub.unsubscribe(self.subscription.subscriber_id)
         self.hub.unregister_identity(self.subscription.agent_id)
 
-    def take(self, event_id: str) -> dict | None:
+    def take(self, event_id: str, requirement=None, *, producer="") -> dict | None:
         event = self.hub.subscribed_event(self.subscription.subscriber_id, event_id)
         if event is None or not self.runner.observation_authority_is_current():
             return None
-        if event["sequence"] <= self.cursor or event["sequence"] in self.waited:
+        if producer and event["task_id"] != producer:
             return None
-        observation = self._read(event)
-        if observation and ("result" in observation or observation.get("complete_result_retained")
-                            or observation.get("registered_projection")):
+        # Admission revalidates even when this receipt was previously delivered.
+        if not producer and (event["sequence"] <= self.cursor or event["sequence"] in self.waited):
+            return None
+        observation = self._read(event, requirement=requirement)
+        if actionable_observation(observation, requirement):
             self.waited.add(event["sequence"])
             return observation
         return None
@@ -291,7 +710,8 @@ class NativeObservationInbox:
         if not isinstance(previous, dict) or current is None:
             return False
         return all(previous[key] == current.get(key) for key in (
-            "result", "registered_projection", "receipt_facts", "source_versions", "complete_result_retained",
+            "result", "registered_projection", "receipt_facts", "evidence_projection",
+            "source_versions", "complete_result_retained",
         ) if key in previous)
 
     def drain(self, *, limit: int = 4):
@@ -316,17 +736,35 @@ class NativeObservationInbox:
             self.cursor = page["cursor"]
             self.waited = {sequence for sequence in self.waited if sequence > self.cursor}
 
-    async def wait_for_source(self, *, tool: str, path: str, cancelled: asyncio.Event) -> dict:
+    async def wait_for_source(self, *, cancelled: asyncio.Event, tool: str = "", path: str = "",
+                              observation: dict | None = None) -> dict:
+        from mana_agent.coding.observation_requirements import ObservationRequirement
         from mana_agent.execution_supervisor.models import ExecutionState
         from mana_agent.tools.repository import normalize_discovery_path, selected_file_versions
 
-        try:
-            path = normalize_discovery_path(path)
-        except ValueError:
-            return {"ok": False, "error_code": "OBSERVATION_SCOPE_UNAVAILABLE", "executed": 0}
-        if (tool not in SOURCE_OBSERVATION_TOOLS or not self.dispatcher.is_tool_allowed(tool)
-                or not self._status_allowed(tool) or not selected_file_versions(self.dispatcher.repo_root, [path])):
-            return {"ok": False, "error_code": "OBSERVATION_SCOPE_UNAVAILABLE", "executed": 0}
+        producer_id = ""
+        requirement = None
+        unavailable = {"ok": False, "error_code": "OBSERVATION_SCOPE_UNAVAILABLE", "executed": 0}
+        if observation is not None:
+            if tool or path:
+                return unavailable
+            try:
+                requirement = ObservationRequirement.model_validate(observation)
+            except ValueError:
+                return unavailable
+            siblings = self.runner.authority.taskboard.list_tasks(parent_task_id=self.activity.parent_task_id)
+            producer_id = next((sibling.task_id for sibling in siblings
+                                if sibling.decomposition_local_id == f"adaptive-coding-{requirement.producer}"), "")
+            if not producer_id or producer_id == self.activity.task_id:
+                return unavailable
+        else:
+            try:
+                path = normalize_discovery_path(path)
+            except ValueError:
+                return unavailable
+            if (tool not in SOURCE_OBSERVATION_TOOLS or not self.dispatcher.is_tool_allowed(tool)
+                    or not self._status_allowed(tool) or not selected_file_versions(self.dispatcher.repo_root, [path])):
+                return unavailable
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 30
         signal = asyncio.Event()
@@ -346,7 +784,7 @@ class NativeObservationInbox:
 
         self.hub.subscribe(wake_subscription, committed)
         cancel_wait = asyncio.create_task(cancelled.wait())
-        cursor = self.cursor
+        cursor = 0 if requirement else self.cursor
         try:
             while self.runner.observation_authority_is_current():
                 if cancelled.is_set():
@@ -358,12 +796,14 @@ class NativeObservationInbox:
                         after=cursor, limit=64, topic="tool.result",
                     )
                     for event in page["events"]:
-                        if (event["sequence"] in self.waited or event["event_type"] != "tool.settled"
-                                or event["task_id"] == self.activity.task_id or event["status"] != "success"):
+                        if requirement:
+                            if event["task_id"] != producer_id:
+                                continue
+                        elif (event["sequence"] in self.waited or event["event_type"] != "tool.settled"
+                              or event["task_id"] == self.activity.task_id or event["status"] != "success"):
                             continue
-                        observation = self._read(event, tool=tool, path=path)
-                        if observation is not None and ("result" in observation
-                                                        or observation.get("complete_result_retained")):
+                        observation = self._read(event, tool=tool, path=path, requirement=requirement)
+                        if actionable_observation(observation, requirement):
                             self.waited.add(event["sequence"])
                             return {"ok": True, "executed": 0, "observation": observation}
                     if page["cursor"] == cursor:
@@ -374,6 +814,7 @@ class NativeObservationInbox:
                 siblings = self.runner.authority.taskboard.list_tasks(parent_task_id=self.activity.parent_task_id)
                 pending = any(
                     sibling.task_id != self.activity.task_id
+                    and (not producer_id or sibling.task_id == producer_id)
                     and sibling.root_task_id == self.activity.root_task_id and sibling.coding_assignment
                     and self.activity.task_id not in sibling.depends_on
                     and (record := self.activity.supervisor.store.get_task_or_none(sibling.task_id)) is not None
@@ -412,14 +853,16 @@ class NativeObservationInbox:
         return {"ok": False, "error_code": "OBSERVATION_PAGE_UNAVAILABLE",
                 "error": "This assignment has no current authorized result page for that observation."}
 
-    def _read(self, event: dict, *, tool: str = "", path: str = "", page: tuple[int, int] | None = None) -> dict | None:
-        from mana_agent.context_cost.artifact_store import ArtifactAccessError, ContextArtifactStore
+    def _read(self, event: dict, *, tool: str = "", path: str = "", page: tuple[int, int] | None = None,
+              requirement=None) -> dict | None:
         from mana_agent.repository_evidence.observations import exact_source_rows
         from mana_agent.repository_evidence.tool_queue import ToolQueueStore
 
         if event["task_id"] == self.activity.task_id:
             return None
         if event["event_type"] == "tool.not_dispatched":
+            if requirement and not undispatched_matches(event, requirement):
+                return None
             name = event["payload"].get("tool")
             if not name or not self.dispatcher.is_tool_allowed(name):
                 return None
@@ -428,7 +871,8 @@ class NativeObservationInbox:
             producer = self.activity.supervisor.store.get_task_or_none(event["task_id"])
             producer_task = self.runner.authority.taskboard.store.repository.get_task_or_none(event["task_id"])
             if (producer is None or producer.attempt_id != event["attempt_id"]
-                    or producer.attempt_generation != event["attempt_generation"] or producer.cancellation_status
+                    or producer.attempt_generation != event["attempt_generation"]
+                    or producer.cancellation_status and not (requirement and requirement.kind == "status")
                     or producer_task is None or producer_task.root_task_id != self.activity.root_task_id
                     or event["owner"] not in {producer_task.owner_agent_id, *producer_task.assigned_agent_ids,
                                               *producer_task.assigned_subagent_ids}
@@ -443,105 +887,117 @@ class NativeObservationInbox:
             return None
         request, result, sharing = durable
         name = request["tool_name"]
-        if tool and (name != tool or path not in sharing.get("source_versions", {})):
+        if tool and (name != tool or path not in (
+            sharing.get("selector", {}).get("paths") or sharing.get("source_versions", {})
+        )):
             return None
-        if ((request["task_id"], request["attempt_id"], request["attempt_generation"], request["tool_call_id"]) !=
-                (event["task_id"], event["attempt_id"], event["attempt_generation"], event["correlation_id"])
-                or request["requested_by_agent_id"] != event["owner"]
-                or request["decision_id"] != event["causation_id"]
+        if (not receipt_matches_event(event, request, result)
                 or request["root_task_id"] != self.activity.root_task_id
-                or not self.dispatcher.is_tool_allowed(name)
+                or not (self.dispatcher.is_tool_allowed(name) or "facts" in sharing)
                 or request["workspace_root"] != str(self.dispatcher.repo_root)
-                or event["status"] != result["status"]
-                or not self.runner.producer_observation_is_current(request)):
+                or not self.runner.producer_observation_is_current(
+                    request, status_only=bool(requirement and requirement.kind == "status"),
+                )):
             return None
-        if not sharing:
+        if requirement and not requirement.matches(event, request, result, sharing):
+            return None
+        if "arguments" not in sharing or requirement and requirement.kind == "status":
             return self._status(event, request, result)
+        registration = self.runner.authority.registrations.get(name)
         if "facts" in sharing:
-            if page is not None or not self._status_allowed(name):
+            if page is not None:
                 return None
             try:
-                self.runner.validate_observation_recipient(request, sharing["arguments"], source_content=False)
+                registration = self.runner.validate_receipt_recipient(request, sharing)
             except (OSError, ValueError):
                 return None
-            base = self._status(event, request, result, validated=True, reason="scoped_receipt_facts")
-            if base is None:
+            if self.hub.subscribed_event(self.subscription.subscriber_id, event["event_id"]) is None:
                 return None
-            registration = self.runner.authority.registrations[name]
+            base = {"event_id": event["event_id"], "tool": name, "producer_task_id": event["task_id"],
+                    "operation_id": result["operation_id"], "status": result["status"]}
+            if sharing.get("source_versions") and not versions_are_current(
+                self.dispatcher.repo_root, registration, sharing, repository_root=self.runner.authority.workspace.repository_path,
+            ):
+                return None
+            if requirement and (
+                requirement.kind == "git" and not sharing.get("source_versions")
+                or requirement.kind == "command" and not sharing["facts"].get("command_inputs")
+            ):
+                return None
             if sharing.get("projection") and set(sharing["facts"]) <= set(registration.broadcast_fields):
-                return {**base, "registered_projection": sharing["facts"], "result_available": True}
+                return {**base, "registered_projection": sharing["facts"], "result_available": True, "historical": False}
             if not sharing.get("projection"):
                 facts = current_receipt_facts(
                     self.dispatcher.repo_root, self.activity.supervisor, request, result, sharing["facts"],
                 )
-                if facts is not None:
-                    return {**base, "receipt_facts": facts}
+                if facts is not None and (not requirement or set(requirement.required_fields) <= facts.keys()):
+                    historical = (registration.observation_policy == "command"
+                                  and not (sharing["facts"].get("command_inputs") or facts.get("changes")))
+                    return {**base, "receipt_facts": facts, "result_available": True, "historical": historical}
             return None
-        if sharing["source_versions"] != literal_source_versions(self.dispatcher.repo_root, name, sharing["arguments"]):
+        if registration is None or not versions_are_current(
+            self.dispatcher.repo_root, registration, sharing, repository_root=self.runner.authority.workspace.repository_path,
+        ):
             return None
         try:
             self.runner.validate_observation_recipient(request, sharing["arguments"])
+            self.runner.validate_source_projection_scope(request, sharing)
         except (OSError, ValueError):
             return None
         if result["status"] != "success":
             return self._status(event, request, result, validated=True)
-        references = result.get("output_references", {}).get("result", ())
-        ranges = []
-        retained = total_bytes = 0
-        for reference in references:
-            if not reference.get("reference") or reference["offset"] != retained:
-                break
-            length = reference["length"]
-            ranges.append((retained, retained + length, reference["reference"]))
-            retained += length
-            total_bytes += reference["bytes"]
-        if not ranges:
+        fragments, spans, complete = result_artifact_ranges(result)
+        if not spans:
             return self._status(event, request, result, validated=True, reason="missing_result_reference")
-        complete = len(ranges) == len(references) and result.get("trace_complete") is True
+        retained = spans[-1][1]
+        total_bytes = sum(fragment[3] for fragment in fragments)
+        missing = [[start, end] for start, end in zip([0, *(span[1] for span in spans)], [span[0] for span in spans])
+                   if start < end]
+        if not complete:
+            missing.append([retained, None])
         base = {"event_id": event["event_id"], "tool": name, "producer_task_id": event["task_id"],
-                "operation_id": result["operation_id"], "source_versions": sharing["source_versions"]}
+                "operation_id": result["operation_id"],
+                "source_versions": sharing.get("evidence_versions") or sharing.get("source_versions", {})}
         if parent := request.get("parent_operation_id"):
             base["parent_operation_id"] = parent
+        if projection := sharing.get("evidence_projection"):
+            base["evidence_projection"] = projection
         if page is None and (not complete or total_bytes > INLINE_SOURCE_BYTES):
             return {**base, "status": result["status"], "result_available": False, "page_available": True,
-                    "complete_result_retained": complete, "retained_characters": retained,
+                    "complete_result_retained": complete, "retained_characters": sum(end - start for start, end in spans),
+                    "available_character_ranges": spans, "missing_character_ranges": missing,
                     "availability_reason": ("retained_result_outside_inline_limit" if complete
                                             else "incomplete_retained_result"),
-                    "retrieval": {"tool": "context_read_artifact", "observation_event_id": event["event_id"]}}
+                    "retrieval": {"tool": "context_read_artifact", "observation_event_id": event["event_id"],
+                                  "offset": spans[0][0]}}
         offset, limit = page if page is not None else (0, retained)
-        end = min(retained, offset + limit)
-        if offset > retained:
+        span = next((span for span in spans if span[0] <= offset < span[1]), None)
+        if span is None or limit <= 0:
             return None
-        try:
-            store = ContextArtifactStore()
-            pieces = []
-            for start, stop, reference in ranges:
-                if stop <= offset or start >= end:
-                    continue
-                fragment, kind = store.verified_content(
-                    reference, session_id=self.activity.conversation_id,
-                    repository_id=self.activity.repository_id, workspace_id=self.runner.workspace_id,
-                )
-                if kind != "execution/result" or len(fragment) != stop - start:
-                    return None
-                pieces.append(fragment[max(0, offset - start):end - start])
-            raw = "".join(pieces)
-        except (ArtifactAccessError, FileNotFoundError, ValueError):
-            return None
-        if len(raw) != end - offset:
+        end = min(span[1], offset + limit)
+        raw = read_result_fragments(
+            fragments, session_id=self.activity.conversation_id, repository_id=self.activity.repository_id,
+            workspace_id=self.runner.workspace_id, offset=offset, end=end,
+        )
+        if raw is None:
             return None
         if self.hub.subscribed_event(self.subscription.subscriber_id, event["event_id"]) is None:
             return None
-        if not self.runner.producer_observation_is_current(request) or sharing["source_versions"] != literal_source_versions(
-                self.dispatcher.repo_root, name, sharing["arguments"]):
+        if (not self.runner.producer_observation_is_current(request)
+                or not versions_are_current(
+                self.dispatcher.repo_root, registration, sharing, repository_root=self.runner.authority.workspace.repository_path,
+            )):
             return None
         try:
             self.runner.validate_observation_recipient(request, sharing["arguments"])
+            self.runner.validate_source_projection_scope(request, sharing)
         except (OSError, ValueError):
             return None
         if page is not None:
             return {**base, "result_page": raw, "offset": offset,
-                    "next_offset": end if end < retained else None, "total_characters": retained if complete else None,
+                    "next_offset": end if end < span[1] else next((start for start, _ in spans if start >= end), None),
+                    "total_characters": retained if complete else None, "available_character_ranges": spans,
+                    "missing_character_ranges": missing,
                     "complete_result_retained": complete, "result_format": "partial_json"}
         try:
             result_body = json.loads(raw)
@@ -552,9 +1008,11 @@ class NativeObservationInbox:
         for row in exact_source_rows(name, result_body):
             self.dispatcher._remember_shared_source(
                 row, tool_name=name, publish=False,
-                observation={"artifact_ref": ranges[0][2] if len(ranges) == 1 else "",
+                observation={"artifact_ref": fragments[0][2] if len(fragments) == 1 else "",
                              "operation_id": result["operation_id"]},
             )
+        if requirement and not set(requirement.required_fields) <= result_body.keys():
+            return None
         return {**base, "result": result_body}
 
     def _status(self, event, request, result, *, validated=False, reason="historical_status_only"):

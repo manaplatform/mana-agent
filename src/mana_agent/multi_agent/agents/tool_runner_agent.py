@@ -344,6 +344,10 @@ class RunningOperation:
             with context.publication():
                 pass
 
+    def snapshot_lock(self):
+        """Serialize acquisition of a private source snapshot with ToolRunner writes."""
+        return _LOCKS.workspace_lock(self.request.workspace_root, validate=self.validate_live)
+
     @contextmanager
     def scope(self) -> Iterator[None]:
         token = _ACTIVE.set(self)
@@ -639,14 +643,14 @@ class ToolRunnerAgent:
         except (StaleLeaseError, PermissionError, KeyError, ValueError):
             return False
 
-    def producer_observation_is_current(self, request: dict[str, Any]) -> bool:
+    def producer_observation_is_current(self, request: dict[str, Any], *, status_only=False) -> bool:
         authority = self.authority
         context = authority.activity
         if context is None or context.supervisor is None:
             return False
         record = context.supervisor.store.get_task_or_none(request["task_id"])
         if (record is None or record.attempt_id != request["attempt_id"]
-                or record.attempt_generation != request["attempt_generation"] or record.cancellation_status):
+                or record.attempt_generation != request["attempt_generation"] or record.cancellation_status and not status_only):
             return False
         task = authority.taskboard.store.repository.get_task_or_none(request["task_id"])
         actor = request["requested_by_agent_id"]
@@ -668,6 +672,71 @@ class ToolRunnerAgent:
         policy = self._validate_request(request)
         if source_content and (not policy.repository or policy.effect != "read_only"):
             raise ExecutionAuthorityError("Observation is outside the permitted source read capabilities")
+
+    def validate_source_projection_scope(self, request, sharing) -> None:
+        """Mirror the structural reader's effective scope when reusing its result."""
+        from mana_agent.coding.read_share import path_authorized
+
+        if request["tool_name"] not in {"read_symbol", "find_symbols", "navigate_symbol", "call_graph",
+                                        "retrieve_repository_evidence"}:
+            return
+        scope = self.authority.coding_assignment.get("allowed_scope") or ()
+        if not scope or "." in scope:
+            return
+        arguments = sharing["arguments"]
+        selected = arguments.get("paths") or ([arguments["path"]] if arguments.get("path") else [])
+        if request["tool_name"] == "retrieve_repository_evidence" and arguments.get("mode") == "exact_path":
+            selected = [arguments["query"]]
+        anchors = sharing.get("evidence_versions") or ()
+        if not selected or not all(path_authorized(path, scope) for path in [*selected, *anchors]):
+            raise ExecutionAuthorityError("Shared source exceeds the effective assignment scope")
+
+    def validate_receipt_recipient(self, request, sharing):
+        """Admit bounded repository facts using the recipient's current read authority."""
+        from mana_agent.coding.adaptive import verification_registration
+        from mana_agent.repository_evidence.models import relative_source
+        from mana_agent.tool_runtime.providers import builtin_tools
+
+        name = request["tool_name"]
+        facts = sharing["facts"]
+        authority = self.authority
+        registration = authority.registrations.get(name)
+        if registration and registration.revision == request["registration_revision"] and (
+            authority.workspace.sandbox != "readOnly" or registration.effect == "read_only"
+        ):
+            if registration.observation_policy not in {"mutation", "command", "verification"}:
+                self.validate_observation_recipient(request, sharing["arguments"], source_content=False)
+                return registration
+        registration = builtin_tools().resolve(name)
+        if request["registration_revision"] == "1-snapshot" and name == ISOLATED_CHECK_TOOL:
+            registration = verification_registration(read_only=True)
+        if (registration is None or registration.identity != request["tool_identity"]
+                or registration.revision != request["registration_revision"]
+                or request["invocation_mode"] not in registration.modes
+                or registration.observation_policy not in {"mutation", "command", "verification"}
+                or not self.observation_authority_is_current()):
+            raise ExecutionAuthorityError("The producer's receipt binding is unavailable")
+        task = authority.taskboard.get_task(authority.task_id)
+        actor = authority.registry.agents[authority.actor_id]
+        if (name in task.forbidden_tools or task.allowed_tools and name not in task.allowed_tools
+                or actor.allowed_tools and name not in actor.allowed_tools):
+            raise ExecutionAuthorityError("Receipt is outside the recipient's capability scope")
+        paths = set(facts.get("verification_inputs") or facts.get("command_inputs") or ())
+        paths.update(path for row in facts.get("changes", ()) for key in ("path", "old_path") if (path := row.get(key)))
+        root = authority.workspace.worktree_path
+        if not paths:
+            # A command with no safe source binding can only be inspected by
+            # an assignment with the command's own permission.
+            self.validate_observation_recipient(request, sharing["arguments"], source_content=False)
+            return registration
+        for path in paths:
+            path = relative_source(path)
+            if (root / path).resolve() != root / path:
+                raise ExecutionAuthorityError("Receipt input is outside the canonical checkout")
+            read = self.request("read_file", {"path": path},
+                                call_id=request["tool_call_id"], decision_id=request["decision_id"])
+            self._validate_request(read)
+        return registration
 
     def submit_job(self, request: ToolOperationRequest) -> str:
         """Register authorized work before it competes for a worker."""
@@ -701,7 +770,8 @@ class ToolRunnerAgent:
         supervisor = self.authority.activity.supervisor
         if (supervisor is None or previous["root_task_id"] != request.root_task_id
                 or previous["workspace_root"] != request.workspace_root
-                or previous["tool_name"] != request.tool_name):
+                or previous["tool_identity"] != request.tool_identity
+                or previous["registration_revision"] != request.registration_revision):
             return False
         attempt = supervisor.store.get_attempt(previous["attempt_id"])
         task = supervisor.store.get_task_or_none(previous["task_id"])
@@ -732,21 +802,24 @@ class ToolRunnerAgent:
 
     def shared_read_key(self, request: ToolOperationRequest, *, output_bytes: int) -> str:
         """Use the effective binding, excluding the caller's retry and attempt identities."""
-        from mana_agent.coding.runtime_observations import SOURCE_OBSERVATION_TOOLS, literal_source_versions
+        from mana_agent.coding.runtime_observations import equivalent_read_arguments, observation_input_versions
         from mana_agent.human_inbox.models import canonical_digest
         from mana_agent.tool_runtime.providers import builtin_tools
 
         authority = self.authority
         context = authority.activity
+        registration = authority.registrations.get(request.tool_name)
         if (not context or not context.broadcast_hub or not context.supervisor or not authority.taskboard
                 or not context.conversation_id or not context.repository_id
-                or request.tool_name not in SOURCE_OBSERVATION_TOOLS
-                or authority.registrations.get(request.tool_name) is not builtin_tools().resolve(request.tool_name)):
+                or registration is None or (registration is not builtin_tools().resolve(request.tool_name)
+                                            and not registration.observation_input_fields)):
             return ""
         self._validate_request(request)
         if not self.observation_authority_is_current():
             return ""
-        versions = literal_source_versions(Path(request.workspace_root), request.tool_name, request.arguments)
+        versions = observation_input_versions(
+            Path(request.workspace_root), registration, request.arguments, repository_root=authority.workspace.repository_path,
+        )
         if not versions:
             return ""
         task = authority.taskboard.get_task(request.task_id)
@@ -754,48 +827,63 @@ class ToolRunnerAgent:
         return canonical_digest([
             authority.taskboard.store.db.workspace_id, context.repository_id, context.conversation_id,
             request.root_task_id, request.workspace_root, authority.workspace.sandbox, "working_tree",
-            request.tool_identity, request.registration_revision, request.invocation_mode, request.arguments,
+            request.tool_identity, request.registration_revision, request.invocation_mode,
+            equivalent_read_arguments(registration, request.arguments),
             versions, output_bytes, sorted(authority.coding_assignment.get("allowed_scope") or ()),
             sorted(task.allowed_tools or ()), sorted(task.forbidden_tools or ()), sorted(actor.allowed_tools or ()),
             sorted(str(value) for value in actor.capabilities), _protected_text(authority),
         ])
 
-    def consume_joined_read(self, request: ToolOperationRequest, producer: str) -> dict:
-        from mana_agent.coding.runtime_observations import literal_source_versions
-        from mana_agent.context_cost.artifact_store import ArtifactAccessError, ContextArtifactStore
+    def consume_joined_read(self, request: ToolOperationRequest, producer: str, *, read_key: str, output_bytes: int):
+        from mana_agent.coding.runtime_observations import (
+            equivalent_read_arguments, read_result_fragments, result_artifact_ranges, versions_are_current,
+        )
         from mana_agent.repository_evidence.tool_queue import ToolQueueStore
 
         context = self.authority.activity
-        receipt = ToolQueueStore(self.authority.taskboard.store.db).retained_observation(
-            producer, root_task_id=request.root_task_id,
-        )
+        store = ToolQueueStore(self.authority.taskboard.store.db)
         unavailable = {"ok": False, "executed": 0, "error_code": "SHARED_READ_UNAVAILABLE",
                        "error": "The producer has no current authorized complete result. Reconcile its receipt."}
-        if not receipt:
+        origin_state = store.shared_read_status(producer, root_task_id=request.root_task_id)
+        if origin_state and origin_state[1] in {"ready", "claimed", "running"}:
             return unavailable
+        # A settled or retired read can be performed independently when its
+        # receipt is unusable. Never start a duplicate while its producer runs.
+        receipt = store.retained_observation(producer, root_task_id=request.root_task_id)
+        if not receipt or self.shared_read_key(request, output_bytes=output_bytes) != read_key:
+            return None
         origin, result, sharing = receipt
-        refs = result.get("output_references", {}).get("result", [])
-        if (not sharing.get("source_versions") or result["status"] != "success" or not result.get("trace_complete") or len(refs) != 1
-                or not refs[0].get("reference") or origin["workspace_root"] != request.workspace_root
-                or origin["tool_name"] != request.tool_name or sharing.get("arguments") != request.arguments
+        fragments, spans, complete = result_artifact_ranges(result)
+        registration = self.authority.registrations[request.tool_name]
+        if (not sharing.get("source_versions") or result["status"] != "success" or not complete
+                or origin["workspace_root"] != request.workspace_root
+                or origin["tool_identity"] != request.tool_identity
+                or origin["registration_revision"] != request.registration_revision
+                or equivalent_read_arguments(registration, sharing["arguments"]) != equivalent_read_arguments(
+                    registration, request.arguments,
+                )
                 or not self.producer_observation_is_current(origin)):
-            return unavailable
+            return None
         try:
-            self.validate_observation_recipient(origin, request.arguments)
-            body, content_type = ContextArtifactStore().verified_content(
-                refs[0]["reference"], session_id=context.conversation_id,
-                repository_id=context.repository_id, workspace_id=self.workspace_id,
+            self.validate_observation_recipient({**origin, "tool_name": request.tool_name}, request.arguments)
+            self.validate_source_projection_scope(origin, sharing)
+            body = read_result_fragments(
+                fragments, session_id=context.conversation_id, repository_id=context.repository_id,
+                workspace_id=self.workspace_id, offset=0, end=spans[0][1],
             )
-            raw = json.loads(body)
-            if (content_type != "execution/result" or not isinstance(raw, dict) or not raw.get("ok")
+            raw = json.loads(body) if body is not None else None
+            if (not isinstance(raw, dict) or not raw.get("ok")
                     or raw.get("truncated") or not self.producer_observation_is_current(origin)
-                    or sharing["source_versions"] != literal_source_versions(
-                        Path(request.workspace_root), request.tool_name, request.arguments)):
-                return unavailable
-            self.validate_observation_recipient(origin, request.arguments)
-        except (ArtifactAccessError, OSError, ValueError):
-            return unavailable
-        return {**raw, "reused": True, "cache_hit": True, "joined_inflight": True, "executed": 0}
+                    or not versions_are_current(Path(request.workspace_root),
+                                                self.authority.registrations[request.tool_name], sharing,
+                                                repository_root=self.authority.workspace.repository_path)):
+                return None
+            self.validate_observation_recipient({**origin, "tool_name": request.tool_name}, request.arguments)
+        except (OSError, ValueError):
+            return None
+        retained = store.is_retained_read_join(request)
+        return {**raw, "reused": True, "cache_hit": True, "joined_inflight": not retained,
+                "retained_read_reuse": retained, "executed": 0}
 
     def watch_joined_read(self, request: ToolOperationRequest, producer: str, ready):
         """Wait on the existing cross-process journal without holding a tool worker."""
@@ -1000,7 +1088,11 @@ class ToolRunnerAgent:
                  *, queued: bool = False) -> ToolOperationResult:
         from mana_agent.execution_supervisor.models import ActionRequestState, SideEffectClassification
         request, context = operation.request, self.authority.activity
-        observe_mutations = policy.effect == "mutation" or (
+        from mana_agent.coding.supervision import SUBMIT_CODING_FOLLOWUP
+
+        observe_mutations = (
+            policy.effect == "mutation" and request.tool_name != SUBMIT_CODING_FOLLOWUP
+        ) or (
             policy.effect == "command" and (
                 not _is_read_only_observation(request.tool_name, request.arguments)
                 or _is_read_only_search_command(request.tool_name, request.arguments)
@@ -1012,7 +1104,7 @@ class ToolRunnerAgent:
         registration = self.authority.registrations.get(request.tool_name)
         if (context is not None and context.broadcast_hub is not None and registration is not None
                 and (policy.repository or registration.broadcast_fields)):
-            from mana_agent.coding.runtime_observations import literal_source_versions
+            from mana_agent.coding.runtime_observations import observation_input_versions
             from mana_agent.utils.redaction import redact_secrets
 
             candidate = json.dumps(request.arguments, ensure_ascii=False, sort_keys=True)
@@ -1021,7 +1113,9 @@ class ToolRunnerAgent:
             if candidate == clean:
                 share_args = request.arguments
                 if policy.repository and policy.effect == "read_only":
-                    source_before = literal_source_versions(root, request.tool_name, share_args)
+                    source_before = observation_input_versions(
+                        root, registration, share_args, repository_root=self.authority.workspace.repository_path,
+                    )
         source_candidates = policy.repository and policy.effect == "command" and (root / ".git").exists()
         before = FileSnapshot()
         baseline_error = None
@@ -1255,27 +1349,27 @@ class ToolRunnerAgent:
         result.result["mutations"] = _public_value([m.model_dump() for m in mutations], operation.protected)
         broadcast_hub = context.broadcast_hub if context else None
         if queue_store is not None and request.tool_name != "retrieve_repository_evidence":
-            sharing = None
-            if (source_before
-                    and source_before == literal_source_versions(root, request.tool_name, share_args)):
-                sharing = {"arguments": share_args, "source_versions": source_before}
-            elif share_args is not None and registration is not None:
-                from mana_agent.coding.runtime_observations import receipt_facts
+            from mana_agent.coding.runtime_observations import settlement_sharing
 
-                facts = receipt_facts(registration, result, public_result, arguments=share_args,
-                                      action_id=action.action_id if action else "")
-                if facts:
-                    sharing = {"arguments": share_args, "facts": facts,
-                               "projection": bool(registration.broadcast_fields)}
+            command_inputs = None
+            if (policy.effect == "command" and 0 < len(after) <= 128 and before.complete and after.complete
+                    and not mutations and all(stamp is not None for stamp in after.values())):
+                command_inputs = {path: stamp.sha256 for path, stamp in after.items()}
+            sharing = settlement_sharing(
+                root, registration, result, public_result, share_args, source_before,
+                action_id=action.action_id if action else "", repository_root=self.authority.workspace.repository_path,
+                command_inputs=command_inputs,
+            )
             with context.publication() if context else nullcontext():
                 published = queue_store.finish_operation(operation_key, result, broadcast_hub=broadcast_hub, sharing=sharing)
-            if published is not None and published.event_type == "tool.settled" and sharing and sharing.get("source_versions"):
+            if published is not None and published.event_type == "tool.settled":
                 from mana_agent.services.activity_context import emit_activity
 
                 emit_activity("tool.receipt_committed", title="Repository observation committed",
                               operation_id=request.operation_id, status=status,
                               metadata={"job_id": operation_key, "tool_call_id": request.tool_call_id})
-            if sharing and sharing.get("source_versions") and result.trace_complete and result.status == "success":
+            if (sharing and sharing.get("source_versions") and registration.observation_policy == "source"
+                    and result.trace_complete and result.status == "success"):
                 from mana_agent.coding.runtime_observations import source_receipt_reference
 
                 result.result["consultation_evidence_ref"] = source_receipt_reference(
@@ -1320,8 +1414,22 @@ class ToolRunnerAgent:
             result.trace_complete = operation.trace_complete
             result.result["execution"] = result.model_dump(mode="json", exclude={"result", "mutations"})
             if queue_store is not None:
+                from mana_agent.coding.runtime_observations import settlement_sharing
+
+                sharing = settlement_sharing(
+                    root, registration, result, settled_body, share_args, source_before,
+                    repository_root=self.authority.workspace.repository_path,
+                )
                 with context.publication() if context else nullcontext():
-                    queue_store.finish_operation(operation_key, result, broadcast_hub=broadcast_hub)
+                    published = queue_store.finish_operation(
+                        operation_key, result, broadcast_hub=broadcast_hub, sharing=sharing,
+                    )
+                if published is not None and published.event_type == "tool.settled":
+                    from mana_agent.services.activity_context import emit_activity
+
+                    emit_activity("tool.receipt_committed", title="Repository evidence committed",
+                                  operation_id=request.operation_id, status=status,
+                                  metadata={"job_id": operation_key, "tool_call_id": request.tool_call_id})
             coverage = result.result.get("coverage", {})
             operation.emit("repository.retrieval", status=status,
                 retrieval={**result.result.get("retrieval_metrics", {}),

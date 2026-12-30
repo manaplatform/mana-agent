@@ -89,10 +89,11 @@ class CodingPool:
             for index, node in enumerate(tools_nodes[:needed_tools], start=1)
         ]
 
-    def claim(self, task_id: str, *, agent_id: str | None = None) -> CodingSlot | None:
+    def claim(self, task_id: str, *, agent_id: str | None = None, eligible_agents=None) -> CodingSlot | None:
         with self._lock:
             for slot in self.capacity.coding:
-                if not slot.busy_task_id and (not agent_id or slot.agent_id == agent_id):
+                if (not slot.busy_task_id and (not agent_id or slot.agent_id == agent_id)
+                        and (eligible_agents is None or slot.agent_id in eligible_agents)):
                     slot.busy_task_id = task_id
                     self._assignment_waits.pop(task_id, None)
                     self._peak_assignments = max(
@@ -192,136 +193,179 @@ class CodingPool:
             }
 
     def run_independent(self, jobs, *, scopes=None, assigned=None, dependencies=None,
-                        resume_waiting=None, observation_sources=None, observations=None) -> dict[str, Any]:
-        """Run ready assignments as Coding slots become available."""
+                        resume_waiting=None, observation_sources=None, observations=None,
+                        reconcile=None, quiesce=None, check_live=None, eligible_agents=None, bind_slot=None,
+                        cancelled=None, lease_wait=None, snapshot_jobs=()) -> dict[str, Any]:
+        """Dispatch from a revisable mission graph and sleep on committed changes."""
         from mana_agent.coding.scheduler import repository_scopes_overlap
 
         pending = dict(jobs)
         if len(pending) != len(jobs):
             raise ValueError("Duplicate coding job identity")
-        scopes = scopes or {}
-        assigned = assigned or {}
-        dependencies = {task_id: set(parents) for task_id, parents in (dependencies or {}).items()}
-        observation_sources = observation_sources or {}
-        graph = {task_id: parents.copy() for task_id, parents in dependencies.items()}
-        for task_id, producer_id in observation_sources.items():
-            graph.setdefault(task_id, set()).add(producer_id)
-        if set(graph) - pending.keys() or any(parents - pending.keys() for parents in graph.values()):
-            raise ValueError("Coding dependency is outside the mission")
-        if observation_sources and observations is None:
-            raise ValueError("Coding observation dependencies require a mission Broadcast subscription")
-        topology = tuple(TopologicalSorter({task_id: graph.get(task_id, ()) for task_id in pending}).static_order())
-        agents = {slot.agent_id for slot in self.capacity.coding}
-        if any(agent and agent not in agents for agent in assigned.values()):
-            raise ValueError("Coding assignment selects an unavailable slot")
+        scopes = scopes if scopes is not None else {}
+        assigned = assigned if assigned is not None else {}
+        dependencies = dependencies if dependencies is not None else {}
+        observation_sources = observation_sources if observation_sources is not None else {}
+        agents = set(eligible_agents) if eligible_agents is not None else {slot.agent_id for slot in self.capacity.coding}
+        limit = min(len(agents), self.config.effective_coding_slots())
+        if not limit:
+            if pending or reconcile:
+                raise ValueError("Coding mission has no eligible slot")
+            return {}
 
         def conflicts(a, b):
             if assigned.get(a) and assigned.get(a) == assigned.get(b):
                 return True
-            return bool(scopes) and repository_scopes_overlap(scopes.get(a) or ["."], scopes.get(b) or ["."])
+            left, right = scopes.get(a) or ["."], scopes.get(b) or ["."]
+            if (a in snapshot_jobs or b in snapshot_jobs) and "." not in (*left, *right):
+                return False
+            return bool(scopes) and repository_scopes_overlap(left, right)
 
-        limit = min(len(jobs), self.config.effective_coding_slots())
-        if not limit:
-            return {}
+        topology = ()
+        graph = {}
+
+        def revise_graph(known):
+            nonlocal topology, graph
+            graph = {task_id: set(dependencies.get(task_id, ())) for task_id in known}
+            for task_id, producer_id in observation_sources.items():
+                graph[task_id].add(producer_id)
+            if any(parents - known.keys() for parents in graph.values()):
+                raise ValueError("Coding dependency is outside the mission")
+            if observation_sources and observations is None:
+                raise ValueError("Coding observation dependencies require a mission Broadcast subscription")
+            if any(agent and agent not in agents for agent in assigned.values()):
+                raise ValueError("Coding assignment selects an unavailable slot")
+            topology = tuple(TopologicalSorter(graph).static_order())
+
+        known = pending.copy()
+        revise_graph(known)
         results, running = {}, {}
+        waits = {}
+        wake_delays = []
+
+        def collect():
+            for future in [future for future in running if future.done()]:
+                task_id = running.pop(future)
+                try:
+                    results[task_id] = future.result()
+                except Exception as exc:
+                    results[task_id] = {"ok": False, "error": str(exc)}
+                finally:
+                    self.release(task_id)
+
+        def ready_jobs():
+            for task_id in topology:
+                if task_id not in pending:
+                    continue
+                if cancelled is not None and cancelled(task_id):
+                    pending.pop(task_id)
+                    results[task_id] = {"ok": False, "withdrawn": True, "error": "The Coding assignment was cancelled"}
+                    continue
+                if lease_wait is not None and (delay := lease_wait(task_id)) is not None:
+                    waits[task_id] = "supervisor_lease"
+                    wake_delays.append(delay)
+                    continue
+                parents = set(dependencies.get(task_id, ()))
+                if not parents <= results.keys():
+                    waits[task_id] = "dependency"
+                    continue
+                failed = [parent for parent in sorted(parents) if isinstance(results[parent], dict) and results[parent].get("ok") is False]
+                if failed:
+                    pending.pop(task_id)
+                    results[task_id] = {"ok": False, "error": "A required Coding assignment failed",
+                                        "failed_dependencies": failed}
+                    continue
+                if any(isinstance(results[parent], dict) and results[parent].get("waiting") for parent in parents):
+                    waits[task_id] = "approval_or_dependency"
+                    continue
+                event_id = ""
+                if source := observation_sources.get(task_id):
+                    event_id = observations.ready_event(source, task_id)
+                    if not event_id:
+                        if source in results and not (isinstance(results[source], dict) and results[source].get("waiting")):
+                            pending.pop(task_id)
+                            results[task_id] = {
+                                "ok": False, "error": "Sibling ended without the required current observation",
+                                "failed_dependencies": [source],
+                            }
+                        else:
+                            waits[task_id] = "sibling_observation"
+                        continue
+                yield task_id, event_id
+
         with ThreadPoolExecutor(max_workers=limit) as executor:
             try:
-                while pending or running:
+                while True:
                     with self._changed:
-                        for future in [future for future in running if future.done()]:
-                            task_id = running.pop(future)
-                            try:
-                                results[task_id] = future.result()
-                            except Exception as exc:
-                                results[task_id] = {"ok": False, "error": str(exc)}
-                            finally:
-                                self.release(task_id)
                         revision = self._revision
-                        if observations is not None:
-                            observations.refresh()
-                        if resume_waiting is not None:
-                            for task_id, result in list(results.items()):
-                                if isinstance(result, dict) and result.get("waiting"):
-                                    resumed = resume_waiting(task_id, result["waiting"])
-                                    if resumed is not None:
-                                        pending[task_id] = resumed
-                                        del results[task_id]
-                        ready = []
-                        observation_events = {}
-                        for task_id in topology:
-                            if task_id not in pending:
-                                self._assignment_waits.pop(task_id, None)
-                                continue
-                            parents = dependencies.get(task_id, set())
-                            if not parents <= results.keys():
-                                self._assignment_waits[task_id] = "dependency"
-                                continue
-                            blocked = [parent for parent in sorted(parents) if isinstance(results[parent], dict)
-                                       and (results[parent].get("ok") is False or results[parent].get("waiting")
-                                            or results[parent].get("waiting_dependencies"))]
-                            if blocked:
-                                if any(results[parent].get("ok") is False for parent in blocked):
-                                    pending.pop(task_id)
-                                    results[task_id] = {"ok": False, "error": "A required Coding assignment failed",
-                                                        "failed_dependencies": blocked}
-                                else:
-                                    self._assignment_waits[task_id] = "approval_or_dependency"
-                                continue
-                            if source := observation_sources.get(task_id):
-                                if event_id := observations.ready_event(source, task_id):
-                                    observation_events[task_id] = event_id
-                                elif source in results and not any(
-                                    results[source].get(key) for key in ("waiting", "waiting_dependencies")
-                                ):
-                                    pending.pop(task_id)
-                                    results[task_id] = {
-                                        "ok": False, "error": "Required sibling ended without a current shareable observation",
-                                        "failed_dependencies": [source],
-                                    }
-                                    continue
-                                else:
-                                    self._assignment_waits[task_id] = "sibling_observation"
-                                    continue
-                            self._assignment_waits[task_id] = "capacity"
-                            ready.append(task_id)
-                        for task_id in ready:
-                            if len(running) >= limit:
-                                break
-                            # A pending assignment holds no workspace resource. Only
-                            # explicit dependencies or a running owner can block a later job.
-                            if any(conflicts(task_id, other) for other in running.values()):
-                                self._assignment_waits[task_id] = "workspace_scope"
-                                continue
-                            if self.claim(task_id, agent_id=assigned.get(task_id)) is None:
-                                continue
-                            try:
-                                operation = pending.pop(task_id)
-                                args = (observation_events[task_id],) if task_id in observation_events else ()
-                                future = executor.submit(copy_context().run, operation, *args)
-                                running[future] = task_id
-                                future.add_done_callback(self._wake)
-                            except BaseException:
+                    collect()
+                    if check_live is not None:
+                        check_live()
+                    if reconcile is not None:
+                        additions = dict(reconcile())
+                        if (additions.keys() & known.keys()) - pending.keys():
+                            raise ValueError("A claimed Coding assignment cannot be revised")
+                        if additions:
+                            known.update(additions)
+                            pending.update(additions)
+                            revise_graph(known)
+                    if resume_waiting is not None:
+                        for task_id, result in list(results.items()):
+                            if isinstance(result, dict) and result.get("waiting"):
+                                resumed = resume_waiting(task_id, result["waiting"])
+                                if resumed is not None:
+                                    pending[task_id] = resumed
+                                    del results[task_id]
+                    waits.clear()
+                    wake_delays.clear()
+                    has_ready = False
+                    for task_id, event_id in ready_jobs():
+                        has_ready = True
+                        if len(running) >= limit:
+                            waits[task_id] = "capacity"
+                            continue
+                        if any(conflicts(task_id, other) for other in running.values()):
+                            waits[task_id] = "workspace_scope"
+                            continue
+                        slot = self.claim(task_id, agent_id=assigned.get(task_id), eligible_agents=agents)
+                        if slot is None:
+                            waits[task_id] = "capacity"
+                            continue
+                        try:
+                            if bind_slot is not None and bind_slot(task_id, slot) is False:
                                 self.release(task_id)
-                                raise
-                        if not running and not ready:
-                            # Any remaining branch depends transitively on a durable
-                            # wait. Exit without calling that branch or retaining a slot.
-                            for task_id in topology:
-                                if task_id in pending:
-                                    results[task_id] = {"waiting_dependencies": sorted(
-                                        parent for parent in sorted(graph.get(task_id, ()))
-                                        if isinstance(results[parent], dict)
-                                        and (results[parent].get("waiting") or results[parent].get("waiting_dependencies"))
-                                    )}
-                            break
-                        if pending or running:
-                            self._changed.wait_for(lambda: self._revision != revision)
+                                continue
+                            operation = pending.pop(task_id)
+                            args = (event_id,) if event_id else ()
+                            future = executor.submit(copy_context().run, operation, *args)
+                            running[future] = task_id
+                            future.add_done_callback(self._wake)
+                        except BaseException:
+                            self.release(task_id)
+                            raise
+                    with self._changed:
+                        for task_id in known:
+                            self._assignment_waits.pop(task_id, None)
+                        self._assignment_waits.update(waits)
+                        if revision != self._revision:
+                            continue
+                    if not running and not has_ready and not wake_delays:
+                        parked = any(isinstance(row, dict) and row.get("waiting") for row in results.values())
+                        if quiesce is not None and not quiesce(len(known), parked, dict(waits)):
+                            continue
+                        for task_id in pending:
+                            results[task_id] = {"waiting_dependencies": sorted(graph[task_id]),
+                                                "wait_reason": waits.get(task_id, "dependency")}
+                        break
+                    with self._changed:
+                        self._changed.wait_for(lambda: self._revision != revision,
+                                               timeout=min(wake_delays) if wake_delays else None)
             finally:
                 wait(running)
                 for task_id in running.values():
                     self.release(task_id)
                 with self._lock:
-                    for task_id in topology:
+                    for task_id in known:
                         self._assignment_waits.pop(task_id, None)
         return results
 

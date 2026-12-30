@@ -124,6 +124,7 @@ class SourceObservation:
     freshness: str = "current"
     symbols: dict[str, tuple[int, int]] = field(default_factory=dict)
     bytes_read: int | None = None
+    byte_range: tuple[int, int] | None = None
 
     def covers(self, start: int, end: int) -> bool:
         return self.start_line <= start and self.end_line >= end and not self.truncated
@@ -332,7 +333,7 @@ class SourceCoverageIndex:
             rows.append({
                 "path": identity.path, "sha256": row.digest, "start_line": row.start_line,
                 "end_line": row.end_line, "content": row.content, "source_revision": list(row.revision),
-                "bytes_read": row.bytes_read,
+                "bytes_read": row.bytes_read, "byte_range": row.byte_range,
                 "complete": row.complete, "truncated": row.truncated, "total_lines": row.total_lines,
                 "artifact_ref": row.artifact_ref, "producer": row.producer,
                 "observation_id": row.observation_id,

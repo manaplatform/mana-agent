@@ -7,8 +7,9 @@ from pathlib import Path
 from typing import Any
 
 from mana_agent.coding.programmatic import operation_fingerprint
-from mana_agent.coding.runtime_observations import literal_source_versions, source_receipt_reference
-from mana_agent.context_cost.artifact_store import ArtifactAccessError, ContextArtifactStore
+from mana_agent.coding.runtime_observations import (
+    read_result_fragments, result_artifact_ranges, source_receipt_reference, versions_are_current,
+)
 from mana_agent.execution_supervisor.models import ActionRequestState
 from mana_agent.llm.messages import ToolResultMessage
 from mana_agent.repository_evidence.tool_queue import ToolQueueStore
@@ -202,7 +203,8 @@ def restore_pending_tools(dispatcher, saved: dict, history: list) -> tuple[list,
             result = {"ok": False, "executed": 0, "error_code": "INTERRUPTED_OBSERVATION_WAIT",
                       "error": "The prior wait ended with its assignment attempt. Use the current scoped observations."}
         elif row and row["status"] in _TERMINAL_RESULTS:
-            result = _restore_result(row, activity, runner.workspace_id, dispatcher.repo_root, policy.effect)
+            result = _restore_result(row, activity, runner.workspace_id, dispatcher.repo_root, policy.effect,
+                                     registration=authority.registrations.get(name), repository_root=authority.workspace.repository_path)
         elif row and (row["status"] == "running" or row["status"] == "expired" and row.get("started_at")):
             result = {"ok": False, "error_code": "INTERRUPTED_READ",
                       "error": "The retired attempt started this read but left no settled result."}
@@ -222,29 +224,28 @@ def restore_pending_tools(dispatcher, saved: dict, history: list) -> tuple[list,
     return [*history[:position + 1], *replies, *history[position + 1:]], operations
 
 
-def _restore_result(row: dict, activity, workspace_id: str, root: Path, effect: str) -> dict[str, Any]:
+def _restore_result(row: dict, activity, workspace_id: str, root: Path, effect: str, *,
+                    registration=None, repository_root=None) -> dict[str, Any]:
     receipt = row["result"]
-    references = receipt.get("output_references", {}).get("result", ())
+    fragments, spans, complete = result_artifact_ranges(receipt)
     result = None
-    if len(references) == 1 and receipt.get("trace_complete") and references[0].get("reference"):
-        try:
-            body, kind = ContextArtifactStore().verified_content(
-                references[0]["reference"], session_id=activity.conversation_id,
-                repository_id=activity.repository_id, workspace_id=workspace_id,
-            )
-            if kind == "execution/result" and len(body) <= 64_000:
+    if complete and sum(fragment[3] for fragment in fragments) <= 64_000:
+        body = read_result_fragments(
+            fragments, session_id=activity.conversation_id, repository_id=activity.repository_id,
+            workspace_id=workspace_id, offset=0, end=spans[0][1],
+        )
+        if body is not None:
+            try:
                 result = json.loads(body)
-        except (ArtifactAccessError, FileNotFoundError, ValueError):
-            pass
+            except ValueError:
+                pass
     if effect == "read_only" and isinstance(result, dict):
         observation = row.get("observation") or {}
-        name = row["request"]["tool_name"]
-        versions = literal_source_versions(root, name, observation.get("arguments") or {})
-        if not versions or observation.get("source_versions") != versions:
+        if registration is None or not versions_are_current(root, registration, observation, repository_root=repository_root):
             result = None
-        elif receipt["status"] == "success":
+        elif receipt["status"] == "success" and registration.observation_policy == "source":
             result["consultation_evidence_ref"] = source_receipt_reference(
-                row["request"]["attempt_generation"], receipt["operation_id"], versions,
+                row["request"]["attempt_generation"], receipt["operation_id"], observation["source_versions"],
             )
     if not isinstance(result, dict):
         result = {"ok": effect != "read_only" and receipt["status"] == "success",

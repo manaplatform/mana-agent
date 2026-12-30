@@ -220,6 +220,8 @@ class GatewayLockManager:
             return False
         if LockMode.REPOSITORY_WRITE in {left.mode, right.mode}:
             return True
+        if LockMode.SNAPSHOT_READ in {left.mode, right.mode}:
+            return False
         repo_modes = {LockMode.REPOSITORY_READ, LockMode.REPOSITORY_WRITE}
         if left.mode in repo_modes and right.mode in repo_modes:
             return False
@@ -929,6 +931,13 @@ class LaneCoordinator:
         assigned_task = self.taskboard.get_task(execution.task_id)
         if assigned_task.task_kind in {"investigation", "understanding"} and paths:
             mode = LockMode.FILE_READ
+        if (mode == LockMode.FILE_WRITE and paths and "repository_write" not in execution.capabilities
+                and execution.owning_lane == LaneId.CODING
+                and assigned_task.mode_workflow.get("assignment_effect") == "verification"
+                and assigned_task.mode_workflow.get("assignment_verification_command")):
+            # A preselected isolated check validates the bound source inputs
+            # inside its private snapshot before the command can execute.
+            mode = LockMode.SNAPSHOT_READ
         if mode == LockMode.NONE and "repository_write" in execution.capabilities:
             mode = LockMode.FILE_WRITE
         elif mode == LockMode.NONE and "repository_read" in execution.capabilities:
@@ -2415,6 +2424,30 @@ class LaneCoordinator:
             allow_explicit_retry_seed=allow_explicit_retry_seed,
         )
 
+    def prepare_supervised_retry(self, task_id: str, *, session_id: str) -> LaneExecution:
+        """Refresh the lane projection for a retry already admitted by the supervisor."""
+        execution = self.ensure_recoverable_execution(task_id, session_id=session_id)
+        durable = self.execution_supervisor.get_task(task_id)
+        if (durable.session_id != session_id or durable.state not in {SupervisorState.QUEUED, SupervisorState.RETRY_SCHEDULED}
+                or durable.lease_token):
+            raise LaneCoordinatorError("The supervisor has no unleased retry for this assignment")
+        if durable.checkpoint_id:
+            eligibility = self.execution_supervisor.validate_checkpoint_resume(
+                task_id, durable.checkpoint_id, allow_explicit_retry_seed=True,
+            )
+            if not eligibility.resumable:
+                raise LaneCoordinatorError(f"Checkpoint recovery validation failed: {eligibility.reason}")
+        self._stop_supervisor_heartbeats(task_id)
+        self.lock_manager.release_task(task_id)
+        with self._condition:
+            execution.state = LaneTaskState.QUEUED
+            execution.supervisor_attempt_id = ""
+            execution.supervisor_lease_token = ""
+            execution.worker_id = ""
+            execution.updated_at = _iso()
+            self._persist_locked()
+        return execution
+
     def resume_checkpoint(
         self,
         task_id: str,
@@ -2776,7 +2809,8 @@ class LaneCoordinator:
             self.emit("lane.permission_denied", task_id=task_id, lane_id=execution.owning_lane, tool_name=tool_name, reason="required write lock is not held")
             raise LaneCoordinatorError(f"Tool {tool_name} requires a gateway write lock")
         if "repository_read" in capabilities and not held_modes.intersection(
-            {LockMode.FILE_READ, LockMode.FILE_WRITE, LockMode.REPOSITORY_READ, LockMode.REPOSITORY_WRITE, LockMode.WORKSPACE_WRITE}
+            {LockMode.FILE_READ, LockMode.SNAPSHOT_READ, LockMode.FILE_WRITE, LockMode.REPOSITORY_READ,
+             LockMode.REPOSITORY_WRITE, LockMode.WORKSPACE_WRITE}
         ):
             self.emit("lane.permission_denied", task_id=task_id, lane_id=execution.owning_lane, tool_name=tool_name, reason="required read lock is not held")
             raise LaneCoordinatorError(f"Tool {tool_name} requires a gateway repository lock")

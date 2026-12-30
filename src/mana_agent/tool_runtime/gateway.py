@@ -125,15 +125,21 @@ def schedule_admitted(workers, runner, name, arguments, implementation, *, call_
         try:
             selected = implementation
             if producer:
-                def selected(_):
+                def selected(selected_arguments):
+                    reused = runner.consume_joined_read(
+                        request, producer, read_key=read_key, output_bytes=read_output_bytes,
+                    )
+                    if reused is None:
+                        return {**implementation(selected_arguments), "shared_read_miss": "unavailable_or_stale_receipt"}
                     if charge_join is not None:
                         charge_join()
-                    return runner.consume_joined_read(request, producer)
+                    return reused
             return runner.execute(request, selected, queued=True)
         except BaseException:
             runner.abandon_job(request)
             raise
 
+    read_key = ""
     if read_output_bytes is not None:
         read_key = runner.shared_read_key(request, output_bytes=read_output_bytes)
         if read_key:

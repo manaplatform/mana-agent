@@ -661,6 +661,22 @@ class WorkspaceDatabase:
                 conn.execute("INSERT INTO schema_migrations VALUES (?, ?, ?, ?)",
                              (3, _utc_now_iso(), "multidimensional_broadcast_outbox", "{}"))
 
+            if conn.execute("SELECT 1 FROM schema_migrations WHERE version=4").fetchone() is None:
+                conn.execute("""
+                    CREATE INDEX IF NOT EXISTS tool_queue_observation_selector
+                    ON tool_queue_jobs(task_id, json_extract(payload, '$.request.attempt_generation'),
+                                       json_extract(payload, '$.request.tool_identity'),
+                                       json_extract(payload, '$.request.operation_id'))
+                    WHERE kind = 'operation'
+                """)
+                conn.execute("""
+                    CREATE INDEX IF NOT EXISTS tool_queue_settled_read
+                    ON tool_queue_jobs(json_extract(payload, '$.read_key'))
+                    WHERE kind = 'operation' AND status = 'success'
+                """)
+                conn.execute("INSERT INTO schema_migrations VALUES (?, ?, ?, ?)",
+                             (4, _utc_now_iso(), "tool_observation_selector", "{}"))
+
 
 _DATABASES: dict[str, WorkspaceDatabase] = {}
 _DATABASES_LOCK = threading.RLock()

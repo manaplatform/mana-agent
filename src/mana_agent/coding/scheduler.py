@@ -919,7 +919,7 @@ class OperationReadCache:
             return
         revision = row.get("source_revision")
         stored = {"ok": True, "path": path, "sha256": digest, "start_line": first, "end_line": last,
-                  "content": content, "bytes_read": row.get("bytes_read"),
+                  "content": content, "bytes_read": row.get("bytes_read"), "byte_range": row.get("byte_range"),
                   "repository_evidence_refs": row.get("repository_evidence_refs", []),
                   "complete": bool(row.get("complete")), "truncated": False,
                   "total_lines": row.get("total_lines") if type(row.get("total_lines")) is int else last}

@@ -196,9 +196,20 @@ class ToolQueueStore:
                     if not previous.get("result") and read_owner_retired(previous["request"]):
                         self._expire_operation(conn, existing["job_id"], existing["status"], previous, broadcast_hub)
                         existing = None
+                if not existing:
+                    existing = conn.execute(
+                        """SELECT job_id, status FROM tool_queue_jobs
+                           WHERE kind='operation' AND status='success'
+                             AND json_extract(payload, '$.read_key') = ?
+                             AND json_extract(payload, '$.observation.source_versions') IS NOT NULL
+                             AND json_extract(payload, '$.result.trace_complete') = 1
+                             AND COALESCE(json_extract(payload, '$.observation.selector.partial'), 0) = 0
+                           ORDER BY rowid DESC LIMIT 1""", (read_key,),
+                    ).fetchone()
                 if existing:
                     producer = existing["job_id"]
                     payload["joined_producer"] = producer
+                    payload["read_join_mode"] = "retained" if existing["status"] == "success" else "active"
                 else:
                     payload["read_key"] = read_key
             self._insert_operation(conn, key, request, payload, "ready")
@@ -330,6 +341,8 @@ class ToolQueueStore:
                 "duration_ms": result.get("duration_ms"), "lease_expires_at": lease.get("expires_at"),
                 "joined_producer": payload.get("joined_producer") or "",
                 "joined_inflight": result.get("joined_inflight") is True,
+                "retained_read_reuse": result.get("retained_read_reuse") is True,
+                "shared_read_miss": result.get("shared_read_miss"),
                 "heartbeat_age_ms": max(0, round((now - datetime.fromisoformat(heartbeat)).total_seconds() * 1000))
                 if heartbeat and row["status"] in {"claimed", "running"} else None,
                 "blocked_reason": "approval" if row["status"] == "waiting_approval" else
@@ -456,6 +469,9 @@ class ToolQueueStore:
                 payload["result"]["joined_inflight"] = result.result.get("joined_inflight") is True
             if payload.get("replaced_producer"):
                 payload["result"]["replaced_producer"] = payload["replaced_producer"]
+            payload["result"]["retained_read_reuse"] = result.result.get("retained_read_reuse") is True
+            if reason := result.result.get("shared_read_miss"):
+                payload["result"]["shared_read_miss"] = reason
             payload["result"]["mutations"] = [item.model_dump(exclude={"diff"}) for item in result.mutations]
             if sharing is not None:
                 payload["observation"] = sharing
@@ -523,6 +539,64 @@ class ToolQueueStore:
         if request.get("root_task_id") != root_task_id or not payload.get("result"):
             return None
         return request, payload["result"], sharing or {}
+
+    def observation_events(self, *, root_task_id, producer, generation, tool="", tool_identity="", job_id="", operation_id="", query=""):
+        """Read one producer's durable settlements in newest-first bounded pages."""
+        conditions = [
+            "jobs.task_id = ?", "jobs.kind = 'operation'", "events.root_task_id = ?",
+            "json_extract(jobs.payload, '$.request.attempt_generation') = ?",
+        ]
+        parameters = [producer, root_task_id, generation]
+        if tool_identity:
+            conditions.append("json_extract(jobs.payload, '$.request.tool_identity') = ?")
+            parameters.append(tool_identity)
+        elif tool:
+            conditions.append("json_extract(jobs.payload, '$.request.tool_name') = ?")
+            parameters.append(tool)
+        for column, value in (
+            ("jobs.job_id", job_id), ("json_extract(jobs.payload, '$.request.operation_id')", operation_id),
+            ("json_extract(jobs.payload, '$.observation.selector.query')", query),
+        ):
+            if value:
+                conditions.append(f"{column} = ?")
+                parameters.append(value)
+        where = " AND ".join(conditions)
+        before = None
+        while True:
+            with self.db.connect() as conn:
+                rows = conn.execute(
+                    f"""SELECT events.sequence, events.payload AS event, jobs.payload AS receipt
+                        FROM tool_queue_jobs jobs JOIN broadcast_events events
+                            ON events.event_id = 'tool-result:' || jobs.job_id
+                        WHERE {where} AND (? IS NULL OR events.sequence < ?)
+                        ORDER BY events.sequence DESC LIMIT 32""",
+                    (*parameters, before, before),
+                ).fetchall()
+            if not rows:
+                return
+            for row in rows:
+                receipt = json.loads(row["receipt"])
+                yield json.loads(row["event"]), receipt["request"], receipt["result"], receipt.get("observation") or {}
+            before = rows[-1]["sequence"]
+
+    def unsettled_operation(self, task_id, generation):
+        """Check current admitted operations before the coordinator closes admission."""
+        with self.db.connect() as conn:
+            row = conn.execute(
+                """SELECT job_id FROM tool_queue_jobs
+                   WHERE task_id = ? AND kind = 'operation' AND status IN ('ready','claimed','running')
+                     AND json_extract(payload, '$.request.attempt_generation') = ?
+                   LIMIT 1""", (task_id, generation),
+            ).fetchone()
+        return row["job_id"] if row else ""
+
+    def is_retained_read_join(self, request) -> bool:
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT json_extract(payload, '$.read_join_mode') AS mode FROM tool_queue_jobs WHERE job_id = ?",
+                (self.operation_key(request),),
+            ).fetchone()
+        return bool(row and row["mode"] == "retained")
 
     def shared_read_status(self, key, *, root_task_id):
         """Return the producer identity and state for an admitted shareable read."""

@@ -6,6 +6,15 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-30 — Dynamic realtime Coding. Admit scoped follow-ups during a
+  mission and schedule eligible work from typed committed result dependencies.
+  Stage scoped receipt facts and final repository evidence for authorized
+  sibling delivery. Distinguish active observation joins from retained reuse
+  and reconcile admitted children before verified integration.
+  User verification is
+  `python -m pytest -q tests/gateway/test_dynamic_broadcast_contract.py tests/gateway/test_multidimensional_broadcast.py`.
+  [Full runtime acceptance and implementation limits](docs/regressions/realtime-broadcast-traceability.md#dynamic-runtime-implementation-after-8dd651a1).
+
 - 2026-12-30 — Realtime Broadcast. Wake eligible Coding assignments
   from committed sibling results, leave independent scopes runnable,
   and attach results at the recipient's first valid model boundary.

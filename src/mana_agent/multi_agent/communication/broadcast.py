@@ -334,13 +334,7 @@ class BroadcastHub:
 
     def inbox_pages(self, agent_id: str, *, root_task_id: str, after: int = 0, topic: str):
         """Read through one committed watermark. Later arrivals belong to the next drain."""
-        with self.db.connect() as conn:
-            row = conn.execute(
-                "SELECT MAX(sequence) AS tail FROM broadcast_events "
-                "WHERE workspace_id = ? AND root_task_id = ? AND topic = ?",
-                (self.workspace_id, root_task_id, topic),
-            ).fetchone()
-        tail = int(row["tail"] or 0)
+        tail = self.committed_watermark(root_task_id, topic=topic)
         while after < tail:
             page = self.inbox_page(agent_id, root_task_id=root_task_id, after=after, topic=topic, through=tail)
             if page["cursor"] == after:
@@ -522,16 +516,20 @@ class BroadcastHub:
                     continue
                 self._wake_callback(self._subscriptions[key], event.sequence)
 
-    def _wake_from_store(self, subscription: Subscription) -> None:
+    def committed_watermark(self, root_task_id: str, *, topic: str | None = None) -> int:
         with self.db.connect() as conn:
             tail = conn.execute(
-                "SELECT MAX(sequence) AS tail FROM broadcast_events WHERE workspace_id = ? AND root_task_id = ?",
-                (subscription.scope.workspace_id, subscription.scope.root_task_id),
+                "SELECT MAX(sequence) AS tail FROM broadcast_events WHERE workspace_id = ? AND root_task_id = ? "
+                "AND (? IS NULL OR topic = ?)", (self.workspace_id, root_task_id, topic, topic),
             ).fetchone()
+        return int(tail["tail"] or 0)
+
+    def _wake_from_store(self, subscription: Subscription) -> None:
+        tail = self.committed_watermark(subscription.scope.root_task_id)
         with self._lock:
             key = subscription.subscriber_id
             if self._subscriptions.get(key) is subscription and key in self._callbacks:
-                self._wake_callback(subscription, int(tail["tail"] or 0))
+                self._wake_callback(subscription, tail)
 
     def _wake_callback(self, subscription: Subscription, sequence: int) -> None:
         key = subscription.subscriber_id

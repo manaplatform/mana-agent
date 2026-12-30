@@ -54,7 +54,7 @@ from the candidate source. Fixture descriptions indicate coverage to execute.
 | R05 | CodingPool refills on results, approval responses, completion and slot release. An earlier pending assignment with overlapping scope does not hold a lease. The per-node review gate leaves independent tool permits available. Unified readiness across all event sources still needs qualification. |
 | R06 | Tools can name two eligible peers within the existing invitation limit. Unpinned slots use the routing authority and explicit pins and disables still apply. The new Gateway mission targets 1 Main + 4 Coding + 8 Tools. Route failure and platform evidence remain open. |
 | R07 | Scoped source bodies can be paged. Listings and registered context extensions can supply declared fields. Eligible operations can supply sanitized mutation facts and command receipt references. The Gateway extension fixture uses a delivered marker to select its edit. Full output-class coverage and revocation evidence remain open. |
-| R08 | Six current-source tools can share a producer when the admitted inputs and source versions match. Followers hold separate receipts, recheck authority, and use the existing execution journal when the producer has no local future. Distinct-worker-pool and symbol fixtures are unrun. Actual process-boundary, overlap and Git-view qualification remain open. |
+| R08 | The baseline six current-source tools can share a producer when the admitted inputs and source versions match. The dynamic runtime extends the same claim to bounded discovery, listing, evidence and eligible Git and extension bindings. Followers hold separate receipts, recheck authority, and use the existing execution journal when the producer has no local future. Distinct-worker-pool and symbol fixtures are unrun. Actual process-boundary, overlap and Git-view qualification remain open. |
 | R09 | Claim and settlement match owner, worker, operation, call and attempt identities. Lease refresh projects heartbeat and expiry onto owned rows. An authorized follower can become the producer atomically after retirement, or follow a replacement that already won. The lease-retirement fixture exercises that path. Actual producer death and process-resume evidence remain open. |
 | R10 | Existing retained range reuse and the CRLF regression remain in the gate. Compaction, cross-tool and historical boundaries need paired runtime evidence. |
 | R11 | Required reviews precede protected dispatch and retain ToolRunner approval. Checkpoint recovery distinguishes unstarted reads from uncertain effects. A separate verification prerequisite keeps legitimate checks available after a malformed completion proposal. Worker-loss and ambiguous mutation evidence remain open. |
@@ -121,6 +121,37 @@ combined mission idle and wake behavior, and measured comparisons across all
 profiles. The user owns regression execution and measurements. No run results
 are recorded for the current branch.
 
+## Dynamic runtime implementation after `8dd651a1`
+
+The baseline froze Coding assignments at pool startup and accepted the
+producer identity as the observation predicate. It could release a consumer
+after an unrelated read. Some command and mutation facts were available in
+the inbox but could never satisfy scheduler readiness. Repository evidence
+retrieval had a distinct settlement path that omitted sharing metadata.
+
+| Workstream | Production path | Implementation limits |
+| --- | --- | --- |
+| P0.1 Dynamic admission | Gateway validates and persists Main and Coding follow-ups in TaskBoard. CodingPool reconciles additions and binds slots at claim. Approval resume and integration enumerate the expanded set. | An expected version can replace or withdraw an unclaimed follow-up with the same identities. |
+| P0.2 Exact matching | `ObservationRequirement`, ToolQueueStore's selector lookup, the native inbox and Gateway share typed identity, scope, outcome and freshness checks. | Older receipts created without selectors keep legacy compatibility. Candidate checks can still fail when the live recipient acquires its lease. |
+| P0.3 Settlement wake | Versioned source, declared projections, scoped mutation facts, command diagnostics, Git observations and verification facts can satisfy typed edges. Verification assignments require a settled isolated check for their criterion. | A selected isolated command can run before the first Coding decision. A verification assignment without that command uses the existing Coding selection path. Results with unproven revisions are limited to status. A preselected check can acquire a private snapshot while an assignment still holds a file write lease. Other conflicts remain subject to lane locking. |
+| P0.4 Repository evidence | ToolRunner builds the projection after ingestion and final redaction and stages it with the one settled receipt. The inbox rechecks source anchors and supports fragment paging. | Partial coverage and missing ranges are explicit. Paging remains model-selected. Repository-wide negative coverage and automatic missing-range fetch remain open. |
+| P1.5 Deduplication | ToolRunner derives a registry-backed key for bounded source, scoped discovery, listings, some Git views and retrieval. ToolQueueStore records active joins and retained reuse separately. Correlated followers revalidate on delivery. | Git status requires a bounded enumerable worktree. Arbitrary commands have no durable equivalence policy. Dynamic repository reads need host-declared revision inputs. Overlapping interval reads seek to missing bytes when retained ranges supply current byte offsets. Other representations use full source validation. |
+| P1.6 Mission coordination | Gateway subscribes before materialization and reconciles durable admissions, scoped receipts, capacity, approvals and final verified child results. Quiescence checks unsettled operations and records the Broadcast watermark and closure under the supervisor fence. | The scoped supervisor recovery path handles expired child leases. A single replay cursor covering all lifecycle stores remains open. |
+
+Apply these scenarios in the offline Gateway acceptance environment. Hold one
+provider request and one approval while admitting the same independent
+follow-up twice. Verify one child and one integrated outcome. Publish a
+listing, another file, and a wrong query before the exact match. Change the
+matched file before attachment and verify rejection. Settle a mutation, fail
+its scoped check and verify that only the diagnostic dependency wakes.
+Exercise a current evidence retrieval, recipient revocation, source drift and
+fragment paging. Check concurrent identical reads, retained reuse, differing
+Git views and stale input revisions. Race the final admission against idle
+and repeat from the saved mission state.
+
+The focused selector, paging and live pool cases are in
+`tests/gateway/test_dynamic_broadcast_contract.py`. They remain unexecuted.
+
 ## Full runtime acceptance
 
 Run the following offline suite from the repository root with the project
@@ -132,6 +163,7 @@ the suite results. This command remains unexecuted.
 python -m pytest -q -s \
   tests/gateway/test_debug_plan_mode_contract.py \
   tests/gateway/test_multidimensional_broadcast.py \
+  tests/gateway/test_dynamic_broadcast_contract.py \
   tests/gateway/test_coding_loop_replay.py \
   tests/gateway/test_chat_gateway.py::test_gateway_initializes_effective_native_capacity \
   tests/gateway/test_chat_gateway.py::test_gateway_admits_independent_role_and_worker_load \

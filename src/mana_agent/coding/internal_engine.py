@@ -1038,6 +1038,7 @@ class InternalCodingEngine(CodingEngine):
 
         saved_native = task.context.get("coding_resume_context") or {}
         consumed_admission = saved_native.get("native_admission_observation", "")
+        admission_mutation_versions = {}
         native_dispatch = None
         recovered_dispatch = False
         observation_inbox = session.dispatcher.native_observation_inbox
@@ -1222,6 +1223,7 @@ class InternalCodingEngine(CodingEngine):
                     "native_observation_cursor": observation_inbox.cursor if observation_inbox else 0,
                     "native_observation_waited": sorted(observation_inbox.waited) if observation_inbox else [],
                     "native_admission_observation": consumed_admission,
+                    "native_admission_mutation_versions": admission_mutation_versions,
                     "native_action_wait": action_wait,
                     "native_dispatch": native_dispatch if session.state.native_pending_calls else None,
                     "adaptive_source_changes": source_changes,
@@ -1718,7 +1720,37 @@ class InternalCodingEngine(CodingEngine):
                 messages.append(UserMessage(notice))
             checkpoint()
 
+        admission_observation = getattr(self, "admission_observation", "")
+        admission_producer = getattr(self, "admission_producer", "")
+        admission_result = None
+        if admission_observation and (admission_producer or consumed_admission != admission_observation):
+            from mana_agent.coding.observation_requirements import ObservationRequirement
+
+            selected = getattr(self, "admission_requirement", None)
+            requirement = ObservationRequirement.model_validate(selected) if selected else None
+            find_alternative = getattr(self, "find_admission_observation", None)
+            rejected = set()
+            observation = None
+            while admission_observation and observation_inbox is not None:
+                observation = observation_inbox.take(admission_observation, requirement, producer=admission_producer)
+                if observation is not None:
+                    break
+                rejected.add(admission_observation)
+                admission_observation = find_alternative(excluded=rejected) if find_alternative else ""
+            if observation is None:
+                raise CodingReviewError("The required sibling result is no longer current and authorized.")
+            admission_result = observation
+            for change in observation.get("receipt_facts", {}).get("changes", ()):
+                if change.get("status") != "applied":
+                    continue
+                admission_mutation_versions[change["path"]] = change.get("after_sha256") or "missing"
+                if change.get("old_path") and change["old_path"] != change["path"]:
+                    admission_mutation_versions[change["old_path"]] = "missing"
+
         if action_wait:
+            if admission_result is not None and consumed_admission != admission_observation:
+                consumed_admission = admission_observation
+                checkpoint()
             response = getattr(self, "resume_coding_action", None)
             if (not durable_approvals or not response or
                     response.get("inbox_item_id") != action_wait["inbox_item_id"]):
@@ -1909,16 +1941,12 @@ class InternalCodingEngine(CodingEngine):
                 session.state.native_continuation = continuation = None
                 checkpoint()
 
-        admission_observation = getattr(self, "admission_observation", "")
-        if admission_observation and consumed_admission != admission_observation:
+        if admission_result is not None:
             message_id = f"shared-observation:{admission_observation}"
             if not any(message.message_id == message_id for message in messages):
-                observation = observation_inbox.take(admission_observation) if observation_inbox is not None else None
-                if observation is None:
-                    raise CodingReviewError("The required sibling result is no longer current and authorized.")
                 messages.append(UserMessage(
                     "Required observation from an authorized sibling assignment. Check current source before acting.\n"
-                    + json.dumps(observation, ensure_ascii=False),
+                    + json.dumps(admission_result, ensure_ascii=False),
                     message_id=message_id,
                 ))
             consumed_admission = admission_observation
@@ -1926,6 +1954,29 @@ class InternalCodingEngine(CodingEngine):
 
         if recovered_dispatch:
             checkpoint()
+
+        selected_verification = getattr(self, "selected_verification", None)
+        if selected_verification:
+            call_id = f"{task.task_id}:selected-verification"
+            message_id = f"selected-verification:{call_id}"
+            recover_check = getattr(self, "selected_verification_receipt", None)
+            if not callable(recover_check) or not session.dispatcher.is_tool_allowed(ISOLATED_CHECK_TOOL):
+                raise CodingReviewError("The selected verification has no admitted isolated tool binding.")
+            receipt = recover_check(call_id)
+            if receipt is None:
+                observed = await settled_thread(session.handle_function_call, {
+                    "type": "function_call", "name": ISOLATED_CHECK_TOOL,
+                    "arguments": json.dumps(selected_verification), "call_id": call_id,
+                })
+                receipt = recover_check(call_id)
+                if receipt is None:
+                    raise CodingReviewError("The selected verification did not settle: " + str(observed["output"])[:300])
+            if not any(message.message_id == message_id for message in messages):
+                messages.append(UserMessage(
+                    "The mission's selected verification settled.\n" + json.dumps(receipt, ensure_ascii=False),
+                    message_id=message_id,
+                ))
+                checkpoint()
 
         while usage_estimates_only or turn < max_turns:
             if cancel_ev.is_set():

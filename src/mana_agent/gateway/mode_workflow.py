@@ -175,7 +175,7 @@ class ModeWorkflow:
         self._state_lock = RLock()
         self._state_changed = Condition(self._state_lock)
         self._state_revision = 0
-        self._active_coding_pools: dict[str, tuple[CodingPool | None, dict[str, dict]]] = {}
+        self._active_coding_pools: dict[str, tuple[CodingPool | None, dict[str, dict], dict]] = {}
 
     @property
     def lane(self):
@@ -597,12 +597,21 @@ class ModeWorkflow:
         identity = "adaptive-coding"
         profile = self._team_profile()
         assignments = list(state.get("independent_assignments") or [])
-        if profile.adaptive_multi_agent_enabled and len(assignments) > 1:
+        if profile.adaptive_multi_agent_enabled and (len(assignments) > 1 or state.get("adaptive_pool_started")):
             return self._execute_adaptive_pool(
                 task_id, state, assignments, configured, root, write, action_response=action_response,
             )
         child = next((row for row in self.board.list_tasks(parent_task_id=task_id)
                       if row.decomposition_local_id == identity), None)
+        if (child is None and profile.adaptive_multi_agent_enabled and profile.broadcast_enabled
+                and profile.effective_coding_slots() > 1 and current_activity_context()
+                and current_activity_context().execution_registry is not None):
+            bootstrap = {"local_id": "mission", "goal": state["goal"], "bootstrap": True,
+                         "files": [Path(path).relative_to(root).as_posix() for path in state.get("adaptive_target_files", ())],
+                         "acceptance_criteria": []}
+            return self._execute_adaptive_pool(
+                task_id, state, [bootstrap], configured, root, write, action_response=action_response,
+            )
         if child is None:
             child = self.board.create_child_task(task_id, title=f"Coding Agent · {state['mode'].upper()}",
                 user_request=state["goal"], owner_agent_id="coding_agent", decomposition_local_id=identity)
@@ -685,7 +694,7 @@ class ModeWorkflow:
             if active is not None:
                 if action_response is None:
                     raise RuntimeError("The coding mission already has an active coordinator")
-                pool, responses = active
+                pool, responses, _ = active
                 responses[action_response["child_id"]] = action_response
             else:
                 registry = getattr(current_activity_context(), "execution_registry", None)
@@ -693,7 +702,7 @@ class ModeWorkflow:
                 if pool is None and registry is not None:
                     pool = CodingPool(registry, config=self._team_profile())
                 responses = {}
-                self._active_coding_pools[task_id] = (pool, responses)
+                self._active_coding_pools[task_id] = (pool, responses, state)
         if active is not None:
             # The scheduler reads responses under _state_lock. Wake it only
             # after releasing that lock to preserve the lock order.
@@ -716,6 +725,155 @@ class ModeWorkflow:
                 self._active_coding_pools.pop(task_id, None)
             raise
 
+    def _mission_assignment_ids(self, task_id):
+        with self._state_lock:
+            active = self._active_coding_pools.get(task_id)
+            if active is None:
+                return []
+            state = active[2]
+            return [*(item["local_id"] for item in state.get("independent_assignments", ())),
+                    *(state.get("adaptive_followups") or {})]
+
+    def _record_coding_admission(self, task_id, state, attempt, decision_id, new_ids):
+        """Commit the TaskBoard manifest and its wake signal together."""
+        from mana_agent.coding.runtime_observations import observation_grant
+        from mana_agent.multi_agent.communication.broadcast import BroadcastEvent, BroadcastScope
+
+        hub = current_activity_context().broadcast_hub
+        board_task = self.board.get_task(task_id)
+        with self.board._save_lock, self.board.store.db.transaction():
+            self._persist_locked(task_id, state)
+            if hub is not None:
+                root_id = board_task.root_task_id
+                hub.publish(BroadcastEvent(
+                    event_id=f"coding-admission:{task_id}:{canonical_digest([decision_id, new_ids])}",
+                    producer="taskboard", task_id=task_id, attempt_id=attempt.attempt_id,
+                    attempt_generation=attempt.attempt_generation,
+                    scope=BroadcastScope(hub.workspace_id, root_id), sequence=0, topic="task",
+                    event_type="task.coding_admitted", correlation_id=decision_id, causation_id=decision_id,
+                    priority="default", revision=str(state["revision"]), payload_ref="",
+                    required_grant=observation_grant(root_id),
+                    payload={"assignment_ids": new_ids, "revision": state["revision"]},
+                ))
+
+    def _admit_coding_followups(self, task_id, child_id, specs, *, decision_id, source, input_revision):
+        """Persist validated follow-ups under the mission admission boundary."""
+        from mana_agent.coding.supervision import CodingFollowup
+
+        specs = [CodingFollowup.model_validate(spec) for spec in specs]
+        if len({spec.local_id for spec in specs}) != len(specs):
+            raise ValueError("Follow-up local IDs must be unique")
+        activity = current_activity_context()
+        if not activity or not decision_id:
+            raise PermissionError("Follow-up submission has no live decision authority")
+        protected = activity.protected_text
+        root = self._workspace_root(self.board.get_task(task_id).mode_workflow).resolve()
+        paths_by_id = {}
+        for spec in specs:
+            paths = [repository_relative_path(path) for path in spec.files]
+            if any((root / path).resolve() != root / path for path in paths):
+                raise PermissionError("The follow-up requires canonical workspace paths")
+            paths_by_id[spec.local_id] = paths
+            public = spec.model_dump(mode="json")
+            encoded = json.dumps(public, ensure_ascii=False)
+            if redact_secrets(public) != public or safe_text(encoded, limit=None, protected=protected) != encoded:
+                raise ValueError("Follow-up submission contains protected information")
+        with activity.publication(), self._state_write():
+            parent_attempt = self._check_live(task_id)
+            child_attempt = self._check_live(child_id)
+            child = self.board.get_task(child_id)
+            active = self._active_coding_pools.get(task_id)
+            if (active is None or active[0] is None or child.parent_task_id != task_id
+                    or not child.coding_assignment or not self._team_profile().broadcast_enabled):
+                raise PermissionError("The Coding mission is unavailable for follow-up submission")
+            pool, _, mission = active
+            current = child.mode_workflow or {}
+            if input_revision != current.get("revision") or input_revision != mission.get("revision"):
+                raise PermissionError("The submission refers to an older mission revision")
+            if source == "main" and not any(
+                row["review_id"] == decision_id and row["point"] == "stalled"
+                and row["decision"].get("followup_assignments") == [spec.model_dump(mode="json") for spec in specs]
+                for row in (current.get("main_supervision") or {}).get("decisions", ())
+            ):
+                raise PermissionError("The Main decision has no current follow-up receipt")
+            initial = {item["local_id"]: item for item in mission.get("independent_assignments", ())}
+            admitted = dict(mission.get("adaptive_followups") or {})
+            keys = {entry["spec"]["idempotency_key"] for entry in admitted.values()
+                    if "idempotency_key" in entry["spec"]}
+            scope = list((child.coding_assignment or {}).get("allowed_scope") or ())
+            if source == "main":
+                scope = [Path(path).relative_to(root).as_posix() for path in mission.get("adaptive_target_files", ())]
+            persisted_root = (mission.get("isolated_workspace") or {}).get("path") or str(self.gateway.root)
+            if root != Path(persisted_root):
+                raise PermissionError("The submission belongs to another checkout")
+            new_ids = []
+            for spec in specs:
+                data = spec.model_dump(mode="json", exclude={"expected_version", "withdraw"})
+                existing = admitted.get(spec.local_id)
+                if (existing and existing["spec"] == data and existing["parent"] == child_id
+                        and spec.withdraw == bool(existing.get("withdrawn"))):
+                    continue
+                if mission.get("adaptive_admission_closed"):
+                    raise PermissionError("The Coding mission has closed admission")
+                if existing:
+                    if (not spec.expected_version or spec.expected_version != existing.get("version", 1)
+                            or existing.get("claimed") or existing.get("withdrawn") or existing["parent"] != child_id
+                            or spec.withdraw and existing["spec"] != data
+                            or data["idempotency_key"] != existing["spec"].get("idempotency_key")):
+                        raise ValueError("Follow-up revision needs the current unclaimed submission and matching identity")
+                else:
+                    if spec.expected_version or spec.local_id in initial or spec.idempotency_key in keys:
+                        raise ValueError("The follow-up identity already has a different payload")
+                    if len(admitted) >= 64:
+                        raise ValueError("The mission follow-up queue is at capacity")
+                if spec.effect == "implementation" and (not mission["repair"] or mission["no_code"]):
+                    raise PermissionError("The mission has no repository write authority")
+                if spec.effect == "implementation" and scope and "." not in scope and any(
+                    not any(path == parent or path.startswith(parent + "/") for parent in scope)
+                    for path in paths_by_id[spec.local_id]
+                ):
+                    raise PermissionError("The follow-up's workspace scope exceeds its parent assignment")
+                if spec.slot_id and not any(
+                    slot.slot_id == spec.slot_id and pool.config.slot_enabled(slot.slot_id, "coding")
+                    for slot in pool.capacity.coding
+                ):
+                    raise ValueError("The requested Coding slot is unavailable")
+                # Dependencies may name this submission's siblings, with the
+                # full graph validated below before any durable acceptance.
+                keys.add(spec.idempotency_key)
+                admitted[spec.local_id] = {
+                    "spec": data, "parent": child_id, "decision_id": decision_id, "source": source,
+                    "attempt": [child_attempt.attempt_id, child_attempt.attempt_generation],
+                    "mission_attempt": [parent_attempt.attempt_id, parent_attempt.attempt_generation],
+                    "input_revision": input_revision, "version": existing.get("version", 1) + 1 if existing else 1,
+                    "withdrawn": spec.withdraw,
+                }
+                new_ids.append(spec.local_id)
+            if new_ids:
+                from graphlib import TopologicalSorter
+                from mana_agent.coding.supervision import IndependentAssignment
+
+                graph = {}
+                for item in [*initial.values(), *(entry["spec"] for entry in admitted.values())]:
+                    base = IndependentAssignment.model_validate({
+                        key: item[key] for key in IndependentAssignment.model_fields if key in item
+                    })
+                    graph[base.local_id] = [*base.depends_on, *([base.observation_producer] if base.observation_producer else [])]
+                if any(not graph.keys() >= set(parents) for parents in graph.values()):
+                    raise ValueError("Follow-up references an unknown assignment")
+                TopologicalSorter(graph).prepare()
+                prior_manifest = mission.get("adaptive_followups", {})
+                mission["adaptive_followups"] = admitted
+                try:
+                    self._record_coding_admission(task_id, mission, parent_attempt, decision_id, new_ids)
+                except Exception:
+                    mission["adaptive_followups"] = prior_manifest
+                    raise
+        if new_ids:
+            pool.notify_response()
+        return {"ok": True, "admitted": [spec.local_id for spec in specs], "changed": new_ids,
+                "versions": {spec.local_id: admitted[spec.local_id].get("version", 1) for spec in specs}}
+
     def _run_adaptive_pool_round(self, task_id, state, assignments, configured, root, write, *,
                                  pool, responses, action_response):
         from copy import deepcopy
@@ -729,7 +887,7 @@ class ModeWorkflow:
         if pool is not None:
             emit_activity("coding.progress", title="Adaptive coding slots", status="running",
                           task_id=task_id, metadata=pool.status())
-        children = []
+        children = {}
         assigned = {}
         slot_by_task = {}
         if pool is not None:
@@ -743,52 +901,98 @@ class ModeWorkflow:
                 raise PermissionError("All configured Coding slots are disabled")
         else:
             slots = []
-        for index, item in enumerate(assignments):
-            local_id = f"adaptive-coding-{item.get('local_id') or len(children)+1}"
-            child = next((row for row in self.board.list_tasks(parent_task_id=task_id)
-                          if row.decomposition_local_id == local_id), None)
-            # Map identities here. Only run_independent owns capacity claims.
-            slot = slots[index % len(slots)] if slots else None
-            if child is not None and pool is not None:
-                slot = next((candidate for candidate in slots if candidate.agent_id == child.owner_agent_id), None)
-                if slot is None:
-                    raise PermissionError("The saved Coding assignment's original slot is unavailable")
-            if child is None:
-                owner = slot.agent_id if slot else "coding_agent"
-                child = self.board.create_child_task(
-                    task_id, title=f"Coding Agent · {item.get('local_id')}",
-                    user_request=str(item.get("goal") or state["goal"]),
-                    acceptance_criteria=list(item.get("acceptance_criteria") or ()),
-                    owner_agent_id=owner, decomposition_local_id=local_id)
-            if slot:
-                if child.owner_agent_id != slot.agent_id:
-                    raise PermissionError("The saved coding assignment no longer has its original slot owner")
-                assigned[child.task_id] = slot.agent_id
-                slot_by_task[child.task_id] = slot.slot_id
-            children.append((child, item))
+        from mana_agent.coding.observation_requirements import ObservationRequirement
 
-        task_ids = {item["local_id"]: child.task_id for child, item in children}
+        task_ids = {}
+        jobs = {}
+        scopes = {}
         dependencies = {}
         observation_sources = {}
+        observation_requirements = {}
         saved_observation_sources = {}
-        for child, item in children:
-            parents = list(dict.fromkeys(task_ids[local_id] for local_id in item.get("depends_on", ())))
-            if local_source := item.get("after_observation_from"):
-                source_id = task_ids[local_source]
-                saved_observation_sources[child.task_id] = source_id
-                workflow = child.mode_workflow or {}
-                settled_admission = (workflow.get("adaptive_continuation") or {}).get("native_admission_observation")
-                if not settled_admission and not workflow.get("adaptive_outcome"):
-                    observation_sources[child.task_id] = source_id
-            scope = [repository_relative_path(str(path)) for path in item.get("files") or ()]
-            if child.coding_assignment and (child.depends_on != parents or child.investigation_scope != scope):
-                raise PermissionError("The saved Coding assignment no longer matches its scope and dependencies")
-            if child.depends_on != parents or child.investigation_scope != scope:
-                self.board.update_task(child.task_id, depends_on=parents, investigation_scope=scope)
-            dependencies[child.task_id] = parents
+        read_only_jobs = set()
+        snapshot_jobs = set()
+
+        def materialize(items):
+            additions = []
+            saved_children = {row.decomposition_local_id: row for row in self.board.list_tasks(parent_task_id=task_id)}
+            for item in items:
+                identity = item["local_id"]
+                local_id = f"adaptive-coding-{identity}"
+                if identity in task_ids:
+                    existing = jobs[task_ids[identity]][1]
+                    if existing.get("submission_version") == item.get("submission_version"):
+                        continue
+                child = saved_children.get(local_id)
+                pin = item.get("slot_id")
+                owner = child.owner_agent_id if child else None
+                slot = next((row for row in slots
+                             if (owner and row.agent_id == owner) or (not owner and pin == row.slot_id)), None)
+                if owner and pin and slot and slot.slot_id != pin:
+                    raise PermissionError("The saved Coding owner differs from the explicit slot")
+                if slots and (owner or pin) and slot is None:
+                    raise PermissionError("The assignment's selected Coding slot is unavailable")
+                if child is None:
+                    child = self.board.create_child_task(
+                        task_id, title=f"Coding Agent · {identity}", user_request=item["goal"],
+                        acceptance_criteria=list(item.get("acceptance_criteria") or ()),
+                        owner_agent_id=None if pool else "coding_agent",
+                        decomposition_local_id=local_id,
+                        previous_task_id=item.get("submission_parent") or "",
+                    )
+                if slot:
+                    assigned[child.task_id] = slot.agent_id
+                    slot_by_task[child.task_id] = slot.slot_id
+                else:
+                    assigned.pop(child.task_id, None)
+                    slot_by_task.pop(child.task_id, None)
+                task_ids[identity] = child.task_id
+                additions.append((child, item))
+
+            for child, item in additions:
+                tool_requirement = item.get("after_observation")
+                requirement = ObservationRequirement.model_validate(tool_requirement) if tool_requirement else None
+                parents = list(dict.fromkeys(task_ids[local] for local in item.get("depends_on", ())))
+                local_source = requirement.producer if requirement else item.get("after_observation_from")
+                observation_sources.pop(child.task_id, None)
+                observation_requirements.pop(child.task_id, None)
+                saved_observation_sources.pop(child.task_id, None)
+                if local_source:
+                    source_id = task_ids[local_source]
+                    saved_observation_sources[child.task_id] = source_id
+                    execution = self.lane.execution_supervisor.store.get_task_or_none(child.task_id)
+                    if execution is None or execution.state != ExecutionState.COMPLETED:
+                        observation_sources[child.task_id] = source_id
+                        if requirement:
+                            observation_requirements[child.task_id] = requirement
+                scope = [repository_relative_path(path) for path in item.get("files") or ()]
+                if child.coding_assignment and (child.depends_on != parents or child.investigation_scope != scope):
+                    raise PermissionError("The saved Coding assignment no longer matches its scope and dependencies")
+                criteria = list(item.get("acceptance_criteria") or ())
+                if (child.depends_on != parents or child.investigation_scope != scope or child.user_request != item["goal"]
+                        or child.acceptance_criteria != criteria
+                        or "priority" in item and child.priority != item["priority"]):
+                    self.board.update_task(child.task_id, depends_on=parents, investigation_scope=scope,
+                                           description=item["goal"], acceptance_criteria=criteria,
+                                           priority=item.get("priority"), expected_version=child.row_version)
+                if not write or item.get("effect") in {"read_only", "verification"}:
+                    read_only_jobs.add(child.task_id)
+                else:
+                    read_only_jobs.discard(child.task_id)
+                if item.get("effect") == "verification" and item.get("verification_command"):
+                    snapshot_jobs.add(child.task_id)
+                else:
+                    snapshot_jobs.discard(child.task_id)
+                dependencies[child.task_id] = parents
+                scopes[child.task_id] = scope or ["."]
+                jobs[child.task_id] = (child, item)
+                children[child.task_id] = (child, item)
+            return additions
 
         def run_child(child, item, response=None, observation_event=""):
             self._check_live(task_id)
+            child = self.board.get_task(child.task_id)
+            child_write = write and child.task_id not in read_only_jobs
             files = [repository_relative_path(str(path)) for path in (item.get("files") or ()) if str(path).strip()]
             saved = self.lane.execution_supervisor.store.get_task_or_none(child.task_id)
             checkpoint = self.board.get_task(child.task_id).mode_workflow
@@ -804,47 +1008,62 @@ class ModeWorkflow:
                 raise PermissionError("The approval response no longer matches this assignment")
             if saved and checkpoint.get("adaptive_pool_child") != child.task_id:
                 raise PermissionError("The saved assignment has no matching Coding checkpoint")
-            child_state = deepcopy(state)
+            with self._state_lock:
+                child_state = deepcopy(state)
             for key in ("adaptive_continuation", "main_supervision", "adaptive_outcome",
-                        "adaptive_action_wait", "adaptive_source_versions", "adaptive_file_versions"):
+                        "adaptive_action_wait", "adaptive_source_versions", "adaptive_file_versions",
+                        "adaptive_followups", "adaptive_admission_closed"):
                 child_state.pop(key, None)
             child_state.update(adaptive_pool_child=child.task_id, coding_actor_id=assigned.get(child.task_id, ""),
                                coding_slot=slot_by_task.get(child.task_id, ""), verification=[],
                                coding_scope=files, coding_acceptance=list(item.get("acceptance_criteria") or ()))
             child_state.update({
                 "goal": str(item.get("goal") or state["goal"]),
-                "independent_assignments": [], "adaptive_pool_started": True,
+                "independent_assignments": [], "adaptive_pool_started": not item.get("bootstrap"),
                 "files_changed": [], "adaptive_target_files": [str(root / path) for path in files],
                 "observation_producer": saved_observation_sources.get(child.task_id, ""),
                 "admission_observation": observation_event,
+                "observation_requirement": item.get("after_observation"),
+                "assignment_local_id": item["local_id"],
+                "assignment_decision_id": item.get("submission_decision", ""),
+                "assignment_effect": item.get("effect", "inherit"),
+                "assignment_verification_criterion": item.get("verification_criterion", ""),
+                "assignment_verification_command": item.get("verification_command"),
             })
             if saved:
                 child_state = deepcopy(checkpoint)
                 if (child_state.get("coding_scope") != files
                         or child_state.get("coding_slot") != slot_by_task.get(child.task_id)
                         or child_state.get("coding_actor_id") != assigned.get(child.task_id)
-                        or child_state.get("observation_producer", "") != saved_observation_sources.get(child.task_id, "")):
+                        or child_state.get("observation_producer", "") != saved_observation_sources.get(child.task_id, "")
+                        or child_state.get("observation_requirement") != item.get("after_observation")):
                     raise PermissionError("The saved assignment scope, owner or observation prerequisite has changed")
                 if observation_event:
                     child_state["admission_observation"] = observation_event
             else:
                 self._persist(task_id, child_state)
             with self.lane.workflow_step_capacity(task_id, child.task_id):
-                self._start_adaptive_child(self.board.get_task(task_id), child, saved, child_state, root, write,
+                self._start_adaptive_child(self.board.get_task(task_id), child, saved, child_state, root, child_write,
                                            action_response=response, target_files=child_state["adaptive_target_files"])
                 try:
-                    with self._activity(child.task_id, child_state, read_only=not write, defer_action_approval=write,
+                    with self._activity(child.task_id, child_state, read_only=not child_write, defer_action_approval=child_write,
                                         action_approval_resume_claim=(response or {}).get("resume_claim_id", "")):
+                        if item.get("bootstrap") and (pending_split := recover_initial_delegation(child, child_state)):
+                            return settle_initial_delegation(child, child_state, pending_split)
                         result = self._run_adaptive_model(
-                            task_id, child.task_id, child_state, root, write, configured, action_response=response,
+                            task_id, child.task_id, child_state, root, child_write, configured,
+                            action_response=response, observation_readiness=observations,
                         )
                     if result.get("status") == "waiting" and (human_input := result.get("human_input")):
                         pending = self._wait_for_adaptive_action(task_id, child.task_id, child_state, human_input)
                         self.inbox._resume_terminal_if_needed(self.inbox.repository.get(pending.inbox_item_id))
                         return {"waiting": child_state["adaptive_action_wait"], "child_state": child_state}
+                    if item.get("bootstrap") and result.get("delegate_independent"):
+                        result = settle_initial_delegation(child, child_state, result["delegate_independent"])
+                        return result
                     if result.get("adaptive_result"):
                         # Release lane and resource leases before submitting a conflicting successor.
-                        outcome = self._finish_adaptive_child(task_id, child.task_id, child_state, root, write, result)
+                        outcome = self._finish_adaptive_child(task_id, child.task_id, child_state, root, child_write, result)
                         if not isinstance(outcome, RealtimeCodingResult):
                             raise RuntimeError("Child requires a decision before integration")
                     else:
@@ -857,12 +1076,80 @@ class ModeWorkflow:
                     self._record_adaptive_child_failure(child.task_id, child_state, root, exc)
                     raise
 
-        jobs = {child.task_id: (child, item) for child, item in children}
-        work = [
-            (child_id, partial(run_child, child, item,
-                               action_response if (action_response or {}).get("child_id") == child_id else None))
-            for child_id, (child, item) in jobs.items()
-        ]
+        def recover_initial_delegation(child, child_state):
+            with self._state_lock:
+                entries = dict(state.get("adaptive_followups") or {})
+            reviews = (child_state.get("main_supervision") or {}).get("decisions", ())
+            for row in reversed(reviews):
+                if row["point"] != "mission":
+                    continue
+                proposed = row["decision"].get("independent_assignments") or ()
+                if proposed and all(
+                    (entry := entries.get(spec["local_id"])) is not None
+                    and entry["parent"] == child.task_id and entry["decision_id"] == row["review_id"]
+                    and entry["spec"] == spec
+                    for spec in proposed
+                ):
+                    return proposed
+            return None
+
+        def settle_initial_delegation(child, child_state, proposed):
+            from mana_agent.coding.supervision import CodingReviewDecision
+
+            review = next((row for row in reversed(child_state["main_supervision"]["decisions"])
+                           if row["point"] == "mission"
+                           and row["decision"].get("independent_assignments") == proposed), None)
+            if review is None or child_state.get("files_changed"):
+                raise PermissionError("Initial delegation has no current unmutated Main decision")
+            decision = CodingReviewDecision.model_validate(review["decision"])
+            with self._state_write():
+                parent_attempt = self._check_live(task_id)
+                child_attempt = self._check_live(child.task_id)
+                previous = state.get("adaptive_followups") or {}
+                entries = dict(previous)
+                new_ids = []
+                for spec in decision.independent_assignments:
+                    entry = {
+                        "spec": spec.model_dump(mode="json"), "parent": child.task_id,
+                        "source": "main", "decision_id": decision.review_id, "input_revision": state["revision"],
+                        "attempt": [child_attempt.attempt_id, child_attempt.attempt_generation],
+                        "mission_attempt": [parent_attempt.attempt_id, parent_attempt.attempt_generation],
+                    }
+                    existing = entries.get(spec.local_id)
+                    if existing and all(existing[key] == entry[key] for key in
+                                        ("spec", "parent", "decision_id", "input_revision")):
+                        continue
+                    if spec.local_id == child_state["assignment_local_id"] or existing is not None:
+                        raise ValueError("Initial delegation collides with an admitted mission assignment")
+                    if len(entries) >= 64:
+                        raise ValueError("The mission follow-up queue is at capacity")
+                    entries[spec.local_id] = entry
+                    new_ids.append(spec.local_id)
+                if new_ids:
+                    state["adaptive_followups"] = entries
+                    try:
+                        self._record_coding_admission(task_id, state, parent_attempt, decision.review_id, new_ids)
+                    except Exception:
+                        state["adaptive_followups"] = previous
+                        raise
+            if new_ids:
+                pool.notify_response()
+            summary = {"disposition": "complete", "summary": "Main delegated the mission to scoped Coding assignments."}
+            child_state["adaptive_outcome"] = summary
+            self._persist(task_id, child_state)
+            completed = self.lane.finish(child.task_id, changed_files=[],
+                                         verification_state={"goal_satisfied": True, "delegated": True,
+                                                             "verification": []})
+            if completed.state != LaneTaskState.COMPLETED:
+                raise RuntimeError("Initial assignment could not settle its verified delegation")
+            return {"adaptive_result": summary, "changed_files": [], "child_state": child_state}
+
+        def operations(additions):
+            return [
+                (child.task_id, partial(run_child, child, item,
+                    action_response if (action_response or {}).get("child_id") == child.task_id else None))
+                for child, item in additions
+            ]
 
         def resume_waiting(child_id, waiting):
             with self._state_lock:
@@ -872,34 +1159,161 @@ class ModeWorkflow:
                 del responses[child_id]
             return partial(run_child, *jobs[child_id], response)
 
-        if pool is None:
-            if any(dependencies.values()) or observation_sources:
-                raise RuntimeError("Coding dependencies require the supervised assignment scheduler")
-            results = {child_id: operation() for child_id, operation in work}
-        else:
-            scopes = {child.task_id: item.get("files") or ["."] for child, item in children}
-            observations = None
-            if observation_sources:
-                hub = getattr(self.gateway, "_broadcast_hub", None)
-                if hub is None or not self._team_profile().broadcast_enabled:
-                    raise PermissionError("Observation dependencies require the mission Broadcast runtime")
+        def bind_slot(child_id, slot):
+            item = jobs[child_id][1]
+            with self._state_write(), self.board._save_lock, self.board.store.db.transaction():
+                self._check_live(task_id)
+                entry = (state.get("adaptive_followups") or {}).get(item["local_id"])
+                if entry and entry.get("version", 1) != item.get("submission_version"):
+                    return False
+                child = self.board.get_task(child_id)
+                from mana_agent.multi_agent.core.types import TaskStatus
+
+                if child.status == TaskStatus.CANCELLED:
+                    return False
+                if child.owner_agent_id != slot.agent_id:
+                    self.board.update_task(child_id, owner_agent_id=slot.agent_id, expected_version=child.row_version)
+                if entry and not entry.get("claimed"):
+                    entry["claimed"] = True
+                    self._persist_locked(task_id, state)
+            assigned[child_id] = slot.agent_id
+            slot_by_task[child_id] = slot.slot_id
+            return True
+
+        def reconcile():
+            with self._state_lock:
+                entries = tuple((state.get("adaptive_followups") or {}).values())
+            new = []
+            for entry in entries:
+                local_id = entry["spec"]["local_id"]
+                current = jobs.get(task_ids.get(local_id))
+                if not current or current[1].get("submission_version") != entry.get("version", 1):
+                    if entry["input_revision"] != state["revision"]:
+                        raise PermissionError("A queued Coding follow-up belongs to a superseded mission revision")
+                    new.append({
+                        **entry["spec"], "submission_parent": entry["parent"],
+                        "submission_decision": entry["decision_id"], "submission_version": entry.get("version", 1),
+                        "submission_withdrawn": bool(entry.get("withdrawn")),
+                    })
+            if not new:
+                return ()
+            new.sort(key=lambda item: -item.get("priority", 0))
+            with self._state_write(), self.board._save_lock, self.board.store.db.transaction():
+                live_entries = state.get("adaptive_followups") or {}
+                if any(live_entries[item["local_id"]].get("version", 1) != item["submission_version"] for item in new):
+                    return ()
+                # Drop old outgoing hard edges before installing a batch of
+                # revised dependencies. Other readers see one committed graph.
+                for item in new:
+                    child_id = task_ids.get(item["local_id"])
+                    if child_id is None:
+                        continue
+                    child = self.board.get_task(child_id)
+                    if child.depends_on:
+                        self.board.update_task(child_id, depends_on=[], expected_version=child.row_version)
+                return operations(materialize(new))
+
+        def cancelled(child_id):
+            from mana_agent.multi_agent.core.types import TaskStatus
+
+            child = self.board.get_task(child_id)
+            if jobs[child_id][1].get("submission_withdrawn"):
+                if child.status != TaskStatus.CANCELLED:
+                    self.board.update_task(child_id, status=TaskStatus.CANCELLED, status_reason="Follow-up withdrawn",
+                                           expected_version=child.row_version)
+                return True
+            return child.status == TaskStatus.CANCELLED
+
+        def lease_wait(child_id):
+            supervisor = self.lane.execution_supervisor
+            record = supervisor.store.get_task_or_none(child_id)
+            if record is None:
+                return None
+            now = supervisor.clock()
+            if record.state == ExecutionState.RETRY_SCHEDULED and record.retry_not_before:
+                return max(0.0, (record.retry_not_before - now).total_seconds()) or None
+            if record.state not in {ExecutionState.LEASED, ExecutionState.RUNNING, ExecutionState.CHECKPOINTING}:
+                return None
+            if record.lease_expires_at is None:
+                raise PermissionError("An active Coding assignment has no recorded lease expiry")
+            if record.lease_expires_at > now:
+                return (record.lease_expires_at - now).total_seconds()
+            supervisor.recover(task_ids={child_id})
+            current = supervisor.get_task(child_id)
+            if current.state in {ExecutionState.LEASED, ExecutionState.RUNNING, ExecutionState.CHECKPOINTING}:
+                if current.lease_expires_at and current.lease_expires_at > supervisor.clock():
+                    return (current.lease_expires_at - supervisor.clock()).total_seconds()
+                raise PermissionError("The Coding assignment has an expired lease which could not be reconciled")
+            if current.state == ExecutionState.RETRY_SCHEDULED and current.retry_not_before:
+                return max(0.0, (current.retry_not_before - supervisor.clock()).total_seconds()) or None
+            return None
+
+        def quiesce(count, parked, waits):
+            from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+            with self._state_write(), self.board._save_lock, self.board.store.db.transaction():
+                attempt = self._check_live(task_id)
+                entries = state.get("adaptive_followups") or {}
+                if len(assignments) + len(entries) != count or any(
+                    jobs[task_ids[local_id]][1].get("submission_version") != entry.get("version", 1)
+                    for local_id, entry in entries.items()
+                ):
+                    return False
+                queue = ToolQueueStore(self.board.store.db)
+                for child_id in jobs:
+                    record = self.lane.execution_supervisor.store.get_task_or_none(child_id)
+                    if record and (job := queue.unsettled_operation(child_id, record.attempt_generation)):
+                        raise RuntimeError(f"Coding operation {job} has no settled receipt. Reconcile it before integration.")
+                watermark = (observations.hub.committed_watermark(observations.subscription.scope.root_task_id)
+                             if observations else 0)
+                state["adaptive_quiescence"] = {
+                    "attempt_generation": attempt.attempt_generation, "mission_revision": state["revision"],
+                    "broadcast_watermark": watermark, "waits": waits,
+                    "admission_closed": not parked,
+                }
+                if not parked:
+                    state["adaptive_admission_closed"] = True
+                self._persist_locked(task_id, state)
+            if not parked and observations and watermark:
+                observations.hub.acknowledge(observations.subscription.subscriber_id, watermark)
+            return True
+
+        observations = None
+        if pool is not None and self._team_profile().broadcast_enabled:
+            activity = current_activity_context()
+            hub = getattr(activity, "broadcast_hub", None) or getattr(self.gateway, "_broadcast_hub", None)
+            if hub is not None:
                 observations = AssignmentObservationReadiness(
                     hub, self.board.get_task(task_id).root_task_id, root, self.board,
-                    self.lane.execution_supervisor, observation_sources.values(), pool.notify_response,
+                    self.lane.execution_supervisor, pool.notify_response,
+                    requirements=observation_requirements, registry=pool.registry, mission_id=task_id,
                 )
-            with observations.listening() if observations is not None else nullcontext():
+        with observations.listening() if observations is not None else nullcontext():
+            work = operations(materialize(assignments))
+            if pool is None:
+                if any(dependencies.values()) or observation_sources or state.get("adaptive_followups"):
+                    raise RuntimeError("Coding dependencies require the supervised assignment scheduler")
+                results = {child_id: operation() for child_id, operation in work}
+            else:
                 results = pool.run_independent(
                     work, scopes=scopes, assigned=assigned, dependencies=dependencies, resume_waiting=resume_waiting,
                     observation_sources=observation_sources, observations=observations,
+                    reconcile=reconcile, quiesce=quiesce, check_live=lambda: self._check_live(task_id),
+                    eligible_agents=[slot.agent_id for slot in slots], bind_slot=bind_slot, cancelled=cancelled,
+                    lease_wait=lease_wait, snapshot_jobs=snapshot_jobs,
                 )
 
         summaries = []
         changed = []
         failed = []
         waiting = []
-        for child, item in children:
+        for child, item in children.values():
             result = results.get(child.task_id) or {}
-            if result.get("waiting_dependencies"):
+            if result.get("withdrawn") and item.get("submission_withdrawn"):
+                continue
+            if "waiting_dependencies" in result:
+                if not any(row.get("waiting") for row in results.values()):
+                    failed.append(f"Coding assignment {item['local_id']} is blocked on {result['wait_reason']}.")
                 continue
             if result.get("waiting"):
                 waiting.append(result["waiting"])
@@ -916,6 +1330,8 @@ class ModeWorkflow:
                     changed.extend(result.get("changed_files") or [])
                 continue
             summaries.append(outcome.summary)
+            if outcome.wiring is not None:
+                state["runtime_wiring"] = outcome.wiring.model_dump(mode="json")
             changed.extend(result.get("changed_files") or [])
             finish_state = result["child_state"]
             state.setdefault("adaptive_file_versions", {}).update(finish_state.get("adaptive_file_versions") or {})
@@ -948,6 +1364,10 @@ class ModeWorkflow:
         state["adaptive_outcome"] = outcome.model_dump(mode="json")
         self._persist(task_id, state)
         self._adaptive_checks(state, root, write=write)
+        if write and state.get("runtime_capability_change"):
+            if not state.get("runtime_wiring"):
+                raise RuntimeError("The coding results did not identify runtime reachability evidence.")
+            self._require_runtime_evidence(task_id, state, None)
         return self._complete(task_id, state, outcome.summary)
 
     def _record_adaptive_child_failure(self, child_id, state, root, exc):
@@ -999,6 +1419,22 @@ class ModeWorkflow:
             ])
             return self._describe_item(task_id, state, item)
         self._adaptive_checks(state, root, write=write, child_id=child_id)
+        if state.get("assignment_effect") == "verification":
+            from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+            settled = {(row["operation_id"], row["attempt_id"]): row
+                       for row in ToolQueueStore(self.board.store.db).operation_receipts(child_id)
+                       if row["tool_name"] == ISOLATED_CHECK_TOOL and row["status"] in {"success", "failed"}}
+            if not any(
+                row.get("criterion") == state["assignment_verification_criterion"]
+                and row.get("verification_progress_digest") and row.get("exit_code") is not None
+                and (row.get("operation_id"), row.get("attempt_id")) in settled
+                and set(state["coding_scope"]) <= set(row.get("input_versions") or ())
+                and all(self._file_digest(root, path) == digest
+                        for path, digest in ((row.get("source_versions") or {}) | (row.get("input_versions") or {})).items())
+                for row in state.get("verification", ())
+            ):
+                raise ValueError("This verification assignment requires a settled check on its current scoped inputs.")
         state["adaptive_outcome"] = redact_secrets(outcome.model_dump(mode="json"))
         self._persist(task_id, state)
         finish = getattr(self.gateway, "_finish_lane", self.lane.finish)
@@ -1054,6 +1490,13 @@ class ModeWorkflow:
                 if saved.state != ExecutionState.QUEUED:
                     raise PermissionError("The action response has no queued coding checkpoint.")
                 self.lane.start(LaneReservation(self.lane.inspect_task(child.task_id)))
+                return
+            if saved.state == ExecutionState.RECOVERY_REVIEW_REQUIRED:
+                raise PermissionError(saved.failure_reason or "The previous Coding attempt requires recovery review")
+            if saved.state in {ExecutionState.QUEUED, ExecutionState.RETRY_SCHEDULED}:
+                self.lane.start(LaneReservation(
+                    self.lane.prepare_supervised_retry(child.task_id, session_id=parent.session_id),
+                ))
                 return
             recovery = RecoveryDecision(
                 decision_id=f"adaptive-retry:{child.task_id}:{time.time_ns()}", task_id=child.task_id,
@@ -1158,6 +1601,8 @@ class ModeWorkflow:
             "recent_operations": operations, "checks": checks, "observed_source_count": len(source_versions),
             "changed_files": state["files_changed"],
             "already_delegated": bool(state.get("adaptive_pool_started")),
+            "assignment_local_id": state.get("assignment_local_id"),
+            "mission_assignments": self._mission_assignment_ids(task_id),
             "source_paths": sorted(paths)[:12],
             "source_revisions": source_versions,
             "known_targets": list(edit_sources)[-8:] if isinstance(edit_sources, dict) else list(progress.get("relevant_paths") or [])[-8:],
@@ -1193,13 +1638,15 @@ class ModeWorkflow:
                 "and independent_assignments. Leave independent_assignments empty for local work. "
                 "For independent work return 2-4 unique local_id, goal, files and acceptance_criteria "
                 "records with exact write scopes. Add depends_on only for local_id values whose verified result "
-                "must exist first. When Broadcast is enabled, after_observation_from may name a sibling "
-                "whose shareable current tool result is needed before this assignment can start. Keep other "
+                "must exist first. When Broadcast is enabled, use after_observation with the producer local_id, "
+                "result kind, canonical tool and exact selectors for any required early result. Keep other "
                 "assignments ready immediately. Never subdivide an already delegated job. "
                 "Do not include stalled-review fields."
             ),
             "stalled": (
                 "This is a stalled review. independent_assignments must be empty. Select exactly one directive. "
+                "In an active pool, followup_assignments can propose additional scoped work with stable IDs and "
+                "acceptance criteria. Use an exact observation dependency to prepare a check or repair branch. "
                 "START_EDIT names the concrete target and required behavior when current context suffices. "
                 "CHECK_ONE_FACT states the missing fact and how the answer changes the proposed patch. "
                 "BLOCKED identifies a concrete unavailable prerequisite or required user decision and the "
@@ -1410,7 +1857,8 @@ class ModeWorkflow:
                                     "duration_ms": round((time.monotonic() - started) * 1000)})
         return decision
 
-    def _run_adaptive_model(self, task_id, child_id, state, root, write, configured, *, action_response=None):
+    def _run_adaptive_model(self, task_id, child_id, state, root, write, configured, *, action_response=None,
+                            observation_readiness=None):
         from mana_agent.coding.adaptive import verification_registration
         from mana_agent.execution.steering import SteeringCoordinator
         from mana_agent.gateway.lanes import registered_lane_capabilities
@@ -1422,7 +1870,7 @@ class ModeWorkflow:
         child = self.board.get_task(child_id)
         if not child.coding_assignment:
             assignment_for(self.board, child_id, backend="internal",
-                           decision_id=state.get("routing_decision_id") or f"{task_id}:mode")
+                           decision_id=state.get("assignment_decision_id") or state.get("routing_decision_id") or f"{task_id}:mode")
         steering = SteeringCoordinator(self.lane.execution_supervisor)
 
         def pending_steering(parent):
@@ -1438,6 +1886,17 @@ class ModeWorkflow:
             self._check_live(child_id)
             if pending_steering(parent_attempt)[1]:
                 raise PermissionError("Coding received new steering. Reconcile the task request before continuing.")
+            registration = builtin_tools().resolve(name)
+            requirement = state.get("observation_requirement") or {}
+            path = requirement.get("path")
+            own_writes = state.get("adaptive_file_versions") or {}
+            if (write and observation_readiness and state.get("observation_producer") and registration
+                    and registration.repository and registration.effect in {"mutation", "command"}
+                    and (not own_writes or path and path not in own_writes)):
+                event = ((state.get("adaptive_continuation") or {}).get("native_admission_observation")
+                         or state.get("admission_observation"))
+                if not event or not observation_readiness.ready_event(state["observation_producer"], child_id, event_id=event):
+                    raise PermissionError("The required sibling observation changed before this repository effect")
             if write and name == ISOLATED_CHECK_TOOL:
                 self.lane.authorize_tool(child_id, "run_command")
             return self.lane.authorize_tool(child_id, name)
@@ -1475,10 +1934,23 @@ class ModeWorkflow:
                 with self._state_lock:
                     if supervision.setdefault("assignment", assignment) != assignment:
                         raise CodingReviewError("The Main model assignment changed. Resume with the originally assigned model.")
-                return self._review_adaptive_coding(
+                decision = self._review_adaptive_coding(
                     task_id, child_id, state, root, copy(model) if isinstance(model, NativeLLMEngine) else model,
                     review_guard, point, observation, advisory_stop=advisory_cancellation(),
                 )
+                if point == "stalled" and (followups := decision.followup_assignments):
+                    review_guard()
+                    stop = advisory_cancellation()
+                    if stop is None or not stop.is_set():
+                        try:
+                            self._admit_coding_followups(
+                                task_id, child_id, followups, decision_id=decision.review_id,
+                                source="main", input_revision=state["revision"],
+                            )
+                        except (PermissionError, ValueError) as exc:
+                            emit_activity("coding.progress", title="Main follow-up rejected", status="warning",
+                                          operation_id=decision.review_id, summary=safe_text(str(exc)))
+                return decision
 
             parent_task = self.board.get_task(task_id)
             review_coding = BackgroundCodingReview(
@@ -1632,7 +2104,35 @@ class ModeWorkflow:
             return self._verify_adaptive(task_id, child_id, root, state, verifier.model_validate(arguments),
                                          approval_id=approval_id)
 
-        verify.tool_registration = verification_registration(read_only=not write)
+        def selected_check_receipt(call_id):
+            """Recover a preselected check by its exact child operation identity."""
+            from mana_agent.coding.programmatic import operation_fingerprint
+            from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+            activity = current_activity_context()
+            self._check_live(child_id)
+            queue = ToolQueueStore(self.board.store.db)
+            row = queue.recovery_operation(
+                child_id, call_id, first_generation=1, current_generation=activity.attempt_generation + 1,
+            )
+            if row is None:
+                return None
+            selected = state["assignment_verification_command"]
+            request = row["request"]
+            if (request["tool_name"] != ISOLATED_CHECK_TOOL or request["workspace_root"] != str(root)
+                    or row.get("operation_fingerprint") != operation_fingerprint(ISOLATED_CHECK_TOOL, selected)
+                    or row["status"] not in {"success", "failed"}):
+                raise PermissionError("Reconcile the selected verification operation before resuming")
+            for receipt in reversed(state.get("verification", [])):
+                if (receipt["operation_id"] == call_id and receipt["attempt_id"] == request["attempt_id"]
+                        and receipt["exit_code"] == row["result"]["exit_code"]
+                        and receipt["verification_progress_digest"]
+                        and all(self._file_digest(root, path) == version
+                                for path, version in (receipt["source_versions"] | receipt["input_versions"]).items())):
+                    return {key: receipt[key] for key in ("criterion", "passed", "exit_code", "verification_progress_digest")}
+            raise PermissionError("The selected check has no receipt for the current inputs")
+
+        verify.tool_registration = builtin_tools().resolve(ISOLATED_CHECK_TOOL) if write else verification_registration(read_only=True)
         verifier = verify.input_model = verify.tool_registration.schema
         verify.tool_contract = verify.tool_registration.contract()
         config = self.gateway._autonomous_controller.config
@@ -1685,7 +2185,11 @@ class ModeWorkflow:
                 coding_requirements=[*state["coding_decision"]["verification_requirements"], *state.get("coding_acceptance", [])],
                 relevant_context=json.dumps({"routing": state["coding_decision"], "user_answers": state["constraints"],
                     **({"main_mission_review": mission_guidance} if mission_guidance else {}),
-                    "revision_request": state.get("revision_request", "")}, ensure_ascii=False),
+                    "revision_request": state.get("revision_request", ""),
+                    "mission_assignment_ids": self._mission_assignment_ids(task_id),
+                    "assignment_local_id": state.get("assignment_local_id", ""),
+                    "assignment_effect": state.get("assignment_effect", "inherit"),
+                    "verification_criterion": state.get("assignment_verification_criterion", "")}, ensure_ascii=False),
                 coding_historical_context=state.get("conversation_context", []),
                 coding_resume_context=resume,
                 coding_continuation_id=f"{child_id}:{state['decision_count']}",
@@ -1694,7 +2198,7 @@ class ModeWorkflow:
                     "allowed_tools": allowed, "team_profile": profile,
                     "native_tool_workers": getattr(self.gateway, "_native_tool_workers", None), "registered_tools": {
                         ISOLATED_CHECK_TOOL: verify,
-                        **self._broadcast_runtime_tools(task_id, child_id, state, root, inbox),
+                        **self._broadcast_runtime_tools(task_id, child_id, state, root, inbox, write=write),
                     },
                     "charge_model": lambda: record_usage("decision_count", config.max_model_turns, "model turns"),
                     "charge_tool": lambda: record_usage("tool_operations", config.max_tool_calls, "tool calls"),
@@ -1704,6 +2208,14 @@ class ModeWorkflow:
                     "review_coding": review_coding, "advisory_inbox": inbox, "coding_actor_id": state.get("coding_actor_id", ""),
                     "wait_for_sibling_source": bool(state.get("adaptive_pool_child")),
                     "admission_observation": state.get("admission_observation", ""),
+                    "admission_requirement": state.get("observation_requirement"),
+                    "admission_producer": state.get("observation_producer", ""),
+                    "selected_verification": state.get("assignment_verification_command"),
+                    "selected_verification_receipt": selected_check_receipt,
+                    "find_admission_observation": (
+                        partial(observation_readiness.ready_event, state["observation_producer"], child_id)
+                        if observation_readiness and state.get("observation_producer") else None
+                    ),
                     "max_no_progress_cycles": config.max_no_progress_cycles,
                     "resume_coding_action": action_response})
             if review_coding:
@@ -1787,7 +2299,7 @@ class ModeWorkflow:
         self._check_live(child_id)
         return client
 
-    def _broadcast_runtime_tools(self, task_id, child_id, state, root, inbox):
+    def _broadcast_runtime_tools(self, task_id, child_id, state, root, inbox, *, write=False):
         from mana_agent.config.agent_broadcast import ANALYZE_TOOL_OUTPUT, CONSULT_PEER_TOOL
         from mana_agent.llm.messages import SystemMessage, UserMessage
         from mana_agent.multi_agent.communication.consultation import (
@@ -1798,6 +2310,22 @@ class ModeWorkflow:
 
         profile = self._team_profile()
         tools = {}
+        if write and state.get("adaptive_pool_child") and profile.broadcast_enabled:
+            from mana_agent.coding.supervision import SUBMIT_CODING_FOLLOWUP
+            from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
+
+            def submit_followup(**arguments):
+                operation = current_operation()
+                if operation is None or operation.request.task_id != child_id:
+                    raise PermissionError("Follow-up submission requires a ToolRunner operation")
+                return self._admit_coding_followups(
+                    task_id, child_id, [arguments], decision_id=operation.request.decision_id,
+                    source="coding", input_revision=state["revision"],
+                )
+
+            submit_followup.tool_registration = builtin_tools().resolve(SUBMIT_CODING_FOLLOWUP)
+            submit_followup.input_model = submit_followup.tool_registration.schema
+            tools[SUBMIT_CODING_FOLLOWUP] = submit_followup
         registry = getattr(current_activity_context(), "execution_registry", None)
         from mana_agent.multi_agent.core.types import AgentRole, AgentState
         from mana_agent.llm.engine import NativeLLMEngine
@@ -2196,6 +2724,14 @@ class ModeWorkflow:
                     for path in sorted(receipts.keys() | set(state.get("adaptive_read_drift_paths", ())))}
         recommendation = recommend_verification(root, mutations_from_receipts(receipts))
         inputs = set(getattr(command, "inputs", ()))
+        if state.get("assignment_effect") == "verification":
+            dependency_versions = state.get("adaptive_continuation", {}).get("native_admission_mutation_versions") or {}
+            if any(self._file_digest(root, path) != digest for path, digest in dependency_versions.items()):
+                raise PermissionError("The required mutation changed before verification")
+            versions.update(dependency_versions)
+            inputs.update(state["coding_scope"])
+            if path := (state.get("observation_requirement") or {}).get("path"):
+                inputs.add(path)
         inputs.update(recommendation.frameworks.config_files)
         if test_command_framework(command.argv):
             tests = discover_tests(root, limit=4096)
@@ -2258,7 +2794,10 @@ class ModeWorkflow:
             learning_revision = learning_scope.revision
             learning_dependencies = learning_scope.dependencies()
         run = run_checkout_verification if isinstance(command, AdaptiveVerificationCommand) else run_isolated_verification
-        outcome = asyncio.run(run(root, command, task_id=child_id, **({"approval_id": approval_id} if approval_id else {})))
+        options = {"approval_id": approval_id} if approval_id else {}
+        if run is run_isolated_verification and state.get("assignment_effect") == "verification":
+            options["bound_inputs"] = versions | input_versions
+        outcome = asyncio.run(run(root, command, task_id=child_id, **options))
         operation.validate_live()
         activity = current_activity_context()
         with activity.publication():
@@ -2285,7 +2824,8 @@ class ModeWorkflow:
                 "setup_argv": [public_argv(argv) for argv in getattr(command, "setup_argv", ())],
                 "purpose": getattr(command, "purpose", "acceptance"),
                 "verification_kind": verification_kind(command.argv),
-                "criterion": safe_text(getattr(command, "criterion", ""), protected=operation.protected),
+                "criterion": safe_text(state.get("assignment_verification_criterion") or getattr(command, "criterion", ""),
+                                       protected=operation.protected),
                 "operation_id": operation.request.operation_id, "attempt_id": activity.attempt_id,
                 "source_versions": versions, "input_versions": input_versions,
                 "output": safe_text(outcome["output"], protected=activity.protected_text)}
@@ -4847,7 +5387,8 @@ async def run_checkout_verification(root: Path, command: AdaptiveVerificationCom
                     "output": f"Build prerequisite {index + 1} failed.\n{command_receipt['output']}"}
 
 
-async def run_isolated_verification(root: Path, command: VerificationCommand, *, task_id: str) -> dict:
+async def run_isolated_verification(root: Path, command: VerificationCommand, *, task_id: str,
+                                    bound_inputs: dict[str, str] | None = None) -> dict:
     from mana_agent.coding.verification_diagnostics import command_observation
     from mana_agent.execution.models import ExecutionRequest, NetworkMode, NetworkPolicy, SandboxSpec
     from mana_agent.execution.providers.local_docker import LocalDockerProvider
@@ -4865,7 +5406,6 @@ async def run_isolated_verification(root: Path, command: VerificationCommand, *,
         raise ValueError("Verification cwd must be a real directory inside the checkout")
     # Copy only versioned source and non-ignored candidate files. Do not mount
     # the task checkout, its .git metadata, host credentials, or runtime state.
-    candidates = checkout_file_candidates(root)
     provider = LocalDockerProvider()
     image = command.image or provider.default_image
     operation = current_operation()
@@ -4879,17 +5419,23 @@ async def run_isolated_verification(root: Path, command: VerificationCommand, *,
     with TemporaryDirectory(prefix="mana-mode-verify-") as temporary:
         snapshot = Path(temporary).resolve()
         (snapshot / command.cwd).mkdir(parents=True, exist_ok=True)
-        for name in candidates:
-            if operation:
-                operation.check_active()
-            try:
-                path = root / repository_relative_path(name)
-            except ValueError:
-                continue
-            if path.is_file() and path.resolve() == path:
-                destination = snapshot / name
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(path, destination)
+        with operation.snapshot_lock() if operation and bound_inputs else nullcontext():
+            for name in checkout_file_candidates(root):
+                if operation:
+                    operation.check_active()
+                try:
+                    path = root / repository_relative_path(name)
+                except ValueError:
+                    continue
+                if path.is_file() and path.resolve() == path:
+                    destination = snapshot / name
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(path, destination)
+            for name, expected in (bound_inputs or {}).items():
+                target = snapshot / repository_relative_path(name)
+                actual = sha256(target.read_bytes()).hexdigest() if target.is_file() else "missing"
+                if actual != expected:
+                    raise PermissionError("The isolated verification snapshot differs from its bound inputs")
         spec = SandboxSpec(
             repository_source=snapshot, task_id=task_id, base_image=image_lookup.stdout.strip(),
             network=NetworkPolicy(mode=NetworkMode.DENY_ALL), read_only_root=True,

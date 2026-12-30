@@ -290,6 +290,86 @@ def _reconstruct_from_retained(path: str, retained: tuple[dict, ...], *, start_l
     return result
 
 
+def _read_retained_gaps(root, path, retained, revision, *, start_line, end_line, max_chars):
+    """Seek to missing lines when current retained text supplies byte offsets."""
+    import os
+
+    from mana_agent.coding.read_share import missing_intervals
+
+    candidates = [
+        row for row in retained if isinstance(row, dict) and tuple(row.get("source_revision") or ()) == revision
+        and isinstance(row.get("byte_range"), (list, tuple)) and len(row["byte_range"]) == 2
+        and isinstance(row.get("content"), str) and type(row.get("total_lines")) is int
+        and type(row.get("start_line")) is int and type(row.get("end_line")) is int
+        and not row.get("truncated")
+    ]
+    if not candidates or not isinstance(digest := candidates[0].get("sha256"), str) or len(digest) != 64:
+        return None
+    total = candidates[0]["total_lines"]
+    start, end = max(1, int(start_line or 1)), min(int(end_line or total), total)
+    if end < start:
+        return None
+    offsets, coverage, usable = {1: 0, total + 1: revision[2]}, [], []
+    for row in candidates:
+        if row.get("sha256") != digest or row["total_lines"] != total:
+            continue
+        first, last = row["start_line"], row["end_line"]
+        left, right = row["byte_range"]
+        data = row["content"].encode("utf-8")
+        if (type(left) is not int or type(right) is not int or not 0 <= left < right <= revision[2]
+                or not 1 <= first <= last <= total or len(data) != right - left
+                or len(row["content"].splitlines()) != last - first + 1):
+            continue
+        if offsets.get(first, left) != left or offsets.get(last + 1, right) != right:
+            return None
+        offsets[first], offsets[last + 1] = left, right
+        coverage.append((first, last))
+        usable.append(row)
+    missing = missing_intervals((start, end), coverage)
+    if not coverage or not missing or any(first not in offsets for first, _ in missing):
+        return None
+    if sum(last - first + 1 for first, last in missing) == end - start + 1:
+        return None
+
+    added = []
+    target = _source_target(root, path)
+    try:
+        with target.open("rb") as stream:
+            if stat_revision(os.fstat(stream.fileno())) != revision:
+                return None
+            for first, last in missing:
+                stream.seek(offsets[first])
+                data = b"".join(stream.readline(revision[2] + 1) for _ in range(first, last + 1))
+                right = stream.tell()
+                if (last + 1 in offsets and right != offsets[last + 1]
+                        or right > revision[2] or b"\0" in data):
+                    return None
+                content = data.decode("utf-8")
+                if len(content.splitlines()) != last - first + 1:
+                    return None
+                added.append({
+                    "path": path, "sha256": digest, "source_revision": list(revision), "total_lines": total,
+                    "start_line": first, "end_line": last, "content": content, "bytes_read": len(data),
+                    "byte_range": [offsets[first], right],
+                })
+            if stat_revision(os.fstat(stream.fileno())) != revision or source_revision(root, path) != revision:
+                return None
+    except (OSError, ValueError):
+        return None
+
+    result = _reconstruct_from_retained(
+        path, tuple([*usable, *added]), start_line=start, end_line=end, max_chars=max_chars, revision=revision,
+    )
+    if not result or not result.get("ok"):
+        return None
+    new = sum(max(0, min(last, result["end_line"]) - first + 1) for first, last in missing)
+    result.update(new_source_lines=new, reused_source_lines=result["end_line"] - start + 1 - new)
+    result.update(reused=False, cache_hit=False)
+    if start in offsets:
+        result["byte_range"] = [offsets[start], offsets[start] + result["bytes_read"]]
+    return result
+
+
 def read_source(root: Path, path: str, *, start_line=None, end_line=None, max_chars=None,
                 retained: tuple[dict, ...] = (), snapshot: SourceSnapshot | None = None,
                 remember_snapshot: Callable[[SourceSnapshot], None] | None = None) -> dict:
@@ -319,6 +399,10 @@ def read_source(root: Path, path: str, *, start_line=None, end_line=None, max_ch
         )
         if reconstructed is not None:
             return reconstructed
+        gap_result = _read_retained_gaps(root, path, retained, current_revision, start_line=start_line,
+                                         end_line=end_line, max_chars=max_chars)
+        if gap_result is not None:
+            return gap_result
         snapshot = source_snapshot(root, path)
         if remember_snapshot is not None and len(snapshot.data) <= SOURCE_OUTPUT_BYTES:
             remember_snapshot(snapshot)
@@ -382,6 +466,9 @@ def read_source(root: Path, path: str, *, start_line=None, end_line=None, max_ch
               "source_revision": list(snapshot.revision),
               "complete": complete, "partial": not complete, "truncated": content_truncated,
               "source_evidence": source.model_dump(mode="json")}
+    if selected_lines and text.encode("utf-8") == data and all(line.endswith("\n") for line in lines[:-1]):
+        byte_start = sum(len(line.encode("utf-8")) for line in lines[:start - 1])
+        result["byte_range"] = [byte_start, byte_start + result["bytes_read"]]
     reused_lines = sum(number <= end for number in covered)
     if reused_lines:
         result["reused_source_lines"] = reused_lines
