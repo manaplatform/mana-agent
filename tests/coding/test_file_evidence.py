@@ -1,7 +1,10 @@
 """File-based coding evidence store, gather policy, and concurrency."""
 
+import errno
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
@@ -156,18 +159,27 @@ def test_index_failure_restores_previous_record(store, monkeypatch):
     assert store.list()[0]["sha256"] == original["sha256"]
 
 
-def test_fifteen_concurrent_file_operations(store):
+def test_fifteen_concurrent_file_operations(store, monkeypatch):
     paths = [f"file_{index:02d}.py" for index in range(16)]
     for path in paths:
         (store.root / path).write_text(f"def item_{path[5:7]}():\n    return 1\n")
 
+    writers = Barrier(len(paths))
+    index_lock_path = store._index_lock()
+
+    def contended_index_lock():
+        writers.wait(timeout=10)
+        return index_lock_path
+
     def create(path):
         return ensure_evidence(store, path)
 
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        created = list(pool.map(create, paths))
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_index_lock", contended_index_lock)
+        with ThreadPoolExecutor(max_workers=len(paths)) as pool:
+            created = list(pool.map(create, paths))
     assert all(record["status"] == "current" for record in created)
-    assert len(store.list()) == 16
+    assert [row["path"] for row in store.list()] == paths
 
     def read(path):
         return store.read(path)
@@ -195,6 +207,27 @@ def test_fifteen_concurrent_file_operations(store):
     index = (store.directory / "index.json").read_text()
     assert "file_00.py" not in index
     assert "file_15.py" in index
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows byte-range lock compatibility")
+def test_windows_index_lock_blocks_legacy_handle_and_releases_on_error(store):
+    import msvcrt
+
+    from mana_agent.coding.file_evidence import _file_lock
+
+    lock_path = store._index_lock()
+    lock_path.parent.mkdir(parents=True)
+    with lock_path.open("w+b") as legacy:
+        with pytest.raises(RuntimeError, match="index update failed"):
+            with _file_lock(lock_path):
+                with pytest.raises(OSError) as conflict:
+                    msvcrt.locking(legacy.fileno(), msvcrt.LK_NBLCK, 1)
+                assert conflict.value.errno == errno.EACCES
+                raise RuntimeError("index update failed")
+
+        legacy.seek(0)
+        msvcrt.locking(legacy.fileno(), msvcrt.LK_NBLCK, 1)
+        msvcrt.locking(legacy.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def test_mixed_concurrent_operations_leave_records_and_index_aligned(store):

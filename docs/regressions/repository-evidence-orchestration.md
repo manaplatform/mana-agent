@@ -67,6 +67,21 @@ an evidence file with status `unknown`.
 User-owned check:
 `venv/bin/python -m pytest -q tests/coding/test_file_evidence.py tests/evidence/test_repository_evidence_board.py`.
 
+## Windows file-evidence index contention
+
+On Windows, a test with 16 concurrent evidence writes hit contention on
+`.locks/index.lock`.
+The C runtime retried the byte-range lock at one-second intervals and returned
+`Errno 36` when a writer exhausted its ten retries. The evidence store now
+uses `LockFileEx` on a synchronous file handle. Windows waits for the existing
+byte-zero lock to become available and releases it when the index operation
+exits. Concurrent processes still coordinate through that same lock byte.
+[Failed Windows CI job](https://github.com/manaplatform/mana-agent/actions/runs/52753942700/job/163277581387),
+[Microsoft `LockFileEx` documentation](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex).
+
+User-owned check on Windows with Python 3.12:
+`python -m pytest -q tests/coding/test_file_evidence.py`.
+
 ## File-evidence migration left DEBUG readers and duplicate accounting behind
 
 After board writes stopped, several leftover readers still assumed every

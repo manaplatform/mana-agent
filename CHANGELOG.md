@@ -6,6 +6,12 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-30 — Windows file evidence. Use a blocking byte-range lock so
+  concurrent evidence operations can wait for the shared index to become
+  available. User verification on Windows is
+  `python -m pytest -q tests/coding/test_file_evidence.py`.
+  [Windows evidence index regression](docs/regressions/repository-evidence-orchestration.md#windows-file-evidence-index-contention).
+
 - 2026-12-30 — Coding benchmarks. Require eight independent reads to enter
   execution before any completes, and report the sequential and parallel
   timings through the same scheduler. User verification is

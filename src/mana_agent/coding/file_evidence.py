@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, BinaryIO, Iterator, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -235,20 +235,58 @@ def _extract_summary(text: str, symbols: list[str]) -> str:
     return "source file"
 
 
+if os.name == "nt":
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class _Overlapped(ctypes.Structure):
+        _fields_ = [
+            ("Internal", ctypes.c_size_t),
+            ("InternalHigh", ctypes.c_size_t),
+            ("Offset", wintypes.DWORD),
+            ("OffsetHigh", wintypes.DWORD),
+            ("hEvent", wintypes.HANDLE),
+        ]
+
+    _LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _lock_file_ex = _kernel32.LockFileEx
+    _lock_file_ex.argtypes = (
+        wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+        wintypes.DWORD, ctypes.POINTER(_Overlapped),
+    )
+    _lock_file_ex.restype = wintypes.BOOL
+    _unlock_file_ex = _kernel32.UnlockFileEx
+    _unlock_file_ex.argtypes = (
+        wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+        ctypes.POINTER(_Overlapped),
+    )
+    _unlock_file_ex.restype = wintypes.BOOL
+
+    @contextmanager
+    def _windows_file_lock(handle: BinaryIO) -> Iterator[None]:
+        # Keep the original exclusive byte-zero lock. A synchronous handle
+        # lets LockFileEx wait without the CRT's fixed retry limit.
+        os_handle = msvcrt.get_osfhandle(handle.fileno())
+        region = ctypes.byref(_Overlapped())
+        if not _lock_file_ex(os_handle, _LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, region):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            yield
+        finally:
+            if not _unlock_file_ex(os_handle, 0, 1, 0, region):
+                raise ctypes.WinError(ctypes.get_last_error())
+
+
 @contextmanager
-def _file_lock(path: Path, *, exclusive: bool = True):
+def _file_lock(path: Path, *, exclusive: bool = True) -> Iterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     with os.fdopen(fd, "r+b") as handle:
         if os.name == "nt":
-            import msvcrt
-
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-            try:
+            with _windows_file_lock(handle):
                 yield
-            finally:
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
         else:
             import fcntl
 
