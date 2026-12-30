@@ -172,7 +172,8 @@ def supervised_tools(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("case", ["allowed", "paged", "fragmented", "truncated", "changed",
-                                 "denied", "foreign", "joined", "revoked_join", "joined_journal", "joined_symbol"])
+                                 "denied", "foreign", "joined", "revoked_join", "joined_journal", "joined_symbol",
+                                 "joined_retired"])
 def test_durable_native_job_and_scoped_sibling_observation(supervised_tools, monkeypatch, case):
     from mana_agent.coding.runtime_observations import NativeObservationInbox
     from mana_agent.multi_agent.communication.broadcast import BroadcastScope, hub_for
@@ -224,7 +225,7 @@ def test_durable_native_job_and_scoped_sibling_observation(supervised_tools, mon
                 operation.trace_complete = False
 
         monkeypatch.setattr(RunningOperation, "retain", retain_result)
-    if case in {"joined", "revoked_join", "joined_journal", "joined_symbol"}:
+    if case in {"joined", "revoked_join", "joined_journal", "joined_symbol", "joined_retired"}:
         from mana_agent.coding.scheduler import NativeToolWorkers
         from mana_agent.tool_runtime.gateway import schedule_admitted
 
@@ -266,12 +267,30 @@ def test_durable_native_job_and_scoped_sibling_observation(supervised_tools, mon
                 assert follower_workers.status()["active"] == 0
                 assert not second.done()
             assert follower_workers.submit(lambda: "free").result(timeout=5) == "free"
+            if case == "joined_retired":
+                supervisor.cancel_attempt(producer.task_id, attempt_id=producer.attempt_id, reason="Retire test owner")
             release.set()
-            assert first.result(timeout=5).status == "success"
+            if case == "joined_retired":
+                from mana_agent.execution_supervisor.errors import StaleLeaseError
+
+                with pytest.raises(StaleLeaseError):
+                    first.result(timeout=5)
+            else:
+                assert first.result(timeout=5).status == "success"
             reply = second.result(timeout=5)
-            assert physical == ["app.py"]
             assert reply.tool_call_id == "consumer-read"
             receipt, = store.operation_receipts(receiver.task_id)
+            if case == "joined_retired":
+                assert physical == ["app.py", "app.py"]
+                assert reply.status == "success" and marker in reply.result["content"]
+                assert "joined_producer" not in receipt
+                assert receipt["replaced_producer"].endswith(":producer-read")
+                assert store.shared_read_status(
+                    f"{producer.task_id}:{producer.attempt_generation}:producer-read",
+                    root_task_id=parent.root_task_id,
+                ) == (producer.task_id, "expired", producer.attempt_generation)
+                return
+            assert physical == ["app.py"]
             assert receipt["joined_producer"].endswith(":producer-read")
             if case != "revoked_join":
                 assert reply.result["joined_inflight"] and marker in reply.result["content"]

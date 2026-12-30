@@ -71,16 +71,23 @@ User-owned check:
 
 On Windows, a test with 16 concurrent evidence writes hit contention on
 `.locks/index.lock`.
-The C runtime retried the byte-range lock at one-second intervals and returned
-`Errno 36` when a writer exhausted its ten retries. The evidence store now
-uses `LockFileEx` on a synchronous file handle. Windows waits for the existing
-byte-zero lock to become available and releases it when the index operation
-exits. Concurrent processes still coordinate through that same lock byte.
+The failure came from the C runtime's bounded byte-lock retries on the
+shared index. The failing call path takes distinct record locks and then
+the common index lock. It contains no recursive index acquisition.
+The candidate coordinates Windows threads by canonical path and retains
+cross-process exclusion on byte zero via `LockFileEx`. Only the Windows
+lock-violation error is retryable. A monotonic deadline and the tool's
+cancellation signal govern the wait. Compatible nested access reuses the
+existing lock. Shared-to-exclusive upgrades and reverse acquisition fail.
+Independent record reads and writes still use separate paths.
 [Failed Windows CI job](https://github.com/manaplatform/mana-agent/actions/runs/52753942700/job/163277581387),
 [Microsoft `LockFileEx` documentation](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex).
 
 User-owned check on Windows with Python 3.12:
 `python -m pytest -q tests/coding/test_file_evidence.py`.
+The same file is part of the [full-runtime gate](realtime-broadcast-traceability.md#full-runtime-acceptance).
+The spawned-process and 16-producer fixtures also cover POSIX locking.
+Candidate platform results are pending.
 
 ## File-evidence migration left DEBUG readers and duplicate accounting behind
 

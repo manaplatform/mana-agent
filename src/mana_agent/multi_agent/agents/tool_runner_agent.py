@@ -495,10 +495,16 @@ class ToolRunnerAgent:
         registration = self.authority.registrations.get(name)
         context = self.authority.activity
         execution_id = str(getattr(context, "execution_id", "") or self.authority.task_id)
+        parent = current_operation()
+        parent_operation_id = (parent.request.operation_id
+                               if parent is not None and parent.request.task_id == self.authority.task_id
+                               and parent.request.attempt_id == str(getattr(context, "attempt_id", "") or "")
+                               else "")
         return ToolOperationRequest(task_id=self.authority.task_id,
             root_task_id=str(getattr(context, "root_task_id", "") or self.authority.task_id),
             parent_task_id=str(getattr(context, "parent_task_id", "") or ""), execution_id=execution_id,
-            parent_execution_id=execution_id, requested_by_agent_id=self.authority.actor_id,
+            parent_execution_id=execution_id, parent_operation_id=parent_operation_id,
+            requested_by_agent_id=self.authority.actor_id,
             agent_id=self.authority.worker_id, decision_id=decision_id, tool_call_id=call_id,
             operation_id=call_id, operation_attempt_id=call_id,
             attempt_id=str(getattr(context, "attempt_id", "") or ""),
@@ -681,29 +687,48 @@ class ToolRunnerAgent:
         running.validate_live()
         store = ToolQueueStore(authority.taskboard.store.db)
 
-        def read_owner_retired(previous):
-            from mana_agent.execution_supervisor.models import TERMINAL_STATES
-
-            supervisor = context.supervisor
-            if (supervisor is None or previous["root_task_id"] != request.root_task_id
-                    or previous["workspace_root"] != request.workspace_root
-                    or previous["tool_name"] != request.tool_name):
-                return False
-            attempt = supervisor.store.get_attempt(previous["attempt_id"])
-            task = supervisor.store.get_task_or_none(previous["task_id"])
-            if (task is None or attempt is None or attempt.task_id != task.task_id
-                    or attempt.attempt_id not in task.attempt_ids
-                    or attempt.generation != previous["attempt_generation"]):
-                return False
-            return (task.attempt_generation > attempt.generation or task.state in TERMINAL_STATES
-                    or bool(task.lease_expires_at and task.lease_expires_at <= supervisor.clock()))
-
         with context.publication():
             key, producer = store.admit_operation(
-                request, broadcast_hub=context.broadcast_hub, read_key=read_key, read_owner_retired=read_owner_retired,
+                request, broadcast_hub=context.broadcast_hub, read_key=read_key,
+                read_owner_retired=partial(self._read_owner_retired, request),
             )
         running.emit("tool.requested", status="queued", joined_producer=producer)
         return key, producer
+
+    def _read_owner_retired(self, request, previous):
+        from mana_agent.execution_supervisor.models import TERMINAL_STATES
+
+        supervisor = self.authority.activity.supervisor
+        if (supervisor is None or previous["root_task_id"] != request.root_task_id
+                or previous["workspace_root"] != request.workspace_root
+                or previous["tool_name"] != request.tool_name):
+            return False
+        attempt = supervisor.store.get_attempt(previous["attempt_id"])
+        task = supervisor.store.get_task_or_none(previous["task_id"])
+        if (task is None or attempt is None or attempt.task_id != task.task_id
+                or attempt.attempt_id not in task.attempt_ids
+                or attempt.generation != previous["attempt_generation"]):
+            return False
+        return (task.attempt_generation > attempt.generation or task.state in TERMINAL_STATES
+                or bool(task.lease_expires_at and task.lease_expires_at <= supervisor.clock()))
+
+    def recover_joined_read(self, request, producer, *, read_key, output_bytes):
+        from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+        context = self.authority.activity
+        if request.deadline and request.deadline <= datetime.now(timezone.utc):
+            return producer
+        store = ToolQueueStore(self.authority.taskboard.store.db)
+        state = store.shared_read_status(producer, root_task_id=request.root_task_id)
+        if state is None or state[1] not in {"ready", "claimed", "running", "expired"}:
+            return producer
+        if self.shared_read_key(request, output_bytes=output_bytes) != read_key:
+            return producer
+        with context.publication():
+            return store.recover_joined_read(
+                request, producer, read_key=read_key, broadcast_hub=context.broadcast_hub,
+                read_owner_retired=partial(self._read_owner_retired, request),
+            )
 
     def shared_read_key(self, request: ToolOperationRequest, *, output_bytes: int) -> str:
         """Use the effective binding, excluding the caller's retry and attempt identities."""
@@ -786,8 +811,11 @@ class ToolRunnerAgent:
             ready()
             return lambda: None
         task_id = state[0]
+        generation = state[2]
         lock = threading.Lock()
         active = True
+        timer = None
+        timeout_at = request.deadline or (datetime.now(timezone.utc) + timedelta(seconds=request.timeout_seconds))
 
         def stop():
             nonlocal active
@@ -795,34 +823,44 @@ class ToolRunnerAgent:
                 if not active:
                     return False
                 active = False
+                if timer is not None:
+                    timer.cancel()
             unsubscribe()
-            deadline_timer.cancel()
             return True
 
-        def inspect(event=None, *, expired=False):
+        def inspect(event=None):
+            nonlocal timer
             if event is not None and event.get("type") != "activity.backpressure":
                 if event.get("task_id") != task_id or event.get("type") not in {
                     "tool.receipt_committed", "task.failed", "task.completed", "task.cancelled", "task.heartbeat",
+                    "worker.claimed",
                 }:
                     return
             current = store.shared_read_status(producer, root_task_id=request.root_task_id)
             origin = context.supervisor.store.get_task_or_none(task_id)
-            if (expired or current is None or current[1] not in pending_status or origin is None
-                    or origin.state in TERMINAL_STATES or origin.cancellation_status or origin.lease_expires_at is not None
-                    and origin.lease_expires_at <= context.supervisor.clock()):
+            remaining = (timeout_at - datetime.now(timezone.utc)).total_seconds()
+            if origin is not None and origin.lease_expires_at is not None:
+                remaining = min(remaining, (origin.lease_expires_at - context.supervisor.clock()).total_seconds())
+            if (remaining <= 0 or current is None or current[1] not in pending_status or origin is None
+                    or origin.state in TERMINAL_STATES or origin.attempt_generation > generation):
                 if stop():
                     ready()
+                return
+            with lock:
+                if not active:
+                    return
+                if timer is not None:
+                    timer.cancel()
+                timer = threading.Timer(remaining, inspect)
+                timer.daemon = True
+                timer.start()
 
-        remaining = (request.deadline - datetime.now(timezone.utc)).total_seconds() if request.deadline else request.timeout_seconds
-        deadline_timer = threading.Timer(max(0, remaining), lambda: inspect(expired=True))
-        deadline_timer.daemon = True
         # Subscribe before checking the durable job again. A receipt committed
         # in between is found by the check even if its journal hint arrived first.
         with lock:
             unsubscribe = get_execution_event_hub().subscribe(
                 context.conversation_id, inspect, repository_id=context.repository_id,
             )
-            deadline_timer.start()
         inspect()
         return stop
 
@@ -1224,7 +1262,8 @@ class ToolRunnerAgent:
             elif share_args is not None and registration is not None:
                 from mana_agent.coding.runtime_observations import receipt_facts
 
-                facts = receipt_facts(registration, result, public_result, action_id=action.action_id if action else "")
+                facts = receipt_facts(registration, result, public_result, arguments=share_args,
+                                      action_id=action.action_id if action else "")
                 if facts:
                     sharing = {"arguments": share_args, "facts": facts,
                                "projection": bool(registration.broadcast_fields)}

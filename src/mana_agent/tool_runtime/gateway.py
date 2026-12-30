@@ -144,6 +144,9 @@ def schedule_admitted(workers, runner, name, arguments, implementation, *, call_
                 lambda: runner.admit_job(request, read_key=read_key)[1],
                 execute, lambda: runner.abandon_job(request),
                 watch_producer=lambda producer, ready: runner.watch_joined_read(request, producer, ready),
+                recover_producer=lambda producer: runner.recover_joined_read(
+                    request, producer, read_key=read_key, output_bytes=read_output_bytes,
+                ),
             )
             return future if defer else future.result()
     runner.submit_job(request)

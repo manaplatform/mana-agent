@@ -4,7 +4,11 @@ This inventory was derived from `builtin_tools().list()`, including the
 registered alias spellings and their normalized Coding names. The executable
 scope of a turn still comes from its host binding, the current assignment and
 its ToolRunner admission. The inventory records source paths and fixture
-coverage. It contains no test results.
+coverage. The checked-in snapshot contains 106 Coding-surface built-ins.
+The original gap count was 98. The new symbol-join fixture leaves 97
+registrations identified only by the static inventory. Runtime counts and
+observations require executing the full gate. The dynamic fixture binding
+is outside the built-in count.
 
 ## Delivery paths
 
@@ -12,6 +16,8 @@ coverage. It contains no test results.
 | --- | --- | --- | --- |
 | Native built-in | The dispatcher binds a registered policy. ToolRunner issues an operation receipt and commits `tool.settled` or `tool.waiting_approval` with it when the supervised Broadcast store is available. | The selecting Coding turn receives its correlated result. Tools can interpret a selected receipt from the same child and attempt through the Gateway's `analyze_tool_output` binding. | ToolRunner checks assignment and lease; scope-checked artifacts may remain available. Per-tool sibling freshness and replay need explicit coverage. |
 | Versioned source | Native built-in, with a sanitized literal-file scope and versions recorded alongside the receipt. | An authorized sibling Coding decision may receive a bounded result through `NativeObservationInbox`. A supervised split assignment can wait for a selected literal result without taking a worker. Pages expose confirmed retained ranges through `context_read_artifact` by observation ID. | Replay and paging recheck producer, recipient, registration, workspace and selected file versions. Fragmented and truncated bodies have regression fixtures. Directory-wide and unversioned bodies need additional delivery coverage. |
+| Registered projection | A read-only binding declares eligible output properties. ToolRunner settles the bounded, sanitized projection with the operation receipt. | Eligible siblings can receive listings and registered extension values. The idle-recipient Gateway fixture uses an extension value as an edit input. | Binding, grants, attempt and workspace are rechecked. A directory listing represents the observed directory result. |
+| Command, Git and mutation receipt | ToolRunner projects bounded diagnostics, scoped change facts or a Git operation exit status. Where available, a verification reference carries a supervisor action and versions bound to the check. | Eligible siblings can inspect the observed outcome. Verification references carry an input digest and are advisory to the recipient's own completion. | The supervisor action, bound inputs and observed mutation revisions are rechecked where available. Raw Git and command output requires owner access. |
 | Native batch | Parent receipt and individual child receipts. Shared workers publish each settled child before the aggregate. | Selecting Coding receives the provider-ordered aggregate. Eligible siblings can use versioned source children. | Each child is authorized separately. The child result follows its own publication and replay path. |
 | Gateway binding | The runtime installs an exact scoped implementation through `ModeWorkflow`; ToolRunner still applies. | Coding receives the correlated result; consultation also produces mission-scoped, attributed replies; Tools inference receives the selected receipt for interpretation. | Advisory revision, consultation current grant checks and lease ownership still apply. |
 | Evidence binding | CodingEvidenceTools binds validation and coordinator behavior. Child evidence work uses the native tool route when admitted. | Selecting Coding sees the aggregate; qualifying child observations can reach a sibling before it. | Recheck child input revision and grants, and keep the original provider call/result correlation. |
@@ -224,13 +230,13 @@ coverage. It contains no test results.
 | `chunk_file` | None | `chat_catalog` | read_only | Other surface | No cross-agent fixture identified |
 | `context_read_artifact` | None | `coding` | read_only | Native built-in | No cross-agent fixture identified |
 | `find_symbols` | None | `chat_catalog`, `coding` | read_only | Versioned source | No cross-agent fixture identified |
-| `list_files` | None | `chat_catalog`, `coding` | read_only | Native built-in | No cross-agent fixture identified |
+| `list_files` | None | `chat_catalog`, `coding` | read_only | Registered projection | No cross-agent fixture identified |
 | `list_tools` | None | `chat_catalog` | read_only | Other surface | No cross-agent fixture identified |
 | `ls` | None | `chat_catalog`, `coding` | read_only | Native built-in | No cross-agent fixture identified |
 | `navigate_symbol` | None | `chat_catalog`, `coding` | read_only | Versioned source | No cross-agent fixture identified |
 | `read_file` | None | `chat_catalog`, `coding` | read_only | Versioned source | Recovery, finalized-stream and retained-source fixtures |
 | `read_skill` | None | `chat_catalog`, `coding` | read_only | Native built-in | No cross-agent fixture identified |
-| `read_symbol` | None | `chat_catalog`, `coding` | read_only | Versioned source | No cross-agent fixture identified |
+| `read_symbol` | None | `chat_catalog`, `coding` | read_only | Versioned source | Equivalent reads from two owners share a producer in the symbol-join fixture. Execution pending. |
 | `repo_batch_read` | None | `chat_catalog`, `coding` | read_only | Native batch | Parallel batch path fixture |
 | `repo_read` | None | `queue`, `route` | read_only | Other surface | No cross-agent fixture identified |
 | `repository_map` | None | `chat_catalog`, `coding` | read_only | Native built-in | No cross-agent fixture identified |
@@ -312,7 +318,7 @@ coverage. It contains no test results.
 
 | Case | Selection and settlement | Actual consumer and evidence |
 | --- | --- | --- |
-| Registered dynamic Coding tool | `ToolExecutionDispatcher.bind_runtime` combines its scoped registration and implementation, validates identity and revision, then uses ToolRunner. | The selecting Coding model receives the tool result. A registered-extension Gateway receipt and downstream consumer fixture remains required. |
+| Registered dynamic Coding tool | `ToolExecutionDispatcher.bind_runtime` combines its scoped registration and implementation, validates identity and revision, then uses ToolRunner. | The Gateway fast-result fixture checks the distinct sibling uses the declared extension field before a held search or model finishes. Denial and replay evidence remain open. |
 | Session or protocol extension | `register_host_binding` and `ToolCallGate` bind the registered implementation. | Own transport result on its granted surface. A cross-agent subscription and a scoped consumer fixture remain required. |
 | Provider-hosted programmatic call | The original caller ID reaches the normal ToolRunner route with mode `programmatic`. | Tool responses remain correlated with the hosted program. The SDK's own execution output is outside the ToolRunner route. |
 | Retrieval-specific settlement | `retrieve_repository_evidence` retains the final body after repository evidence ingestion and commits the operation receipt and event. | Calling Coding turn receives the result. Full sibling consumption and replay of a retrieval receipt need a fixture. |
@@ -321,6 +327,7 @@ coverage. It contains no test results.
 | Failed, no-match, cancelled or awaiting approval | The ToolRunner receipt carries the actual status, and an approval pause uses `tool.waiting_approval`. No-match is a successful observation with no matches. | Owner receives the status. No-match literal search can reach an eligible sibling. Explicit downstream proof for the other outcomes remains required. |
 | Partial batch | Child receipts retain individual success, failure and output limits while the parent aggregate preserves input order. | Owner receives the aggregate. A valid sibling can receive eligible children independently. |
 | Native sibling source wait | An eligible split assignment selects `wait_for_sibling_source` at a direct provider boundary. It waits on the committed inbox. The operation has no ToolRunner execution receipt because it runs no tool. | A matched observation settles the original wait call. `test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle` verifies the dependent edit when run. |
+| Idle recipient and shared-read recovery | A commit signal wakes an eligible recipient. The existing execution journal wakes a follower when the producer's future is outside its pool. | Gateway barriers assert recipient inputs. The ToolRunner fixture covers separate pools and promotion after retirement. Actual process-loss evidence is pending. |
 | Paged sibling result | The host retrieves complete retained bodies through the current scoped observation ID. No producer artifact reference is granted to the recipient. | `test_durable_native_job_and_scoped_sibling_observation` covers in-scope paging, source drift, denied tools and foreign missions. Gateway model use of a paged result is pending. |
 | Revoked or foreign recipient | No scoped result is consumed after a grant, registration, lease, workspace or source revision check fails. | The literal-source fixture covers denied, changed and foreign scopes. Broader outcomes require individual tests. |
 

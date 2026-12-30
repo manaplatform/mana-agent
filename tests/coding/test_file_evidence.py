@@ -170,6 +170,29 @@ def test_index_failure_restores_previous_record(store, monkeypatch):
     assert ensure_evidence(store, "app.py")["sha256"] == source_digest(store.root, "app.py")
 
 
+def test_index_unlock_failure_preserves_committed_record(store, monkeypatch):
+    """Included in the realtime Broadcast full-runtime acceptance gate."""
+    from contextlib import contextmanager
+    from mana_agent.coding import file_evidence
+
+    ensure_evidence(store, "app.py")
+    (store.root / "app.py").write_text("new content\n")
+    file_lock = file_evidence._file_lock
+
+    @contextmanager
+    def fail_after_index_commit(path, **kwargs):
+        with file_lock(path, **kwargs):
+            yield
+        if path == store._index_lock():
+            raise OSError("index unlock failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(file_evidence, "_file_lock", fail_after_index_commit)
+        with pytest.raises(OSError, match="index unlock failed"):
+            ensure_evidence(store, "app.py")
+    assert store.read("app.py")["sha256"] == store.list()[0]["sha256"] == source_digest(store.root, "app.py")
+
+
 def test_fifteen_concurrent_file_operations(store, monkeypatch):
     paths = [f"file_{index:02d}.py" for index in range(16)]
     for path in paths:

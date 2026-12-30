@@ -235,18 +235,33 @@ class ConsultationService:
                             or not self._peer_is_current(request.owner_agent_id, reply["peer_agent_id"])
                             or not self._current_citations(request.task_id, reply["evidence_ids"])):
                         continue
-                    self._delivered.add(reply["reply_id"])
                     ready.append(self._result(request, reused=False, replies=(reply,)))
-        ready.extend(self._recover_replies())
-        yield from ready
+        recovered, cursor = self._recover_replies()
+        for result in (*ready, *recovered):
+            reply_id = result["advice"]["reply_id"]
+            with self._lock:
+                if reply_id in self._delivered:
+                    continue
+                self._delivered.add(reply_id)
+            yield result
+        self._replay_cursor = max(self._replay_cursor, cursor)
 
-    def _recover_replies(self) -> list[dict[str, Any]]:
+    def _recover_replies(self) -> tuple[list[dict[str, Any]], int]:
         context = current_activity_context()
         subscription = self._replay_subscription
         if context is None or subscription is None or context.broadcast_hub is None or context.supervisor is None:
-            return []
+            return [], self._replay_cursor
         hub = context.broadcast_hub
         replies = []
+        cursor = self._replay_cursor
+
+        def replay_events():
+            nonlocal cursor
+            for page in hub.inbox_pages(subscription.agent_id, root_task_id=subscription.scope.root_task_id,
+                                        after=cursor, topic="consultation"):
+                yield from page["events"]
+                cursor = page["cursor"]
+
         with self._lock, context.publication():
             current_task = context.supervisor.get_task(context.task_id)
             board_task = self.taskboard.get_task(context.task_id)
@@ -254,10 +269,10 @@ class ConsultationService:
             if (owner is None or getattr(owner.state, "value", "") == "done"
                     or subscription.agent_id not in {board_task.owner_agent_id, *board_task.assigned_agent_ids,
                                                      *board_task.assigned_subagent_ids}):
-                return []
+                return [], cursor
             prior_attempts = set(current_task.attempt_ids)
             revision = self.current_revision()
-            for event in self._replay_events(hub, subscription):
+            for event in replay_events():
                 if event["event_type"] != "consultation.reply":
                     continue
                 # Local replies are delivered by the collector. Replay is for
@@ -304,17 +319,10 @@ class ConsultationService:
                         or not self._current_citations(context.task_id, reply.get("evidence_ids", ()))):
                     continue
                 if reply.get("reply_id") and reply["reply_id"] not in self._delivered:
-                    self._delivered.add(reply["reply_id"])
                     replies.append({"ok": True, "advice": reply, "replies": [reply],
                                     "request_id": request_id, "advisory": True,
                                     "counts_as_progress": False, "counts_as_verification": False})
-        return replies
-
-    def _replay_events(self, hub, subscription):
-        for page in hub.inbox_pages(subscription.agent_id, root_task_id=subscription.scope.root_task_id,
-                                    after=self._replay_cursor, topic="consultation"):
-            yield from page["events"]
-            self._replay_cursor = page["cursor"]
+        return replies, cursor
 
     def shutdown(self):
         with self._lock:

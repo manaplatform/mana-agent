@@ -99,7 +99,12 @@ class ToolQueueStore:
         from mana_agent.utils.redaction import redact_secrets
 
         activity = current_activity_context()
-        encoded = json.dumps(request.model_dump(mode="json"), sort_keys=True)
+        data = request.model_dump(mode="json")
+        # Older callers and persisted standalone jobs used the same digest
+        # without a parent, so only bind this field when there is a parent.
+        if not request.parent_operation_id:
+            data.pop("parent_operation_id", None)
+        encoded = json.dumps(data, sort_keys=True)
         digest = sha256(encoded.encode()).hexdigest()
         sanitized = json.loads(safe_text(
             json.dumps(redact_secrets(request.model_dump(mode="json", exclude={"arguments"}))), None,
@@ -153,6 +158,7 @@ class ToolQueueStore:
             required_grant=request["authorization_scope"],
             payload={"tool": request["tool_name"], "worker": request["agent_id"],
                      "lease": payload.get("lease", {}), "parent_task_id": request["parent_task_id"],
+                     "parent_operation_id": request.get("parent_operation_id", ""),
                      "reason": payload.get("termination_reason", "")},
         )
         self._stage(conn, hub, event)
@@ -198,6 +204,52 @@ class ToolQueueStore:
             self._insert_operation(conn, key, request, payload, "ready")
             self._stage_job(conn, broadcast_hub, key, payload, "ready")
         return key, producer
+
+    def recover_joined_read(self, request, producer, *, read_key, read_owner_retired, broadcast_hub=None):
+        """Rebind an admitted follower only after its original producer was fenced."""
+        key = self.operation_key(request)
+        expected = self._operation_payload(request)
+        with self.db.transaction() as conn:
+            origin = conn.execute(
+                "SELECT status,payload FROM tool_queue_jobs WHERE job_id=? AND kind='operation'", (producer,),
+            ).fetchone()
+            if origin is None:
+                return producer
+            old = json.loads(origin["payload"])
+            if (old.get("read_key") != read_key or old.get("result") or not read_owner_retired(old["request"])):
+                return producer
+            follower = conn.execute(
+                "SELECT payload FROM tool_queue_jobs WHERE job_id=? AND kind='operation' AND status='ready' AND worker_id=?",
+                (key, request.agent_id),
+            ).fetchone()
+            if follower is None:
+                return producer
+            payload = json.loads(follower["payload"])
+            if payload["request_digest"] != expected["request_digest"] or payload.get("joined_producer") != producer:
+                raise EvidenceConflict("Shared read recovery differs from the admitted follower")
+            if origin["status"] in {"ready", "claimed", "running"}:
+                self._expire_operation(conn, producer, origin["status"], old, broadcast_hub)
+            elif origin["status"] != "expired":
+                return producer
+            replacement = conn.execute(
+                """SELECT job_id FROM tool_queue_jobs
+                   WHERE kind='operation' AND json_extract(payload, '$.read_key') = ?
+                     AND (status IN ('ready','claimed','running') OR (
+                       status='success' AND json_extract(payload, '$.replaced_producer') = ?
+                     ))
+                   ORDER BY status IN ('ready','claimed','running') DESC, rowid DESC LIMIT 1""",
+                (read_key, producer),
+            ).fetchone()
+            if replacement:
+                chosen = payload["joined_producer"] = replacement["job_id"]
+            else:
+                chosen = ""
+                del payload["joined_producer"]
+                payload["read_key"] = read_key
+            payload["replaced_producer"] = producer
+            conn.execute("UPDATE tool_queue_jobs SET payload=?,row_version=row_version+1 WHERE job_id=? AND status='ready'",
+                         (json.dumps(payload), key))
+            return chosen
 
     def _advance_operation(self, request, previous, status, *, broadcast_hub=None):
         key = self.operation_key(request)
@@ -397,9 +449,13 @@ class ToolQueueStore:
                     or any(request[field] != getattr(result, field) for field in identity_fields)):
                 raise EvidenceConflict("Tool result does not belong to the admitted operation attempt")
             payload["result"] = result.model_dump(mode="json", exclude={"result", "mutations"})
+            if request.get("parent_operation_id"):
+                payload["result"]["parent_operation_id"] = request["parent_operation_id"]
             if payload.get("joined_producer"):
                 payload["result"]["joined_producer"] = payload["joined_producer"]
                 payload["result"]["joined_inflight"] = result.result.get("joined_inflight") is True
+            if payload.get("replaced_producer"):
+                payload["result"]["replaced_producer"] = payload["replaced_producer"]
             payload["result"]["mutations"] = [item.model_dump(exclude={"diff"}) for item in result.mutations]
             if sharing is not None:
                 payload["observation"] = sharing
@@ -426,6 +482,7 @@ class ToolQueueStore:
             "ended_at": result.ended_at.isoformat() if result.ended_at else "",
             "trace_complete": result.trace_complete,
             "parent_task_id": result.parent_task_id,
+            "parent_operation_id": request.get("parent_operation_id", ""),
             "reused": bool(result.result.get("reused") or result.result.get("cache_hit")),
             "joined_inflight": result.result.get("joined_inflight") is True,
             "outcome": str(result.result.get("retrieval_status") or result.result.get("search_status") or ""),
@@ -477,7 +534,7 @@ class ToolQueueStore:
         if row is not None:
             payload = json.loads(row["payload"])
             if payload.get("read_key") and payload["request"]["root_task_id"] == root_task_id:
-                return row["task_id"], row["status"]
+                return row["task_id"], row["status"], payload["request"]["attempt_generation"]
         return None
 
     def operation_receipts(self, task_id, *, limit=None):

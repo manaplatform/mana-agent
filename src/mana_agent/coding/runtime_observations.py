@@ -60,21 +60,89 @@ def source_receipt_reference(generation: int, operation_id: str, versions: dict[
     return f"receipt:{generation}:{canonical_digest(versions)}:{operation_id}"
 
 
-def receipt_facts(registration, result, public_result: dict, *, action_id: str = "") -> dict:
+def receipt_facts(registration, result, public_result: dict, *, arguments: dict, action_id: str = "") -> dict:
     """Project registered fields and host-observed facts without copying raw output."""
     if registration.broadcast_fields and result.status == "success":
         selected = {key: public_result[key] for key in registration.broadcast_fields if key in public_result}
         if len(json.dumps(selected, ensure_ascii=False).encode("utf-8")) <= 8000:
             return selected
+    if registration.category == "git" and registration.effect == "read_only" and result.exit_code is not None:
+        view = {
+            "git.status": "index_and_working_tree",
+            "git.diff": "index_diff" if arguments.get("staged") else "working_tree_diff",
+            "git.log": "commit_history",
+            "git.show": "selected_commit",
+        }.get(registration.name, "repository_metadata")
+        return {"git_view": view, "exit_code": result.exit_code}
     if registration.repository and registration.effect in {"command", "mutation"}:
         mutations = public_result.get("mutations", ())
         changes = [{key: row.get(key) for key in ("path", "old_path", "operation", "status", "before_sha256", "after_sha256")}
                    for row in mutations[:32] if row.get("status") in {"applied", "rolled_back", "partial"}]
         if changes:
-            return {"changes": changes, "complete_changes": len(mutations) <= 32}
+            return {"changes": changes, "complete_changes": len(mutations) == len(changes)}
         if registration.effect == "command" and action_id and result.exit_code is not None:
-            return {"exit_code": result.exit_code, "supervisor_action_id": action_id}
+            facts = {"exit_code": result.exit_code, "supervisor_action_id": action_id}
+            diagnostics = public_result.get("diagnostics")
+            if isinstance(diagnostics, list):
+                facts["diagnostics"] = [
+                    {key: value[:350] if isinstance(value, str) else value
+                     for key, value in row.items()
+                     if key in {"id", "category", "severity", "code", "line", "column", "message"}
+                     and isinstance(value, (str, int))}
+                    for row in diagnostics[:4] if isinstance(row, dict)
+                ]
+            if registration.category == "verify" and public_result.get("verification_progress_digest"):
+                source = public_result.get("source_versions")
+                inputs = public_result.get("input_versions")
+                if isinstance(source, dict) and isinstance(inputs, dict):
+                    versions = source | inputs
+                    if 0 < len(versions) <= 128 and "unavailable" not in versions.values():
+                        facts["verification_inputs"] = versions
+                        facts["counts_as_verification"] = False
+            return facts
     return {}
+
+
+def current_receipt_facts(root: Path, supervisor, request: dict, result: dict, facts: dict) -> dict | None:
+    from mana_agent.execution_supervisor.models import ActionRequestState
+    from mana_agent.human_inbox.models import canonical_digest
+    from mana_agent.repository_evidence.models import relative_source
+    from mana_agent.repository_evidence.observations import source_digest
+
+    action_id = facts.get("supervisor_action_id")
+    if action_id:
+        action = supervisor.store.get_action(action_id)
+        if (action is None or action.attempt_id != request["attempt_id"]
+                or action.attempt_generation != request["attempt_generation"]
+                or action.tool_name != request["tool_name"]
+                or action.verification_state.get("operation_attempt_id") != result["operation_attempt_id"]
+                or action.request_state not in {ActionRequestState.SUCCEEDED, ActionRequestState.FAILED,
+                                                ActionRequestState.RECONCILED}):
+            return None
+    versions = facts.get("verification_inputs", {})
+    paths = {
+        row["path"]: row.get("after_sha256") or "missing"
+        for row in facts.get("changes", ()) if row["status"] == "applied" and row.get("path")
+    }
+    try:
+        for path, expected in (paths | versions).items():
+            target = root / relative_source(path)
+            if target.resolve() != target:
+                return None
+            try:
+                target.stat()
+            except FileNotFoundError:
+                actual = "missing"
+            else:
+                actual = source_digest(root, path)
+            if actual != expected:
+                return None
+    except (OSError, ValueError):
+        return None
+    if versions:
+        return {**{key: value for key, value in facts.items() if key != "verification_inputs"},
+                "input_count": len(versions), "input_digest": canonical_digest(versions)}
+    return facts
 
 
 class AssignmentObservationReadiness:
@@ -204,27 +272,49 @@ class NativeObservationInbox:
             return observation
         return None
 
+    def replay_is_current(self, event_id: str, content: str) -> bool:
+        if not self.runner.observation_authority_is_current():
+            return False
+        event = self.hub.subscribed_event(self.subscription.subscriber_id, event_id)
+        if event is None:
+            return False
+        try:
+            # Explicit wait results are tool payloads. Automatic attachments
+            # use one header line followed by the same observation object.
+            previous = json.loads(content if content.startswith("{") else content.split("\n", 1)[1])
+        except (IndexError, TypeError, ValueError):
+            return False
+        if not isinstance(previous, dict):
+            return False
+        previous = previous.get("observation", previous)
+        current = self._read(event)
+        if not isinstance(previous, dict) or current is None:
+            return False
+        return all(previous[key] == current.get(key) for key in (
+            "result", "registered_projection", "receipt_facts", "source_versions", "complete_result_retained",
+        ) if key in previous)
+
     def drain(self, *, limit: int = 4):
         if not self.runner.observation_authority_is_current():
             return
-        page = self.hub.inbox_page(
-            self.subscription.agent_id, root_task_id=self.activity.root_task_id,
-            after=self.cursor, limit=64, topic="tool.result",
-        )
         delivered = 0
-        for event in page["events"]:
-            self.cursor = event["sequence"]
-            if self.cursor in self.waited:
-                self.waited.discard(self.cursor)
-                continue
-            observation = self._read(event)
-            if observation is not None:
-                yield observation
-                delivered += 1
-                if delivered >= limit:
-                    return
-        self.cursor = page["cursor"]
-        self.waited = {sequence for sequence in self.waited if sequence > self.cursor}
+        for page in self.hub.inbox_pages(
+            self.subscription.agent_id, root_task_id=self.activity.root_task_id,
+            after=self.cursor, topic="tool.result",
+        ):
+            for event in page["events"]:
+                self.cursor = event["sequence"]
+                if self.cursor in self.waited:
+                    self.waited.discard(self.cursor)
+                    continue
+                observation = self._read(event)
+                if observation is not None:
+                    yield observation
+                    delivered += 1
+                    if delivered >= limit:
+                        return
+            self.cursor = page["cursor"]
+            self.waited = {sequence for sequence in self.waited if sequence > self.cursor}
 
     async def wait_for_source(self, *, tool: str, path: str, cancelled: asyncio.Event) -> dict:
         from mana_agent.execution_supervisor.models import ExecutionState
@@ -381,7 +471,11 @@ class NativeObservationInbox:
             if sharing.get("projection") and set(sharing["facts"]) <= set(registration.broadcast_fields):
                 return {**base, "registered_projection": sharing["facts"], "result_available": True}
             if not sharing.get("projection"):
-                return {**base, "receipt_facts": sharing["facts"]}
+                facts = current_receipt_facts(
+                    self.dispatcher.repo_root, self.activity.supervisor, request, result, sharing["facts"],
+                )
+                if facts is not None:
+                    return {**base, "receipt_facts": facts}
             return None
         if sharing["source_versions"] != literal_source_versions(self.dispatcher.repo_root, name, sharing["arguments"]):
             return None
@@ -406,6 +500,8 @@ class NativeObservationInbox:
         complete = len(ranges) == len(references) and result.get("trace_complete") is True
         base = {"event_id": event["event_id"], "tool": name, "producer_task_id": event["task_id"],
                 "operation_id": result["operation_id"], "source_versions": sharing["source_versions"]}
+        if parent := request.get("parent_operation_id"):
+            base["parent_operation_id"] = parent
         if page is None and (not complete or total_bytes > INLINE_SOURCE_BYTES):
             return {**base, "status": result["status"], "result_available": False, "page_available": True,
                     "complete_result_retained": complete, "retained_characters": retained,

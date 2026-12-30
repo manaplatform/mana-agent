@@ -10,11 +10,18 @@ staged.
 
 Mission review runs alongside the original coder. A late split is accepted
 only before mutation at a settled boundary. A local edit can finish without
-starting more coders. For split work each job has one owner. Disjoint jobs
-may overlap while overlapping file scopes wait in admission order.
+starting more coders. For split work each job has one owner. Running file
+scopes fence overlapping assignments. Other eligible assignments can start
+while an earlier assignment waits for its scope.
 Main can declare dependencies between assignments. A dependent assignment
 becomes runnable only after its predecessors complete successfully. An
 approval pause leaves unrelated assignments eligible.
+Main may use `after_observation_from` when an assignment needs a usable
+result from another assignment. The job waits without an inference request
+or tool worker. A committed result wakes the scheduler. The recipient
+rechecks the grant, binding and source before attaching the result at a
+provider decision boundary. Literal `wait_for_sibling_source` remains
+available to already running Coding assignments.
 The native supervisor still checks sensitive operations and completion.
 Mission and stall reviews run in the background. A newer stall observation
 can supersede older advice. When required work needs an occupied global,
@@ -38,7 +45,8 @@ again without waiting for a new recovery episode.
 Re-evaluate when a relevant target arrives during recovery. Peer replies
 are delivered between decisions. Use wait_for_first only if no useful work
 can continue in parallel. A selected peer is routed under its registered
-slot identity and configured model. Peers receive the authorized evidence
+slot identity and configured model. A consultation can select two eligible
+peer IDs when the invitation allowance permits. Peers receive the authorized evidence
 references from the request and may cite only those refs.
 The tool interpreter uses a scoped settled receipt and the requested Tools
 slot. Actual executions remain with ToolRunner. Slots are capacity, not
@@ -89,7 +97,14 @@ configure screen has matching switches.
 Logical slots, active model calls, and executor workers are distinct.
 `load_agent_broadcast_config().status()` reports assignments, ineligible
 slots, and degraded capacity. Coding pool status lists claimed slots and
-the model routes or unavailability it has observed for them.
+the model routes or unavailability it has observed for them. Gateway task
+inspection also exposes pending assignment reasons, peak assignments and
+current Tools requests by slot, alongside actual model and tool admission.
+
+For an operational rollback of optional team behavior, use the saved feature
+switches and restart the Gateway. Keep the file-evidence locking repair when
+rolling back team behavior. An interrupted effect still requires the existing
+supervisor reconciliation before re-execution.
 
 Activity remains in the existing Activity and Coding Activity panels.
 Broadcast notifications never grant tool authority.

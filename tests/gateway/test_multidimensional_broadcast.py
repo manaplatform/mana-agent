@@ -530,6 +530,15 @@ def test_gateway_batch_refills_capacity_and_preserves_order(tmp_path, monkeypatc
         assert result.status == "success", result.message
         assert sorted(started) == sorted(finished) == paths
         assert gateway._native_tool_workers.status()["peak"] == limit
+        if tool != "investigate_repository":
+            from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+            queues = ToolQueueStore(workflow.board.store.db)
+            children = workflow.board.list_tasks(parent_task_id=result.data["task_id"])
+            receipts = [receipt for child in children for receipt in queues.operation_receipts(child.task_id)]
+            settled = [receipt for receipt in receipts if receipt.get("parent_operation_id") == "batch-0"]
+            assert len(settled) == 8
+            assert len({row["tool_call_id"] for row in settled}) == 8
     finally:
         release.set()
         gateway.request_shutdown(source="offline_test")
@@ -643,11 +652,12 @@ def test_pool_approval_resumes_only_the_waiting_assignment(mode_gateway, monkeyp
 
 
 @pytest.mark.parametrize("miss_notification", [False, True])
-@pytest.mark.parametrize(("automatic", "mode", "extension"), [
-    (False, "auto", False), (True, "auto", False), (True, "debug", False), (True, "auto", True),
+@pytest.mark.parametrize(("automatic", "mode", "extension", "denied"), [
+    (False, "auto", False, False), (True, "auto", False, False), (True, "debug", False, False),
+    (True, "auto", True, False), (True, "auto", False, True), (True, "debug", False, True),
 ])
 def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(
-    tmp_path, monkeypatch, miss_notification, automatic, mode, extension,
+    tmp_path, monkeypatch, miss_notification, automatic, mode, extension, denied,
 ):
     """Exercise the real Gateway via the R01–R30 full-runtime acceptance gate."""
     from threading import Event
@@ -674,6 +684,7 @@ def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(
 
     def assert_recipient_idle():
         assert held_model.wait(8)
+        assert slow_started.wait(8)
         with trace_lock:
             assert "b" not in counters, "The recipient made a model request before its result was ready"
 
@@ -723,19 +734,22 @@ def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(
 
     if not automatic:
         monkeypatch.setattr(BroadcastHub, "subscribe", observe_wait)
-    if miss_notification:
-        notify = BroadcastHub.notify_committed
-        recovered = Event()
+    notify = BroadcastHub.notify_committed
+    boundary = Event()
 
-        def lose_delivery(self, event):
-            if event.event_type == "tool.settled" and event.correlation_id == "fast-search":
+    def observe_commit(self, event):
+        if event.event_type == "tool.settled" and event.correlation_id == "fast-search":
+            if denied:
+                release.set()
+            boundary.set()
+            if miss_notification:
                 if not automatic:
                     self.recover()
-                recovered.set()
                 return
-            return notify(self, event)
+            notify(self, event)
+        return notify(self, event)
 
-        monkeypatch.setattr(BroadcastHub, "notify_committed", lose_delivery)
+    monkeypatch.setattr(BroadcastHub, "notify_committed", observe_commit)
     from mana_agent.coding.programmatic import ToolExecutionDispatcher
 
     execute = ToolExecutionDispatcher._execute_builtin_tool
@@ -782,6 +796,7 @@ def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(
 
             if target == "main":
                 return select("list_files", {"path": "."})
+            assert not (denied and target == "b")
             if index == 0 and target == "a":
                 if extension:
                     return ModelResponse(tool_calls=[
@@ -831,18 +846,149 @@ def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(
                                settings=Settings(MANA_CODING_BACKEND="internal"))
     workflow = gateway.mode_workflow
     workflow.main_model = Main
+    if denied:
+        create_child = workflow.board.create_child_task
+
+        def create_with_grant(*args, **kwargs):
+            child = create_child(*args, **kwargs)
+            if child.decomposition_local_id == "adaptive-coding-b":
+                workflow.board.update_task(child.task_id, forbidden_tools=["repo_search"])
+            return child
+
+        monkeypatch.setattr(workflow.board, "create_child_task", create_with_grant)
     try:
         session_id = gateway.create_new_session(frontend="test")
         result = workflow.start(session_id, "Update three independent modules from observed source.",
-                                mode=mode, repair=True, workflow=workflow_choice())
+                                mode=mode, repair=True, workflow=workflow_choice(mode=mode))
         result = _approve_if_needed(workflow, result)
+        assert boundary.is_set()
+        if denied:
+            assert result.status != "success"
+            assert "shareable observation" in result.message
+            assert "b" not in counters
+            assert (root / "b.py").read_text() == "VALUE = 1\n"
+            return
         assert result.status == "success", result.message
         assert followup_started.is_set()
-        if miss_notification:
-            assert recovered.is_set()
+        assert counters["b"] == (3 if automatic else 4)
         assert (root / "b.py").read_text() == f"VALUE = {marker!r}\n"
     finally:
         release.set()
+        gateway.request_shutdown(source="offline_test")
+
+
+@pytest.mark.parametrize("mode", ["auto", "debug"])
+def test_gateway_delivers_a_second_peer_reply_at_the_next_decision(tmp_path, monkeypatch, mode):
+    """The full-runtime gate includes incremental peer advice through the Gateway."""
+    from threading import Event
+
+    from mana_agent.config.settings import Settings
+    from mana_agent.gateway import AgentChatGateway
+    from mana_agent.multi_agent.communication.broadcast import BroadcastHub
+    from test_chat_gateway import _DummyAskService
+
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "mana-home"))
+    monkeypatch.setattr("mana_agent.commands.cli_internal.build_ask_service", lambda *a, **k: _DummyAskService())
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "app.py").write_text("VALUE = 1\n")
+    second_started, release_second, second_committed = Event(), Event(), Event()
+    peer_ids = []
+    requests = []
+
+    notify = BroadcastHub.notify_committed
+
+    def observe_commit(self, event):
+        notify(self, event)
+        if event.event_type == "consultation.reply" and event.event_id.endswith(f":{peer_ids[1]}"):
+            second_committed.set()
+
+    monkeypatch.setattr(BroadcastHub, "notify_committed", observe_commit)
+
+    class Peer:
+        def __init__(self, slot):
+            self.slot = slot
+
+        def decide_sync(self, messages, schema):
+            if self.slot == "tools-1":
+                assert second_started.wait(8)
+                return {"hypothesis": "Use initial value_two advice.", "falsification": "The configured value differs."}
+            assert self.slot == "tools-2"
+            second_started.set()
+            assert release_second.wait(8)
+            return {"hypothesis": "Use independent second_value_two advice.", "falsification": "The regression still fails."}
+
+    class Main:
+        provider, model = "offline-fixture", "main"
+
+        def decide_sync(self, messages, schema):
+            proposal = json.loads(messages[-1].content)
+            return main_review(proposal, "FINALIZE" if proposal["point"] == "completion" else "CONTINUE")
+
+    class Coder:
+        def with_tools(self, tools):
+            return self
+
+        async def generate(self, messages, **options):
+            turn = len(requests)
+            requests.append(list(messages))
+            if turn == 0:
+                name, args = "consult_peer", {
+                    "question": "Confirm the expected value", "goal": "Repair the constant",
+                    "missing_fact": "Expected value", "peer_agent_ids": peer_ids, "wait_for_first": True,
+                }
+            elif turn == 1:
+                first = next(json.loads(message.content) for message in messages
+                             if message.role == "tool" and message.tool_call_id == "peer-test-0")
+                assert first["advice"]["peer_agent_id"] == peer_ids[0]
+                assert not first["counts_as_verification"]
+                assert second_started.is_set() and not second_committed.is_set()
+                release_second.set()
+                assert second_committed.wait(8)
+                name, args = "read_file", {"path": "app.py"}
+            elif turn == 2:
+                texts = [str(message.content) for message in messages]
+                first = next(index for index, value in enumerate(texts) if "Use initial value_two advice." in value)
+                second, = [index for index, value in enumerate(texts) if "Use independent second_value_two advice." in value]
+                assert second > first
+                name, args = "write_file", {"path": "app.py", "content": "VALUE = 2\n"}
+            elif turn == 3:
+                name, args = ISOLATED_CHECK_TOOL, {
+                    "argv": [sys.executable, "-c", "from app import VALUE; assert VALUE == 2"],
+                }
+            else:
+                assert turn == 4
+                assert any(json.loads(message.content).get("passed") for message in messages if message.role == "tool")
+                name, args = CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Verified the repaired constant."}
+            return ModelResponse(tool_calls=[{"id": f"peer-test-{turn}", "name": name, "args": args}])
+
+    facade = UnifiedCodingAgentFacade(
+        repo_root=root, default_mode="internal",
+        internal_engine=InternalCodingEngine(llm_client=Coder(), programmatic_tool_calling_enabled=False),
+    )
+    gateway = AgentChatGateway(root, coding_agent=True, coding_agent_instance=facade, agent_tools=False,
+                               settings=Settings(MANA_CODING_BACKEND="internal", MANA_AGENT_CONSULTATION_ENABLED=True))
+    workflow = gateway.mode_workflow
+    workflow.main_model = Main
+    peer_ids.extend(slot.agent_id for slot in gateway._coding_pool.capacity.tools[:2])
+    monkeypatch.setattr(workflow, "_advisory_model", lambda role, slot, task_id: Peer(slot))
+    try:
+        set_approval_mode("full_access")
+        session = gateway.create_new_session(frontend="test")
+        result = workflow.start(session, "Repair VALUE in app.py and verify it.", mode=mode, repair=True,
+                                workflow=workflow_choice(mode=mode))
+        result = _approve_if_needed(workflow, result)
+        assert result.status == "success", result.message
+        assert second_committed.is_set()
+        assert (root / "app.py").read_text() == "VALUE = 2\n"
+        from mana_agent.multi_agent.communication.broadcast import BroadcastScope
+
+        hub = gateway._broadcast_hub
+        events = hub.snapshot(BroadcastScope(hub.workspace_id, result.data["task_id"]), topic="consultation")["events"]
+        assert [row["event_type"] for row in events].count("consultation.reply") == 2
+        assert [row["event_type"] for row in events].count("consultation.closed") == 1
+    finally:
+        release_second.set()
         gateway.request_shutdown(source="offline_test")
 
 

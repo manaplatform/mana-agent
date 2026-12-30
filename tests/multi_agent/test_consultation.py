@@ -188,7 +188,10 @@ def test_background_peers_overlap_and_return_first_useful_reply(tmp_path, monkey
         assert pending["pending"] and not list(service.drain())
         release.set()
         next(iter(service._pending.values())).result(timeout=6)
-        assert next(service.drain())["advice"]["hypothesis"] == "Check prefix"
+        first = next(service.drain())["advice"]
+        second, = service.drain()
+        assert first["hypothesis"] == second["advice"]["hypothesis"] == "Check prefix"
+        assert first["peer_agent_id"] != second["advice"]["peer_agent_id"]
         assert not list(service.drain())
     finally:
         release.set()
@@ -241,7 +244,9 @@ def test_two_distinct_replies_arrive_before_and_after_slow_peer(tmp_path, monkey
         service.shutdown()
 
 
-@pytest.mark.parametrize("condition", ["active", "resume_after_reply_deadline", "source_changed", "owner_revoked"])
+@pytest.mark.parametrize("condition", [
+    "active", "resume_after_reply_deadline", "source_changed", "owner_revoked", "peer_revoked", "paged_replay",
+])
 def test_consultation_recovery_excludes_checkpointed_reply(tmp_path, monkeypatch, condition):
     from dataclasses import replace
     from datetime import timedelta
@@ -284,6 +289,16 @@ def test_consultation_recovery_excludes_checkpointed_reply(tmp_path, monkeypatch
             active.bind_consumer(owner_agent_id=owner.agent_id, task_id=task.task_id)
             first = active.consult(args, owner_agent_id=owner.agent_id, task_id=task.task_id, revision="v1")
             first_id = first["advice"]["reply_id"]
+            if condition == "paged_replay":
+                from mana_agent.multi_agent.communication.broadcast import BroadcastEvent, BroadcastScope
+
+                for index in range(105):
+                    hub.publish(BroadcastEvent(
+                        event_id=f"other-consultation:{index}", producer="fixture", task_id=task.task_id,
+                        attempt_id=attempt.attempt_id, scope=BroadcastScope(hub.workspace_id, task.root_task_id),
+                        sequence=0, topic="consultation", event_type="consultation.closed", correlation_id=str(index),
+                        causation_id="fixture", priority="consultation", revision="v1", payload_ref="",
+                    ))
             later.set()
             next(iter(active._pending.values())).result(timeout=4)
         finally:
@@ -307,13 +322,15 @@ def test_consultation_recovery_excludes_checkpointed_reply(tmp_path, monkeypatch
         resumed.clock = lambda: active.clock() + timedelta(minutes=5)
     if condition == "owner_revoked":
         board.update_task(task.task_id, owner_agent_id="another-owner")
+    if condition == "peer_revoked":
+        resumed.allow_peer = lambda node: node.agent_id == first_peer
     with activity_scope(replace(activity, attempt_id=replacement.attempt_id, lease_token=lease,
                                 broadcast_hub=restarted, attempt_generation=replacement.attempt_generation)):
         try:
             resumed.bind_consumer(owner_agent_id=owner.agent_id, task_id=task.task_id)
             resumed.restore_consumed([first_id])
             replies = list(resumed.drain())
-            if condition in {"active", "resume_after_reply_deadline"}:
+            if condition in {"active", "resume_after_reply_deadline", "paged_replay"}:
                 reply, = replies
                 assert reply["advice"]["reply_id"] != first_id
                 assert reply["advice"]["request_id"] == first["request_id"]

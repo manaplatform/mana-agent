@@ -71,6 +71,8 @@ class NativeToolWorkers:
         self._dispatch_idle = 0.0
         self._dispatch_idle_at = None
         self._read_flights: dict[str, Future] = {}
+        self._read_waiters: dict[str, str] = {}
+        self._closed = False
 
     def _observe_capacity(self, now):
         if self._dispatch_idle_at is not None:
@@ -107,6 +109,8 @@ class NativeToolWorkers:
                     self._observe_capacity(time.monotonic())
 
         with self._lock:
+            if self._closed:
+                raise RuntimeError("Native tool workers are shutting down")
             self._queued += 1
             self._observe_capacity(time.monotonic())
             try:
@@ -131,11 +135,13 @@ class NativeToolWorkers:
             return operation()
         return self.submit(operation).result()
 
-    def schedule_read(self, job_id, admit, execute, abandon, *, watch_producer=None):
+    def schedule_read(self, job_id, admit, execute, abandon, *, watch_producer=None, recover_producer=None):
         """Attach followers to a durable producer without parking a tool worker."""
         context = copy_context()
         result = Future()
         with self._lock:
+            if self._closed:
+                raise RuntimeError("Native tool workers are shutting down")
             if job_id in self._read_flights:
                 raise ValueError("The selected read is already admitted under this operation ID")
             self._read_flights[job_id] = result
@@ -143,6 +149,7 @@ class NativeToolWorkers:
         def forget(_):
             with self._lock:
                 self._read_flights.pop(job_id, None)
+                self._read_waiters.pop(job_id, None)
 
         result.add_done_callback(forget)
         try:
@@ -150,7 +157,7 @@ class NativeToolWorkers:
         except BaseException as exc:
             result.set_exception(exc)
             raise
-        result.add_done_callback(lambda done: context.run(abandon) if done.cancelled() else None)
+        result.add_done_callback(lambda done: context.copy().run(abandon) if done.cancelled() else None)
 
         def settle(worker):
             try:
@@ -162,17 +169,38 @@ class NativeToolWorkers:
             else:
                 result.set_result(value)
 
-        def ready(_=None):
+        def failed(exc):
+            if result.set_running_or_notify_cancel():
+                try:
+                    context.run(abandon)
+                finally:
+                    result.set_exception(exc)
+
+        def ready(owner):
+            if result.cancelled():
+                return
+            if owner and recover_producer is not None:
+                try:
+                    replacement = context.copy().run(recover_producer, owner)
+                except Exception as exc:
+                    failed(exc)
+                    return
+                if replacement and replacement != owner:
+                    bind(replacement)
+                    return
+                owner = replacement
+            with self._lock:
+                self._read_waiters.pop(job_id, None)
             if not result.set_running_or_notify_cancel():
                 return
             if _native_tool_worker.get() is self:
                 try:
-                    result.set_result(context.run(execute, producer))
+                    result.set_result(context.run(execute, owner))
                 except BaseException as exc:
                     result.set_exception(exc)
                 return
             try:
-                worker = context.run(self.submit, partial(execute, producer))
+                worker = context.run(self.submit, partial(execute, owner))
             except RuntimeError as exc:
                 try:
                     context.run(abandon)
@@ -181,23 +209,29 @@ class NativeToolWorkers:
             else:
                 worker.add_done_callback(settle)
 
-        with self._lock:
-            pending = self._read_flights.get(producer)
-        if (pending is None and producer and watch_producer is not None and _native_tool_worker.get() is not self):
-            try:
-                unsubscribe = watch_producer(producer, ready)
-            except Exception as exc:
-                context.run(abandon)
-                result.set_exception(exc)
+        def bind(owner):
+            with self._lock:
+                if result.cancelled():
+                    return
+                pending = self._read_flights.get(owner)
+                if owner and _native_tool_worker.get() is not self:
+                    self._read_waiters[job_id] = owner
+            if _native_tool_worker.get() is self:
+                # A nested operation cannot suspend its own execution pool.
+                ready(owner)
+            elif pending is not None:
+                pending.add_done_callback(lambda _: ready(owner))
+            elif owner and watch_producer is not None:
+                try:
+                    unsubscribe = watch_producer(owner, partial(ready, owner))
+                except Exception as exc:
+                    failed(exc)
+                else:
+                    result.add_done_callback(lambda _: unsubscribe())
             else:
-                result.add_done_callback(lambda _: unsubscribe())
-        elif pending is None:
-            ready()
-        elif _native_tool_worker.get() is self:
-            # A nested operation must never wait on its own worker pool.
-            ready()
-        else:
-            pending.add_done_callback(ready)
+                ready(owner)
+
+        bind(producer)
         return result
 
     def status(self) -> dict[str, int]:
@@ -211,12 +245,19 @@ class NativeToolWorkers:
                 "limit": self.limit, "queued": self._queued, "active": self._active, "peak": self._peak,
                 "queue_delay_total_ms": round(self._queue_delay * 1000),
                 "runnable_with_free_worker_ms": round(self._dispatch_idle * 1000),
+                "awaiting_shared_reads": len(self._read_waiters),
                 "outcomes": dict(self._outcomes),
                 "state": "capacity" if self._queued and self._active >= self.limit else
-                         "dispatching" if self._queued else "executing" if self._active else "idle",
+                         "dispatching" if self._queued else "executing" if self._active else
+                         "shared_read" if self._read_waiters else "idle",
             }
 
     def shutdown(self) -> None:
+        with self._lock:
+            self._closed = True
+            flights = list(self._read_flights.values())
+        for flight in flights:
+            flight.cancel()
         self._pool.shutdown(wait=True)
 
 

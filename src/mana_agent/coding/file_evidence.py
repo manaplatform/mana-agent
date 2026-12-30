@@ -407,18 +407,17 @@ class FileEvidenceStore:
         return payload
 
     def _write_index_entry(self, path: str, record: dict[str, Any] | None) -> None:
-        with _file_lock(self._index_lock()):
-            index = self._load_index()
-            if record is None:
-                index["paths"].pop(path, None)
-            else:
-                index["paths"][path] = {
-                    "sha256": record["sha256"],
-                    "status": record["status"],
-                    "updated_at": record["updated_at"],
-                    "symbols": list(record.get("symbols") or [])[:_MAX_SYMBOLS],
-                }
-            atomic_write_json(self.index_path, index, indent=None)
+        index = self._load_index()
+        if record is None:
+            index["paths"].pop(path, None)
+        else:
+            index["paths"][path] = {
+                "sha256": record["sha256"],
+                "status": record["status"],
+                "updated_at": record["updated_at"],
+                "symbols": list(record.get("symbols") or [])[:_MAX_SYMBOLS],
+            }
+        atomic_write_json(self.index_path, index, indent=None)
 
     def _validated(self, data: dict[str, Any]) -> dict[str, Any]:
         # Unknown is never saved: a missing or unverified observation would look
@@ -462,13 +461,17 @@ class FileEvidenceStore:
             target.unlink(missing_ok=True)
         else:
             atomic_write_json(target, record, indent=None)
+        committed = False
         try:
-            self._write_index_entry(path, record)
-        except Exception:
-            if previous is None:
-                target.unlink(missing_ok=True)
-            else:
-                atomic_write_json(target, previous, indent=None)
+            with _file_lock(self._index_lock()):
+                self._write_index_entry(path, record)
+                committed = True
+        except BaseException:
+            if not committed:
+                if previous is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    atomic_write_json(target, previous, indent=None)
             raise
 
     def create(self, path: str, data: dict[str, Any]) -> dict[str, Any]:

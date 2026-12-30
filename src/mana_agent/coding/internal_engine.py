@@ -1892,6 +1892,23 @@ class InternalCodingEngine(CodingEngine):
                     review_snapshot = stall_review_source_key = current_key
                 review_stall = ""
 
+        if saved_native:
+            replay_changed = False
+            for index, message in enumerate(messages):
+                if not (message.message_id or "").startswith("shared-observation:"):
+                    continue
+                event_id = message.message_id.removeprefix("shared-observation:")
+                if observation_inbox is not None and observation_inbox.replay_is_current(event_id, str(message.content)):
+                    continue
+                messages[index] = message.model_copy(update={"content": json.dumps({
+                    "ok": False, "historical": True, "error_code": "SIBLING_OBSERVATION_UNAVAILABLE",
+                    "error": "This previously delivered sibling observation is no longer current and authorized.",
+                })})
+                replay_changed = True
+            if replay_changed:
+                session.state.native_continuation = continuation = None
+                checkpoint()
+
         admission_observation = getattr(self, "admission_observation", "")
         if admission_observation and consumed_admission != admission_observation:
             message_id = f"shared-observation:{admission_observation}"

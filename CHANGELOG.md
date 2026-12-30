@@ -6,9 +6,17 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
-- 2026-12-30 — Windows file evidence. Use a blocking byte-range lock so
-  concurrent evidence operations can wait for the shared index to become
-  available. User verification on Windows is
+- 2026-12-30 — Realtime Broadcast. Wake eligible Coding assignments
+  from committed sibling results, leave independent scopes runnable,
+  and attach results at the recipient's first valid model boundary.
+  Use the existing journal to wake read followers outside the producing
+  worker pool. Retain incremental peer advice and expose slot activity
+  and pending assignment reasons through Gateway diagnostics.
+  [User-owned R01–R30 acceptance](docs/regressions/realtime-broadcast-traceability.md#full-runtime-acceptance).
+
+- 2026-12-30 — Windows file evidence. Coordinate same-path owners and
+  wait for the byte-range lock within a cancellation-aware deadline.
+  User verification on Windows is
   `python -m pytest -q tests/coding/test_file_evidence.py`.
   [Windows evidence index regression](docs/regressions/repository-evidence-orchestration.md#windows-file-evidence-index-contention).
 

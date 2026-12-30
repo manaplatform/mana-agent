@@ -39,43 +39,57 @@ Source paths in the matrix are relative to `src/mana_agent/` unless otherwise in
 
 ## Current implementation and evidence
 
-The completion specification was reviewed against `b99ede72`. The
-historical baseline columns above record the requirements. The latest
-runtime incident is documented with timestamps and review phases.
+The acceptance baseline is `193b8713a12e96b6a5a1321a2a0c7199f78c9918`.
+The branch advanced to `f682e77a` when candidate changes were saved. The table
+above records requirements and the table below records implementation evidence
+from the candidate source. Fixture descriptions indicate coverage to execute.
 [Main review incident](debug-plan-execution-contract.md#a-required-review-stopped-native-auto-after-a-provider-response).
 
 | Requirement | Current implementation and remaining evidence |
 | --- | --- |
 | R01 | The branch remains `feat/realtime-broadcast-runtime`. Re-run the staged PLAN, AUTO, DEBUG and explicit Codex contracts together. |
-| R02 | A selected sibling source wait subscribes before rechecking committed results and holds no model or tool permit. The Gateway barrier covers normal notification and catch-up via outbox recovery. Interrupted recipient resume remains open. |
+| R02 | `after_observation_from` queues an idle assignment behind a declared sibling's usable result. CodingPool wakes on commit and the recipient validates and attaches the result before its first model request. The AUTO/DEBUG Gateway barrier covers a held search and model request, dropped direct notification and a denied recipient. The original explicit wait remains covered separately within the fixture. These cases are unrun. Interrupted recipient resume still needs end-to-end evidence. |
 | R03 | Gateway uses TaskBoard, ToolRunner, ToolQueueStore and the supervisor. Capture their identities in the same accepted Gateway run. |
 | R04 | Native job readiness and receipt events stage with their workspace transaction. The rollback and recovery fixtures are unrun. |
-| R05 | The DAG separates required review waits from worker permits. The native sibling wait adds one committed wake source. A unified runnable projection across all listed sources remains open. |
-| R06 | The pool exposes actual model slots and observed routes. Unpinned Tools analysis distributes work among equivalent configured slots. The Gateway admission fixture exercises configured role identities with held offline requests. Full mission-level and degraded-route evidence remain open. |
-| R07 | Scoped literal results reach native decisions. The observation reader pages large and fragmented retained bodies through `context_read_artifact`. Partial pages mark missing coverage. Other output classes and runtime proof remain open. |
-| R08 | ToolQueueStore selects one active producer for equivalent literal `read_file` and `repo_search` calls. Followers have separate receipts and recheck authority and source at delivery. Broader semantic joins and cross-process delivery remain open. |
-| R09 | ToolQueueStore has transactional claim and attempt checks and can expire a retired shared read. A supervised restart fixture exercises release of its producer identity. Heartbeat expiry and stale settlement need more end-to-end evidence. |
+| R05 | CodingPool refills on results, approval responses, completion and slot release. An earlier pending assignment with overlapping scope does not hold a lease. The per-node review gate leaves independent tool permits available. Unified readiness across all event sources still needs qualification. |
+| R06 | Tools can name two eligible peers within the existing invitation limit. Unpinned slots use the routing authority and explicit pins and disables still apply. The new Gateway mission targets 1 Main + 4 Coding + 8 Tools. Route failure and platform evidence remain open. |
+| R07 | Scoped source bodies can be paged. Listings and registered context extensions can supply declared fields. Eligible operations can supply sanitized mutation facts and command receipt references. The Gateway extension fixture uses a delivered marker to select its edit. Full output-class coverage and revocation evidence remain open. |
+| R08 | Six current-source tools can share a producer when the admitted inputs and source versions match. Followers hold separate receipts, recheck authority, and use the existing execution journal when the producer has no local future. Distinct-worker-pool and symbol fixtures are unrun. Actual process-boundary, overlap and Git-view qualification remain open. |
+| R09 | Claim and settlement match owner, worker, operation, call and attempt identities. Lease refresh projects heartbeat and expiry onto owned rows. An authorized follower can become the producer atomically after retirement, or follow a replacement that already won. The lease-retirement fixture exercises that path. Actual producer death and process-resume evidence remain open. |
 | R10 | Existing retained range reuse and the CRLF regression remain in the gate. Compaction, cross-tool and historical boundaries need paired runtime evidence. |
 | R11 | Required reviews precede protected dispatch and retain ToolRunner approval. Checkpoint recovery distinguishes unstarted reads from uncertain effects. A separate verification prerequisite keeps legitimate checks available after a malformed completion proposal. Worker-loss and ambiguous mutation evidence remain open. |
-| R12 | Queue receipts preserve approval, cancellation and settlement status. Unified blocker and wake reasons for every pending state remain open. |
+| R12 | Queue receipts preserve approval, cancellation and settlement status. CodingPool reports dependency, sibling observation, workspace scope and capacity waits. Leases and job data remain on the existing Gateway diagnostics. A unified reason for every pending state remains open. |
 | R13 | The grouped review path preserves ordered provider results and emits typed dispatch refusals. The all-path outcome inventory still has gaps. |
 | R14 | Activity links model requests to review phase, review ID and slot. Full generation, owner and causal-field qualification across producers remains open. |
-| R15 | Broadcast rechecks registered callbacks against the durable tail. The Gateway test uses outbox recovery to advance a sibling on a committed result whose notification was lost. Restart-time consumer replay remains open. |
+| R15 | Broadcast registers before checking its durable tail and wakes the mission subscriber from the database commit watermark. The automatic Gateway fixture drops direct notification without calling recovery from the test. Restart and duplicate replay still need Gateway evidence. |
 | R16 | Stall reviews use target, objective, specific missing fact or blocker with a wake condition. Tools analysis attaches a scope-checked receipt excerpt. Downstream routes and result use need runtime evidence. |
 | R17 | Advisory guidance enters at a settled boundary. The selected wait receives one provider result with the same call ID. Hosted-provider, authority and replay barriers remain open. |
 | R18 | Direct Responses can release an ordered prefix of independent finalized reads. The complete response is checked against that prefix. Provider and ToolRunner regressions are unrun. |
-| R19 | The consultation collector retains incremental replies. The full Gateway first-reply and late-second-reply barriers remain open. |
-| R20 | Consultation retains attributed replies and close state. The combined conflict, obsolescence and timeout qualification remains open. |
-| R21 | Native checkpoints retain consumed reply IDs. Replay checks supervisor attempt lineage, current owner, request scope, and referenced source versions. The supervisor replay fixture is unrun. Full Gateway crash and resume with cited-source and mixed reply cases remains open. |
+| R19 | The first useful reply can reach Coding while collection continues. Every accepted peer reply is persisted with its own ID. `test_gateway_delivers_a_second_peer_reply_at_the_next_decision` exercises both arrivals and one close through AUTO and DEBUG. Execution is pending. |
+| R20 | Consultation attributes replies, updates latency after publication and emits one close. Current peer eligibility is checked at acceptance, live delivery and replay. Combined conflict, obsolescence and timeout qualification remains open. |
+| R21 | Native checkpoints retain consumed reply IDs. Replay reads all pages through one committed watermark and checks attempt lineage, owner, peer, request and cited source. The supervisor fixture covers paged replay and revoked peers. Full Gateway crash and resume with cited-source and mixed reply cases remains open. |
 | R22 | Native batch paths use the shared worker pool. All aliases, worker limits, per-item failures and alternate dispatch paths need qualification. |
-| R23 | The offline Gateway admission fixture holds real native adapter calls and workers at full and constrained limits and records actual slots and peak counts. It exercises the shared admission boundaries directly. Whole-mission saturation, route failures and cleanup remain open. |
-| R24 | Scoped sibling waits distinguish unavailable producer, expiration and cancellation. The whole-mission idle, dependency cycle and verified completion gate remains open. |
+| R23 | The direct admission fixture remains. The new real Gateway mission separately drives role calls through normal continuation and consultation, and eight reads through ToolRunner. It asserts full and constrained limits. Both candidate fixtures require execution and route, approval and cancellation qualification. |
+| R24 | The declared observation edge joins hard dependency edges for cycle detection. Hard edges still require successful completion. A producer ending without a usable result yields a blocker. Whole-mission idle and verified completion across all waiting states remain open. |
 | R25 | Coding schemas describe the optional source wait and artifact paging. Main prompts specify a wake condition for blockers. Role and extension coverage remains open. |
 | R26 | Configuration and startup defaults remain enabled with an Internal backend. First-turn and saved opt-out coverage across all surfaces is pending execution. |
-| R27 | Activity distinguishes background review, a protected action wait and Coding provider work. Before-and-after critical-path timing and full utilization traces remain open. |
-| R28 | The evaluation generates an inventory from the runtime registry, actual bindings, tool receipts and correlated model inputs. A registered test extension exercises that path. Per-registration positive and negative sibling consumption still needs proof. |
+| R27 | Existing Activity review and foreground provider labels remain. Gateway diagnostics expose active and peak assignments, pending reasons, active Tools requests per slot, native jobs, lease age and model and tool capacity. Desktop/TUI qualification and before-and-after idle timing remain open. |
+| R28 | The comparison inventories effective bindings, tool receipts and matching events. Owner inputs use task, attempt and call ID. Sibling inputs use the committed event ID and a distinct recipient. Per-registration downstream use, denial, replay and invalidation still need proof. |
 | R29 | The acceptance command includes repeated scripted Gateway cases for mission overlap, mixed review, repeated reads and the existing workloads. Full workload coverage and observed before-and-after timing remain open. |
-| R30 | The incident, runbook, coverage inventory and changelog record the local changes and rollback. Full qualification remains pending. |
+| R30 | The incident, runbook, coverage inventory and changelog record the candidate changes and rollback. Candidate checks and qualification remain user-owned. |
+
+## Observed CI evidence
+
+| Checkout and platform | Observed result |
+| --- | --- |
+| PR merge `eb957d135aa38163f2996b34b25e232e12e61fbf`, Windows Python 3.12 | `tests/coding/test_file_evidence.py::test_fifteen_concurrent_file_operations` failed on the shared index lock with Windows CRT errno 36. Job totals were 1 failed, 4,857 passed and 40 skipped. Its `file_evidence.py` blob matches the reviewed branch head. [PR Windows log](https://github.com/manaplatform/mana-agent/actions/runs/52753942700/job/163277581387) |
+| Branch head `193b8713`, push | Linux Python jobs and Desktop jobs passed. The Windows Python job logged cancellation. The macOS Python job was cancelled and its log was unavailable. [Push CI](https://github.com/manaplatform/mana-agent/actions/runs/52753932480) |
+| PR merge `eb957d1`, remaining jobs | Linux Python and Desktop jobs passed. The macOS Python job was cancelled and its log was unavailable. [PR CI](https://github.com/manaplatform/mana-agent/actions/runs/52753942700) |
+| Reviewed PR evaluation | Contracts passed. The live-representative job was skipped. [Evaluation](https://github.com/manaplatform/mana-agent/actions/runs/52753942670) |
+
+**Verdict: NOT YET QUALIFIED.** Verification is user-owned. Candidate Windows,
+macOS and Linux checks, matched timings, and the remaining R01–R30 evidence
+are pending. The CI observations above apply to the reviewed checkouts.
 
 ## Baseline implementation notes
 
@@ -115,7 +129,7 @@ records. Qualification requires all applicable R01–R30 evidence alongside
 the suite results. This command remains unexecuted.
 
 ```bash
-venv/bin/python -m pytest -q -s \
+python -m pytest -q -s \
   tests/gateway/test_debug_plan_mode_contract.py \
   tests/gateway/test_multidimensional_broadcast.py \
   tests/gateway/test_coding_loop_replay.py \
@@ -125,9 +139,31 @@ venv/bin/python -m pytest -q -s \
   tests/coding/test_background_review.py \
   tests/test_internal_coding_engine_workflow.py::test_reconcile_late_mission_review_preserves_provider_receipt \
   tests/coding/test_git_approval_propagation.py::test_parallel_coding_git_reads_run_only_selected_commands \
-  tests/coding/test_read_share.py tests/coding/test_source_coverage.py tests/coding/test_tool_runner_execution.py \
+  tests/coding/test_file_evidence.py tests/coding/test_read_share.py tests/coding/test_source_coverage.py tests/coding/test_tool_runner_execution.py \
   tests/multi_agent/test_broadcast.py tests/multi_agent/test_consultation.py \
   tests/test_native_model_admission.py tests/test_parallel_tool_scheduler.py \
+  tests/test_execution_trace.py::test_tui_keeps_advisory_review_out_of_foreground_status \
   tests/context_cost/test_adaptive_selection.py tests/llm/test_engine.py tests/llm/test_providers.py \
-  tests/evals/test_broadcast_comparison.py::test_measured_gateway
+  tests/test_coding_benchmarks.py::test_benchmark_sequential_vs_parallel_tool_calls \
+  tests/evals/test_broadcast_comparison.py
 ```
+
+Focused checks for diagnosing gate failures:
+
+```bash
+python -m pytest -q tests/coding/test_file_evidence.py::test_fifteen_concurrent_file_operations
+python -m pytest -q tests/coding/test_file_evidence.py tests/coding/test_tool_runner_execution.py tests/coding/test_source_coverage.py
+python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_multidimensional_broadcast.py tests/gateway/test_chat_gateway.py tests/multi_agent/test_consultation.py tests/multi_agent/test_broadcast.py
+python -m pytest -q -s tests/test_coding_benchmarks.py::test_benchmark_sequential_vs_parallel_tool_calls tests/evals/test_broadcast_comparison.py::test_measured_gateway
+```
+
+For the matched comparison, run the measurement fixture in one checkout
+at `193b8713` and one at the candidate revision on the same platform.
+Keep the same Python version, offline inputs, tool limits and provider
+profile for each pair. Save both outputs and group common scenarios by
+case and profile. Report the sample count, median and range for first
+settled tool, first committed edit, first verification observation and
+total elapsed time. Keep failures in each profile's denominator. Compare
+model calls by role, physical tool executions, joins and observed peaks
+alongside the timing results. Gateway recovery and peer-resume timing
+scenarios still need matched coverage.

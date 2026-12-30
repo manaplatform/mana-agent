@@ -136,6 +136,13 @@ from the shared admission path belong to the
 Execution is pending. No matched post-change runtime measurements
 are recorded.
 
+The later candidate adds a Gateway mission fixture for full and constrained
+role capacity and a Gateway fixture for incremental peer replies. They drive
+normal Coding and ToolRunner entry points with offline providers. The
+candidate also keeps background Main reviews in the TUI activity list while
+foreground status follows Coding or a required gate. These checks remain
+user-owned.
+
 ## Later run exhausted the completion correction during verification
 
 The later native execution was `turn-1dfc826461d9` in

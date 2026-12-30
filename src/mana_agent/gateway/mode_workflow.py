@@ -776,7 +776,9 @@ class ModeWorkflow:
             if local_source := item.get("after_observation_from"):
                 source_id = task_ids[local_source]
                 saved_observation_sources[child.task_id] = source_id
-                if not (child.mode_workflow or {}).get("admission_observation"):
+                workflow = child.mode_workflow or {}
+                settled_admission = (workflow.get("adaptive_continuation") or {}).get("native_admission_observation")
+                if not settled_admission and not workflow.get("adaptive_outcome"):
                     observation_sources[child.task_id] = source_id
             scope = [repository_relative_path(str(path)) for path in item.get("files") or ()]
             if child.coding_assignment and (child.depends_on != parents or child.investigation_scope != scope):
@@ -786,6 +788,7 @@ class ModeWorkflow:
             dependencies[child.task_id] = parents
 
         def run_child(child, item, response=None, observation_event=""):
+            self._check_live(task_id)
             files = [repository_relative_path(str(path)) for path in (item.get("files") or ()) if str(path).strip()]
             saved = self.lane.execution_supervisor.store.get_task_or_none(child.task_id)
             checkpoint = self.board.get_task(child.task_id).mode_workflow
@@ -822,6 +825,8 @@ class ModeWorkflow:
                         or child_state.get("coding_actor_id") != assigned.get(child.task_id)
                         or child_state.get("observation_producer", "") != saved_observation_sources.get(child.task_id, "")):
                     raise PermissionError("The saved assignment scope, owner or observation prerequisite has changed")
+                if observation_event:
+                    child_state["admission_observation"] = observation_event
             else:
                 self._persist(task_id, child_state)
             with self.lane.workflow_step_capacity(task_id, child.task_id):
