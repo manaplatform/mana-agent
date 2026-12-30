@@ -285,7 +285,7 @@ class CodingPool:
                         if source in results and not (isinstance(results[source], dict) and results[source].get("waiting")):
                             pending.pop(task_id)
                             results[task_id] = {
-                                "ok": False, "error": "Sibling ended without the required current observation",
+                                "ok": False, "error": "Sibling ended without the required current shareable observation",
                                 "failed_dependencies": [source],
                             }
                         else:

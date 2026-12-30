@@ -5920,6 +5920,7 @@ def test_runtime_acceptance_requires_more_than_static_checks(mode_gateway):
     ("localized", True, "verified"),
     ("optional-failure", True, "verified"),
     ("unrelated", False, "partially_verified"),
+    ("unrelated-pooled", False, "partially_verified"),
     ("filtered", False, "partially_verified"),
     ("excluded", False, "partially_verified"),
     ("configuration-filter", False, "partially_verified"),
@@ -5945,6 +5946,12 @@ def test_p1_e0_host_completion_with_real_verification(mode_gateway, monkeypatch,
     from mana_agent.human_inbox.models import ResponseSubmission
 
     gateway, workflow = mode_gateway
+    pooled = scenario == "unrelated-pooled"
+    if pooled:
+        from mana_agent.multi_agent.runtime.coding_pool import CodingPool
+
+        gateway._coding_pool = CodingPool(gateway._execution_registry, config=workflow._team_profile())
+        scenario = "unrelated"
     gateway._entry_router.llm = Decisions()
     root = gateway.root
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
@@ -6046,6 +6053,10 @@ def test_p1_e0_host_completion_with_real_verification(mode_gateway, monkeypatch,
     assert result.data.get("goal_satisfied") == expected_success, result.message
     assert result.data.get("verification_assessment", {}).get("outcome_classification") == outcome, result.message
     check, = result.data["verification"]
+    if pooled:
+        child, = workflow.board.list_tasks(parent_task_id=result.data["task_id"])
+        assert child.decomposition_local_id == "adaptive-coding-mission"
+        assert result.data["changed_files"] == [source.name]
     if scenario == "localized":
         assert len(check["recommended_tests"]) == 3
         assert check["required_tests"] == check["selected_tests"] == check["executed_tests"] == check["verified_scope"] == [required]

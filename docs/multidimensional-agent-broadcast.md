@@ -58,6 +58,12 @@ The realtime Internal AUTO and DEBUG Gateway can start with one Coding
 assignment and materialize additional TaskBoard children while the pool is
 running. Background Main stall decisions can submit follow-ups. Write-capable
 Coding assignments can select `submit_coding_followup` through ToolRunner.
+Dynamic admission requires a configured Coding pool. Without one, the
+existing single assignment keeps its resumable checkpoint on the mission.
+When a pooled assignment blocks after editing or checking the checkout, the
+mission reports the observed changes and settled checks alongside the blocker.
+Main can review an active Coding attempt while it saves a checkpoint. The
+review still checks the lease, source revisions and pending user guidance.
 The host binds each accepted submission to its parent, decision, attempt and
 mission revision. A repeated identity and payload returns the existing
 admission. An update carries the current version and preserves the local ID
@@ -66,6 +72,22 @@ Conflicting identities, cycles, out-of-scope writes, unavailable slots and
 a full queue produce explicit rejections. The TaskBoard manifest
 and Broadcast wake event commit together. The scheduler also reconciles the
 manifest directly when it starts or resumes.
+
+The Gateway capacity regression exercises four Coding calls, eight Tools calls
+and a Main stall review at the same time. The stall review could disappear if
+its liveness check saw the child in `CHECKPOINTING`. The review guard accepts
+that state for the same leased child, while repository effects still require
+`RUNNING`. The single-assignment completion regressions also exercise partial
+verification through both the direct and pooled Gateway paths.
+
+**Do not reintroduce** registry-only pool admission, a running-only gate for
+background reviews of a checkpointing child, or discarded receipts from
+blocked pooled assignments. Keep the tool-denial contract at sibling read
+delivery and preserve the review identifier and blocking flag through public
+activity projection. The revoked-join regression changes producer ownership
+before delivery and requires `SHARED_READ_UNAVAILABLE`. The TUI activity
+regression keeps the advisory review row visible and leaves the foreground
+label available for the Coding provider.
 
 The four Coding slots limit concurrent assignments. The coordinator assigns
 an unpinned child when it claims a slot and retains that owner on resume.

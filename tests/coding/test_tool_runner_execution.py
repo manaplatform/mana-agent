@@ -248,9 +248,9 @@ def test_durable_native_job_and_scoped_sibling_observation(supervised_tools, mon
                 if case == "revoked_join" and call_id == "consumer-read":
                     consume = runner.consume_joined_read
 
-                    def revoke_before_read(request, producer_key):
+                    def revoke_before_read(request, producer_key, **options):
                         board.update_task(producer.task_id, owner_agent_id=recipient.agent_id)
-                        return consume(request, producer_key)
+                        return consume(request, producer_key, **options)
 
                     monkeypatch.setattr(runner, "consume_joined_read", revoke_before_read)
                 return schedule_admitted(

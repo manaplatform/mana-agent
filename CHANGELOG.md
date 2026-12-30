@@ -6,6 +6,13 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-30 — Realtime Coding regressions. Preserve single-assignment
+  checkpoints when no Coding pool is configured, retain observed edits and
+  checks from blocked pooled assignments, enforce sibling observation denials,
+  let Main review an active Coding attempt during checkpointing, and keep
+  background Main reviews out of the TUI foreground label.
+  User verification is `python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_multidimensional_broadcast.py tests/coding/test_tool_runner_execution.py tests/test_execution_trace.py`.
+
 - 2026-12-30 — Dynamic realtime Coding. Admit scoped follow-ups during a
   mission and schedule eligible work from typed committed result dependencies.
   Stage scoped receipt facts and final repository evidence for authorized

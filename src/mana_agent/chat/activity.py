@@ -70,7 +70,7 @@ _IDENTITY_FIELDS = (
 _PUBLIC_METADATA = frozenset(_IDENTITY_FIELDS) | frozenset({
     "phase", "tool_name", "name", "path", "file_path", "filePath", "command", "changed_files",
     "status", "kind", "category", "visibility", "semantic_kind", "summary_source", "evidence_status",
-    "decision_id", "public_summary", "reason", "progress", "result_summary", "verification_status",
+    "decision_id", "review_id", "blocking", "public_summary", "reason", "progress", "result_summary", "verification_status",
     "goal_satisfied", "verification_passed", "commands_run", "tests_run", "tests_passed",
     "permission_request_id", "approval_request_id", "inbox_item_id", "action_id", "decision",
     "expires_at", "permission_scope", "preview", "approval_display", "server_approval", "api_approval",

@@ -458,10 +458,11 @@ class TaskBoard:
         investigation_scope: list[str] | None = None,
         coding_assignment: dict | None = None,
         missing_evidence: list[dict] | None = None,
+        forbidden_tools: list[str] | None = None,
         depends_on: list[str] | None = None,
         expected_version: int | None = None,
     ) -> TaskBoardItem:
-        """Update task details, progress, or assignment atomically."""
+        """Update task details, progress, or assignment atomically, adding any tool denials."""
         task = self.get_task(task_id)
         from mana_agent.repository_evidence.models import CodingAssignment, EvidenceRequirement, EvidenceRef, MissingEvidenceRequest, relative_source
         from mana_agent.repository_evidence.service import EvidenceConflict
@@ -481,6 +482,8 @@ class TaskBoard:
                 changes[field_name] = [model.model_validate(item).model_dump(mode="json") for item in value]
         if investigation_scope is not None:
             changes["investigation_scope"] = [relative_source(path) for path in investigation_scope]
+        if forbidden_tools is not None:
+            changes["forbidden_tools"] = list(dict.fromkeys([*task.forbidden_tools, *forbidden_tools]))
         if coding_assignment is not None:
             assignment = CodingAssignment.model_validate(coding_assignment)
             if assignment.task_id != task_id:

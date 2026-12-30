@@ -523,13 +523,16 @@ class ModeWorkflow:
         )):
             yield
 
-    def _check_live(self, task_id: str):
+    def _check_live(self, task_id: str, *, allow_checkpointing: bool = False):
         supervisor = self.lane.execution_supervisor
         execution = self.lane.inspect_task(task_id)
         task = supervisor.get_task(task_id)
         supervisor._validate_lease(task, attempt_id=execution.supervisor_attempt_id,
                                    lease_token=execution.supervisor_lease_token)
-        if task.state != ExecutionState.RUNNING or task.cancellation_status is not None:
+        active = task.state == ExecutionState.RUNNING or (
+            allow_checkpointing and task.state == ExecutionState.CHECKPOINTING
+        )
+        if not active or task.cancellation_status is not None:
             raise PermissionError("The mode task is no longer active")
         if task.wall_clock_deadline_exceeded(supervisor.clock()):
             raise TimeoutError("The mode task reached its execution deadline")
@@ -604,8 +607,8 @@ class ModeWorkflow:
         child = next((row for row in self.board.list_tasks(parent_task_id=task_id)
                       if row.decomposition_local_id == identity), None)
         if (child is None and profile.adaptive_multi_agent_enabled and profile.broadcast_enabled
-                and profile.effective_coding_slots() > 1 and current_activity_context()
-                and current_activity_context().execution_registry is not None):
+                and getattr(self.gateway, "_coding_pool", None) is not None
+                and profile.effective_coding_slots() > 1):
             bootstrap = {"local_id": "mission", "goal": state["goal"], "bootstrap": True,
                          "files": [Path(path).relative_to(root).as_posix() for path in state.get("adaptive_target_files", ())],
                          "acceptance_criteria": []}
@@ -1074,7 +1077,9 @@ class ModeWorkflow:
                             "child_state": child_state}
                 except Exception as exc:
                     self._record_adaptive_child_failure(child.task_id, child_state, root, exc)
-                    raise
+                    if isinstance(exc, StaleLeaseError):
+                        raise
+                    return {"ok": False, "error": str(exc) or type(exc).__name__, "child_state": child_state}
 
         def recover_initial_delegation(child, child_state):
             with self._state_lock:
@@ -1319,21 +1324,10 @@ class ModeWorkflow:
                 waiting.append(result["waiting"])
                 changed.extend(result["child_state"].get("files_changed", []))
                 continue
-            payload = result.get("adaptive_result") if isinstance(result, dict) else None
-            if not payload:
-                failed.append(result.get("error") or f"Independent coding assignment {child.task_id} returned no result.")
-                continue
-            outcome = RealtimeCodingResult.model_validate(payload)
-            if outcome.disposition != "complete":
-                failed.append(outcome.summary)
-                if result.get("changed_files"):
-                    changed.extend(result.get("changed_files") or [])
-                continue
-            summaries.append(outcome.summary)
-            if outcome.wiring is not None:
-                state["runtime_wiring"] = outcome.wiring.model_dump(mode="json")
-            changed.extend(result.get("changed_files") or [])
-            finish_state = result["child_state"]
+            finish_state = result.get("child_state") or {}
+            changed.extend(finish_state.get("files_changed") or result.get("changed_files") or [])
+            if item.get("bootstrap") and len(children) == 1 and "verification_assessment" in finish_state:
+                state["verification_assessment"] = finish_state["verification_assessment"]
             state.setdefault("adaptive_file_versions", {}).update(finish_state.get("adaptive_file_versions") or {})
             state.setdefault("adaptive_source_versions", {}).update(
                 finish_state.get("adaptive_source_versions") or finish_state.get("adaptive_file_versions") or {})
@@ -1346,6 +1340,17 @@ class ModeWorkflow:
                     if key is not None:
                         seen.add(key)
             state["verification"] = merged
+            payload = result.get("adaptive_result")
+            if not payload:
+                failed.append(result.get("error") or f"Independent coding assignment {child.task_id} returned no result.")
+                continue
+            outcome = RealtimeCodingResult.model_validate(payload)
+            if outcome.disposition != "complete":
+                failed.append(outcome.summary)
+                continue
+            summaries.append(outcome.summary)
+            if outcome.wiring is not None:
+                state["runtime_wiring"] = outcome.wiring.model_dump(mode="json")
         state["files_changed"] = list(dict.fromkeys([*(state.get("files_changed") or []), *changed]))
         if failed:
             self._persist(task_id, state)
@@ -1913,7 +1918,8 @@ class ModeWorkflow:
 
             def review_guard():
                 parent_attempt = self._check_live(task_id)
-                child_attempt = self._check_live(child_id)
+                # Background review can overlap the same leased Coder checkpoint.
+                child_attempt = self._check_live(child_id, allow_checkpointing=True)
                 if pending_steering(parent_attempt)[1]:
                     raise CodingReviewError("New user guidance arrived during coding review. Resume with the latest request.")
                 return parent_attempt, child_attempt

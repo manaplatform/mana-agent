@@ -847,12 +847,14 @@ class ToolRunnerAgent:
         origin_state = store.shared_read_status(producer, root_task_id=request.root_task_id)
         if origin_state and origin_state[1] in {"ready", "claimed", "running"}:
             return unavailable
-        # A settled or retired read can be performed independently when its
-        # receipt is unusable. Never start a duplicate while its producer runs.
+        # An unusable receipt may allow an independent read. Revoked producer
+        # authority must end this join without reading or sharing its result.
         receipt = store.retained_observation(producer, root_task_id=request.root_task_id)
         if not receipt or self.shared_read_key(request, output_bytes=output_bytes) != read_key:
             return None
         origin, result, sharing = receipt
+        if not self.producer_observation_is_current(origin):
+            return unavailable
         fragments, spans, complete = result_artifact_ranges(result)
         registration = self.authority.registrations[request.tool_name]
         if (not sharing.get("source_versions") or result["status"] != "success" or not complete
@@ -861,8 +863,7 @@ class ToolRunnerAgent:
                 or origin["registration_revision"] != request.registration_revision
                 or equivalent_read_arguments(registration, sharing["arguments"]) != equivalent_read_arguments(
                     registration, request.arguments,
-                )
-                or not self.producer_observation_is_current(origin)):
+                )):
             return None
         try:
             self.validate_observation_recipient({**origin, "tool_name": request.tool_name}, request.arguments)
@@ -872,8 +873,9 @@ class ToolRunnerAgent:
                 workspace_id=self.workspace_id, offset=0, end=spans[0][1],
             )
             raw = json.loads(body) if body is not None else None
-            if (not isinstance(raw, dict) or not raw.get("ok")
-                    or raw.get("truncated") or not self.producer_observation_is_current(origin)
+            if not self.producer_observation_is_current(origin):
+                return unavailable
+            if (not isinstance(raw, dict) or not raw.get("ok") or raw.get("truncated")
                     or not versions_are_current(Path(request.workspace_root),
                                                 self.authority.registrations[request.tool_name], sharing,
                                                 repository_root=self.authority.workspace.repository_path)):
