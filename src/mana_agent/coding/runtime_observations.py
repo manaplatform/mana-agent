@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -59,6 +60,110 @@ def source_receipt_reference(generation: int, operation_id: str, versions: dict[
     return f"receipt:{generation}:{canonical_digest(versions)}:{operation_id}"
 
 
+def receipt_facts(registration, result, public_result: dict, *, action_id: str = "") -> dict:
+    """Project registered fields and host-observed facts without copying raw output."""
+    if registration.broadcast_fields and result.status == "success":
+        selected = {key: public_result[key] for key in registration.broadcast_fields if key in public_result}
+        if len(json.dumps(selected, ensure_ascii=False).encode("utf-8")) <= 8000:
+            return selected
+    if registration.repository and registration.effect in {"command", "mutation"}:
+        mutations = public_result.get("mutations", ())
+        changes = [{key: row.get(key) for key in ("path", "old_path", "operation", "status", "before_sha256", "after_sha256")}
+                   for row in mutations[:32] if row.get("status") in {"applied", "rolled_back", "partial"}]
+        if changes:
+            return {"changes": changes, "complete_changes": len(mutations) <= 32}
+        if registration.effect == "command" and action_id and result.exit_code is not None:
+            return {"exit_code": result.exit_code, "supervisor_action_id": action_id}
+    return {}
+
+
+class AssignmentObservationReadiness:
+    """A mission scheduler view of committed results. Only ToolRunner reads their contents."""
+
+    def __init__(self, hub, root_task_id, root, board, supervisor, sources, wake):
+        self.hub = hub
+        self.root = root
+        self.board = board
+        self.supervisor = supervisor
+        self.sources = frozenset(sources)
+        self.wake = wake
+        identity = f"{root_task_id}:assignment-readiness"
+        self.subscription = Subscription(
+            identity, identity, "main", frozenset({"tool.result"}), frozenset({"tool.settled"}),
+            BroadcastScope(hub.workspace_id, root_task_id),
+            grants=frozenset({observation_grant(root_task_id), "broadcast.mission.read"}), wake_on_commit=True,
+        )
+        self.cursor = 0
+        self.candidates = {}
+
+    @contextmanager
+    def listening(self):
+        from mana_agent.services.activity_context import current_activity_context
+        from mana_agent.services.execution_event_hub import get_execution_event_hub
+
+        sub = self.subscription
+        activity = current_activity_context()
+        unsubscribe = None
+
+        def lifecycle(event):
+            if (event.get("root_task_id") == sub.scope.root_task_id and event.get("type") in {
+                "task.updated", "task.cancelled", "task.failed", "task.completed", "worker.claimed",
+                "tool.receipt_committed", "approval.resolved",
+            }):
+                self.wake()
+
+        self.hub.register_identity(sub.agent_id, role=sub.role, grants=sub.grants)
+        try:
+            self.hub.subscribe(sub, lambda event: self.wake() if event.task_id in self.sources else None)
+            if activity is not None and activity.conversation_id:
+                unsubscribe = get_execution_event_hub().subscribe(
+                    activity.conversation_id, lifecycle, repository_id=activity.repository_id,
+                )
+            yield self
+        finally:
+            if unsubscribe is not None:
+                unsubscribe()
+            self.hub.unregister_identity(sub.agent_id)
+
+    def refresh(self):
+        sub = self.subscription
+        for page in self.hub.inbox_pages(
+            sub.agent_id, root_task_id=sub.scope.root_task_id, after=self.cursor, topic="tool.result",
+        ):
+            for event in page["events"]:
+                source = event["task_id"]
+                if source in self.sources and event["status"] == "success" and event["job_id"]:
+                    self.candidates.setdefault(source, []).append(event)
+            self.cursor = page["cursor"]
+
+    def ready_event(self, source, recipient):
+        from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+        task = self.board.get_task(recipient)
+        producer = self.supervisor.store.get_task_or_none(source)
+        if producer is None or producer.cancellation_status:
+            return ""
+        receipts = ToolQueueStore(self.hub.db)
+        for event in reversed(self.candidates.get(source, ())):
+            if (event["attempt_id"], event["attempt_generation"]) != (producer.attempt_id, producer.attempt_generation):
+                continue
+            saved = receipts.retained_observation(event["job_id"], root_task_id=self.subscription.scope.root_task_id)
+            if saved is None:
+                continue
+            request, result, sharing = saved
+            name = request["tool_name"]
+            if (name in task.forbidden_tools
+                    or task.allowed_tools and name not in task.allowed_tools
+                    or result["status"] != "success"):
+                continue
+            if sharing.get("projection") and sharing.get("facts"):
+                return event["event_id"]
+            if (sharing.get("source_versions") and result.get("output_references", {}).get("result")
+                    and sharing["source_versions"] == literal_source_versions(self.root, name, sharing["arguments"])):
+                return event["event_id"]
+        return ""
+
+
 class NativeObservationInbox:
     """Scoped consumer of already executed operations. It never selects a tool."""
 
@@ -85,6 +190,19 @@ class NativeObservationInbox:
     def close(self) -> None:
         self.hub.unsubscribe(self.subscription.subscriber_id)
         self.hub.unregister_identity(self.subscription.agent_id)
+
+    def take(self, event_id: str) -> dict | None:
+        event = self.hub.subscribed_event(self.subscription.subscriber_id, event_id)
+        if event is None or not self.runner.observation_authority_is_current():
+            return None
+        if event["sequence"] <= self.cursor or event["sequence"] in self.waited:
+            return None
+        observation = self._read(event)
+        if observation and ("result" in observation or observation.get("complete_result_retained")
+                            or observation.get("registered_projection")):
+            self.waited.add(event["sequence"])
+            return observation
+        return None
 
     def drain(self, *, limit: int = 4):
         if not self.runner.observation_authority_is_current():
@@ -235,7 +353,7 @@ class NativeObservationInbox:
             return None
         request, result, sharing = durable
         name = request["tool_name"]
-        if tool and (name != tool or not sharing or path not in sharing["source_versions"]):
+        if tool and (name != tool or path not in sharing.get("source_versions", {})):
             return None
         if ((request["task_id"], request["attempt_id"], request["attempt_generation"], request["tool_call_id"]) !=
                 (event["task_id"], event["attempt_id"], event["attempt_generation"], event["correlation_id"])
@@ -249,6 +367,22 @@ class NativeObservationInbox:
             return None
         if not sharing:
             return self._status(event, request, result)
+        if "facts" in sharing:
+            if page is not None or not self._status_allowed(name):
+                return None
+            try:
+                self.runner.validate_observation_recipient(request, sharing["arguments"], source_content=False)
+            except (OSError, ValueError):
+                return None
+            base = self._status(event, request, result, validated=True, reason="scoped_receipt_facts")
+            if base is None:
+                return None
+            registration = self.runner.authority.registrations[name]
+            if sharing.get("projection") and set(sharing["facts"]) <= set(registration.broadcast_fields):
+                return {**base, "registered_projection": sharing["facts"], "result_available": True}
+            if not sharing.get("projection"):
+                return {**base, "receipt_facts": sharing["facts"]}
+            return None
         if sharing["source_versions"] != literal_source_versions(self.dispatcher.repo_root, name, sharing["arguments"]):
             return None
         try:

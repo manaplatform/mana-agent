@@ -21,7 +21,8 @@ _SETTLED_ACTIONS = frozenset({
 })
 _UNSTARTED = frozenset({"ready", "claimed", "expired"})
 _TERMINAL_RESULTS = frozenset({"success", "failed", "cancelled", "timed_out", "interrupted"})
-_RESTARTABLE_TOOLS = frozenset({"read_file", "repo_search", "list_files", "read_symbol", "find_symbols"})
+_RESTARTABLE_TOOLS = frozenset({"read_file", "repo_search", "list_files", "read_symbol", "find_symbols",
+                                "navigate_symbol", "call_graph"})
 
 
 def reconcile_late_mission_review(saved: dict, decisions: list[dict]) -> dict:

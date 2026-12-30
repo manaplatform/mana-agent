@@ -707,7 +707,7 @@ class ToolRunnerAgent:
 
     def shared_read_key(self, request: ToolOperationRequest, *, output_bytes: int) -> str:
         """Use the effective binding, excluding the caller's retry and attempt identities."""
-        from mana_agent.coding.runtime_observations import literal_source_versions
+        from mana_agent.coding.runtime_observations import SOURCE_OBSERVATION_TOOLS, literal_source_versions
         from mana_agent.human_inbox.models import canonical_digest
         from mana_agent.tool_runtime.providers import builtin_tools
 
@@ -715,7 +715,7 @@ class ToolRunnerAgent:
         context = authority.activity
         if (not context or not context.broadcast_hub or not context.supervisor or not authority.taskboard
                 or not context.conversation_id or not context.repository_id
-                or request.tool_name not in {"read_file", "repo_search"}
+                or request.tool_name not in SOURCE_OBSERVATION_TOOLS
                 or authority.registrations.get(request.tool_name) is not builtin_tools().resolve(request.tool_name)):
             return ""
         self._validate_request(request)
@@ -750,7 +750,7 @@ class ToolRunnerAgent:
             return unavailable
         origin, result, sharing = receipt
         refs = result.get("output_references", {}).get("result", [])
-        if (result["status"] != "success" or not result.get("trace_complete") or len(refs) != 1
+        if (not sharing.get("source_versions") or result["status"] != "success" or not result.get("trace_complete") or len(refs) != 1
                 or not refs[0].get("reference") or origin["workspace_root"] != request.workspace_root
                 or origin["tool_name"] != request.tool_name or sharing.get("arguments") != request.arguments
                 or not self.producer_observation_is_current(origin)):
@@ -771,6 +771,60 @@ class ToolRunnerAgent:
         except (ArtifactAccessError, OSError, ValueError):
             return unavailable
         return {**raw, "reused": True, "cache_hit": True, "joined_inflight": True, "executed": 0}
+
+    def watch_joined_read(self, request: ToolOperationRequest, producer: str, ready):
+        """Wait on the existing cross-process journal without holding a tool worker."""
+        from mana_agent.execution_supervisor.models import TERMINAL_STATES
+        from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+        from mana_agent.services.execution_event_hub import get_execution_event_hub
+
+        context = self.authority.activity
+        store = ToolQueueStore(self.authority.taskboard.store.db)
+        pending_status = {"ready", "claimed", "running"}
+        state = store.shared_read_status(producer, root_task_id=request.root_task_id)
+        if state is None or state[1] not in pending_status:
+            ready()
+            return lambda: None
+        task_id = state[0]
+        lock = threading.Lock()
+        active = True
+
+        def stop():
+            nonlocal active
+            with lock:
+                if not active:
+                    return False
+                active = False
+            unsubscribe()
+            deadline_timer.cancel()
+            return True
+
+        def inspect(event=None, *, expired=False):
+            if event is not None and event.get("type") != "activity.backpressure":
+                if event.get("task_id") != task_id or event.get("type") not in {
+                    "tool.receipt_committed", "task.failed", "task.completed", "task.cancelled", "task.heartbeat",
+                }:
+                    return
+            current = store.shared_read_status(producer, root_task_id=request.root_task_id)
+            origin = context.supervisor.store.get_task_or_none(task_id)
+            if (expired or current is None or current[1] not in pending_status or origin is None
+                    or origin.state in TERMINAL_STATES or origin.cancellation_status or origin.lease_expires_at is not None
+                    and origin.lease_expires_at <= context.supervisor.clock()):
+                if stop():
+                    ready()
+
+        remaining = (request.deadline - datetime.now(timezone.utc)).total_seconds() if request.deadline else request.timeout_seconds
+        deadline_timer = threading.Timer(max(0, remaining), lambda: inspect(expired=True))
+        deadline_timer.daemon = True
+        # Subscribe before checking the durable job again. A receipt committed
+        # in between is found by the check even if its journal hint arrived first.
+        with lock:
+            unsubscribe = get_execution_event_hub().subscribe(
+                context.conversation_id, inspect, repository_id=context.repository_id,
+            )
+            deadline_timer.start()
+        inspect()
+        return stop
 
     def consultation_source_is_current(self, reference: str) -> bool:
         from mana_agent.coding.runtime_observations import literal_source_versions
@@ -917,7 +971,9 @@ class ToolRunnerAgent:
         root = Path(request.workspace_root)
         share_args = None
         source_before = None
-        if context is not None and context.broadcast_hub is not None and policy.repository and policy.effect == "read_only":
+        registration = self.authority.registrations.get(request.tool_name)
+        if (context is not None and context.broadcast_hub is not None and registration is not None
+                and (policy.repository or registration.broadcast_fields)):
             from mana_agent.coding.runtime_observations import literal_source_versions
             from mana_agent.utils.redaction import redact_secrets
 
@@ -926,7 +982,8 @@ class ToolRunnerAgent:
                               limit=None, protected=operation.protected)
             if candidate == clean:
                 share_args = request.arguments
-                source_before = literal_source_versions(root, request.tool_name, share_args)
+                if policy.repository and policy.effect == "read_only":
+                    source_before = literal_source_versions(root, request.tool_name, share_args)
         source_candidates = policy.repository and policy.effect == "command" and (root / ".git").exists()
         before = FileSnapshot()
         baseline_error = None
@@ -1164,9 +1221,22 @@ class ToolRunnerAgent:
             if (source_before
                     and source_before == literal_source_versions(root, request.tool_name, share_args)):
                 sharing = {"arguments": share_args, "source_versions": source_before}
+            elif share_args is not None and registration is not None:
+                from mana_agent.coding.runtime_observations import receipt_facts
+
+                facts = receipt_facts(registration, result, public_result, action_id=action.action_id if action else "")
+                if facts:
+                    sharing = {"arguments": share_args, "facts": facts,
+                               "projection": bool(registration.broadcast_fields)}
             with context.publication() if context else nullcontext():
-                queue_store.finish_operation(operation_key, result, broadcast_hub=broadcast_hub, sharing=sharing)
-            if sharing and result.trace_complete and result.status == "success":
+                published = queue_store.finish_operation(operation_key, result, broadcast_hub=broadcast_hub, sharing=sharing)
+            if published is not None and published.event_type == "tool.settled" and sharing and sharing.get("source_versions"):
+                from mana_agent.services.activity_context import emit_activity
+
+                emit_activity("tool.receipt_committed", title="Repository observation committed",
+                              operation_id=request.operation_id, status=status,
+                              metadata={"job_id": operation_key, "tool_call_id": request.tool_call_id})
+            if sharing and sharing.get("source_versions") and result.trace_complete and result.status == "success":
                 from mana_agent.coding.runtime_observations import source_receipt_reference
 
                 result.result["consultation_evidence_ref"] = source_receipt_reference(

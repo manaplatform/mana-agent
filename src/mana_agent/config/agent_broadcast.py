@@ -105,6 +105,10 @@ class AgentBroadcastConfig:
         return SlotAssignment(slot_id=slot_id, role=role, model=model, provider=provider,
                               eligible=eligible, reason=reason)
 
+    def slot_enabled(self, slot_id: str, role: str) -> bool:
+        override = _as_mapping(self.slot_overrides.get(slot_id) or self.slot_overrides.get(role))
+        return override.get("eligible") is not False
+
     def status(self) -> dict[str, Any]:
         slots = [assignment.__dict__ for assignment in self.slot_assignments()]
         ineligible = [row["slot_id"] for row in slots if not row["eligible"]]

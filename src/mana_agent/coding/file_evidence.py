@@ -7,11 +7,13 @@ import json
 import os
 import re
 import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator, Literal
+from weakref import WeakValueDictionary
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -235,6 +237,22 @@ def _extract_summary(text: str, symbols: list[str]) -> str:
     return "source file"
 
 
+_LOCK_TIMEOUT = 10.0
+_LOCK_RETRY = 0.025
+_lock_owners = threading.local()
+_windows_mutexes = WeakValueDictionary()
+_windows_mutexes_guard = threading.Lock()
+
+
+def _lock_budget(path: Path, deadline: float, stop: threading.Event | None) -> float:
+    if stop is not None and stop.is_set():
+        raise InterruptedError(f"Cancelled waiting for evidence lock {path}")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError(f"Timed out waiting for evidence lock {path}")
+    return min(remaining, _LOCK_RETRY)
+
+
 if os.name == "nt":
     import ctypes
     import msvcrt
@@ -250,6 +268,8 @@ if os.name == "nt":
         ]
 
     _LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
+    _LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
+    _ERROR_LOCK_VIOLATION = 33
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _lock_file_ex = _kernel32.LockFileEx
     _lock_file_ex.argtypes = (
@@ -265,13 +285,24 @@ if os.name == "nt":
     _unlock_file_ex.restype = wintypes.BOOL
 
     @contextmanager
-    def _windows_file_lock(handle: BinaryIO) -> Iterator[None]:
-        # Keep the original exclusive byte-zero lock. A synchronous handle
-        # lets LockFileEx wait without the CRT's fixed retry limit.
+    def _windows_file_lock(handle: BinaryIO, *, path: Path, deadline: float,
+                           stop: threading.Event | None) -> Iterator[None]:
+        # Keep exclusion with clients using the CRT's exclusive byte-zero lock.
         os_handle = msvcrt.get_osfhandle(handle.fileno())
         region = ctypes.byref(_Overlapped())
-        if not _lock_file_ex(os_handle, _LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, region):
-            raise ctypes.WinError(ctypes.get_last_error())
+        flags = _LOCKFILE_EXCLUSIVE_LOCK | _LOCKFILE_FAIL_IMMEDIATELY
+        while True:
+            _lock_budget(path, deadline, stop)
+            if _lock_file_ex(os_handle, flags, 0, 1, 0, region):
+                break
+            error = ctypes.get_last_error()
+            if error != _ERROR_LOCK_VIOLATION:
+                raise ctypes.WinError(error)
+            delay = _lock_budget(path, deadline, stop)
+            if stop is None:
+                time.sleep(delay)
+            else:
+                stop.wait(delay)
         try:
             yield
         finally:
@@ -281,20 +312,58 @@ if os.name == "nt":
 
 @contextmanager
 def _file_lock(path: Path, *, exclusive: bool = True) -> Iterator[None]:
+    from mana_agent.coding.scheduler import dispatch_cancellation
+
+    path = path.resolve()
+    key = os.path.normcase(str(path))
+    held = getattr(_lock_owners, "paths", None)
+    if held is None:
+        held = _lock_owners.paths = {}
+    if key in held:
+        if exclusive and not held[key]:
+            raise RuntimeError(f"Cannot upgrade shared evidence lock {path}")
+        yield
+        return
+    # Writers take one record lock before the index. List never takes a record
+    # lock. Windows contenders for that same path queue before opening a handle.
+    if held and (path.name != "index.lock" or any(Path(item).name == "index.lock" for item in held)):
+        raise RuntimeError("Evidence locks must be acquired in record-then-index order")
+
     path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        stop = dispatch_cancellation()
+        deadline = time.monotonic() + _LOCK_TIMEOUT
+        with _windows_mutexes_guard:
+            mutex = _windows_mutexes.get(key)
+            if mutex is None:
+                mutex = _windows_mutexes[key] = threading.Lock()
+        while not mutex.acquire(timeout=_lock_budget(path, deadline, stop)):
+            pass
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+            with os.fdopen(fd, "r+b") as handle, _windows_file_lock(
+                handle, path=path, deadline=deadline, stop=stop,
+            ):
+                held[key] = exclusive
+                try:
+                    yield
+                finally:
+                    del held[key]
+        finally:
+            mutex.release()
+        return
+
+    import fcntl
+
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     with os.fdopen(fd, "r+b") as handle:
-        if os.name == "nt":
-            with _windows_file_lock(handle):
-                yield
-        else:
-            import fcntl
-
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
-            try:
-                yield
-            finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        held[key] = exclusive
+        try:
+            yield
+        finally:
+            del held[key]
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 class FileEvidenceStore:
@@ -329,9 +398,13 @@ class FileEvidenceStore:
         return payload if isinstance(payload, dict) else None
 
     def _load_index(self) -> dict[str, Any]:
-        payload = self._read_json(self.index_path) or {}
-        paths = payload.get("paths")
-        return {"paths": paths if isinstance(paths, dict) else {}}
+        try:
+            payload = json.loads(self.index_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {"paths": {}}
+        if not isinstance(payload, dict) or not isinstance(payload.get("paths"), dict):
+            raise ValueError(f"Invalid evidence index {self.index_path}")
+        return payload
 
     def _write_index_entry(self, path: str, record: dict[str, Any] | None) -> None:
         with _file_lock(self._index_lock()):
@@ -391,7 +464,7 @@ class FileEvidenceStore:
             atomic_write_json(target, record, indent=None)
         try:
             self._write_index_entry(path, record)
-        except OSError:
+        except Exception:
             if previous is None:
                 target.unlink(missing_ok=True)
             else:
@@ -614,20 +687,20 @@ def ensure_evidence(
         store._publish(relative, target, record)
         if metrics is not None:
             metrics["evidence_refreshed"] = True
-        try:
-            from mana_agent.multi_agent.communication.broadcast import publish_board_change
-            from mana_agent.services.activity_context import current_activity_context
-            activity = current_activity_context()
-            task_id = str(getattr(activity, "task_id", "") or "")
-            if task_id:
-                publish_board_change(
-                    root=store.root, producer="evidence", topic="evidence", event_type="evidence.validated",
-                    task_id=task_id, root_task_id=str(getattr(activity, "root_task_id", "") or task_id),
-                    payload={"path": relative, "sha256": digest}, revision=str(digest),
-                )
-        except Exception:
-            pass
-        return record
+    try:
+        from mana_agent.multi_agent.communication.broadcast import publish_board_change
+        from mana_agent.services.activity_context import current_activity_context
+        activity = current_activity_context()
+        task_id = str(getattr(activity, "task_id", "") or "")
+        if task_id:
+            publish_board_change(
+                root=store.root, producer="evidence", topic="evidence", event_type="evidence.validated",
+                task_id=task_id, root_task_id=str(getattr(activity, "root_task_id", "") or task_id),
+                payload={"path": relative, "sha256": digest}, revision=str(digest),
+            )
+    except Exception:
+        pass
+    return record
 
 
 def record_agent_edit(

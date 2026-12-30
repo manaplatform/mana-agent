@@ -1037,6 +1037,7 @@ class InternalCodingEngine(CodingEngine):
         final_summary = ""
 
         saved_native = task.context.get("coding_resume_context") or {}
+        consumed_admission = saved_native.get("native_admission_observation", "")
         native_dispatch = None
         recovered_dispatch = False
         observation_inbox = session.dispatcher.native_observation_inbox
@@ -1220,6 +1221,7 @@ class InternalCodingEngine(CodingEngine):
                     "native_consultation_reply_ids": sorted(consultation_reply_ids),
                     "native_observation_cursor": observation_inbox.cursor if observation_inbox else 0,
                     "native_observation_waited": sorted(observation_inbox.waited) if observation_inbox else [],
+                    "native_admission_observation": consumed_admission,
                     "native_action_wait": action_wait,
                     "native_dispatch": native_dispatch if session.state.native_pending_calls else None,
                     "adaptive_source_changes": source_changes,
@@ -1889,6 +1891,21 @@ class InternalCodingEngine(CodingEngine):
                                       task_id=task.task_id, operation_id=f"{task.task_id}:stall:{current_key}")
                     review_snapshot = stall_review_source_key = current_key
                 review_stall = ""
+
+        admission_observation = getattr(self, "admission_observation", "")
+        if admission_observation and consumed_admission != admission_observation:
+            message_id = f"shared-observation:{admission_observation}"
+            if not any(message.message_id == message_id for message in messages):
+                observation = observation_inbox.take(admission_observation) if observation_inbox is not None else None
+                if observation is None:
+                    raise CodingReviewError("The required sibling result is no longer current and authorized.")
+                messages.append(UserMessage(
+                    "Required observation from an authorized sibling assignment. Check current source before acting.\n"
+                    + json.dumps(observation, ensure_ascii=False),
+                    message_id=message_id,
+                ))
+            consumed_admission = admission_observation
+            checkpoint()
 
         if recovered_dispatch:
             checkpoint()

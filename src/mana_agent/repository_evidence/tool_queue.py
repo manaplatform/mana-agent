@@ -232,6 +232,8 @@ class ToolQueueStore:
 
     def refresh_operation_leases(self, task):
         """Project a successful supervisor renewal onto its still-owned job rows."""
+        if task.heartbeat_at is None or task.lease_expires_at is None:
+            return
         with self.db.transaction() as conn:
             rows = conn.execute(
                 "SELECT job_id,payload FROM tool_queue_jobs WHERE task_id=? AND kind='operation' "
@@ -342,8 +344,10 @@ class ToolQueueStore:
         self._expire_retired_operation(row, current_generation, broadcast_hub)
 
     def expire_abandoned_read(self, row: dict, *, current_generation: int, broadcast_hub=None) -> None:
+        from mana_agent.coding.runtime_observations import SOURCE_OBSERVATION_TOOLS
+
         if (row["status"] != "running" or not row.get("read_key")
-                or row["request"]["tool_name"] not in {"read_file", "repo_search"}):
+                or row["request"]["tool_name"] not in SOURCE_OBSERVATION_TOOLS):
             raise EvidenceConflict("Only an abandoned shared repository read can expire after starting")
         self._expire_retired_operation(row, current_generation, broadcast_hub)
 
@@ -378,14 +382,19 @@ class ToolQueueStore:
     def finish_operation(self, key, result, *, broadcast_hub=None, sharing=None):
         with self.db.transaction() as conn:
             row = conn.execute(
-                "SELECT payload FROM tool_queue_jobs WHERE job_id=? AND kind='operation' AND status='running'", (key,),
+                "SELECT payload,worker_id FROM tool_queue_jobs WHERE job_id=? AND kind='operation' AND status='running'",
+                (key,),
             ).fetchone()
             if row is None:
                 return None
             payload = json.loads(row["payload"])
             request = payload["request"]
-            if (request["task_id"], request["operation_id"], request["attempt_generation"], request["attempt_id"]) != (
-                    result.task_id, result.operation_id, result.attempt_generation, result.attempt_id):
+            identity_fields = (
+                "task_id", "root_task_id", "operation_id", "operation_attempt_id", "attempt_generation", "attempt_id",
+                "tool_call_id", "tool_name", "decision_id", "requested_by_agent_id", "agent_id",
+            )
+            if (row["worker_id"] != result.agent_id
+                    or any(request[field] != getattr(result, field) for field in identity_fields)):
                 raise EvidenceConflict("Tool result does not belong to the admitted operation attempt")
             payload["result"] = result.model_dump(mode="json", exclude={"result", "mutations"})
             if payload.get("joined_producer"):
@@ -457,6 +466,19 @@ class ToolQueueStore:
         if request.get("root_task_id") != root_task_id or not payload.get("result"):
             return None
         return request, payload["result"], sharing or {}
+
+    def shared_read_status(self, key, *, root_task_id):
+        """Return the producer identity and state for an admitted shareable read."""
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT task_id,status,payload FROM tool_queue_jobs WHERE job_id=? AND kind='operation'",
+                (key,),
+            ).fetchone()
+        if row is not None:
+            payload = json.loads(row["payload"])
+            if payload.get("read_key") and payload["request"]["root_task_id"] == root_task_id:
+                return row["task_id"], row["status"]
+        return None
 
     def operation_receipts(self, task_id, *, limit=None):
         with self.db.connect() as conn:

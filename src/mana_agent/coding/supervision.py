@@ -94,6 +94,10 @@ class IndependentAssignment(StrictModel):
     files: tuple[str, ...] = ()
     acceptance_criteria: tuple[str, ...] = ()
     depends_on: tuple[str, ...] = Field(default=(), max_length=3)
+    after_observation_from: str = Field(
+        default="", max_length=64,
+        description="A sibling assignment ID whose current shareable tool result is needed before this assignment starts.",
+    )
 
 
 class CodingReviewDecision(StrictModel):
@@ -114,7 +118,10 @@ class CodingReviewDecision(StrictModel):
         if len({question.field_id for question in self.questions}) != len(self.questions):
             raise ValueError("Clarification field IDs must be unique.")
         if self.independent_assignments:
-            graph = {job.local_id: job.depends_on for job in self.independent_assignments}
+            graph = {
+                job.local_id: (*job.depends_on, *([job.after_observation_from] if job.after_observation_from else []))
+                for job in self.independent_assignments
+            }
             if len(graph) != len(self.independent_assignments):
                 raise ValueError("Coding assignment IDs must be unique.")
             if any(not graph.keys() >= set(parents) for parents in graph.values()):

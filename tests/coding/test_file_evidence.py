@@ -1,6 +1,8 @@
 """File-based coding evidence store, gather policy, and concurrency."""
 
 import errno
+import json
+import multiprocessing
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -126,8 +128,15 @@ def test_concurrent_same_path_refresh_publishes_once(store, monkeypatch):
         return original(target, record, **kwargs)
 
     monkeypatch.setattr(file_evidence, "atomic_write_json", count)
+    start = Barrier(16)
+
+    def refresh(_):
+        instance = FileEvidenceStore(store.root, store.repository_id)
+        start.wait(timeout=10)
+        return ensure_evidence(instance, "app.py")
+
     with ThreadPoolExecutor(max_workers=16) as pool:
-        results = list(pool.map(lambda _: ensure_evidence(store, "app.py"), range(16)))
+        results = list(pool.map(refresh, range(16)))
     assert new_digest != created["sha256"]
     assert all(record["sha256"] == new_digest for record in results)
     assert writes == ["app.py.json", "index.json"]
@@ -152,11 +161,13 @@ def test_index_failure_restores_previous_record(store, monkeypatch):
     def fail(*args):
         raise OSError("index write failed")
 
-    monkeypatch.setattr(store, "_write_index_entry", fail)
-    with pytest.raises(OSError, match="index write failed"):
-        ensure_evidence(store, "app.py")
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_write_index_entry", fail)
+        with pytest.raises(OSError, match="index write failed"):
+            ensure_evidence(store, "app.py")
     assert store.read("app.py") == original
     assert store.list()[0]["sha256"] == original["sha256"]
+    assert ensure_evidence(store, "app.py")["sha256"] == source_digest(store.root, "app.py")
 
 
 def test_fifteen_concurrent_file_operations(store, monkeypatch):
@@ -165,17 +176,17 @@ def test_fifteen_concurrent_file_operations(store, monkeypatch):
         (store.root / path).write_text(f"def item_{path[5:7]}():\n    return 1\n")
 
     writers = Barrier(len(paths))
-    index_lock_path = store._index_lock()
+    index_lock = FileEvidenceStore._index_lock
 
-    def contended_index_lock():
+    def contended_index_lock(instance):
         writers.wait(timeout=10)
-        return index_lock_path
+        return index_lock(instance)
 
     def create(path):
-        return ensure_evidence(store, path)
+        return ensure_evidence(FileEvidenceStore(store.root, store.repository_id), path)
 
     with monkeypatch.context() as patch:
-        patch.setattr(store, "_index_lock", contended_index_lock)
+        patch.setattr(FileEvidenceStore, "_index_lock", contended_index_lock)
         with ThreadPoolExecutor(max_workers=len(paths)) as pool:
             created = list(pool.map(create, paths))
     assert all(record["status"] == "current" for record in created)
@@ -204,9 +215,61 @@ def test_fifteen_concurrent_file_operations(store, monkeypatch):
     assert all(deleted)
     remaining = store.list()
     assert [row["path"] for row in remaining] == ["file_15.py"]
-    index = (store.directory / "index.json").read_text()
-    assert "file_00.py" not in index
-    assert "file_15.py" in index
+    index = json.loads(store.index_path.read_text(encoding="utf-8"))["paths"]
+    assert set(index) == {"file_15.py"}
+    assert index["file_15.py"]["sha256"] == source_digest(store.root, "file_15.py")
+
+
+def _hold_evidence_record(path, channel):
+    from mana_agent.coding.file_evidence import _file_lock
+
+    with channel, _file_lock(Path(path)):
+        channel.send("locked")
+        if not channel.poll(20) or channel.recv() != "release":
+            raise RuntimeError("Parent did not release the subprocess evidence lock")
+
+
+def test_file_lock_excludes_spawned_store_and_reacquires(store, monkeypatch):
+    """Run on Windows, macOS and Linux via the full-runtime acceptance gate."""
+    from mana_agent.coding.file_evidence import _file_lock
+
+    context = multiprocessing.get_context("spawn")
+    parent, child = context.Pipe()
+    path = store._path_lock("app.py")
+    process = context.Process(target=_hold_evidence_record, args=(str(path), child))
+    process.start()
+    child.close()
+    try:
+        assert parent.poll(15) and parent.recv() == "locked"
+        if os.name == "nt":
+            with monkeypatch.context() as patch:
+                patch.setattr("mana_agent.coding.file_evidence._LOCK_TIMEOUT", 0.1)
+                with pytest.raises(TimeoutError, match="evidence lock"):
+                    ensure_evidence(store, "app.py")
+        else:
+            import fcntl
+
+            with path.open("r+b") as competing:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(competing.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert ensure_evidence(store, "src/cli_scan.c")["status"] == "current"
+        parent.send("release")
+        process.join(timeout=15)
+        assert process.exitcode == 0
+        with _file_lock(path):
+            second = FileEvidenceStore(store.root, store.repository_id)
+            assert ensure_evidence(second, "app.py")["status"] == "current"
+            assert second.read("app.py")["sha256"] == source_digest(store.root, "app.py")
+        with _file_lock(path, exclusive=False):
+            with pytest.raises(RuntimeError, match="Cannot upgrade"):
+                with _file_lock(path):
+                    pytest.fail("Shared lock was upgraded")
+        assert {row["path"] for row in store.list()} == {"app.py", "src/cli_scan.c"}
+    finally:
+        parent.close()
+        if process.is_alive():
+            process.terminate()
+        process.join(timeout=5)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows byte-range lock compatibility")

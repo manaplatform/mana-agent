@@ -51,6 +51,8 @@ class CodingPool:
         self._revision = 0
         self._routes: dict[str, dict] = {}
         self._tools_load: Counter[str] = Counter()
+        self._assignment_waits: dict[str, str] = {}
+        self._peak_assignments = 0
         self.capacity = RunCapacity(executor_workers=self.config.executor_workers)
         self._ensure_slots()
 
@@ -92,6 +94,10 @@ class CodingPool:
             for slot in self.capacity.coding:
                 if not slot.busy_task_id and (not agent_id or slot.agent_id == agent_id):
                     slot.busy_task_id = task_id
+                    self._assignment_waits.pop(task_id, None)
+                    self._peak_assignments = max(
+                        self._peak_assignments, sum(bool(item.busy_task_id) for item in self.capacity.coding),
+                    )
                     return slot
         return None
 
@@ -130,16 +136,22 @@ class CodingPool:
     def reserve_tools_slot(self, requested: str = ""):
         """Distribute unpinned analysis across equivalent configured routes."""
         with self._lock:
+            choices = [item for item in self.config.slot_assignments() if item.role == "tools"]
+            eligible = [item for item in choices
+                        if self.config.slot_enabled(item.slot_id, item.role)
+                        and self._routes.get(item.slot_id, {}).get("eligible", True)]
             if requested:
-                slot = requested
+                candidates = [item.slot_id for item in eligible if item.slot_id == requested]
             else:
-                choices = [item for item in self.config.slot_assignments() if item.role == "tools"]
                 baseline = choices[0] if choices else None
-                equivalent = [item.slot_id for item in choices
-                              if (item.model, item.provider) == (baseline.model, baseline.provider)
-                              and item.eligible and self._routes.get(item.slot_id, {}).get("eligible", True)]
-                slot = min(equivalent, key=self._tools_load.__getitem__) if equivalent else "tools-1"
-            self._tools_load[slot] += 1
+                candidates = [item.slot_id for item in eligible
+                              if (item.model, item.provider) == (baseline.model, baseline.provider)]
+            slot = min(candidates, key=self._tools_load.__getitem__) if candidates else ""
+            if slot:
+                self._tools_load[slot] += 1
+        if not slot:
+            yield ""
+            return
         try:
             yield slot
         finally:
@@ -154,7 +166,7 @@ class CodingPool:
             for assignment in self.config.slot_assignments():
                 row = dict(assignment.__dict__)
                 observed = self._routes.get(assignment.slot_id)
-                if assignment.eligible and observed:
+                if observed and self.config.slot_enabled(assignment.slot_id, assignment.role):
                     row.update(observed)
                 row["route_observed"] = bool(observed)
                 routes.append(row)
@@ -164,6 +176,9 @@ class CodingPool:
                 "tools_slots": [dict(slot.__dict__) for slot in self.capacity.tools],
                 "executor_workers": self.capacity.executor_workers,
                 "active_assignments": sum(bool(slot.busy_task_id) for slot in self.capacity.coding),
+                "peak_assignments": self._peak_assignments,
+                "waiting_assignments": dict(self._assignment_waits),
+                "tools_requests_by_slot": dict(self._tools_load),
                 "logical_slots": len(self.capacity.coding) + len(self.capacity.tools) + 1,
                 "model_routes": routes, "ineligible_slots": ineligible, "degraded": bool(ineligible),
             }
@@ -177,7 +192,7 @@ class CodingPool:
             }
 
     def run_independent(self, jobs, *, scopes=None, assigned=None, dependencies=None,
-                        resume_waiting=None) -> dict[str, Any]:
+                        resume_waiting=None, observation_sources=None, observations=None) -> dict[str, Any]:
         """Run ready assignments as Coding slots become available."""
         from mana_agent.coding.scheduler import repository_scopes_overlap
 
@@ -187,9 +202,15 @@ class CodingPool:
         scopes = scopes or {}
         assigned = assigned or {}
         dependencies = {task_id: set(parents) for task_id, parents in (dependencies or {}).items()}
-        if set(dependencies) - pending.keys() or any(parents - pending.keys() for parents in dependencies.values()):
+        observation_sources = observation_sources or {}
+        graph = {task_id: parents.copy() for task_id, parents in dependencies.items()}
+        for task_id, producer_id in observation_sources.items():
+            graph.setdefault(task_id, set()).add(producer_id)
+        if set(graph) - pending.keys() or any(parents - pending.keys() for parents in graph.values()):
             raise ValueError("Coding dependency is outside the mission")
-        topology = tuple(TopologicalSorter({task_id: dependencies.get(task_id, set()) for task_id in pending}).static_order())
+        if observation_sources and observations is None:
+            raise ValueError("Coding observation dependencies require a mission Broadcast subscription")
+        topology = tuple(TopologicalSorter({task_id: graph.get(task_id, ()) for task_id in pending}).static_order())
         agents = {slot.agent_id for slot in self.capacity.coding}
         if any(agent and agent not in agents for agent in assigned.values()):
             raise ValueError("Coding assignment selects an unavailable slot")
@@ -216,6 +237,8 @@ class CodingPool:
                             finally:
                                 self.release(task_id)
                         revision = self._revision
+                        if observations is not None:
+                            observations.refresh()
                         if resume_waiting is not None:
                             for task_id, result in list(results.items()):
                                 if isinstance(result, dict) and result.get("waiting"):
@@ -224,11 +247,14 @@ class CodingPool:
                                         pending[task_id] = resumed
                                         del results[task_id]
                         ready = []
+                        observation_events = {}
                         for task_id in topology:
                             if task_id not in pending:
+                                self._assignment_waits.pop(task_id, None)
                                 continue
                             parents = dependencies.get(task_id, set())
                             if not parents <= results.keys():
+                                self._assignment_waits[task_id] = "dependency"
                                 continue
                             blocked = [parent for parent in sorted(parents) if isinstance(results[parent], dict)
                                        and (results[parent].get("ok") is False or results[parent].get("waiting")
@@ -238,18 +264,40 @@ class CodingPool:
                                     pending.pop(task_id)
                                     results[task_id] = {"ok": False, "error": "A required Coding assignment failed",
                                                         "failed_dependencies": blocked}
-                            else:
-                                ready.append(task_id)
-                        for index, task_id in enumerate(ready):
+                                else:
+                                    self._assignment_waits[task_id] = "approval_or_dependency"
+                                continue
+                            if source := observation_sources.get(task_id):
+                                if event_id := observations.ready_event(source, task_id):
+                                    observation_events[task_id] = event_id
+                                elif source in results and not any(
+                                    results[source].get(key) for key in ("waiting", "waiting_dependencies")
+                                ):
+                                    pending.pop(task_id)
+                                    results[task_id] = {
+                                        "ok": False, "error": "Required sibling ended without a current shareable observation",
+                                        "failed_dependencies": [source],
+                                    }
+                                    continue
+                                else:
+                                    self._assignment_waits[task_id] = "sibling_observation"
+                                    continue
+                            self._assignment_waits[task_id] = "capacity"
+                            ready.append(task_id)
+                        for task_id in ready:
                             if len(running) >= limit:
                                 break
-                            earlier = [other for other in ready[:index] if other in pending]
-                            if any(conflicts(task_id, other) for other in [*running.values(), *earlier]):
+                            # A pending assignment holds no workspace resource. Only
+                            # explicit dependencies or a running owner can block a later job.
+                            if any(conflicts(task_id, other) for other in running.values()):
+                                self._assignment_waits[task_id] = "workspace_scope"
                                 continue
                             if self.claim(task_id, agent_id=assigned.get(task_id)) is None:
                                 continue
                             try:
-                                future = executor.submit(copy_context().run, pending.pop(task_id))
+                                operation = pending.pop(task_id)
+                                args = (observation_events[task_id],) if task_id in observation_events else ()
+                                future = executor.submit(copy_context().run, operation, *args)
                                 running[future] = task_id
                                 future.add_done_callback(self._wake)
                             except BaseException:
@@ -261,7 +309,7 @@ class CodingPool:
                             for task_id in topology:
                                 if task_id in pending:
                                     results[task_id] = {"waiting_dependencies": sorted(
-                                        parent for parent in dependencies[task_id]
+                                        parent for parent in sorted(graph.get(task_id, ()))
                                         if isinstance(results[parent], dict)
                                         and (results[parent].get("waiting") or results[parent].get("waiting_dependencies"))
                                     )}
@@ -272,6 +320,9 @@ class CodingPool:
                 wait(running)
                 for task_id in running.values():
                     self.release(task_id)
+                with self._lock:
+                    for task_id in topology:
+                        self._assignment_waits.pop(task_id, None)
         return results
 
 

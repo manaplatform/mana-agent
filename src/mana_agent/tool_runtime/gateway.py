@@ -134,7 +134,7 @@ def schedule_admitted(workers, runner, name, arguments, implementation, *, call_
             runner.abandon_job(request)
             raise
 
-    if read_output_bytes is not None and name in {"read_file", "repo_search"}:
+    if read_output_bytes is not None:
         read_key = runner.shared_read_key(request, output_bytes=read_output_bytes)
         if read_key:
             from mana_agent.repository_evidence.tool_queue import ToolQueueStore
@@ -143,6 +143,7 @@ def schedule_admitted(workers, runner, name, arguments, implementation, *, call_
                 ToolQueueStore.operation_key(request),
                 lambda: runner.admit_job(request, read_key=read_key)[1],
                 execute, lambda: runner.abandon_job(request),
+                watch_producer=lambda producer, ready: runner.watch_joined_read(request, producer, ready),
             )
             return future if defer else future.result()
     runner.submit_job(request)

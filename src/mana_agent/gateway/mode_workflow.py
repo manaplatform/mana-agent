@@ -720,6 +720,7 @@ class ModeWorkflow:
                                  pool, responses, action_response):
         from copy import deepcopy
         from mana_agent.coding.adaptive import RealtimeCodingResult
+        from mana_agent.coding.runtime_observations import AssignmentObservationReadiness
 
         state["adaptive_pool_started"] = True
         state["used_coding_agent"] = True
@@ -768,8 +769,15 @@ class ModeWorkflow:
 
         task_ids = {item["local_id"]: child.task_id for child, item in children}
         dependencies = {}
+        observation_sources = {}
+        saved_observation_sources = {}
         for child, item in children:
             parents = list(dict.fromkeys(task_ids[local_id] for local_id in item.get("depends_on", ())))
+            if local_source := item.get("after_observation_from"):
+                source_id = task_ids[local_source]
+                saved_observation_sources[child.task_id] = source_id
+                if not (child.mode_workflow or {}).get("admission_observation"):
+                    observation_sources[child.task_id] = source_id
             scope = [repository_relative_path(str(path)) for path in item.get("files") or ()]
             if child.coding_assignment and (child.depends_on != parents or child.investigation_scope != scope):
                 raise PermissionError("The saved Coding assignment no longer matches its scope and dependencies")
@@ -777,7 +785,7 @@ class ModeWorkflow:
                 self.board.update_task(child.task_id, depends_on=parents, investigation_scope=scope)
             dependencies[child.task_id] = parents
 
-        def run_child(child, item, response=None):
+        def run_child(child, item, response=None, observation_event=""):
             files = [repository_relative_path(str(path)) for path in (item.get("files") or ()) if str(path).strip()]
             saved = self.lane.execution_supervisor.store.get_task_or_none(child.task_id)
             checkpoint = self.board.get_task(child.task_id).mode_workflow
@@ -804,13 +812,16 @@ class ModeWorkflow:
                 "goal": str(item.get("goal") or state["goal"]),
                 "independent_assignments": [], "adaptive_pool_started": True,
                 "files_changed": [], "adaptive_target_files": [str(root / path) for path in files],
+                "observation_producer": saved_observation_sources.get(child.task_id, ""),
+                "admission_observation": observation_event,
             })
             if saved:
                 child_state = deepcopy(checkpoint)
                 if (child_state.get("coding_scope") != files
                         or child_state.get("coding_slot") != slot_by_task.get(child.task_id)
-                        or child_state.get("coding_actor_id") != assigned.get(child.task_id)):
-                    raise PermissionError("The saved assignment scope or owner has changed")
+                        or child_state.get("coding_actor_id") != assigned.get(child.task_id)
+                        or child_state.get("observation_producer", "") != saved_observation_sources.get(child.task_id, "")):
+                    raise PermissionError("The saved assignment scope, owner or observation prerequisite has changed")
             else:
                 self._persist(task_id, child_state)
             with self.lane.workflow_step_capacity(task_id, child.task_id):
@@ -857,14 +868,25 @@ class ModeWorkflow:
             return partial(run_child, *jobs[child_id], response)
 
         if pool is None:
-            if any(dependencies.values()):
+            if any(dependencies.values()) or observation_sources:
                 raise RuntimeError("Coding dependencies require the supervised assignment scheduler")
             results = {child_id: operation() for child_id, operation in work}
         else:
             scopes = {child.task_id: item.get("files") or ["."] for child, item in children}
-            results = pool.run_independent(
-                work, scopes=scopes, assigned=assigned, dependencies=dependencies, resume_waiting=resume_waiting,
-            )
+            observations = None
+            if observation_sources:
+                hub = getattr(self.gateway, "_broadcast_hub", None)
+                if hub is None or not self._team_profile().broadcast_enabled:
+                    raise PermissionError("Observation dependencies require the mission Broadcast runtime")
+                observations = AssignmentObservationReadiness(
+                    hub, self.board.get_task(task_id).root_task_id, root, self.board,
+                    self.lane.execution_supervisor, observation_sources.values(), pool.notify_response,
+                )
+            with observations.listening() if observations is not None else nullcontext():
+                results = pool.run_independent(
+                    work, scopes=scopes, assigned=assigned, dependencies=dependencies, resume_waiting=resume_waiting,
+                    observation_sources=observation_sources, observations=observations,
+                )
 
         summaries = []
         changed = []
@@ -1166,7 +1188,9 @@ class ModeWorkflow:
                 "and independent_assignments. Leave independent_assignments empty for local work. "
                 "For independent work return 2-4 unique local_id, goal, files and acceptance_criteria "
                 "records with exact write scopes. Add depends_on only for local_id values whose verified result "
-                "must exist first. Never subdivide an already delegated job. "
+                "must exist first. When Broadcast is enabled, after_observation_from may name a sibling "
+                "whose shareable current tool result is needed before this assignment can start. Keep other "
+                "assignments ready immediately. Never subdivide an already delegated job. "
                 "Do not include stalled-review fields."
             ),
             "stalled": (
@@ -1674,6 +1698,7 @@ class ModeWorkflow:
                         state, root, write=write, child_id=child_id),
                     "review_coding": review_coding, "advisory_inbox": inbox, "coding_actor_id": state.get("coding_actor_id", ""),
                     "wait_for_sibling_source": bool(state.get("adaptive_pool_child")),
+                    "admission_observation": state.get("admission_observation", ""),
                     "max_no_progress_cycles": config.max_no_progress_cycles,
                     "resume_coding_action": action_response})
             if review_coding:
@@ -1714,9 +1739,12 @@ class ModeWorkflow:
     def _slot_decision(self, role, slot_id, child_id):
         from mana_agent.multi_agent.runtime.model_levels import resolve_model_for_role
 
+        from mana_agent.multi_agent.core.types import AgentRole
+
         config = self._team_profile()
         slot = next((s for s in config.slot_assignments() if s.slot_id == slot_id), None)
-        if slot_id and (not slot or not slot.eligible):
+        expected_role = "tools" if role == AgentRole.TOOL else role.value
+        if slot_id and (not slot or slot.role != expected_role or not config.slot_enabled(slot_id, expected_role)):
             raise PermissionError("Advisory or coding slot unavailable")
         task = self.board.get_task(child_id)
         self._check_live(child_id)
@@ -1730,7 +1758,7 @@ class ModeWorkflow:
             raise PermissionError("Missing routing decision")
         if slot and slot.provider and assignment.routing_decision.provider != slot.provider:
             raise PermissionError("Unmatched slot provider")
-        if slot and not slot.model.startswith("MODEL_LEVEL_") and assignment.resolved_model != slot.model:
+        if slot and slot.model and not slot.model.startswith("MODEL_LEVEL_") and assignment.resolved_model != slot.model:
             raise PermissionError("Unmatched slot model")
         return assignment.routing_decision
 
@@ -1798,7 +1826,8 @@ class ModeWorkflow:
                     return True
                 slot = peer_slot(node)
                 configured = profiles.get(slot.slot_id) if slot else None
-                return configured.eligible if configured else node.role == AgentRole.CODING and pool is None
+                return (profile.slot_enabled(configured.slot_id, configured.role) if configured
+                        else node.role == AgentRole.CODING and pool is None)
 
             service.allow_peer = allow_peer
 
@@ -1853,8 +1882,13 @@ class ModeWorkflow:
                         return None
                     options = ({"decision_timeout": remaining, "decision_cancel": request.stop}
                                if isinstance(model, NativeLLMEngine) else {})
-                    with activity_scope(replace(current_activity_context(), model_slot=slot_id or peer)):
-                        decision = model.decide_sync(messages, schema, **options)
+                    reservation = (pool.reserve_tools_slot(slot_id)
+                                   if pool is not None and node.role == AgentRole.TOOL else nullcontext(slot_id or peer))
+                    with reservation as admitted_slot:
+                        if not admitted_slot:
+                            return None
+                        with activity_scope(replace(current_activity_context(), model_slot=admitted_slot)):
+                            decision = model.decide_sync(messages, schema, **options)
                     if request.stop.is_set() or request.revision != current_revision():
                         return None
                     payload = decision if isinstance(decision, dict) else getattr(decision, "model_dump", lambda: {})()
@@ -1937,6 +1971,8 @@ class ModeWorkflow:
                 pool = getattr(self.gateway, "_coding_pool", None)
                 reservation = pool.reserve_tools_slot(requested) if pool is not None else nullcontext(requested or "tools-1")
                 with reservation as slot_id:
+                    if not slot_id:
+                        return {"ok": False, "error_code": "TOOLS_SLOT_UNAVAILABLE", "advisory": True}
                     try:
                         model = self._advisory_model(AgentRole.TOOL, slot_id, child_id)
                     except Exception:

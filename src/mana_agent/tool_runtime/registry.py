@@ -76,6 +76,7 @@ class ToolRegistration:
     cost_class: CostClass = "unknown"
     output_kind: OutputKind = "unknown"
     cancellation: str = "existing_policy"
+    broadcast_fields: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         for field_name in ("schema", "output", "error"):
@@ -87,6 +88,12 @@ class ToolRegistration:
         ))
         object.__setattr__(self, "examples", tuple(_freeze_schema_value(self.examples)))
         object.__setattr__(self, "safety_rules", tuple(self.safety_rules))
+        if self.broadcast_fields:
+            fields = tuple(dict.fromkeys(self.broadcast_fields))
+            if (self.effect != "read_only" or len(fields) > 12
+                    or not set(fields) <= self.output_schema().get("properties", {}).keys()):
+                raise ValueError("Broadcast fields must name registered read-only result properties")
+            object.__setattr__(self, "broadcast_fields", fields)
         if self.cost_class not in {"unknown", "cheap", "moderate", "expensive"}:
             object.__setattr__(self, "cost_class", "unknown")
         if self.output_kind not in {"unknown", "matches", "source", "candidates", "diagnostics", "mutation", "listing"}:
@@ -149,6 +156,7 @@ class ToolRegistration:
             "effect": self.effect, "modes": sorted(self.modes), "revision": self.revision, "trust": self.trust,
             "cost_class": self.cost_class, "output_kind": self.output_kind, "cancellation": self.cancellation,
             "approval": self.approval, "repository": self.repository,
+            "broadcast_fields": list(self.broadcast_fields),
         }
 
 

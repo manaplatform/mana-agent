@@ -131,7 +131,7 @@ class NativeToolWorkers:
             return operation()
         return self.submit(operation).result()
 
-    def schedule_read(self, job_id, admit, execute, abandon):
+    def schedule_read(self, job_id, admit, execute, abandon, *, watch_producer=None):
         """Attach followers to a durable producer without parking a tool worker."""
         context = copy_context()
         result = Future()
@@ -183,7 +183,15 @@ class NativeToolWorkers:
 
         with self._lock:
             pending = self._read_flights.get(producer)
-        if pending is None:
+        if (pending is None and producer and watch_producer is not None and _native_tool_worker.get() is not self):
+            try:
+                unsubscribe = watch_producer(producer, ready)
+            except Exception as exc:
+                context.run(abandon)
+                result.set_exception(exc)
+            else:
+                result.add_done_callback(lambda _: unsubscribe())
+        elif pending is None:
             ready()
         elif _native_tool_worker.get() is self:
             # A nested operation must never wait on its own worker pool.

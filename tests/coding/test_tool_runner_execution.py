@@ -172,7 +172,7 @@ def supervised_tools(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("case", ["allowed", "paged", "fragmented", "truncated", "changed",
-                                 "denied", "foreign", "joined", "revoked_join"])
+                                 "denied", "foreign", "joined", "revoked_join", "joined_journal", "joined_symbol"])
 def test_durable_native_job_and_scoped_sibling_observation(supervised_tools, monkeypatch, case):
     from mana_agent.coding.runtime_observations import NativeObservationInbox
     from mana_agent.multi_agent.communication.broadcast import BroadcastScope, hub_for
@@ -224,13 +224,16 @@ def test_durable_native_job_and_scoped_sibling_observation(supervised_tools, mon
                 operation.trace_complete = False
 
         monkeypatch.setattr(RunningOperation, "retain", retain_result)
-    if case in {"joined", "revoked_join"}:
+    if case in {"joined", "revoked_join", "joined_journal", "joined_symbol"}:
         from mana_agent.coding.scheduler import NativeToolWorkers
         from mana_agent.tool_runtime.gateway import schedule_admitted
 
         workers = NativeToolWorkers(2)
+        follower_workers = NativeToolWorkers(2) if case == "joined_journal" else workers
         started, release = threading.Event(), threading.Event()
         physical = []
+        name = "read_symbol" if case == "joined_symbol" else "read_file"
+        arguments = {"path": "app.py", **({"symbol": "VALUE"} if case == "joined_symbol" else {})}
 
         def source(args):
             physical.append(args["path"])
@@ -250,7 +253,7 @@ def test_durable_native_job_and_scoped_sibling_observation(supervised_tools, mon
 
                     monkeypatch.setattr(runner, "consume_joined_read", revoke_before_read)
                 return schedule_admitted(
-                    workers, runner, "read_file", {"path": "app.py"}, source,
+                    workers if call_id == "producer-read" else follower_workers, runner, name, arguments, source,
                     call_id=call_id, decision_id=call_id, defer=True, read_output_bytes=16000,
                 )
 
@@ -259,7 +262,10 @@ def test_durable_native_job_and_scoped_sibling_observation(supervised_tools, mon
             assert started.wait(5)
             second = submit(receiver, recipient, "consumer-read")
             assert workers.status()["active"] == 1
-            assert workers.submit(lambda: "free").result(timeout=5) == "free"
+            if follower_workers is not workers:
+                assert follower_workers.status()["active"] == 0
+                assert not second.done()
+            assert follower_workers.submit(lambda: "free").result(timeout=5) == "free"
             release.set()
             assert first.result(timeout=5).status == "success"
             reply = second.result(timeout=5)
@@ -267,7 +273,7 @@ def test_durable_native_job_and_scoped_sibling_observation(supervised_tools, mon
             assert reply.tool_call_id == "consumer-read"
             receipt, = store.operation_receipts(receiver.task_id)
             assert receipt["joined_producer"].endswith(":producer-read")
-            if case == "joined":
+            if case != "revoked_join":
                 assert reply.result["joined_inflight"] and marker in reply.result["content"]
                 assert receipt["joined_inflight"]
             else:
@@ -275,6 +281,8 @@ def test_durable_native_job_and_scoped_sibling_observation(supervised_tools, mon
         finally:
             release.set()
             workers.shutdown()
+            if follower_workers is not workers:
+                follower_workers.shutdown()
         return
     with activity_scope(producer):
         dispatcher = dispatcher_for(producer, owner)

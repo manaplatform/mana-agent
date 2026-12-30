@@ -110,6 +110,7 @@ class Subscription:
     scope: BroadcastScope
     cursor: int = 0
     grants: frozenset[str] = field(default_factory=frozenset)
+    wake_on_commit: bool = False
 
 
 class BroadcastHub:
@@ -217,19 +218,34 @@ class BroadcastHub:
             (event.event_id, event.sequence, encoded),
         )
         self._persist_event(conn, event, encoded)
+        scope_key = (event.scope.workspace_id, event.scope.root_task_id)
+        with self._lock:
+            has_watcher = any(self._subscriptions[key].wake_on_commit for key in self._by_scope.get(scope_key, ()))
+        if has_watcher:
+            self.db.after_commit(lambda: self._wake_committed_scope(scope_key, event.sequence))
         return True
 
+    def _wake_committed_scope(self, scope_key: tuple[str, str], sequence: int) -> None:
+        """Signal host readiness subscribers from the durable commit watermark."""
+        with self._lock:
+            for key in self._by_scope.get(scope_key, ()):
+                subscription = self._subscriptions[key]
+                if subscription.wake_on_commit and key in self._callbacks:
+                    self._wake_callback(subscription, sequence)
+
     def snapshot(self, scope: BroadcastScope, *, after: int = 0, limit: int = 100,
-                 topic: str | None = None) -> dict[str, Any]:
+                 topic: str | None = None, through: int | None = None) -> dict[str, Any]:
         with self.db.connect() as conn:
             rows = conn.execute(
                 """
                 SELECT payload FROM broadcast_events
                 WHERE workspace_id = ? AND root_task_id = ? AND sequence > ?
+                AND (? IS NULL OR sequence <= ?)
                 AND (? IS NULL OR topic = ?)
                 ORDER BY sequence ASC LIMIT ?
                 """,
-                (scope.workspace_id, scope.root_task_id, after, topic, topic, max(1, min(limit, 500))),
+                (scope.workspace_id, scope.root_task_id, after, through, through,
+                 topic, topic, max(1, min(limit, 500))),
             ).fetchall()
         events = [json.loads(row["payload"]) for row in rows]
         cursor = events[-1]["sequence"] if events else after
@@ -304,8 +320,9 @@ class BroadcastHub:
         return self.inbox_page(agent_id, root_task_id=root_task_id, after=after, limit=limit)["events"]
 
     def inbox_page(self, agent_id: str, *, root_task_id: str, after: int = 0,
-                   limit: int = 100, topic: str | None = None) -> dict[str, Any]:
-        snapshot = self.snapshot(BroadcastScope(self.workspace_id, root_task_id), after=after, limit=limit, topic=topic)
+                   limit: int = 100, topic: str | None = None, through: int | None = None) -> dict[str, Any]:
+        snapshot = self.snapshot(BroadcastScope(self.workspace_id, root_task_id), after=after, limit=limit,
+                                 topic=topic, through=through)
         with self._lock:
             visible = []
             subscriptions = tuple(self._agent_subscriptions(agent_id))
@@ -314,6 +331,22 @@ class BroadcastHub:
                 if any(self._matches(subscription, event) for subscription in subscriptions):
                     visible.append(row)
         return {"cursor": snapshot["cursor"], "events": visible}
+
+    def inbox_pages(self, agent_id: str, *, root_task_id: str, after: int = 0, topic: str):
+        """Read through one committed watermark. Later arrivals belong to the next drain."""
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT MAX(sequence) AS tail FROM broadcast_events "
+                "WHERE workspace_id = ? AND root_task_id = ? AND topic = ?",
+                (self.workspace_id, root_task_id, topic),
+            ).fetchone()
+        tail = int(row["tail"] or 0)
+        while after < tail:
+            page = self.inbox_page(agent_id, root_task_id=root_task_id, after=after, topic=topic, through=tail)
+            if page["cursor"] == after:
+                break
+            yield page
+            after = page["cursor"]
 
     def subscribed_event(self, subscriber_id: str, event_id: str) -> dict[str, Any] | None:
         with self.db.connect() as conn:

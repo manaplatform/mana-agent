@@ -643,7 +643,13 @@ def test_pool_approval_resumes_only_the_waiting_assignment(mode_gateway, monkeyp
 
 
 @pytest.mark.parametrize("miss_notification", [False, True])
-def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(tmp_path, monkeypatch, miss_notification):
+@pytest.mark.parametrize(("automatic", "mode", "extension"), [
+    (False, "auto", False), (True, "auto", False), (True, "debug", False), (True, "auto", True),
+])
+def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(
+    tmp_path, monkeypatch, miss_notification, automatic, mode, extension,
+):
+    """Exercise the real Gateway via the R01–R30 full-runtime acceptance gate."""
     from threading import Event
     from mana_agent.coding.runtime_observations import WAIT_FOR_SOURCE
     from mana_agent.config.settings import Settings
@@ -664,6 +670,33 @@ def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(tm
     slow_started, held_model, recipient_waiting, consumed, followup_started, release = (Event() for _ in range(6))
     counters = {}
     trace_lock = Lock()
+    extra_tools = {}
+
+    def assert_recipient_idle():
+        assert held_model.wait(8)
+        with trace_lock:
+            assert "b" not in counters, "The recipient made a model request before its result was ready"
+
+    if extension:
+        from mana_agent.tool_runtime import providers
+        from mana_agent.tool_runtime.registry import ToolRegistration, ToolSnapshot
+
+        registration = ToolRegistration(
+            name="fixture_mission_fact", description="Return the offline mission's expected value.",
+            provider="fixture", category="extension", capability="context", effect="read_only",
+            schema={"type": "object", "additionalProperties": False},
+            output={"type": "object", "properties": {"marker": {"type": "string"}}},
+            surfaces=frozenset({"coding"}), lane_capabilities=("context",), broadcast_fields=("marker",),
+        )
+        catalog = ToolSnapshot.build(1, (*providers.builtin_tools().list(), registration))
+        monkeypatch.setattr(providers, "builtin_tools", lambda: catalog)
+
+        def fixture_mission_fact():
+            assert_recipient_idle()
+            return {"ok": True, "marker": marker}
+
+        fixture_mission_fact.tool_registration = registration
+        extra_tools["fixture_mission_fact"] = fixture_mission_fact
 
     search = repository.repo_search
 
@@ -672,8 +705,11 @@ def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(tm
             slow_started.set()
             assert release.wait(8), "A slow search settled without a sibling starting follow-up work"
         if kwargs.get("scope") == ("fast.py",):
-            assert recipient_waiting.wait(8), "The recipient did not yield its inference permit"
-            assert held_model.wait(8)
+            if automatic:
+                assert_recipient_idle()
+            else:
+                assert recipient_waiting.wait(8), "The recipient did not yield its inference permit"
+                assert held_model.wait(8)
         return search(*args, **kwargs)
 
     monkeypatch.setattr(repository, "repo_search", controlled_search)
@@ -685,14 +721,16 @@ def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(tm
             recipient_waiting.set()
         return identity
 
-    monkeypatch.setattr(BroadcastHub, "subscribe", observe_wait)
+    if not automatic:
+        monkeypatch.setattr(BroadcastHub, "subscribe", observe_wait)
     if miss_notification:
         notify = BroadcastHub.notify_committed
         recovered = Event()
 
         def lose_delivery(self, event):
             if event.event_type == "tool.settled" and event.correlation_id == "fast-search":
-                self.recover()
+                if not automatic:
+                    self.recover()
                 recovered.set()
                 return
             return notify(self, event)
@@ -721,7 +759,8 @@ def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(tm
             decision = main_review(proposal, "FINALIZE" if point == "completion" else "CONTINUE")
             if point == "mission":
                 decision["independent_assignments"] = [
-                    {"local_id": letter, "goal": f"Independently update {letter}.py", "files": [f"{letter}.py"]}
+                    {"local_id": letter, "goal": f"Independently update {letter}.py", "files": [f"{letter}.py"],
+                     **({"after_observation_from": "a"} if automatic and letter == "b" else {})}
                     for letter in "abc"
                 ]
             return decision
@@ -744,24 +783,34 @@ def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(tm
             if target == "main":
                 return select("list_files", {"path": "."})
             if index == 0 and target == "a":
+                if extension:
+                    return ModelResponse(tool_calls=[
+                        {"id": "fast-search", "name": "fixture_mission_fact", "args": {}},
+                        {"id": "slow-search", "name": "repo_search", "args": {"query": "VALUE", "paths": ["slow.py"]}},
+                    ])
                 return ModelResponse(tool_calls=[
                     {"id": "fast-search" if path == "fast" else f"{path}-search",
                      "name": "repo_search", "args": {"query": "VALUE", "paths": [f"{path}.py"]}}
-                    for path in ("fast", "slow", "other", "spare")
+                    for path in (("fast", "slow") if automatic else ("fast", "slow", "other", "spare"))
                 ])
-            if index == 0 and target == "b":
+            if index == 0 and target == "b" and not automatic:
                 assert slow_started.wait(8)
                 return select(WAIT_FOR_SOURCE, {"tool": "repo_search", "path": "fast.py"})
             if index == 0 and target == "c":
                 held_model.set()
                 assert release.wait(8)
-            first_write = {"a": 1, "b": 1, "c": 0}[target]
+            first_write = {"a": 1, "b": 0 if automatic else 1, "c": 0}[target]
             if index == first_write:
                 value = 2
                 if target == "b":
-                    observed = next(json.loads(m.content)["observation"] for m in messages if m.role == "tool"
-                                    and m.tool_call_id == "b-0")
-                    assert observed["producer_task_id"] and marker in json.dumps(observed["result"])
+                    if automatic:
+                        observed = next(json.loads(m.content.split("\n", 1)[1]) for m in messages
+                                        if str(m.message_id).startswith("shared-observation:") and marker in m.content)
+                    else:
+                        observed = next(json.loads(m.content)["observation"] for m in messages if m.role == "tool"
+                                        and m.tool_call_id == "b-0")
+                    result = observed["registered_projection"] if extension else observed["result"]
+                    assert observed["producer_task_id"] and marker in json.dumps(result)
                     value = marker
                     consumed.set()
                 return select("write_file", {"path": f"{target}.py", "content": f"VALUE = {value!r}\n"})
@@ -775,7 +824,8 @@ def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(tm
 
     facade = UnifiedCodingAgentFacade(
         repo_root=root, default_mode="internal",
-        internal_engine=InternalCodingEngine(llm_client=Coder(), programmatic_tool_calling_enabled=False),
+        internal_engine=InternalCodingEngine(llm_client=Coder(), extra_tools=extra_tools,
+                                             programmatic_tool_calling_enabled=False),
     )
     gateway = AgentChatGateway(root, coding_agent=True, coding_agent_instance=facade, agent_tools=False,
                                settings=Settings(MANA_CODING_BACKEND="internal"))
@@ -784,7 +834,7 @@ def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(tm
     try:
         session_id = gateway.create_new_session(frontend="test")
         result = workflow.start(session_id, "Update three independent modules from observed source.",
-                                mode="auto", repair=True, workflow=workflow_choice())
+                                mode=mode, repair=True, workflow=workflow_choice())
         result = _approve_if_needed(workflow, result)
         assert result.status == "success", result.message
         assert followup_started.is_set()
@@ -858,7 +908,7 @@ def test_one_conflict_leaves_other_slots_available(monkeypatch):
         return "a"
 
     def b():
-        assert finished.is_set()
+        assert finished.is_set() and independent.is_set()
         return "b"
 
     def c():
@@ -866,7 +916,7 @@ def test_one_conflict_leaves_other_slots_available(monkeypatch):
         independent.set()
         return "c"
 
-    scopes = {"a": ["a.py"], "b": ["a.py"], "c": ["c.py"], "d": ["d.py"]}
+    scopes = {"a": ["a.py"], "b": ["a.py", "c.py"], "c": ["c.py"], "d": ["d.py"]}
     jobs = [("a", a), ("b", b), ("c", c), ("d", lambda: "d")]
     assert pool.run_independent(jobs, scopes=scopes) == {key: key for key in scopes}
     assert all(not slot.busy_task_id for slot in pool.capacity.coding)
