@@ -6,6 +6,11 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-30 — Coding benchmarks. Require eight independent reads to enter
+  execution before any completes, and report the sequential and parallel
+  timings through the same scheduler. User verification is
+  `venv/bin/python -m pytest -q -s tests/test_coding_benchmarks.py::test_benchmark_sequential_vs_parallel_tool_calls`.
+
 - 2026-12-30 — Semantic progress evaluation. Load the historical scorer's
   adaptive contract from the pinned baseline commit so both receipt replays
   can start after the live runtime removes legacy annotations.
