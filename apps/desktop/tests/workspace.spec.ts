@@ -166,6 +166,37 @@ ExecutionEventHub().emit("agent.completed", title="First routing completed", sta
     await expect(general).toHaveCount(2)
     await expect(firstActivity.locator('details').first()).toHaveJSProperty('open', true)
 
+    const appendReply = (turn: string, body: string) => runPython(`
+from mana_agent.services.chat_session_history import ChatSessionHistory
+
+ChatSessionHistory("session_desktop_smoke").append(
+    role="assistant", content=${JSON.stringify(body)}, turn_id=${JSON.stringify(turn)})
+`)
+    const scrollDistance = () => timeline.evaluate((node) => node.scrollHeight - node.clientHeight - node.scrollTop)
+    const scrollFromBottom = (distance: number) => timeline.evaluate((node, offset) => new Promise<number>((resolve) => {
+      const target = node.scrollHeight - node.clientHeight - offset
+      if (Math.abs(node.scrollTop - target) <= 1) {
+        resolve(node.scrollTop)
+        return
+      }
+      node.addEventListener('scroll', () => resolve(node.scrollTop), { once: true })
+      node.scrollTop = target
+    }), distance)
+
+    appendReply('long-turn', 'Long reply\n'.repeat(100))
+    await expect(timeline.getByText(/Long reply/)).toBeVisible()
+    expect(await scrollFromBottom(0)).toBeGreaterThan(80)
+    const readingPosition = await scrollFromBottom(48)
+
+    appendReply('paused-turn', 'Reply while reading history')
+    await expect(timeline.getByText('Reply while reading history', { exact: true })).toBeVisible()
+    await expect(timeline).toHaveJSProperty('scrollTop', readingPosition)
+
+    await scrollFromBottom(0)
+    appendReply('following-turn', 'Reply after returning to the bottom')
+    await expect(timeline.getByText('Reply after returning to the bottom', { exact: true })).toBeVisible()
+    await expect.poll(scrollDistance).toBeLessThanOrEqual(1)
+
     await page.getByRole('button', { name: 'Changes', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Commit history' })).toBeVisible()
     await expect(page.getByText('Initial commit')).toBeVisible()

@@ -513,6 +513,21 @@ Verify with `npm --prefix apps/desktop run build` and
 `MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- workspace.spec.ts`.
 
 
+### Chat scroll position
+
+While reading chat history, incoming records used to pull the reader back to
+the latest message if they had scrolled up less than 160 pixels. Desktop now
+follows updates from the bottom of the timeline with a one-pixel allowance for
+layout rounding. Scrolling back to the bottom resumes following.
+
+**Do not reintroduce** a broad bottom threshold that overrides a reader's
+scroll position. The workspace smoke case moves 48 pixels above the bottom,
+appends a saved reply during transcript polling, and checks that the reader's
+position stays put. It then returns to the bottom and checks the next reply.
+This fixture covers saved transcript updates in Electron. Verify with
+`npm --prefix apps/desktop run build` and
+`MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- workspace.spec.ts`.
+
 ## Provider credentials and models
 
 In **Settings → Models & Providers**, select an inference provider and choose Main,

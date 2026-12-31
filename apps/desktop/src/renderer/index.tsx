@@ -1069,7 +1069,8 @@ function App() {
           {page === 'chat' && <>
             <div className="timeline" ref={timeline} onScroll={(event) => {
               const node = event.currentTarget
-              timelineAtBottom.current = node.scrollHeight - node.clientHeight - node.scrollTop < 160
+              // Allow for rounding between fractional scrollTop and integer layout heights.
+              timelineAtBottom.current = node.scrollHeight - node.clientHeight - node.scrollTop <= 1
             }}>
               <ChatTranscript messages={transcript} events={events} approve={approve} />
               {running && preview?.turn === running && preview.text && !hasReply &&

@@ -17,8 +17,8 @@ and SemVer `X.Y.Z-beta.N` for Desktop, and mark the GitHub Release as a
 prerelease. Desktop has its own version number and uses it for upgrade
 selection. Prepare manifest versions and the changelog in a PR that passes CI.
 
-The unreleased manifests specify Core and standalone TUI `0.20.0` and Desktop
-`0.5.0`. Desktop and the standalone TUI bundle the same Core wheel.
+The unreleased manifests specify Core, standalone TUI, and Desktop `1.0.0`.
+Desktop and the standalone TUI bundle the same Core wheel.
 Review the candidate's CI, native package results, and representative P0-E0
 evidence before publication. SWE-bench remains optional.
 [Changelog](../CHANGELOG.md)

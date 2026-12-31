@@ -4,7 +4,10 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
-### Core and standalone TUI 0.20.0
+### Core and standalone TUI 1.0.0, Desktop 1.0.0
+
+- 2026-12-31 — Release metadata. Bump Core, standalone TUI, and Desktop to
+  `1.0.0`. Verification commands: none (not run per user request).
 
 - 2026-12-31 — Realtime Internal Coding. Encode Main review source ranges as
   two-item integer arrays and surface safe provider rejection details. Send
@@ -591,6 +594,11 @@ All notable repository changes should be recorded here.
   Use the [P2 reproduction commands](docs/evals/p2-runtime.md#offline-validation).
 
 ### Desktop
+
+- 2026-12-31 — Desktop chat keeps the reader's scroll position when new
+  records arrive after even a small scroll up. Returning to the bottom
+  resumes automatic following. After `npm --prefix apps/desktop run build`,
+  verify with `MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- workspace.spec.ts`.
 
 - 2026-12-29 — Accept the registered `settings.model_capabilities` method
   in sidecar frames and delete idle chats through the session service without
