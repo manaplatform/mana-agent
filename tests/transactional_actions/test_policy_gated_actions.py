@@ -196,7 +196,11 @@ def test_action_transition_table_rejects_skipping_authorization() -> None:
 
 @pytest.mark.parametrize(
     ("source", "target"),
-    [(source, target) for source, targets in VALID_TRANSITIONS.items() for target in targets],
+    [
+        (source, target)
+        for source, targets in VALID_TRANSITIONS.items()
+        for target in sorted(targets, key=lambda state: state.value)
+    ],
 )
 def test_every_declared_action_transition_is_accepted(source: ActionState, target: ActionState) -> None:
     action = ActionIntent(

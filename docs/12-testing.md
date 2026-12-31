@@ -69,6 +69,14 @@ CI runs the full suite with four pytest-xdist workers and reports test names
 and results as tests finish. The job retains its 90-minute limit. The cancelled
 log cannot establish the causes of every failure or show full-suite coverage.
 
+The [first parallel Windows run](https://github.com/manaplatform/mana-agent/actions/runs/53037498379/job/164228645277)
+stopped during collection. The action-transition fixture iterated a set of
+target states, so independently seeded workers collected the same cases in
+different orders. Sorting the target states keeps every transition case and
+gives workers identical test order. **Do not reintroduce** unordered test
+parameter sequences. Check with
+`python -m pytest -v -n 4 tests/transactional_actions/test_policy_gated_actions.py`.
+
 **Do not reintroduce** implicit platform newlines in fixtures that assert exact
 receipt text or byte offsets, or normalize receipt bytes to satisfy an LF
 fixture. On Windows Python 3.12, install `pytest-xdist>=3.6,<4` and run
