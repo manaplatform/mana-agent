@@ -35,6 +35,7 @@ class EventType(str, Enum):
     TOOL_ADMISSION_REJECTED = "tool.admission_rejected"
     EVIDENCE_DISCOVERED = "evidence.discovered"
     CODING_EVIDENCE = "coding.evidence"
+    CODING_SOURCE_READ = "coding.source_read"
     CODING_INVESTIGATION = "coding.investigation"
     CODING_FIRST_EDIT = "coding.first_edit"
     CODING_FIRST_MUTATION = "coding.first_mutation"
@@ -248,6 +249,13 @@ def _coding_measurements(value):
     for key in ("evidence_files_reused", "evidence_files_refreshed", "redundant_reads_avoided",
                 "investigation_calls", "model_requests_before_first_edit", "source_ranges_reused"):
         if (measurement := _number(value.get(key), integer=True)) is not None:
+            fields[key] = measurement
+    for key in ("source_read", "source_read_reason", "producer_task_id", "producer_actor_id", "producer_worker_id",
+                "producer_job_id", "producer_operation_id", "producer_attempt_id"):
+        if (identifier := safe_identifier(value.get(key))) is not None:
+            fields[key] = identifier
+    for key in ("claim_time", "producer_generation", "lines", "retained_lines"):
+        if (measurement := _number(value.get(key))) is not None:
             fields[key] = measurement
     reason = value.get("evidence_reason")
     if reason in ("current", "missing_or_invalid", "revision_changed", "agent_mutation", "stale",

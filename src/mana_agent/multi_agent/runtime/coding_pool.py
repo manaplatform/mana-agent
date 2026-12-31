@@ -195,7 +195,8 @@ class CodingPool:
     def run_independent(self, jobs, *, scopes=None, assigned=None, dependencies=None,
                         resume_waiting=None, observation_sources=None, observations=None,
                         reconcile=None, quiesce=None, check_live=None, eligible_agents=None, bind_slot=None,
-                        cancelled=None, lease_wait=None, snapshot_jobs=()) -> dict[str, Any]:
+                        cancelled=None, lease_wait=None, snapshot_jobs=(), read_only_jobs=(),
+                        mission_position=None) -> dict[str, Any]:
         """Dispatch from a revisable mission graph and sleep on committed changes."""
         from mana_agent.coding.scheduler import repository_scopes_overlap
 
@@ -216,6 +217,8 @@ class CodingPool:
         def conflicts(a, b):
             if assigned.get(a) and assigned.get(a) == assigned.get(b):
                 return True
+            if a in read_only_jobs and b in read_only_jobs:
+                return False
             left, right = scopes.get(a) or ["."], scopes.get(b) or ["."]
             if (a in snapshot_jobs or b in snapshot_jobs) and "." not in (*left, *right):
                 return False
@@ -247,7 +250,11 @@ class CodingPool:
             for future in [future for future in running if future.done()]:
                 task_id = running.pop(future)
                 try:
-                    results[task_id] = future.result()
+                    result = future.result()
+                    if isinstance(result, dict) and result.get("observation_retry"):
+                        pending[task_id] = known[task_id]
+                    else:
+                        results[task_id] = result
                 except Exception as exc:
                     results[task_id] = {"ok": False, "error": str(exc)}
                 finally:
@@ -298,6 +305,7 @@ class CodingPool:
                 while True:
                     with self._changed:
                         revision = self._revision
+                    position = mission_position() if mission_position is not None else None
                     collect()
                     if check_live is not None:
                         check_live()
@@ -343,6 +351,8 @@ class CodingPool:
                         except BaseException:
                             self.release(task_id)
                             raise
+                    if mission_position is not None and position != mission_position():
+                        continue
                     with self._changed:
                         for task_id in known:
                             self._assignment_waits.pop(task_id, None)
@@ -351,15 +361,20 @@ class CodingPool:
                             continue
                     if not running and not has_ready and not wake_delays:
                         parked = any(isinstance(row, dict) and row.get("waiting") for row in results.values())
-                        if quiesce is not None and not quiesce(len(known), parked, dict(waits)):
-                            continue
+                        if quiesce is not None:
+                            arguments = (len(known), parked, dict(waits))
+                            if mission_position is not None:
+                                arguments += (position,)
+                            if not quiesce(*arguments):
+                                continue
                         for task_id in pending:
                             results[task_id] = {"waiting_dependencies": sorted(graph[task_id]),
                                                 "wait_reason": waits.get(task_id, "dependency")}
                         break
                     with self._changed:
                         self._changed.wait_for(lambda: self._revision != revision,
-                                               timeout=min(wake_delays) if wake_delays else None)
+                                               timeout=min(wake_delays, default=5.0) if mission_position is not None
+                                               else min(wake_delays, default=None))
             finally:
                 wait(running)
                 for task_id in running.values():

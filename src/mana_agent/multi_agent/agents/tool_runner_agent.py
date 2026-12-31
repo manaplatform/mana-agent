@@ -440,7 +440,7 @@ class RunningOperation:
                     self.trace_complete = False
                     logger.warning("TaskBoard execution evidence publication unavailable")
 
-    def retain(self, channel: str, text: str) -> None:
+    def retain(self, channel: str, text: str) -> str:
         """Only sanitized content enters context artifacts or public journal events."""
         from mana_agent.context_cost.artifact_store import ContextArtifactStore
         text = str(_public_value(text, self.protected))
@@ -453,7 +453,7 @@ class RunningOperation:
             if self.omitted_bytes:
                 self.trace_complete = False
             if not retained:
-                return
+                return text
             offset = self.offsets.get(channel, 0)
             reference = None
             context = self.authority.activity
@@ -475,6 +475,7 @@ class RunningOperation:
                 stream_channel=channel, stream_offset=offset, output_preview="" if channel == "verification" else retained[:3000],
                 content_reference=reference or "", content_length=len(retained), content_bytes=byte_count,
                 preview_truncated=len(retained) > 3000)
+        return text
 
 
 class ToolRunnerAgent:
@@ -654,7 +655,10 @@ class ToolRunnerAgent:
             return False
         task = authority.taskboard.store.repository.get_task_or_none(request["task_id"])
         actor = request["requested_by_agent_id"]
+        node = authority.registry.agents.get(actor)
         return bool(task and task.root_task_id == context.root_task_id
+                    and node and node.state != AgentState.DONE
+                    and (not node.allowed_tools or request["tool_name"] in node.allowed_tools)
                     and request["tool_name"] not in task.forbidden_tools
                     and (not task.allowed_tools or request["tool_name"] in task.allowed_tools)
                     and actor in {task.owner_agent_id, *task.assigned_agent_ids, *task.assigned_subagent_ids})
@@ -674,21 +678,11 @@ class ToolRunnerAgent:
             raise ExecutionAuthorityError("Observation is outside the permitted source read capabilities")
 
     def validate_source_projection_scope(self, request, sharing) -> None:
-        """Mirror the structural reader's effective scope when reusing its result."""
-        from mana_agent.coding.read_share import path_authorized
+        """Keep shared observations inside the recipient's effective repository scope."""
+        from mana_agent.coding.runtime_observations import observation_scope_is_allowed
 
-        if request["tool_name"] not in {"read_symbol", "find_symbols", "navigate_symbol", "call_graph",
-                                        "retrieve_repository_evidence"}:
-            return
         scope = self.authority.coding_assignment.get("allowed_scope") or ()
-        if not scope or "." in scope:
-            return
-        arguments = sharing["arguments"]
-        selected = arguments.get("paths") or ([arguments["path"]] if arguments.get("path") else [])
-        if request["tool_name"] == "retrieve_repository_evidence" and arguments.get("mode") == "exact_path":
-            selected = [arguments["query"]]
-        anchors = sharing.get("evidence_versions") or ()
-        if not selected or not all(path_authorized(path, scope) for path in [*selected, *anchors]):
+        if not observation_scope_is_allowed(request, sharing, scope):
             raise ExecutionAuthorityError("Shared source exceeds the effective assignment scope")
 
     def validate_receipt_recipient(self, request, sharing):
@@ -1272,8 +1266,9 @@ class ToolRunnerAgent:
             if raw.get(channel) and not operation.offsets.get(channel) and not operation.public.get("child_operation_ids"):
                 operation.retain(channel, str(raw[channel]))
         public_result = _public_value(raw, operation.protected)
+        serialized = None
         if request.tool_name not in {"context_read_artifact", "retrieve_repository_evidence"}:
-            operation.retain("result", json.dumps(public_result, ensure_ascii=False, default=str))
+            serialized = operation.retain("result", json.dumps(public_result, ensure_ascii=False, default=str))
         result = ToolOperationResult(tool_call_id=request.tool_call_id, operation_id=request.operation_id,
             operation_attempt_id=request.operation_attempt_id, task_id=request.task_id, attempt_id=request.attempt_id,
             root_task_id=request.root_task_id, parent_task_id=request.parent_task_id,
@@ -1360,7 +1355,7 @@ class ToolRunnerAgent:
             sharing = settlement_sharing(
                 root, registration, result, public_result, share_args, source_before,
                 action_id=action.action_id if action else "", repository_root=self.authority.workspace.repository_path,
-                command_inputs=command_inputs,
+                command_inputs=command_inputs, serialized=serialized, raw_body=raw,
             )
             with context.publication() if context else nullcontext():
                 published = queue_store.finish_operation(operation_key, result, broadcast_hub=broadcast_hub, sharing=sharing)
@@ -1409,7 +1404,7 @@ class ToolRunnerAgent:
                     logger.warning("Could not record repository evidence for %s", request.operation_id)
         if request.tool_name == "retrieve_repository_evidence":
             settled_body = {key: value for key, value in result.result.items() if key not in {"execution", "mutations"}}
-            operation.retain("result", json.dumps(settled_body, ensure_ascii=False, default=str))
+            serialized = operation.retain("result", json.dumps(settled_body, ensure_ascii=False, default=str))
             result.output_references = operation.references
             result.retained_bytes = operation.retained_bytes
             result.omitted_bytes = operation.omitted_bytes
@@ -1420,7 +1415,7 @@ class ToolRunnerAgent:
 
                 sharing = settlement_sharing(
                     root, registration, result, settled_body, share_args, source_before,
-                    repository_root=self.authority.workspace.repository_path,
+                    repository_root=self.authority.workspace.repository_path, serialized=serialized,
                 )
                 with context.publication() if context else nullcontext():
                     published = queue_store.finish_operation(

@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from mana_agent.coding.engine import CodingEngine
+from mana_agent.coding.runtime_observations import ObservationUnavailable
 from mana_agent.batch.policy import BatchPending, BatchHumanInput
 
 
@@ -525,6 +526,8 @@ class InternalCodingEngine(CodingEngine):
                 if debugging_report is not None:
                     status = "waiting"
 
+            except ObservationUnavailable:
+                raise
             except ActionApprovalPending as pending:
                 status = "waiting"
                 final_summary = str(pending)
@@ -1732,13 +1735,30 @@ class InternalCodingEngine(CodingEngine):
             rejected = set()
             observation = None
             while admission_observation and observation_inbox is not None:
-                observation = observation_inbox.take(admission_observation, requirement, producer=admission_producer)
+                prior = next((message for message in messages
+                              if message.message_id == f"shared-observation:{admission_observation}"), None)
+                replay = None
+                if prior and isinstance(prior.content, str) and "\n" in prior.content:
+                    try:
+                        previous = json.loads(prior.content.split("\n", 1)[1])
+                        if isinstance(previous, dict) and previous.get("restored_source"):
+                            replay = previous
+                    except ValueError:
+                        pass
+                observation = await settled_thread(
+                    observation_inbox.take, admission_observation, requirement, producer=admission_producer,
+                    replay=replay,
+                )
                 if observation is not None:
                     break
                 rejected.add(admission_observation)
                 admission_observation = find_alternative(excluded=rejected) if find_alternative else ""
             if observation is None:
-                raise CodingReviewError("The required sibling result is no longer current and authorized.")
+                reason = observation_inbox.last_unavailable if observation_inbox is not None else None
+                if action_wait:
+                    raise CodingReviewError("The required sibling observation changed during action approval.")
+                checkpoint()
+                raise ObservationUnavailable(rejected, reason)
             admission_result = observation
             for change in observation.get("receipt_facts", {}).get("changes", ()):
                 if change.get("status") != "applied":
@@ -1941,9 +1961,16 @@ class InternalCodingEngine(CodingEngine):
                 session.state.native_continuation = continuation = None
                 checkpoint()
 
+        def observe_delivery(observation):
+            result = observation.get("result")
+            if isinstance(result, dict) and realtime_write_progress:
+                name = "read_file" if observation.get("restored_source") else observation.get("tool", "")
+                progress.observe_source_context(name, result, targets=progress_targets)
+
         if admission_result is not None:
+            observe_delivery(admission_result)
             message_id = f"shared-observation:{admission_observation}"
-            if not any(message.message_id == message_id for message in messages):
+            if consumed_admission != admission_observation or not any(message.message_id == message_id for message in messages):
                 messages.append(UserMessage(
                     "Required observation from an authorized sibling assignment. Check current source before acting.\n"
                     + json.dumps(admission_result, ensure_ascii=False),
@@ -1984,6 +2011,7 @@ class InternalCodingEngine(CodingEngine):
             if observation_inbox is not None:
                 cursor = observation_inbox.cursor
                 for observation in observation_inbox.drain():
+                    observe_delivery(observation)
                     messages.append(UserMessage(
                         "Observation from an authorized sibling assignment. Use the supplied result or status "
                         "for this decision. Check current source before acting on it.\n"

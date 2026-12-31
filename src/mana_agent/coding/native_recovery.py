@@ -200,11 +200,15 @@ def restore_pending_tools(dispatcher, saved: dict, history: list) -> tuple[list,
     for provider_call, call, policy, row in prepared:
         call_id, name, args = provider_call.id, call["name"], call["arguments"]
         if name == WAIT_FOR_SOURCE:
-            result = {"ok": False, "executed": 0, "error_code": "INTERRUPTED_OBSERVATION_WAIT",
-                      "error": "The prior wait ended with its assignment attempt. Use the current scoped observations."}
+            inbox = dispatcher.native_observation_inbox
+            result = inbox.recover_wait(**args) if inbox is not None else None
+            if result is None:
+                result = {"ok": False, "executed": 0, "error_code": "INTERRUPTED_OBSERVATION_WAIT",
+                          "error": "The interrupted wait has no available current result."}
         elif row and row["status"] in _TERMINAL_RESULTS:
             result = _restore_result(row, activity, runner.workspace_id, dispatcher.repo_root, policy.effect,
-                                     registration=authority.registrations.get(name), repository_root=authority.workspace.repository_path)
+                                     registration=authority.registrations.get(name), repository_root=authority.workspace.repository_path,
+                                     selected_arguments=args)
         elif row and (row["status"] == "running" or row["status"] == "expired" and row.get("started_at")):
             result = {"ok": False, "error_code": "INTERRUPTED_READ",
                       "error": "The retired attempt started this read but left no settled result."}
@@ -219,13 +223,15 @@ def restore_pending_tools(dispatcher, saved: dict, history: list) -> tuple[list,
             "tool": name, "call_id": call_id, "fingerprint": operation_fingerprint(name, args),
             "arguments": args, "ok": result.get("ok") is True, "status": result.get("status", "recovered"),
         })
+        observation_id = (result.get("observation") or {}).get("event_id") if name == WAIT_FOR_SOURCE else ""
         replies.append(ToolResultMessage(content=json.dumps(result, ensure_ascii=False),
-                                        tool_call_id=call_id, caller=provider_call.caller))
+                                        tool_call_id=call_id, caller=provider_call.caller,
+                                        message_id=f"shared-observation:{observation_id}" if observation_id else None))
     return [*history[:position + 1], *replies, *history[position + 1:]], operations
 
 
 def _restore_result(row: dict, activity, workspace_id: str, root: Path, effect: str, *,
-                    registration=None, repository_root=None) -> dict[str, Any]:
+                    registration=None, repository_root=None, selected_arguments=None) -> dict[str, Any]:
     receipt = row["result"]
     fragments, spans, complete = result_artifact_ranges(receipt)
     result = None
@@ -239,16 +245,37 @@ def _restore_result(row: dict, activity, workspace_id: str, root: Path, effect: 
                 result = json.loads(body)
             except ValueError:
                 pass
-    if effect == "read_only" and isinstance(result, dict):
+    unavailable = None
+    if effect == "read_only":
         observation = row.get("observation") or {}
         if registration is None or not versions_are_current(root, registration, observation, repository_root=repository_root):
             result = None
         elif receipt["status"] == "success" and registration.observation_policy == "source":
-            result["consultation_evidence_ref"] = source_receipt_reference(
-                row["request"]["attempt_generation"], receipt["operation_id"], observation["source_versions"],
-            )
+            if not isinstance(result, dict) and registration.name in {"read_file", "read_symbol"}:
+                from mana_agent.coding.runtime_observations import _compacted_source
+
+                selected = selected_arguments or {}
+                for source in observation.get("selector", {}).get("rows", ()):
+                    if source.get("path") != selected.get("path") or not source.get("line_offsets"):
+                        continue
+                    first, last = source["range"]
+                    requested = (selected.get("start_line") or first, selected.get("end_line") or last)
+                    if not first <= requested[0] <= requested[1] <= last:
+                        continue
+                    result, unavailable = _compacted_source(source, requested, receipt, {
+                        "session_id": activity.conversation_id, "repository_id": activity.repository_id,
+                        "workspace_id": workspace_id,
+                    })
+                    if result is not None:
+                        break
+            if isinstance(result, dict):
+                result["consultation_evidence_ref"] = source_receipt_reference(
+                    row["request"]["attempt_generation"], receipt["operation_id"], observation["source_versions"],
+                )
     if not isinstance(result, dict):
         result = {"ok": effect != "read_only" and receipt["status"] == "success",
                   "result_available": False, "status": receipt["status"],
                   "summary": "The prior execution settled. Its result body cannot serve as current evidence."}
+        if unavailable:
+            result["unavailable"] = unavailable
     return {**result, "execution": receipt, "recovered_receipt": True}

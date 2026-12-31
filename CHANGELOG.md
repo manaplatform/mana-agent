@@ -6,6 +6,14 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-31 — Realtime Broadcast. Match typed sibling dependencies against
+  individual source rows and search subqueries. Restore focused source at
+  native Coding decision boundaries, share current physical reads across
+  equivalent tools, and reconcile mission closure and interrupted peer
+  advice from durable state.
+  User verification is `python -m pytest -q tests/gateway/test_dynamic_broadcast_contract.py tests/gateway/test_coding_loop_replay.py tests/coding/test_source_coverage.py tests/multi_agent/test_consultation.py`.
+  [Full runtime acceptance](docs/regressions/realtime-broadcast-traceability.md#full-runtime-acceptance).
+
 - 2026-12-30 — Realtime Coding regressions. Preserve single-assignment
   checkpoints when no Coding pool is configured, retain observed edits and
   checks from blocked pooled assignments, enforce sibling observation denials,

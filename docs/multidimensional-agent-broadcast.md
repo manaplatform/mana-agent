@@ -316,3 +316,34 @@ turns on mission or stall review; publish those decisions on the broadcast
 hub and consume them at the next loop boundary. Keep sensitive-action and
 completion reviews as gates before the irreversible or terminal step. Do not
 ask a mission review for stall directives or other StallReviewDecision fields.
+
+
+## Exact observations and mission resume
+
+A typed sibling dependency matches one result row. A row binds its source
+view, path, revision and any symbol and line range. Search dependencies may
+also bind a subquery index. Legacy producer-only dependencies can still use
+the existing result paging path. Older receipts without associations cannot
+prove a precise dependency.
+
+Before a native Coding decision, the runtime restores focused source from
+the authorized settled receipt. Artifact pages use JSON character offsets.
+Source restoration uses line spans and current source byte boundaries when
+available. If the scope permits, the host can recover a missing interval
+through `read_file`. Oversized or unavailable scopes surface a typed reason
+and manual pages remain available. The runtime checkpoints delivery with
+the continuation and preserves the provider's tool-call ordering.
+
+Equivalent reads share a scoped working-tree snapshot while each tool
+retains its own result format. The scheduler can run overlapping read-only
+assignments subject to existing lane and provider capacity. Write scopes and
+required review and verification gates still govern effects.
+
+The mission coordinator subscribes before reconciliation. Its closing
+checkpoint records distinct TaskBoard row versions, supervisor attempt
+positions, inbox approval versions, ToolQueue operation versions and the
+Broadcast watermark. Resume
+reconciles from the owning stores and processes accepted follow-ups before
+integration. Consultation replies are advisory. The next valid native
+decision receives unseen authorized replies while retaining the position of
+previously delivered replies.

@@ -462,12 +462,18 @@ def retrieve(cache: StructuralAnalysis, selection: RetrievalSelection, *, author
                 break
             try:
                 files_examined += 1
-                from mana_agent.repository_evidence.observations import cached_source_snapshot
+                from mana_agent.repository_evidence.observations import cached_source_snapshot, source_snapshot
 
+                limit = min(remaining, MAX_SOURCE_BYTES)
                 snapshot = cached_source_snapshot(root, path)
-                data = snapshot.data if snapshot is not None else checkout_source_bytes(
-                    root, path, min(remaining, MAX_SOURCE_BYTES),
-                )
+                if snapshot is not None:
+                    if len(snapshot.data) > limit:
+                        raise ValueError("Source exceeds the remaining retrieval budget")
+                    data = snapshot.data
+                elif limit == MAX_SOURCE_BYTES:
+                    data = source_snapshot(root, path).data
+                else:
+                    data = checkout_source_bytes(root, path, limit)
             except (OSError, ValueError):
                 reasons.add("unreadable_binary_or_large")
                 continue

@@ -274,6 +274,8 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
 
     def _execute_internal(self, task_id: str, request: str, kwargs: dict[str, Any]) -> dict[str, Any]:
         import copy
+
+        from mana_agent.coding.runtime_observations import ObservationUnavailable
         template = self.get_internal_engine()
         engine = copy.copy(template)
         engine.context_cost_governor = self.context_cost_governor
@@ -390,6 +392,8 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
                     ).result()
             else:
                 res: CodingTaskResult = asyncio.run(engine.execute(coding_task, workspace))
+        except ObservationUnavailable:
+            raise
         except Exception as exc:
             return {
                 "answer": f"Internal coding execution failed: {exc}",

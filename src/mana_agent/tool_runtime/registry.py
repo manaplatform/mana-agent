@@ -119,7 +119,7 @@ class ToolRegistration:
             if self.category == "git":
                 return "git"
             if self.name in {"read_file", "repo_search", "read_symbol", "find_symbols", "navigate_symbol",
-                             "call_graph", "repo_batch_read", "batch_read_files"}:
+                             "call_graph", "repo_batch_read", "batch_read_files", "repo_batch_search", "batch_search_files"}:
                 return "source"
         if self.broadcast_fields:
             return "projection"

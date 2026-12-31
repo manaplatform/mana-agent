@@ -10,6 +10,7 @@ from __future__ import annotations
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from threading import Event, RLock
+from time import monotonic
 from typing import Any, Callable
 import copy
 import hashlib
@@ -125,6 +126,7 @@ class SourceObservation:
     symbols: dict[str, tuple[int, int]] = field(default_factory=dict)
     bytes_read: int | None = None
     byte_range: tuple[int, int] | None = None
+    producer_request: dict[str, Any] | None = None
 
     def covers(self, start: int, end: int) -> bool:
         return self.start_line <= start and self.end_line >= end and not self.truncated
@@ -209,6 +211,25 @@ class SharedReadCache:
             self._invalidated.update(future for key, future in self._inflight.items() if affected(key))
 
 
+@dataclass(frozen=True)
+class SourceReadClaim:
+    operation: Any
+    claimed_at: float
+    result: Future
+
+    def provenance(self):
+        from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+        request = self.operation.request
+        return {
+            "producer_job_id": ToolQueueStore.operation_key(request),
+            "producer_task_id": request.task_id, "producer_actor_id": request.requested_by_agent_id,
+            "producer_worker_id": request.agent_id, "producer_operation_id": request.operation_id,
+            "producer_attempt_id": request.attempt_id, "producer_generation": request.attempt_generation,
+            "claim_time": self.claimed_at,
+        }
+
+
 class SourceCoverageIndex:
     """Revision-aware interval coverage shared by authorized consumers of one worktree."""
 
@@ -219,6 +240,7 @@ class SourceCoverageIndex:
         self._discovered: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._generation = 0
         self._inflight: dict[tuple, Event] = {}
+        self._physical_claims: dict[tuple, SourceReadClaim] = {}
         self.hits = 0
         self.misses = 0
         self.physical_reads = 0
@@ -327,9 +349,11 @@ class SourceCoverageIndex:
         ])
 
     def retained_rows(self, identity: SourceIdentity, *, digest: str = "",
-                      revision: tuple[int, ...] = ()) -> tuple[dict[str, Any], ...]:
+                      revision: tuple[int, ...] = (), validate_origin=None) -> tuple[dict[str, Any], ...]:
         rows = []
         for row in self.observations(identity, digest=digest, revision=revision):
+            if validate_origin is not None and not validate_origin(row.producer_request):
+                continue
             rows.append({
                 "path": identity.path, "sha256": row.digest, "start_line": row.start_line,
                 "end_line": row.end_line, "content": row.content, "source_revision": list(row.revision),
@@ -341,8 +365,10 @@ class SourceCoverageIndex:
         return tuple(rows)
 
     def lookup(self, identity: SourceIdentity, start: int, end: int, *, digest: str = "",
-               revision: tuple[int, ...] = ()) -> dict[str, Any] | None:
+               revision: tuple[int, ...] = (), validate_origin=None) -> dict[str, Any] | None:
         rows = self.observations(identity, digest=digest, revision=revision)
+        if validate_origin is not None:
+            rows = tuple(row for row in rows if validate_origin(row.producer_request))
         if not rows:
             return None
         if start == 1 and end == 0:
@@ -425,6 +451,66 @@ class SourceCoverageIndex:
             return {"ok": False, "stale": True, "error_code": "STALE_SOURCE_OBSERVATION",
                     "error": "The selected source was invalidated while the read was in flight."}
         return result
+
+    def read_snapshot(self, identity, revision, operation, read, *, current_revision):
+        """Share the underlying current source, keeping the tool response with its owner."""
+        from concurrent.futures import TimeoutError as FutureTimeout
+        from mana_agent.execution_supervisor.errors import StaleLeaseError
+        from mana_agent.observability.events import emit
+
+        request = operation.request
+        key = identity, revision
+        operation.validate_live()
+        with self._lock:
+            claim = self._physical_claims.get(key)
+            owner = claim is None
+            if owner:
+                claim = SourceReadClaim(operation, monotonic(), Future())
+                self._physical_claims[key] = claim
+                self.physical_reads += 1
+            else:
+                self.coalesced += 1
+        kind = "physical" if owner else "inflight_join"
+        emit("coding.source_read", task_id=request.task_id, operation_id=request.operation_id,
+             source_read=kind, **claim.provenance())
+        try:
+            if owner:
+                snapshot = read()
+                operation.validate_live()
+                if snapshot.revision != revision or current_revision() != revision:
+                    raise ValueError("Source changed while the shared snapshot was being captured")
+                claim.result.set_result(snapshot)
+                return snapshot
+
+            remaining = min(30.0, max(0.0, request.timeout_seconds - (monotonic() - operation.started)))
+            try:
+                snapshot = claim.result.result(timeout=remaining)
+                if not operation.runner.producer_observation_is_current(claim.operation.request.model_dump(mode="json")):
+                    raise PermissionError("Source producer authority changed")
+                operation.validate_live()
+                if current_revision() != revision:
+                    raise ValueError("Source changed before shared snapshot delivery")
+                return snapshot
+            except FutureTimeout:
+                operation.validate_live()
+                raise TimeoutError("Shared source read did not settle within the follower's wait budget") from None
+            except (InterruptedError, StaleLeaseError) as exc:
+                operation.validate_live()
+                if current_revision() != revision:
+                    raise ValueError("Source changed before independent snapshot recovery") from exc
+                emit("coding.source_read", task_id=request.task_id, operation_id=request.operation_id,
+                     source_read="fallback", source_read_reason=type(exc).__name__, **claim.provenance())
+                with self._lock:
+                    self.physical_reads += 1
+                return read()
+        except BaseException as exc:
+            if owner and not claim.result.done():
+                claim.result.set_exception(exc)
+            raise
+        finally:
+            if owner:
+                with self._lock:
+                    self._physical_claims.pop(key, None)
 
     def invalidate(self, *, worktree: str, paths: list[str] | None = None) -> None:
         with self._lock:

@@ -163,12 +163,40 @@ def _source_bytes(root: Path, path: str) -> bytes:
 
 
 def source_snapshot(root: Path, path: str) -> SourceSnapshot:
+    from mana_agent.coding.read_share import SourceIdentity, authorization_identity, coverage_for, path_authorized
+    from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
+    from mana_agent.multi_agent.core.types import AgentRole
+
     checkout = Path(root).resolve()
     revision = source_revision(checkout, path)
-    data = _source_bytes(checkout, path)
-    if source_revision(checkout, path) != revision:
-        raise ValueError("Source changed during the read")
-    return SourceSnapshot(checkout, path, revision, data, sha256(data).hexdigest())
+
+    def read():
+        data = _source_bytes(checkout, path)
+        if source_revision(checkout, path) != revision:
+            raise ValueError("Source changed during the read")
+        return SourceSnapshot(checkout, path, revision, data, sha256(data).hexdigest())
+
+    operation = current_operation()
+    if operation is None or operation.authority.actor_role != AgentRole.CODING:
+        return read()
+    authority = operation.authority
+    registration = authority.registrations.get(operation.request.tool_name)
+    scope = authority.coding_assignment.get("allowed_scope") or ()
+    context = authority.activity
+    if (context is None or context.supervisor is None or authority.taskboard is None
+            or registration is None or not registration.repository or registration.effect != "read_only"
+            or str(checkout) != operation.request.workspace_root or not path_authorized(path, scope)):
+        return read()
+    identity = SourceIdentity(
+        workspace=operation.runner.workspace_id, repository=context.repository_id,
+        worktree=str(checkout), path=path, source_view="working_tree", conversation_id=context.conversation_id,
+        authorization=authorization_identity(worktree=str(checkout), sandbox=authority.workspace.sandbox,
+                                             scope=scope, conversation_id=context.conversation_id,
+                                             root_task_id=operation.request.root_task_id),
+    )
+    return coverage_for(str(checkout), context.conversation_id).read_snapshot(
+        identity, revision, operation, read, current_revision=lambda: source_revision(checkout, path),
+    )
 
 
 def _retained_for(path: str, retained: tuple[dict, ...]) -> tuple[dict, ...]:
@@ -328,9 +356,6 @@ def _read_retained_gaps(root, path, retained, revision, *, start_line, end_line,
     missing = missing_intervals((start, end), coverage)
     if not coverage or not missing or any(first not in offsets for first, _ in missing):
         return None
-    if sum(last - first + 1 for first, last in missing) == end - start + 1:
-        return None
-
     added = []
     target = _source_target(root, path)
     try:
@@ -339,7 +364,17 @@ def _read_retained_gaps(root, path, retained, revision, *, start_line, end_line,
                 return None
             for first, last in missing:
                 stream.seek(offsets[first])
-                data = b"".join(stream.readline(revision[2] + 1) for _ in range(first, last + 1))
+                chunks = []
+                remaining = min(revision[2] + 1, max_chars or SOURCE_OUTPUT_BYTES)
+                for _ in range(first, last + 1):
+                    if remaining <= 0:
+                        return None
+                    line = stream.readline(remaining + 1)
+                    if not line or len(line) > remaining:
+                        return None
+                    chunks.append(line)
+                    remaining -= len(line)
+                data = b"".join(chunks)
                 right = stream.tell()
                 if (last + 1 in offsets and right != offsets[last + 1]
                         or right > revision[2] or b"\0" in data):
@@ -392,20 +427,34 @@ def read_source(root: Path, path: str, *, start_line=None, end_line=None, max_ch
             snapshot = operation.source_snapshots.get(path)
     current_revision = source_revision(root, path)
     snapshot_hit = snapshot is not None and snapshot.matches(root, path, current_revision)
+    def report(kind, **fields):
+        if operation is not None:
+            from mana_agent.observability.events import emit
+
+            emit("coding.source_read", task_id=operation.request.task_id, operation_id=operation.request.operation_id,
+                 source_read=kind, **fields)
+
     if not snapshot_hit:
         reconstructed = _reconstruct_from_retained(
             path, retained, start_line=start_line, end_line=end_line, max_chars=max_chars,
             revision=current_revision,
         )
         if reconstructed is not None:
+            report("retained_hit", lines=reconstructed.get("reused_source_lines", 0))
             return reconstructed
         gap_result = _read_retained_gaps(root, path, retained, current_revision, start_line=start_line,
                                          end_line=end_line, max_chars=max_chars)
         if gap_result is not None:
+            report("missing_intervals", lines=gap_result.get("new_source_lines", 0),
+                   retained_lines=gap_result.get("reused_source_lines", 0))
             return gap_result
+        if retained:
+            report("fallback", source_read_reason="no_current_seekable_boundary")
         snapshot = source_snapshot(root, path)
         if remember_snapshot is not None and len(snapshot.data) <= SOURCE_OUTPUT_BYTES:
             remember_snapshot(snapshot)
+    if snapshot_hit:
+        report("snapshot_hit")
     if capture:
         operation.source_snapshots[path] = snapshot
     data, digest = snapshot.data, snapshot.digest

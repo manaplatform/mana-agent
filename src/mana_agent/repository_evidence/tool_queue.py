@@ -409,10 +409,15 @@ class ToolQueueStore:
         self._expire_retired_operation(row, current_generation, broadcast_hub)
 
     def expire_abandoned_read(self, row: dict, *, current_generation: int, broadcast_hub=None) -> None:
-        from mana_agent.coding.runtime_observations import SOURCE_OBSERVATION_TOOLS
+        from mana_agent.coding.runtime_observations import observation_registration
 
-        if (row["status"] != "running" or not row.get("read_key")
-                or row["request"]["tool_name"] not in SOURCE_OBSERVATION_TOOLS):
+        request = row["request"]
+        registration = observation_registration(request["tool_name"], request)
+        if (row["status"] != "running" or not row.get("read_key") or registration is None
+                or not registration.repository or registration.effect != "read_only"
+                or registration.identity != request["tool_identity"]
+                or registration.revision != request["registration_revision"]
+                or request["invocation_mode"] not in registration.modes):
             raise EvidenceConflict("Only an abandoned shared repository read can expire after starting")
         self._expire_retired_operation(row, current_generation, broadcast_hub)
 
@@ -540,7 +545,7 @@ class ToolQueueStore:
             return None
         return request, payload["result"], sharing or {}
 
-    def observation_events(self, *, root_task_id, producer, generation, tool="", tool_identity="", job_id="", operation_id="", query=""):
+    def observation_events(self, *, root_task_id, producer, generation, tool="", tool_identity="", job_id="", operation_id=""):
         """Read one producer's durable settlements in newest-first bounded pages."""
         conditions = [
             "jobs.task_id = ?", "jobs.kind = 'operation'", "events.root_task_id = ?",
@@ -555,7 +560,6 @@ class ToolQueueStore:
             parameters.append(tool)
         for column, value in (
             ("jobs.job_id", job_id), ("json_extract(jobs.payload, '$.request.operation_id')", operation_id),
-            ("json_extract(jobs.payload, '$.observation.selector.query')", query),
         ):
             if value:
                 conditions.append(f"{column} = ?")
@@ -578,6 +582,32 @@ class ToolQueueStore:
                 receipt = json.loads(row["receipt"])
                 yield json.loads(row["event"]), receipt["request"], receipt["result"], receipt.get("observation") or {}
             before = rows[-1]["sequence"]
+
+    def mission_positions(self, task_ids):
+        """Return independent operation positions scoped to the admitted mission children."""
+        if not task_ids:
+            return {}
+        placeholders = ", ".join("?" for _ in task_ids)
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                f"""SELECT task_id, COUNT(*) AS jobs, SUM(row_version) AS revisions,
+                           SUM(status IN ('ready','claimed','running')) AS unsettled
+                    FROM tool_queue_jobs
+                    WHERE kind='operation' AND task_id IN ({placeholders}) GROUP BY task_id""",
+                tuple(task_ids),
+            ).fetchall()
+        return {row["task_id"]: [row["jobs"], row["revisions"], row["unsettled"]] for row in rows}
+
+    def unsettled_operations(self, task_id):
+        """Inspect admitted work by assignment, including retired attempt generations."""
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                """SELECT job_id, status, payload FROM tool_queue_jobs
+                   WHERE kind='operation' AND task_id=? AND status IN ('ready','claimed','running')
+                   ORDER BY rowid""", (task_id,),
+            ).fetchall()
+        return [{**json.loads(row["payload"]), "job_key": row["job_id"], "status": row["status"]}
+                for row in rows]
 
     def unsettled_operation(self, task_id, generation):
         """Check current admitted operations before the coordinator closes admission."""

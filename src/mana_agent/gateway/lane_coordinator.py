@@ -931,13 +931,16 @@ class LaneCoordinator:
         assigned_task = self.taskboard.get_task(execution.task_id)
         if assigned_task.task_kind in {"investigation", "understanding"} and paths:
             mode = LockMode.FILE_READ
-        if (mode == LockMode.FILE_WRITE and paths and "repository_write" not in execution.capabilities
+        if (mode == LockMode.FILE_WRITE and "repository_write" not in execution.capabilities
                 and execution.owning_lane == LaneId.CODING
-                and assigned_task.mode_workflow.get("assignment_effect") == "verification"
-                and assigned_task.mode_workflow.get("assignment_verification_command")):
-            # A preselected isolated check validates the bound source inputs
-            # inside its private snapshot before the command can execute.
-            mode = LockMode.SNAPSHOT_READ
+                and (assigned_task.mode_workflow.get("adaptive_pool_child")
+                     or assigned_task.mode_workflow.get("assignment_effect") == "verification")):
+            workflow = assigned_task.mode_workflow
+            if paths and workflow.get("assignment_effect") == "verification" and workflow.get("assignment_verification_command"):
+                # The preselected check binds its inputs inside a private snapshot.
+                mode = LockMode.SNAPSHOT_READ
+            elif workflow.get("adaptive_pool_child") and not {"shell_write", "git_write"}.intersection(execution.capabilities):
+                mode = LockMode.FILE_READ if paths else LockMode.REPOSITORY_READ
         if mode == LockMode.NONE and "repository_write" in execution.capabilities:
             mode = LockMode.FILE_WRITE
         elif mode == LockMode.NONE and "repository_read" in execution.capabilities:

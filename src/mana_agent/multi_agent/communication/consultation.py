@@ -237,7 +237,8 @@ class ConsultationService:
                         continue
                     ready.append(self._result(request, reused=False, replies=(reply,)))
         recovered, cursor = self._recover_replies()
-        for result in (*ready, *recovered):
+        # Older durable replies precede new local advice at this boundary.
+        for result in (*recovered, *ready):
             reply_id = result["advice"]["reply_id"]
             with self._lock:
                 if reply_id in self._delivered:
@@ -253,6 +254,8 @@ class ConsultationService:
             return [], self._replay_cursor
         hub = context.broadcast_hub
         replies = []
+        retired = {}
+        accepted = {}
         cursor = self._replay_cursor
 
         def replay_events():
@@ -272,20 +275,26 @@ class ConsultationService:
                 return [], cursor
             prior_attempts = set(current_task.attempt_ids)
             revision = self.current_revision()
+            workspace = self._worktree_binding(board_task)
             for event in replay_events():
-                if event["event_type"] != "consultation.reply":
-                    continue
-                # Local replies are delivered by the collector. Replay is for
-                # pending replies from older attempts and interrupted collectors.
-                if event["correlation_id"] in self._open:
-                    continue
                 if (event["task_id"] != context.task_id or event["attempt_id"] not in prior_attempts
-                        or event["owner"] != subscription.agent_id
-                        or revision != event["revision"]):
+                        or event["owner"] != subscription.agent_id):
                     continue
                 origin = context.supervisor.store.get_attempt(event["attempt_id"])
                 if (origin is None or origin.task_id != context.task_id or origin.generation != event["attempt_generation"]
                         or origin.generation > context.attempt_generation):
+                    continue
+                if event["event_type"] == "consultation.requested":
+                    if (origin.generation < context.attempt_generation
+                            and event["payload"].get("worktree_binding", workspace) == workspace):
+                        retired[event["correlation_id"]] = event
+                    continue
+                if event["event_type"] != "consultation.reply":
+                    continue
+                if event["correlation_id"] in retired:
+                    accepted[event["correlation_id"]] = accepted.get(event["correlation_id"], 0) + 1
+                # The live first-reply and advisory paths preserve local ordering.
+                if event["correlation_id"] in self._open or revision != event["revision"]:
                     continue
                 request_id = event["correlation_id"]
                 requested = hub.subscribed_event(subscription.subscriber_id, f"consultation.requested:{request_id}")
@@ -294,6 +303,8 @@ class ConsultationService:
                         or requested["causation_id"] != event["causation_id"] or requested["revision"] != revision):
                     continue
                 details = requested["payload"]
+                if details.get("worktree_binding", workspace) != workspace:
+                    continue
                 try:
                     deadline = datetime.fromisoformat(details["deadline"])
                     accepted_at = datetime.fromisoformat(event["created_at"])
@@ -303,7 +314,7 @@ class ConsultationService:
                     continue
                 closure = hub.subscribed_event(subscription.subscriber_id,
                                                f"consultation.closed:{request_id}")
-                if closure and closure["payload"]["status"] not in {"answered", "timeout", "shutdown"}:
+                if closure and closure["payload"]["status"] not in {"answered", "timeout", "shutdown", "interrupted"}:
                     continue
                 ref = event.get("payload_ref")
                 if not ref:
@@ -322,7 +333,27 @@ class ConsultationService:
                     replies.append({"ok": True, "advice": reply, "replies": [reply],
                                     "request_id": request_id, "advisory": True,
                                     "counts_as_progress": False, "counts_as_verification": False})
+            for request_id, request in retired.items():
+                self._reconcile_retired_close(hub, subscription, request_id, request, accepted.get(request_id, 0))
         return replies, cursor
+
+    def _worktree_binding(self, task):
+        return sha256(json.dumps([str(self.root), task.workspace_id, task.primary_repository_id]).encode()).hexdigest()
+
+    def _reconcile_retired_close(self, hub, subscription, request_id, request, accepted):
+        event_id = f"consultation.closed:{request_id}"
+        if hub.subscribed_event(subscription.subscriber_id, event_id) is not None:
+            return
+        hub.publish(BroadcastEvent(
+            event_id=event_id, producer="consultation", task_id=request["task_id"],
+            attempt_id=request["attempt_id"], attempt_generation=request["attempt_generation"],
+            scope=subscription.scope, sequence=0, topic="consultation", event_type="consultation.closed",
+            correlation_id=request_id, causation_id=request["causation_id"], priority="consultation",
+            revision=request["revision"], payload_ref="", owner=request["owner"],
+            required_grant=request["required_grant"], delivery="direct", recipients=(request["owner"],),
+            payload={"request_id": request_id, "status": "interrupted", "accepted": accepted,
+                     "invited": len(request["payload"].get("peers", ()))},
+        ))
 
     def shutdown(self):
         with self._lock:
@@ -689,7 +720,7 @@ class ConsultationService:
                         ))
                         event.payload.update(
                             deadline=request.deadline.isoformat(), peers=list(request.peers),
-                            evidence_refs=evidence_refs,
+                            evidence_refs=evidence_refs, worktree_binding=self._worktree_binding(task),
                         )
                     if reply:
                         body = json.loads(safe_text(json.dumps(redact_secrets(reply)), None,

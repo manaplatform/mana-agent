@@ -656,8 +656,8 @@ def inspect_structure(root: Path, tool: str, arguments: dict, *, cache: Structur
             snapshot = None
             if tool == "read_symbol":
                 snapshot = cached_source_snapshot(root, selected) or source_snapshot(root, selected)
-            elif tool in {"find_symbols", "navigate_symbol", "call_graph", "repository_map"}:
-                snapshot = cached_source_snapshot(root, selected)
+            elif tool in {"find_symbols", "navigate_symbol", "call_graph", "repository_map"} and language_for(selected):
+                snapshot = cached_source_snapshot(root, selected) or source_snapshot(root, selected)
             parsed, status = cache.analyze(selected, check, snapshot=snapshot)
         except (OSError, ValueError) as exc:
             limitations.append({"file": selected, "reason": str(exc)})

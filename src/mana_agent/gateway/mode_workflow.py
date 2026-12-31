@@ -817,6 +817,14 @@ class ModeWorkflow:
                         and spec.withdraw == bool(existing.get("withdrawn"))):
                     continue
                 if mission.get("adaptive_admission_closed"):
+                    key = canonical_digest([child_id, decision_id, spec.local_id, input_revision])
+                    rejections = mission.setdefault("adaptive_admission_rejections", {})
+                    if key not in rejections:
+                        rejections[key] = {"child": child_id, "decision": decision_id, "assignment": spec.local_id,
+                                           "reason": "mission_closed", "generation": parent_attempt.attempt_generation}
+                        if len(rejections) > 64:
+                            del rejections[next(iter(rejections))]
+                        self._persist_locked(task_id, mission)
                     raise PermissionError("The Coding mission has closed admission")
                 if existing:
                     if (not spec.expected_version or spec.expected_version != existing.get("version", 1)
@@ -993,6 +1001,8 @@ class ModeWorkflow:
             return additions
 
         def run_child(child, item, response=None, observation_event=""):
+            from mana_agent.coding.runtime_observations import ObservationUnavailable
+
             self._check_live(task_id)
             child = self.board.get_task(child.task_id)
             child_write = write and child.task_id not in read_only_jobs
@@ -1005,6 +1015,10 @@ class ModeWorkflow:
                     raise PermissionError("The completed assignment has no verified outcome for integration")
                 return {"adaptive_result": checkpoint["adaptive_outcome"], "child_state": checkpoint,
                         "changed_files": checkpoint.get("files_changed", [])}
+            if (observation_event and observations is not None
+                    and not observations.ready_event(saved_observation_sources[child.task_id], child.task_id,
+                                                     event_id=observation_event)):
+                return {"observation_retry": True}
             if checkpoint.get("adaptive_action_wait") and response is None:
                 return {"waiting": checkpoint["adaptive_action_wait"], "child_state": checkpoint}
             if response and (checkpoint.get("adaptive_action_wait") or {}).get("inbox_item_id") != response["inbox_item_id"]:
@@ -1075,6 +1089,14 @@ class ModeWorkflow:
                     return {**result,
                             "changed_files": list(child_state.get("files_changed") or result.get("changed_files") or []),
                             "child_state": child_state}
+                except ObservationUnavailable as exc:
+                    prior = (child_state.get("observation_unavailable") or {}).get("event_ids") or ()
+                    child_state["observation_unavailable"] = {
+                        "event_ids": sorted(set(prior) | set(exc.event_ids)), "reason": exc.reason,
+                    }
+                    self._persist(task_id, child_state)
+                    self.lane.mark_blocked(child.task_id, reason=exc.reason["code"])
+                    return {"observation_retry": True}
                 except Exception as exc:
                     self._record_adaptive_child_failure(child.task_id, child_state, root, exc)
                     if isinstance(exc, StaleLeaseError):
@@ -1157,6 +1179,17 @@ class ModeWorkflow:
             ]
 
         def resume_waiting(child_id, waiting):
+            with self._state_lock:
+                response = responses.get(child_id)
+            if response is None:
+                item = self.inbox.repository.get_or_none(waiting["inbox_item_id"])
+                if item is not None and item.task_id == child_id:
+                    if item.resume_completed_at is not None and item.resume_claim_id:
+                        # The inbox may have acknowledged the durable queue transition
+                        # before this process integrated the callback.
+                        self.resume_adaptive_action(task_id, item, item.resume_claim_id)
+                    else:
+                        self.inbox._resume_terminal_if_needed(item)
             with self._state_lock:
                 response = responses.get(child_id)
                 if response is None or response["inbox_item_id"] != waiting["inbox_item_id"]:
@@ -1253,7 +1286,32 @@ class ModeWorkflow:
                 return max(0.0, (current.retry_not_before - supervisor.clock()).total_seconds()) or None
             return None
 
-        def quiesce(count, parked, waits):
+        def mission_position():
+            from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+            repository = self.board.store.repository
+            parent = repository.get_task_or_none(task_id)
+            children_ids = tuple(jobs)
+            supervisor = self.lane.execution_supervisor
+            records = {key: supervisor.store.get_task_or_none(key) for key in children_ids}
+            rows = {key: repository.get_task_or_none(key) for key in children_ids}
+            waits = {wait["inbox_item_id"] for child in rows.values() if child is not None
+                     if (wait := (child.mode_workflow or {}).get("adaptive_action_wait"))}
+            approvals = [self.inbox.repository.get_or_none(key) for key in waits]
+            return {
+                "taskboard": {key: row.row_version for key, row in {task_id: parent, **rows}.items()
+                              if row is not None},
+                "approvals": {item.inbox_item_id: [item.version, item.status.value] for item in approvals if item is not None},
+                "supervisor": {
+                    key: [record.state_version, record.attempt_generation, record.state.value]
+                    for key, record in records.items() if record is not None
+                },
+                "tool_queue": ToolQueueStore(self.board.store.db).mission_positions(children_ids),
+                "broadcast": observations.hub.committed_watermark(observations.subscription.scope.root_task_id)
+                if observations else 0,
+            }
+
+        def quiesce(count, parked, waits, expected_position):
             from mana_agent.repository_evidence.tool_queue import ToolQueueStore
 
             with self._state_write(), self.board._save_lock, self.board.store.db.transaction():
@@ -1264,15 +1322,36 @@ class ModeWorkflow:
                     for local_id, entry in entries.items()
                 ):
                     return False
+                position = mission_position()
+                if position != expected_position:
+                    return False
                 queue = ToolQueueStore(self.board.store.db)
+                repaired = False
+                hub = observations.hub if observations else None
                 for child_id in jobs:
                     record = self.lane.execution_supervisor.store.get_task_or_none(child_id)
-                    if record and (job := queue.unsettled_operation(child_id, record.attempt_generation)):
-                        raise RuntimeError(f"Coding operation {job} has no settled receipt. Reconcile it before integration.")
-                watermark = (observations.hub.committed_watermark(observations.subscription.scope.root_task_id)
-                             if observations else 0)
+                    for operation in queue.unsettled_operations(child_id):
+                        request = operation["request"]
+                        if record and request["attempt_generation"] < record.attempt_generation:
+                            if operation["status"] in {"ready", "claimed"}:
+                                queue.expire_unstarted_operation(operation, current_generation=record.attempt_generation,
+                                                                 broadcast_hub=hub)
+                                repaired = True
+                                continue
+                            if operation.get("read_key"):
+                                queue.expire_abandoned_read(operation, current_generation=record.attempt_generation,
+                                                           broadcast_hub=hub)
+                                repaired = True
+                                continue
+                        raise RuntimeError(f"Coding operation {operation['job_key']} has no settled receipt. "
+                                           "Reconcile it before integration.")
+                if repaired:
+                    return False
+                watermark = position["broadcast"]
                 state["adaptive_quiescence"] = {
-                    "attempt_generation": attempt.attempt_generation, "mission_revision": state["revision"],
+                    "version": 1, "attempt_generation": attempt.attempt_generation,
+                    "mission_revision": state["revision"], "positions": position,
+                    "admissions": {key: entry.get("version", 1) for key, entry in entries.items()},
                     "broadcast_watermark": watermark, "waits": waits,
                     "admission_closed": not parked,
                 }
@@ -1305,7 +1384,8 @@ class ModeWorkflow:
                     observation_sources=observation_sources, observations=observations,
                     reconcile=reconcile, quiesce=quiesce, check_live=lambda: self._check_live(task_id),
                     eligible_agents=[slot.agent_id for slot in slots], bind_slot=bind_slot, cancelled=cancelled,
-                    lease_wait=lease_wait, snapshot_jobs=snapshot_jobs,
+                    lease_wait=lease_wait, snapshot_jobs=snapshot_jobs, read_only_jobs=read_only_jobs,
+                    mission_position=mission_position,
                 )
 
         summaries = []

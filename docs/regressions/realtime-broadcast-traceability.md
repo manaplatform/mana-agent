@@ -152,6 +152,24 @@ and repeat from the saved mission state.
 The focused selector, paging and live pool cases are in
 `tests/gateway/test_dynamic_broadcast_contract.py`. They remain unexecuted.
 
+## Final-fix implementation at `fceb985c`
+
+The four workstreams below were reviewed against the Gateway and ToolRunner
+entry points. The cases in the acceptance column remain unverified.
+
+| Requirement | Production implementation | Offline Gateway acceptance |
+| --- | --- | --- |
+| P0.1 Exact observation | ToolRunner records per-target selector rows. Scoped batch search preserves each subquery and its outcome. Scheduler readiness, explicit waits and delivery check the same predicate and recheck receipt identity and source freshness. Legacy producer-only edges remain readable. Older precise edges without row proof require a current receipt. | Hold `a.py::beta` pending after a batch returning `a.py::alpha` and `b.py::beta`. Settle the correct row and observe one claim. Repeat with unrelated range, query, attempt, Git view, revoked grants and changed source. |
+| P0.2 Automatic restoration | Exact source ranges are read from versioned result fragments at the decision boundary. Retained intervals use JSON character positions and separately recorded source byte boundaries. Bounded ToolRunner reads can recover uncovered line intervals. Waits preserve typed missing scope. Continuations preserve admitted observations and correlated tool groups. Complete negative lexical results are reusable for versioned literal file scopes. | Hold an unrelated provider response, settle a source excerpt beyond the inline envelope and capture the recipient's first model input. Repeat after compaction, restart and removal of one retained interval. Confirm only the authorized missing range is selected and that its actual I/O stays within an available seek boundary. |
+| P1.3 Read deduplication | Identical requests retain the durable ToolQueue claim. Equivalent working-tree reads can also join the physical snapshot while building each tool's own result. Verified intervals can be combined, and current seek offsets can avoid a whole-file fallback. Physical source claims, joins, hits and fallbacks emit separate observations. | Concurrently read lines 1–371 and 1–140 through equivalent bindings, then request 350–420. Confirm producer and follower IDs, source revision, physical reads and actual gap I/O. Repeat with CRLF, stale source, a revoked grant and separate Git views. |
+| P1.4 Mission recovery | The pool reconciles the durable follow-up manifest and checks independent TaskBoard, supervisor, ToolQueue and Broadcast positions before quiescence. Lost notifications can be recovered by a bounded rescan. Admission and closure use the same mission fence. Available peer replies replay by durable identity and interrupted consultations receive a single close event. | Race durable admission against closure, drop the notification, and restart before and after the tool effect settles. Check one effect, one integration and stale-attempt fencing. Deliver A while B is active, interrupt after B commits and assert B enters the next valid model context once. |
+
+Capture causal event IDs and timestamps for first useful result, result to
+consumer, ready to start and first edit in both native AUTO and DEBUG. Count
+pre-edit provider calls by role, physical reads, joins, retained hits and
+restored intervals. Record queue wait, model admission and provider response
+latency separately. Runtime and performance qualification remain open.
+
 ## Full runtime acceptance
 
 Run the following offline suite from the repository root with the project

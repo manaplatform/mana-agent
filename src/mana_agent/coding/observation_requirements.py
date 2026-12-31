@@ -16,9 +16,11 @@ class ObservationRequirement(StrictModel):
     path: str = Field(default="", max_length=500)
     query: str = Field(default="", max_length=2000)
     scope: tuple[str, ...] = Field(default=(), max_length=16)
+    subquery_index: int | None = Field(default=None, ge=0, le=49)
     symbol: str = Field(default="", max_length=500)
     line_range: tuple[int, int] | None = None
     source_view: str = Field(default="", max_length=80)
+    revision: str = Field(default="", max_length=160)
     operation_id: str = Field(default="", max_length=300)
     job_id: str = Field(default="", max_length=400)
     effect: Literal["", "add", "update", "delete", "move", "create", "modify", "edit"] = ""
@@ -50,12 +52,15 @@ class ObservationRequirement(StrictModel):
             raise ValueError("A source range requires a literal path and increasing positive line numbers")
         if self.kind == "status":
             if (self.revision_policy != "status_only"
-                    or any((self.path, self.query, self.scope, self.symbol, self.source_view, self.required_fields))):
+                    or any((self.path, self.query, self.scope, self.symbol, self.source_view, self.required_fields, self.revision,
+                               self.subquery_index is not None))):
                 raise ValueError("Status dependencies require status_only and an exact operation or job identity")
         elif self.revision_policy == "status_only":
             raise ValueError("Result content requires current revision policy")
         if (self.effect and self.kind != "mutation" or self.criterion and self.kind != "verification"
-                or self.symbol and self.kind not in {"source", "evidence"}):
+                or self.symbol and self.kind not in {"source", "evidence"}
+                or self.subquery_index is not None and (self.kind != "source" or not self.query)
+                or self.revision and self.kind not in {"source", "evidence"}):
             raise ValueError("The selector is incompatible with the observation kind")
         if not (self.job_id or self.operation_id):
             selectors = {
@@ -82,32 +87,50 @@ class ObservationRequirement(StrictModel):
                 or self.job_id and self.job_id != event["job_id"]):
             return False
         selected = sharing.get("selector", {})
-        outcome = selected.get("outcome") or result["status"]
-        if self.outcome == "success":
-            if result["status"] != "success" or outcome in {"partial", "stale", "invalidated", "failed"}:
-                return False
-        elif self.outcome == "reused":
-            if result["status"] != "success" or not selected.get("reused") or selected.get("partial"):
-                return False
-        elif self.outcome != outcome and self.outcome != result["status"]:
-            return False
         if self.kind == "status":
-            return True
-        if selected.get("kind") != self.kind or (selected.get("partial") and self.outcome != "partial"):
-            return False
-        if (self.path and self.path not in selected.get("paths", ())
-                or self.query and self.query != selected.get("query")
-                or self.scope and list(self.scope) != selected.get("scope")
-                or self.symbol and self.symbol not in selected.get("symbols", ())
-                or self.source_view and self.source_view != selected.get("source_view")
+            return self._matches_outcome(result, selected)
+        if (selected.get("kind") != self.kind
                 or self.criterion and self.criterion not in selected.get("criteria", ())
                 or not set(self.required_fields) <= set(selected.get("fields", ()))):
             return False
         if self.effect and [self.path, self.effect] not in selected.get("effects", ()):
             return False
-        if self.line_range:
-            first, last = self.line_range
-            if not any(path == self.path and start <= first <= last <= end
-                       for path, start, end in selected.get("ranges", ())):
-                return False
-        return True
+        if self.kind in {"source", "evidence"}:
+            return bool(self.matching_rows(result, selected))
+        return (self._matches_outcome(result, selected)
+                and (not self.path or self.path in selected.get("paths", ()))
+                and (not self.query or self.query == selected.get("query"))
+                and (not self.scope or list(self.scope) == selected.get("scope"))
+                and (not self.source_view or self.source_view == selected.get("source_view")))
+
+    def matching_rows(self, result, selected):
+        """A witness must bind all requested attributes to one target and result."""
+        if self.kind not in {"source", "evidence"}:
+            return []
+        rows = []
+        for row in selected.get("rows", ()):
+            if (not self._matches_outcome(result, selected | row)
+                    or self.path and self.path != row.get("path")
+                    or self.query and self.query != row.get("query")
+                    or self.scope and list(self.scope) != row.get("scope")
+                    or self.subquery_index is not None and self.subquery_index != row.get("subquery_index")
+                    or self.symbol and self.symbol != row.get("symbol")
+                    or self.source_view and self.source_view != row.get("source_view")
+                    or self.revision and self.revision != row.get("revision")
+                    or self.line_range and (not row.get("range")
+                                            or not row["range"][0] <= self.line_range[0]
+                                            <= self.line_range[1] <= row["range"][1])):
+                continue
+            rows.append(row)
+        return rows
+
+    def _matches_outcome(self, result, selected):
+        outcome = selected.get("outcome") or result["status"]
+        if self.outcome == "success":
+            return (result["status"] == "success" and not selected.get("partial")
+                    and outcome in {"success", "matches", "no_matches", "complete"})
+        if self.outcome == "reused":
+            return result["status"] == "success" and bool(selected.get("reused")) and not selected.get("partial")
+        if self.outcome in {"matches", "no_matches"}:
+            return result["status"] == "success" and outcome == self.outcome and not selected.get("partial")
+        return outcome == self.outcome or self.kind == "status" and result["status"] == self.outcome
