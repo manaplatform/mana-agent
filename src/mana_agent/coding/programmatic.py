@@ -1139,7 +1139,7 @@ class ToolExecutionDispatcher:
 
     def _batch_search_children(self, name: str, args: dict[str, Any], parent_call: str) -> dict[str, Any]:
         from mana_agent.tools.repository import _selected_discovery_scope
-        from mana_agent.tools.repository_search import SEARCH_TIMEOUT_SECONDS
+        from mana_agent.tools.repository_search import SEARCH_TIMEOUT_SECONDS, text_search_default_limit
 
         patterns = args.get("patterns") or []
         if len(patterns) > 50:
@@ -1159,7 +1159,7 @@ class ToolExecutionDispatcher:
                 row.update(ok=False, error=str(exc), error_code="INVALID_DISCOVERY_SELECTION",
                            search_status="invalid_selection")
                 continue
-            selection = {**pattern, "limit": int(pattern.get("limit") or (50 if name == "batch_search_files" else 20))}
+            selection = {**pattern, "limit": int(pattern.get("limit") or text_search_default_limit(name))}
             operations[index] = ("repo_search", selection, f"{parent_call}:search:{index}")
         positions = list(operations)
         for offset, result in self.settle_children(operations.values(), deadline=deadline):

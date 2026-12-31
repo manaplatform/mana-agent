@@ -6,6 +6,13 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-31 — Realtime Broadcast matching. Complete file rows in successful
+  partial batches can satisfy their own dependencies. Typed search dependencies
+  bind normalized filters, regex and case modes, context and limits to the
+  selected query across scheduling, delivery and replay.
+  User verification is `python -m pytest -q tests/gateway/test_dynamic_broadcast_contract.py tests/gateway/test_multidimensional_broadcast.py tests/coding/test_tool_runner_execution.py tests/test_intent_driven_discovery.py`.
+  [Matching acceptance](docs/regressions/realtime-broadcast-traceability.md#batch-row-outcomes-and-exact-search-options-after-afcfaa26).
+
 - 2026-12-31 — Realtime Broadcast evidence. Validate batch fields against
   the delivered row, combine compatible source intervals, and restore missing
   ranges during native resume. Reuse exhaustive empty directory searches and

@@ -202,6 +202,34 @@ Record causal event IDs, physical reads and joins, missing intervals, provider
 calls before the first edit, result-to-consumer latency and time to first edit.
 Runtime and performance qualification remain open.
 
+## Batch row outcomes and exact search options after `afcfaa26`
+
+| Fix | Observed defect and production path | Acceptance assertions still needed |
+| --- | --- | --- |
+| P0 independent batch row outcomes | A truncated file made the envelope partial. Complete witnesses inherited its outcome in `ObservationRequirement.matching_rows`. `_source_selector_rows` now records success for complete file rows whose source revision agrees with the authorized receipt. `_prove_legacy_batch_rows` accepts older witnesses only when retained public content proves the row. Envelope and status dependencies still use the aggregate selector. | For both batch read tools and both file orders, return complete `a.py` lines 10–20 and truncated `b.py`. Require `content` and success. Observe one claim and the exact text for `a.py`, with the `b.py` and complete-batch consumers pending. Repeat after replay, grant revocation and a source change. Include failed and cancelled aggregate receipts and verify that neither can satisfy the success dependency. |
+| P1 exact search options | Query, scope and subquery index could match across different search filters. `effective_text_search_options` shares execution defaults and normalization with the selector builder. `ObservationRequirement.matching_rows` compares those options and can recover a legacy selector's options from admitted arguments at the recorded index. `selected_search_result` checks exhaustive negative evidence. | Within the same scope and query, reject an empty Python-only search for a TypeScript dependency. Deliver the matching TypeScript result once. Repeat with an exact ID, without IDs, with both subqueries in one batch and after restart. Vary `glob`, `globs`, `regex`, `case_sensitive`, `exclude_dirs`, context and limit independently, and check explicit versus omitted defaults for each binding. |
+
+**Do not reintroduce** inheritance of a partial envelope outcome by a proven
+complete batch row, or sharing search evidence across different effective
+options. Keep existing receipt identity, grant, attempt, worktree and version
+checks at scheduling and delivery. Legacy proof is bounded by the retained,
+authorized artifact and the existing inline limits.
+
+The existing batch capacity check covers ordering and independent work, and
+the source coverage checks cover truncated source and invalidation. The
+existing search checks cover scoped subqueries, cache limits and freshness.
+The selector check in `test_dynamic_broadcast_contract.py` uses an
+envelope-only search fixture. It needs a committed row fixture with effective
+options to assert the current typed search contract. The cases in the table
+need end-to-end assertions for claim and delivery, including resume.
+
+```bash
+python -m pytest -q tests/gateway/test_dynamic_broadcast_contract.py tests/gateway/test_multidimensional_broadcast.py tests/gateway/test_coding_loop_replay.py
+python -m pytest -q tests/coding/test_source_coverage.py tests/coding/test_read_share.py tests/coding/test_tool_runner_execution.py tests/test_intent_driven_discovery.py
+```
+
+These commands and the runtime and performance gates remain unexecuted.
+
 ## Full runtime acceptance
 
 Run the following offline suite from the repository root with the project

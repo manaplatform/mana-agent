@@ -314,9 +314,11 @@ def execute_repository_discovery(
     from mana_agent.tools.repository_search import InvalidSearchPattern
 
     if tool in {"repo_batch_search", "batch_search_files"}:
+        from mana_agent.tools.repository_search import text_search_default_limit
+
         result = repo_batch_search(root, patterns=args.get("patterns") or [], model_selected=True,
                                    repository_search_allowed=repository_search_allowed,
-                                   default_limit=50 if tool == "batch_search_files" else 20)
+                                   default_limit=text_search_default_limit(tool))
         if tool == "batch_search_files":
             result["total_queries"] = len(result["results"])
         return result
@@ -423,13 +425,15 @@ def repo_search(
     deadline: float | None = None,
 ) -> dict[str, Any]:
     """Search text files within the selected repository scope."""
-    from mana_agent.tools.repository_search import directory_filters, file_filters, search_repository
+    from mana_agent.tools.repository_search import effective_text_search_options, search_repository
 
-    return search_repository(repo_root.resolve(), filters=file_filters(glob, globs),
-                             exclusions=directory_filters(exclude_dirs),
-                             limit=max(1, min(int(limit or 100), 1000)), scope=scope,
-                             query=str(query or ""), regex=regex, case_sensitive=case_sensitive,
-                             context=max(0, min(context, 10)), deadline=deadline)
+    options = effective_text_search_options("repo_search", {
+        "glob": glob, "globs": globs, "exclude_dirs": exclude_dirs, "regex": regex,
+        "case_sensitive": case_sensitive, "limit": limit, "context": context,
+    })
+    return search_repository(repo_root.resolve(), filters=tuple(options.pop("globs")),
+                             exclusions=tuple(options.pop("exclude_dirs")), scope=scope,
+                             query=str(query or ""), deadline=deadline, **options)
 
 
 def repo_batch_read(

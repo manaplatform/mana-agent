@@ -13,10 +13,11 @@ from time import monotonic
 from pathlib import Path
 from threading import Event
 
+from mana_agent.coding.observation_requirements import BATCH_READ_TOOLS
 from mana_agent.multi_agent.communication.broadcast import BroadcastScope, Subscription
+from mana_agent.tools.repository_search import BATCH_SEARCH_TOOLS, effective_text_search_options
 
 
-BATCH_SEARCH_TOOLS = frozenset({"repo_batch_search", "batch_search_files"})
 WAIT_FOR_SOURCE = "wait_for_sibling_source"
 INLINE_SOURCE_BYTES = 64_000
 _RESTORED_SOURCE_FIELDS = frozenset({
@@ -41,16 +42,19 @@ def source_wait_tool() -> dict:
     """The native continuation can suspend at a tool boundary without a worker."""
     from mana_agent.coding.observation_requirements import ObservationRequirement
 
+    observation = ObservationRequirement.model_json_schema()
+    definitions = observation.pop("$defs", {})
     return {"type": "function", "function": {
         "name": WAIT_FOR_SOURCE,
         "description": ("Wait for a sibling's current, authorized result. Select alone. "
                         "Use a typed requirement for a particular result, or tool and path for a literal source read."),
         "parameters": {
             "type": "object", "additionalProperties": False,
+            "$defs": definitions,
             "properties": {
                 "tool": {"type": "string", "enum": sorted(SOURCE_OBSERVATION_TOOLS)},
                 "path": {"type": "string", "minLength": 1, "maxLength": 500},
-                "observation": ObservationRequirement.model_json_schema(),
+                "observation": observation,
             },
         },
     }}
@@ -252,6 +256,17 @@ def _scope(arguments):
     return _normalized_paths(arguments.get("paths") or ([arguments["path"]] if arguments.get("path") else []))
 
 
+def _current_batch_read_row(row, versions):
+    path = row.get("path")
+    revision = row.get("source_revision")
+    execution = row.get("execution") or {}
+    return (row.get("ok") is True and not row.get("content_truncated")
+            and not (row.get("cancelled") or row.get("timed_out") or row.get("permission_required"))
+            and execution.get("status", "success") == "success"
+            and path and path == row["source_evidence"].get("path")
+            and revision is not None and versions.get(path) == ":".join(map(str, revision)))
+
+
 def _source_selector_rows(registration, body, sharing, *, serialized, raw_body):
     from mana_agent.repository_evidence.observations import exact_source_rows, source_rows, source_stamps
 
@@ -270,14 +285,16 @@ def _source_selector_rows(registration, body, sharing, *, serialized, raw_body):
             partial = bool(row.get("truncated") or row.get("model_context_truncated"))
             if row.get("ok") is not True or status not in {"matches", "no_matches"} or not scope:
                 continue
+            options = effective_text_search_options(name, selection)
             encoded = json.dumps(row, ensure_ascii=False, default=str)
             position = serialized.find(encoded) if serialized is not None else -1
             fields = {"query": selection.get("query"), "scope": scope, "source_view": "working_tree",
                       "outcome": "partial" if partial else status, "partial": partial,
-                      "subquery_index": index, "fields": sorted(set(row) | {"query", "scope", "subquery_index"}),
+                      "subquery_index": index, "search_options": options,
+                      "fields": sorted(set(row) | {"query", "scope", "subquery_index"}),
                       "result_span": [position, position + len(encoded)] if position >= 0 else None}
-            if status == "no_matches" and not partial:
-                namespace = versions.get("@scope") if row.get("exhaustive") is True else None
+            if status == "no_matches" and not partial and row.get("exhaustive") is True:
+                namespace = versions.get("@scope")
                 if all(path in versions for path in scope) or namespace:
                     for path in scope:
                         yield {**fields, "path": path, "revision": versions.get(path) or namespace,
@@ -299,7 +316,8 @@ def _source_selector_rows(registration, body, sharing, *, serialized, raw_body):
                            "revision": versions.get(path) or versions.get("@scope")}
         return
 
-    exact = {id(row) for row in exact_source_rows(name, body)}
+    exact = {id(row) for row in exact_source_rows(name, body)
+             if name not in BATCH_READ_TOOLS or _current_batch_read_row(row, versions)}
     originals = {
         (row.get("path"), row.get("start_line"), row.get("end_line"), row.get("sha256")): row
         for row in exact_source_rows(name, raw_body or {})
@@ -316,14 +334,19 @@ def _source_selector_rows(registration, body, sharing, *, serialized, raw_body):
             path = paths[0]
             witness = {"path": path, "symbol": stamp.get("symbol"), "source_view": "working_tree",
                        "revision": stamp["sha256"], "query": args.get("query"), "scope": _scope(args)}
+            exact_row = id(row) in exact and stamp is row["source_evidence"]
+            if name in BATCH_READ_TOOLS:
+                if not exact_row:
+                    continue
+                witness["outcome"] = "success"
+            if exact_row:
+                witness.update(partial=False, fields=sorted(set(row) | _RESTORED_SOURCE_FIELDS))
             first, last = stamp.get("start_line"), stamp.get("end_line")
             # Only a stamped source span can authorize a range dependency.
             if type(first) is int and type(last) is int and 0 < first <= last:
                 witness["range"] = [first, last]
-                if id(row) in exact and stamp is row["source_evidence"]:
+                if exact_row:
                     original = originals.get((row.get("path"), first, last, stamp["sha256"]))
-                    witness["partial"] = False
-                    witness["fields"] = sorted(set(row) | _RESTORED_SOURCE_FIELDS)
                     witness.update(_content_offsets(row, serialized, original=original, limit=remaining_offsets))
                     remaining_offsets -= len(witness.get("line_offsets", ()))
             yield witness
@@ -718,7 +741,8 @@ class AssignmentObservationReadiness:
                 origin = self.registry.agents.get(request["requested_by_agent_id"])
                 if origin is None or origin.state == AgentState.DONE or origin.allowed_tools and name not in origin.allowed_tools:
                     continue
-            if requirement and not requirement.matches(event, request, result, sharing):
+            legacy_batch = _legacy_batch_read(name, requirement, result, sharing)
+            if requirement and not legacy_batch and not requirement.matches(event, request, result, sharing):
                 continue
             registration = observation_registration(name, request)
             if registration and (registration.identity != request["tool_identity"]
@@ -768,10 +792,15 @@ class AssignmentObservationReadiness:
                             and (not task.allowed_tools or "read_file" in task.allowed_tools)
                             and (not actor or not actor.allowed_tools or "read_file" in actor.allowed_tools))
 
-                if source_delivery_possible(requirement, sharing, result, {
+                artifact_scope = {
                     "session_id": activity.conversation_id, "repository_id": activity.repository_id,
                     "workspace_id": self.hub.workspace_id,
-                }, can_read=can_read):
+                }
+                if legacy_batch:
+                    sharing = _prove_legacy_batch_rows(requirement, sharing, result, artifact_scope)
+                    if not requirement.matches(event, request, result, sharing):
+                        continue
+                if source_delivery_possible(requirement, sharing, result, artifact_scope, can_read=can_read):
                     return event["event_id"]
         return ""
 
@@ -891,11 +920,58 @@ def read_observation_result(receipt, artifact_scope, span=None):
     return body if isinstance(body, dict) else None
 
 
-def selected_search_result(row, receipt, scope):
+def _legacy_batch_read(name, requirement, receipt, sharing):
+    return (name in BATCH_READ_TOOLS and requirement is not None and requirement.tool == name
+            and requirement.uses_source_rows and requirement.outcome in {"success", "reused"}
+            and receipt["status"] == "success" and bool(sharing.get("source_versions"))
+            and any(row.get("partial") is False and "outcome" not in row
+                    for row in sharing.get("selector", {}).get("rows", ())))
+
+
+def _prove_legacy_batch_rows(requirement, sharing, receipt, scope):
+    """Recover row completeness from already authorized public artifacts."""
+    from mana_agent.repository_evidence.observations import exact_source_rows
+
+    selected = sharing["selector"]
+    versions = sharing["source_versions"]
+    envelope_rows = None
+    rows = []
+    for row in selected["rows"]:
+        rows.append(row)
+        if (row.get("partial") is not False or "outcome" in row
+                or requirement.path and row.get("path") != requirement.path
+                or requirement.symbol and row.get("symbol") != requirement.symbol
+                or requirement.revision and row.get("revision") != requirement.revision):
+            continue
+        if requirement.line_range:
+            covered = row.get("range")
+            first, last = requirement.line_range
+            if not covered or covered[1] < first or covered[0] > last:
+                continue
+        if span := row.get("row_span"):
+            retained = read_observation_result(receipt, scope, span)
+            candidates = exact_source_rows(requirement.tool, {"files": [retained]})
+        else:
+            if envelope_rows is None:
+                envelope = read_observation_result(receipt, scope) or {}
+                envelope_rows = list(exact_source_rows(requirement.tool, envelope))
+            candidates = envelope_rows
+        for candidate in candidates:
+            stamp = candidate["source_evidence"]
+            if (_current_batch_read_row(candidate, versions)
+                    and (stamp.get("path"), stamp.get("symbol"), stamp.get("sha256"),
+                         [stamp.get("start_line"), stamp.get("end_line")])
+                    == (row["path"], row.get("symbol"), row["revision"], row.get("range"))):
+                rows[-1] = {**row, "outcome": "success"}
+                break
+    return {**sharing, "selector": {**selected, "rows": rows}}
+
+
+def selected_search_result(row, receipt, scope, *, whole_query=False):
     if not row.get("result_span"):
         return None
     result = read_observation_result(receipt, scope, row["result_span"])
-    if result is None and row.get("match_spans"):
+    if result is None and row.get("match_spans") and not whole_query:
         # A large batch subquery can still deliver the exact match rows
         # retained within it without restoring the rest of the query output.
         matches = [match for span in row["match_spans"]
@@ -905,10 +981,17 @@ def selected_search_result(row, receipt, scope):
                   "truncated": True, "result_scope": "matching_rows"}
     if result is None or result.get("ok") is not True:
         return None
-    matches = [match for match in result.get("matches", ()) if match.get("file") == row["path"]]
+    if row["outcome"] == "no_matches" and (
+        result.get("search_status") != "no_matches" or result.get("exhaustive") is not True
+        or result.get("matches") or result.get("truncated") or result.get("model_context_truncated")
+    ):
+        return None
+    matches = result.get("matches", ())
+    if not whole_query:
+        matches = [match for match in matches if match.get("file") == row["path"]]
     if row["outcome"] in {"matches", "partial"} and not matches:
         return None
-    if "context" in result:
+    if "context" in result and not whole_query:
         result["context"] = [match for match in result["context"] if match.get("file") == row["path"]]
     return {**result, "query": row["query"], "scope": row["scope"], "matches": matches,
             "subquery_index": row["subquery_index"]}
@@ -922,7 +1005,7 @@ def _source_representation(requirement, row, receipt, scope, *, recover=None, pr
         return isinstance(body, dict) and fields <= body.keys()
 
     if "subquery_index" in row:
-        body = selected_search_result(row, receipt, scope)
+        body = selected_search_result(row, receipt, scope, whole_query=bool(requirement.scope and not requirement.path))
         if eligible(body):
             return body, None
         if body is not None:
@@ -986,7 +1069,7 @@ def _source_representation(requirement, row, receipt, scope, *, recover=None, pr
                                source_evidence={**stamp, "start_line": start, "end_line": end, "excerpt": text[:12000]})
                 if eligible(bounded):
                     return bounded, None
-            if eligible(envelope):
+            if not row.get("row_only") and eligible(envelope):
                 return envelope, None
         return None, {"code": "OBSERVATION_FIELDS_UNAVAILABLE", "required_fields": sorted(fields)}
     if eligible(envelope) and (
@@ -1001,9 +1084,11 @@ def _source_representation(requirement, row, receipt, scope, *, recover=None, pr
 
 def source_delivery_possible(requirement, sharing, receipt, scope, *, can_read):
     """Predict usable content without dispatching source recovery."""
-    if requirement.kind not in {"source", "evidence"}:
-        return read_observation_result(receipt, scope) is not None
-    for row in requirement.matching_rows(receipt, sharing.get("selector", {})):
+    if not requirement.uses_source_rows:
+        body = read_observation_result(receipt, scope)
+        return body is not None and (requirement.tool not in BATCH_READ_TOOLS
+                                     or set(requirement.required_fields) <= body.keys())
+    for row in requirement.matching_rows(receipt, sharing.get("selector", {}), arguments=sharing.get("arguments")):
         body, reason = _source_representation(requirement, row, receipt, scope)
         if body is not None or (
             reason["code"] == "OBSERVATION_RANGE_UNAVAILABLE" and can_read(row["path"])
@@ -1537,7 +1622,8 @@ class NativeObservationInbox:
                     request, status_only=bool(requirement and requirement.kind == "status"),
                 )):
             return None
-        if requirement and not requirement.matches(event, request, result, sharing):
+        legacy_batch = _legacy_batch_read(name, requirement, result, sharing)
+        if requirement and not legacy_batch and not requirement.matches(event, request, result, sharing):
             return None
         if "arguments" not in sharing or requirement and requirement.kind == "status":
             return self._status(event, request, result)
@@ -1584,6 +1670,13 @@ class NativeObservationInbox:
             self.runner.validate_source_projection_scope(request, sharing)
         except (OSError, ValueError):
             return None
+        if legacy_batch:
+            sharing = _prove_legacy_batch_rows(requirement, sharing, result, {
+                "session_id": self.activity.conversation_id, "repository_id": self.activity.repository_id,
+                "workspace_id": self.runner.workspace_id,
+            })
+            if not requirement.matches(event, request, result, sharing):
+                return None
         if result["status"] != "success":
             return self._status(event, request, result, validated=True)
         fragments, spans, complete = result_artifact_ranges(result)
@@ -1600,7 +1693,7 @@ class NativeObservationInbox:
             base["parent_operation_id"] = parent
         if projection := sharing.get("evidence_projection"):
             base["evidence_projection"] = _public_value(projection, self.protected)
-        if page is None and requirement and requirement.kind in {"source", "evidence"}:
+        if page is None and requirement and requirement.uses_source_rows:
             if exact := self._required_source(event, request, result, sharing, registration, requirement,
                                               allow_restore=allow_restore, replay=replay):
                 return {**base, **_public_value(exact, self.protected),
@@ -1661,11 +1754,13 @@ class NativeObservationInbox:
             )
         if requirement and not set(requirement.required_fields) <= result_body.keys():
             return None
+        if requirement and name in BATCH_READ_TOOLS:
+            base["status"] = result["status"]
         return {**base, "result": result_body,
                 **({"observation_requirement": requirement.model_dump(mode="json")} if requirement else {})}
 
     def _required_source(self, event, request, result, sharing, registration, requirement, *, allow_restore, replay):
-        rows = requirement.matching_rows(result, sharing["selector"])
+        rows = requirement.matching_rows(result, sharing["selector"], arguments=sharing.get("arguments"))
         artifact_scope = {"session_id": self.activity.conversation_id, "repository_id": self.activity.repository_id,
                           "workspace_id": self.runner.workspace_id}
         deadline = monotonic() + 5

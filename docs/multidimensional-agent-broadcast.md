@@ -328,6 +328,14 @@ intervals in a compatible result can supply a single requested slice.
 Conflicting overlaps make that source proof unavailable. Legacy producer-only
 dependencies can still use result paging.
 
+For `repo_batch_read` and `batch_read_files`, a successful operation can
+settle with an aggregate `partial` outcome. A file dependency can use a
+complete row from that receipt when its own range, fields, revision and view
+qualify. The row must supply the requested fields when the batch is partial.
+An envelope dependency still sees the aggregate outcome. When an older receipt
+lacks a row outcome, the runtime uses available authorized retained content to
+prove completeness. Ambiguous rows remain unavailable.
+
 Before a native Coding decision, the runtime restores focused source from the
 authorized settled receipt. The live inbox and direct-read resume use the
 same bounded restoration path. The host admits only the missing intervals
@@ -343,11 +351,26 @@ a proven boundary lets ToolRunner seek to uncovered lines. If a seek cannot be
 proven, the reader records its fallback reason and uses the bounded current
 snapshot path. Structural evidence refresh can wait for a later full snapshot.
 
-An exhaustive empty lexical search can be reused within its versioned literal
-file or bounded directory scope. The reuse key includes the tool binding and
-all search options. Directory fingerprints cover entry and file changes and
-local ignore metadata. The scheduler keeps independent assignments runnable
-under the existing lane and provider limits.
+A typed text search dependency can use `search_options` with `glob`, `globs`,
+`exclude_dirs`, `regex`, `case_sensitive`, `context` and `limit`. Use a
+`path` for one target or `scope` with `query` for the selected search scope.
+Each batch subquery retains its own options and zero-based `subquery_index`.
+Search execution and receipt matching share filter normalization. A specific
+`glob` is combined with `globs`. The default catch-all `glob` is superseded
+by a nonempty `globs` list. The default limits are 100 for `repo_search`,
+20 per `repo_batch_search` item and 50 per `batch_search_files` item.
+An omitted options object selects the tool defaults for a query-based
+dependency. An exact operation or job ID can identify a result with any
+provable options when the dependency omits the options object. Supplied options
+must match even with an exact ID.
+
+An empty search can satisfy a dependency only with exhaustive coverage and a
+current literal file or bounded directory scope. Directory fingerprints cover
+entry and file changes and local ignore metadata. Readiness, explicit waits,
+delivery and replay all use the same option predicate. Older search selectors
+can recover options from the committed arguments for the corresponding query
+and scope. The scheduler keeps independent assignments runnable under the
+existing lane and provider limits.
 
 The mission coordinator subscribes before reconciliation. Its closing
 checkpoint records distinct TaskBoard row versions, supervisor attempt
