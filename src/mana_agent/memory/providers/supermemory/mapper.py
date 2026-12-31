@@ -40,6 +40,7 @@ def document_to_record(document: Document, scope: MemoryScope, namespace: str) -
 
 
 def search_result_to_record(result: SearchResult, scope: MemoryScope) -> MemoryRecord:
+    metadata = dict(result.metadata or {})
     provider_metadata: dict[str, Any] = {
         "is_latest": result.is_latest,
         "is_inference": result.is_inference,
@@ -51,12 +52,16 @@ def search_result_to_record(result: SearchResult, scope: MemoryScope) -> MemoryR
             "title": document.title,
             "type": document.type,
         }
+        # Derived memories may carry the capsule link on the source document.
+        # The capsule service still resolves and authorizes the local record.
+        if (capsule_id := (document.metadata or {}).get("capsule_id")) and not metadata.get("capsule_id"):
+            metadata["capsule_id"] = capsule_id
     return record_from_document(
         document_id=result.id,
         content=result.memory or result.chunk or "",
         scope=scope,
         provider="supermemory",
-        metadata=result.metadata,
+        metadata=metadata,
         provider_metadata=provider_metadata,
         score=result.similarity,
         created_at=result.system.created_at,

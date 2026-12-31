@@ -21,6 +21,8 @@ from mana_agent.coding_research_contracts import CodingDebuggingReport, CodingRe
 from mana_agent.execution.continuation_decision import ContinuationAction, ContinuationDecision, ContinuationDecisionError
 from mana_agent.search.config import SearchConfig
 from mana_agent.search.models import SearchDecision, SearchQuery
+from mana_agent.search.privacy import PRIVATE_HOST, SECRET_ASSIGNMENT, UnsafePublicQuery, public_query
+from mana_agent.search.privacy import sanitize_public_query as _sanitize_public_query
 from mana_agent.search.router import SearchRouter
 from mana_agent.utils.redaction import redact_secrets
 from mana_agent.batch.policy import BatchPending
@@ -39,40 +41,11 @@ def _hash(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()[:32]
 
 
-_SECRET_ASSIGNMENT = re.compile(
-    r"(?i)\b(?:[\w-]*(?:token|secret|password|credential|api[_-]?key)|authorization|cookie)"
-    r"[\"']?\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
-)
-_PRIVATE_HOST = re.compile(r"(?i)\b[\w.-]+\.(?:internal|local|localhost|corp|lan|test)\b")
-_LOCAL_PATH = re.compile(r"(?<![\w:])(?:[A-Za-z]:[\\/]|~/|/(?:[^/\s\"']+/)+)[^\s\"']*")
-_SENSITIVE_REMAINDER = re.compile(r"(?i)-----BEGIN|\b(?:gh[pousr]_|github_pat_|AKIA)[A-Za-z0-9_]+|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.")
-
-
 def sanitize_public_query(value: str, *, protected: tuple[str, ...] = ()) -> str:
-    """Sanitize public technical text before any provider, telemetry or cache use."""
-    text = str(value)
-    if _SENSITIVE_REMAINDER.search(text):
-        raise CodingResearchError("Search contains sensitive key/token material")
-    for secret in protected:
-        if secret:
-            text = text.replace(secret, " ")
-    text = re.sub(r"```.*?```", " ", text, flags=re.S)
-    text = _SECRET_ASSIGNMENT.sub(" ", text)
-    text = str(redact_secrets(text)).replace("***REDACTED***", " ")
-    # URLs may contain credentials, customer IDs or private hosts. The model
-    # chooses public repo/domain qualifiers separately; never transmit raw URLs.
-    text = re.sub(r"https?://\S+", " ", text, flags=re.I)
-    text = _LOCAL_PATH.sub(" ", text)
-    text = _PRIVATE_HOST.sub(" ", text)
-    text = re.sub(r"\blocalhost(?::\d+)?\b", " ", text, flags=re.I)
-    text = re.sub(r"\[[0-9a-f:]+\](?::\d+)?", " ", text, flags=re.I)
-    text = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b", " ", text)
-    text = re.sub(r"\b(?:[A-Z][A-Z0-9_]{2,})\s*=\s*[^\s]+", " ", text)
-    text = re.sub(r"[\x00-\x1f\x7f]", " ", text)
-    text = " ".join(text.split())
-    if not text or len(text) > 400 or _SENSITIVE_REMAINDER.search(text):
-        raise CodingResearchError("Search is empty, sensitive or exceeds 400 characters after sanitization")
-    return text
+    try:
+        return _sanitize_public_query(value, protected=protected)
+    except UnsafePublicQuery as exc:
+        raise CodingResearchError(str(exc)) from exc
 
 
 def public_source_url(value: str) -> str:
@@ -80,7 +53,7 @@ def public_source_url(value: str) -> str:
     host = (parsed.hostname or "").lower()
     if parsed.scheme not in {"http", "https"} or not host or parsed.username or parsed.password:
         raise CodingResearchError("Source inspection requires a public HTTP(S) URL")
-    if "." not in host or _PRIVATE_HOST.search(host) or host in {"localhost", "metadata.google.internal"}:
+    if "." not in host or PRIVATE_HOST.search(host) or host in {"localhost", "metadata.google.internal"}:
         raise CodingResearchError("Private source hosts are forbidden")
     try:
         address = ipaddress.ip_address(host)
@@ -89,7 +62,7 @@ def public_source_url(value: str) -> str:
     if address is not None:
         # Do not open literal addresses; research sources should have provenance.
         raise CodingResearchError("Literal address source URLs are forbidden")
-    if parsed.query and _SECRET_ASSIGNMENT.search(parsed.query):
+    if parsed.query and SECRET_ASSIGNMENT.search(parsed.query):
         raise CodingResearchError("Sensitive source URL query")
     return value
 
@@ -415,7 +388,7 @@ class CodingResearchRuntime:
 
     def _protected(self) -> tuple[str, ...]:
         return tuple(str(getattr(self.settings, key, "") or "") for key in (
-            "openai_api_key", "mana_web_search_api_key", "mana_github_token", "mana_api_key", "anthropic_api_key", "openrouter_api_key", "xai_api_key"
+            "openai_api_key", "custom_api_key", "mana_web_search_api_key", "mana_github_token", "mana_api_key", "anthropic_api_key", "openrouter_api_key", "xai_api_key"
         ) if len(str(getattr(self.settings, key, "") or "")) >= 8)
 
     def _sanitized_plan(self, plan: CodingResearchPlan) -> CodingResearchPlan:
@@ -425,14 +398,18 @@ class CodingResearchRuntime:
         data["objective"] = sanitize_public_query(data["objective"], protected=protected)
         data["inspect_urls"] = [public_source_url(url) for url in data["inspect_urls"]]
         for query in data["queries"]:
-            for key, value in list(query.items()):
-                if key in {"target", "github_kind"} or value is None:
-                    continue
-                if key in {"purpose", "expected_value"}:
-                    query[key] = safe_text(value, 500, protected=protected)
-                else:
-                    query[key] = [sanitize_public_query(v, protected=protected) for v in value] if isinstance(value, list) else sanitize_public_query(value, protected=protected)
+            query.update(self._public_search_fields({k: v for k, v in query.items()
+                                                     if k not in {"purpose", "expected_value"}}, protected))
+            for key in ("purpose", "expected_value"):
+                query[key] = safe_text(query[key], 500, protected=protected)
         return CodingResearchPlan.model_validate(data)
+
+    @staticmethod
+    def _public_search_fields(values: dict, protected: tuple[str, ...]) -> dict:
+        try:
+            return public_query(SearchQuery(**values), protected=protected).to_dict()
+        except UnsafePublicQuery as exc:
+            raise CodingResearchError(str(exc)) from exc
 
     def _results(self) -> list[dict[str, Any]]:
         return [result for row in self.state["queries"].values() if row.get("scope") == self.state.get("active_scope") for result in row.get("results", [])] + [
@@ -449,11 +426,7 @@ class CodingResearchRuntime:
         protected = self._protected()
         for selected in plan.queries:
             # Validate and sanitize every qualifier, not only the base query.
-            values = selected.model_dump(exclude={"purpose", "expected_value"})
-            for key, value in list(values.items()):
-                if key in {"target", "github_kind"} or value is None:
-                    continue
-                values[key] = [sanitize_public_query(v, protected=protected) for v in value] if isinstance(value, list) else sanitize_public_query(value, protected=protected)
+            values = self._public_search_fields(selected.model_dump(exclude={"purpose", "expected_value"}), protected)
             query = SearchQuery(**values)
             fingerprint = _hash({"scope": scope,
                                  "query": {k: (" ".join(v.lower().split()) if isinstance(v, str) else v) for k, v in values.items()}})

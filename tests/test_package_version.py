@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
+
+from packaging.version import Version
 
 try:
     import tomllib
@@ -16,7 +17,6 @@ from mana_agent._version import get_version
 from mana_agent.api.app import create_app
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_SEMVER_LIKE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 
 
 def _pyproject_version() -> str:
@@ -31,7 +31,7 @@ def test_get_version_matches_pyproject() -> None:
     expected = _pyproject_version()
     assert get_version() == expected
     assert __version__ == expected
-    assert _SEMVER_LIKE.fullmatch(expected)
+    assert str(Version(expected)) == expected
 
 
 def test_fastapi_app_version_matches_package() -> None:

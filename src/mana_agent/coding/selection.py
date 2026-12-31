@@ -26,21 +26,21 @@ def resolve_coding_backend(settings: object) -> CodingBackendSelection:
     """Resolve and validate the configured backend without probing Codex.
 
     Supports 'external' (delegated to Codex) and 'internal' (Mana-Agent native).
-    Defaults to 'external' for existing configurations.
+    Defaults to 'internal' when no backend is configured.
     """
 
     configured = str(getattr(settings, "mana_coding_backend", "") or "").strip().lower()
     codex_enabled = bool(getattr(settings, "mana_codex_enabled", True))
     internal_enabled = bool(getattr(settings, "mana_internal_coding_enabled", True))
 
-    if configured == "internal":
+    if configured in {"", "internal"}:
         if not internal_enabled:
             raise CodingBackendConfigurationError(
                 "Internal coding engine is configured but MANA_INTERNAL_CODING_ENABLED is false."
             )
-        return CodingBackendSelection("internal", codex_enabled, "explicit")
+        return CodingBackendSelection("internal", codex_enabled, "explicit" if configured else "migration-default")
 
-    if configured in {"", "external", "codex"}:
+    if configured in {"external", "codex"}:
         if not codex_enabled:
             raise CodingBackendConfigurationError(
                 "External coding engine (Codex) is selected but MANA_CODEX_ENABLED is false. "
@@ -50,7 +50,7 @@ def resolve_coding_backend(settings: object) -> CodingBackendSelection:
         return CodingBackendSelection(
             resolved_backend,
             codex_enabled,
-            "explicit" if configured else "migration-default",
+            "explicit",
         )
 
     raise CodingBackendConfigurationError(

@@ -64,6 +64,12 @@ INTERNAL_MODEL_CONFIGURATION_KEYS = frozenset(
         "capability_descriptor",
         "token_profile_confidence",
         "pricing_known",
+        "configured_price_overrides",
+        "configured_capability_overrides",
+        "configured_capability_tools",
+        "configured_capability_patch",
+        "configured_capability_verify",
+        "token_prices",
     }
 )
 
@@ -291,6 +297,8 @@ class RoutingRequest:
     workspace_id: str = ""
     repository_id: str = ""
     execution_lane: str = ""
+    workflow_mode: str = ""
+    transport_mode: str = ""
     context_requirements: tuple[str, ...] = ()
     expected_output_type: str = "text"
     subagents_allowed: bool = False
@@ -308,6 +316,10 @@ class RoutingRequest:
     task_tree_depth: int = 0
     provider_health: tuple[tuple[str, str], ...] = ()
     assignment_only: bool = False
+    allow_learned_selection: bool = False
+    explicit_model: bool = False
+    provider_constraint: str = ""
+    model_constraint: str = ""
 
     def __post_init__(self) -> None:
         if not self.role.strip() or not self.task_description.strip() or not self.task_type.strip():
@@ -393,6 +405,9 @@ class RoutingDecision:
     fallback_of_decision_id: str = ""
     fallback_reason: str = ""
 
+    eligible_candidates: tuple[str, ...] = ()
+    learned_policy_version: str = ""
+
     def concise(self) -> dict[str, Any]:
         return {
             "provider": self.provider,
@@ -424,7 +439,11 @@ class RoutingDecision:
 
 
 class RoutingFailure(RuntimeError):
-    def __init__(self, message: str, *, rejected: tuple[CandidateRejection, ...] = ()) -> None:
+    def __init__(
+        self, message: str, *, rejected: tuple[CandidateRejection, ...] = (),
+        eligible_candidates: tuple[str, ...] = (),
+    ) -> None:
+        self.eligible_candidates = eligible_candidates
         super().__init__(message)
         self.rejected = rejected
 
@@ -497,7 +516,8 @@ class RoutingOutcome:
     def safe_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["occurred_at"] = self.occurred_at.isoformat()
-        data["model_configuration"] = sanitize_configuration(self.model_configuration)
+        data["model_configuration"] = {}
+        data["selection_reason"] = ""
         return data
 
 

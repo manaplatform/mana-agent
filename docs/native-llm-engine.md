@@ -82,24 +82,33 @@ provider request.
 
 ## Configuration workflow
 
-1. Run `mana-agent configure`. Select a provider and save its credentials and URL.
-   Test/refresh its catalog, then select Main, Coding and Tool models. No repository
-   embedding selection is needed. The selector shows discovered IDs with missing
-   capability evidence so they can be configured explicitly. A metadata refresh
-   keeps saved selections and requires a deliberate first Main-model selection.
-2. Open Capabilities. Enter the exact upstream model ID, including its namespace.
-   Inspect evidence and refresh metadata. Discovery follows bounded pagination and
-   registered detail endpoints. models.dev enriches exact provider/model matches;
-   it never establishes account access or changes a configured endpoint.
-3. Supply explicit capability overrides in the draft, then save configuration.
-   Unknown capabilities block the requiring operation and point back to settings.
-4. To test a feature, choose one probe and explicitly consent to its bounded cost.
-   Test performs one request, with no retries, and supports cancellation. Tool tests
-   expose only a synthetic function which is never executed. The spending governor
-   requires evidence-backed token limits and applicable pricing before authorizing
-   a request. Chat never runs probes.
+In Desktop **Models & Providers** or terminal **Model routing**, select a provider
+and choose the Main, Coding, and Tool models. Mana checks the selected models in
+the background and shows a message beside a model only when the selected role
+needs a capability that the current evidence cannot establish. You can save an
+assignment while metadata is loading. Desktop **Refresh models** and terminal
+**Provider → Test** let you retry with the configured connection.
 
-Example override (persisted in `~/.mana/config.toml` through settings):
+Discovery caches authenticated provider metadata in the capability registry and
+uses exact endpoint and model matches from models.dev to fill gaps. It uses
+read-only requests, reuses current evidence, and refreshes expired evidence while
+the model settings are open. Provider facts take precedence over the public
+catalog. Available observations cover tool calling, reasoning, streaming, vision,
+structured output, token limits and prices. In automatic API mode, an explicitly
+advertised single supported JSON inference endpoint can select the native
+protocol. Explicit API mode settings still apply.
+
+Adaptive routing reads current evidence for configured candidates, including
+context size and available prices. It uses task complexity, capabilities, latency
+and cost. Provider-reported token usage drives accounting when available, with
+estimates tracked separately. The gateway uses routing context supplied by the
+caller and loads repository evidence on demand through the coding workflow.
+
+You can set explicit capability overrides in `~/.mana/config.toml`. Settings
+discovery uses metadata reads. Paid capability probes require separate, explicit
+consent through the existing probe authorization path.
+
+Example override value for `MANA_MODEL_CAPABILITY_OVERRIDES` follows.
 
 ```json
 {
@@ -117,9 +126,8 @@ Example override (persisted in `~/.mana/config.toml` through settings):
 }
 ```
 
-These numbers are illustrative operator settings, not defaults or verified model
-limits. Override key: `MANA_MODEL_CAPABILITY_OVERRIDES`. Settings-created overrides
-also carry their exact configuration scope. A bare model ID cannot grant features.
+Use values verified for the selected model and connection. Overrides saved by an
+earlier Configure version can also carry their exact configuration scope.
 Reasoning support does not establish effort levels. Tool calling does not establish
 choice modes, parallel calls or argument streaming. Text streaming does not establish
 tool streaming. A probe for one rejected effort/mode does not reject all others.

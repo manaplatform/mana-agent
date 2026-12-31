@@ -58,6 +58,30 @@ def test_main_model_selects_even_when_candidate_is_more_expensive():
     assert {item["id"] for item in selected.decision_model.calls[0]["candidates"]} == {"fixture/cheap", "fixture/strong", "fixture/verifier"}
 
 
+def test_provider_bound_routing_does_not_offer_a_different_provider():
+    other = replace(CHEAP, provider="another-provider")
+    decision_model = SelectionModel(STRONG.key)
+    selected = ModelRouter([other, STRONG], decision_model=decision_model)
+    decision = selected.route(request(provider_constraint=STRONG.provider))
+    call, = decision_model.calls
+    assert decision.provider == STRONG.provider
+    assert [candidate["id"] for candidate in call["candidates"]] == [STRONG.key]
+
+
+def test_startup_routes_configured_candidate_with_current_metadata(monkeypatch):
+    def unexpected_refresh(*_args, **_kwargs):
+        pytest.fail("Current capability evidence should be reused during startup")
+
+    monkeypatch.setattr("mana_agent.model_routing.profiles.resolve_model_capability",
+                        lambda *_args, **_kwargs: STRONG.capability_descriptor)
+    monkeypatch.setattr("mana_agent.llm.discovery.ModelDiscoveryService.refresh_model_sync", unexpected_refresh)
+    candidates = configured_profiles([{"provider": STRONG.provider, "model_id": STRONG.model_id}])
+
+    selected = ModelRouter(candidates).route(request(assignment_only=True, required_capabilities=frozenset({"tool_calls"})))
+
+    assert selected.selected_model == STRONG.model_id
+
+
 def test_main_model_can_choose_a_verifier_with_no_execution_role():
     verifier = replace(VERIFIER, supported_roles=frozenset({"verifier"}))
     decision_model = SelectionModel("fixture/strong", mode="single_with_verification", verifier=verifier.key)
@@ -224,7 +248,8 @@ def test_missing_repository_metadata_is_empty(tmp_path):
 
 
 def test_unknown_names_do_not_get_maintained_capabilities(monkeypatch):
-    monkeypatch.setattr("mana_agent.model_routing.profiles.resolve_model_capability", lambda provider, model: NativeProfile(provider=provider, model_id=model))
+    monkeypatch.setattr("mana_agent.model_routing.profiles.resolve_model_capability",
+                        lambda provider, model, **_: NativeProfile(provider=provider, model_id=model))
     candidate = configured_profiles([{"provider": "openai", "model_id": "gpt-6-luna"}])[0]
     assert candidate.context_window == 0
     assert not candidate.can_tool_call
@@ -364,7 +389,8 @@ def test_history_persistence_redacts_secrets(tmp_path: Path) -> None:
     ModelRouter([replace(CHEAP, model_id="safe")], history=store).record_outcome(row)
     text = path.read_text()
     assert "never-write" not in text and "hidden" not in text and "nested-secret" not in text and "sk_abcdefghijk" not in text
-    assert "temperature" in text
+    assert "temperature" not in text
+    assert '"model_configuration":{}' in text
     corrupt = tmp_path / "corrupt.jsonl"
     corrupt.write_text("not-json\n")
     assert JsonlRoutingHistory(corrupt).healthy() is False

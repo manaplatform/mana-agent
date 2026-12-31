@@ -59,10 +59,11 @@ def test_web_search_for_latest_docs_model_decision() -> None:
     assert decision.queries[0].query == "Pydantic latest model config docs"
 
 
-def test_guardrail_does_not_special_case_search_internet_without_model() -> None:
+@pytest.mark.parametrize("query", ["search internet about hermes-agent", "find the latest API documentation"])
+def test_no_search_without_a_model_selection(query) -> None:
     engine = SearchDecisionEngine(llm=None, config=_config())
     with pytest.raises(RuntimeError, match="decision is unavailable"):
-        engine.decide(user_query="search internet about hermes-agent")
+        engine.decide(user_query=query)
 
 
 def test_github_search_for_like_repo_request() -> None:

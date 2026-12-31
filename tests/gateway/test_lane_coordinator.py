@@ -376,6 +376,17 @@ def test_recovered_human_resume_dispatches_only_the_matching_queued_branch(
     )
     assert dispatched.wait(timeout=1)
     coordinator.start(LaneReservation(coordinator.inspect_task(task_id)))
+    active = coordinator.inspect_task(task_id)
+    attempt_id, lease_token = active.supervisor_attempt_id, active.supervisor_lease_token
+    coordinator.resume_from_human_input(
+        task_id,
+        inbox_item_id="inbox-recovery-1",
+        checkpoint_id=checkpoint_id,
+        resume_claim_id="resume-claim-recovery-1",
+        structured_response={"operation": "approve"},
+    )
+    assert active.state is LaneTaskState.RUNNING
+    assert (active.supervisor_attempt_id, active.supervisor_lease_token) == (attempt_id, lease_token)
     assert not coordinator.dispatch_queued_human_resume(
         task_id,
         inbox_item_id="inbox-recovery-1",
@@ -501,6 +512,49 @@ def test_checkpoint_resume_uses_validated_recovery_decision_and_supervisor_retry
     assert resumed.execution.task_id == task_id
     assert coordinator.inspect_task(task_id).state is LaneTaskState.QUEUED
     assert retry_calls == [(task_id, decision)]
+
+
+@pytest.mark.parametrize(("operation", "action", "category"), [
+    ("resume_checkpoint", RecoveryAction.RESUME_CHECKPOINT, RetryCategory.MODEL),
+    ("retry_task", RecoveryAction.RETRY, RetryCategory.MODEL),
+    ("replan_task", RecoveryAction.REPLAN, RetryCategory.REPLAN),
+])
+def test_coding_workflow_rejects_foreign_session_before_retry(
+    coordinator: LaneCoordinator, operation: str, action: RecoveryAction, category: RetryCategory,
+) -> None:
+    owner = "owner-chat"
+    reservation = coordinator.reserve(
+        normalized_intent="Fix the compile error", lane_id=LaneId.CODING, session_id=owner,
+        workspace_id=coordinator.taskboard.store.workspace_id,
+        repository_id=coordinator.taskboard.store.repository_id, workflow_coordinator=True,
+    )
+    task_id = reservation.execution.task_id
+    coordinator.start(reservation)
+    checkpoint = coordinator.checkpoint(task_id, boundary="before-edit", pending_steps=("edit",))
+    coordinator.finish(task_id, state=LaneTaskState.FAILED, error="worker interrupted")
+    before = coordinator.execution_supervisor.store.get_task(task_id).model_dump()
+    gateway = object.__new__(AgentChatGateway)
+    gateway._lane_coordinator = coordinator
+    scope = {"lane_id": None, "workspace_id": coordinator.taskboard.store.workspace_id,
+             "repository_id": coordinator.taskboard.store.repository_id}
+    assert not gateway._recovery_candidates(session_id="other-chat", **scope)
+    assert [row["task_id"] for row in gateway._recovery_candidates(session_id=owner, **scope)] == [task_id]
+    decision = RecoveryDecision(
+        decision_id="coding-recovery", task_id=task_id, action=action, retry_category=category,
+        reason="Continue from the current task state", safe_to_continue=True,
+        resume_checkpoint_id=checkpoint if action == RecoveryAction.RESUME_CHECKPOINT else "",
+        same_task_retry_authorized=action == RecoveryAction.RETRY,
+    )
+    recover = getattr(coordinator, operation)
+
+    with pytest.raises(PermissionError, match="owns this coding workflow"):
+        recover(task_id, session_id="other-chat", decision=decision)
+    assert coordinator.execution_supervisor.store.get_task(task_id).model_dump() == before
+    assert coordinator.inspect_task(task_id).session_id == owner
+
+    resumed = recover(task_id, session_id=owner, decision=decision)
+    assert resumed.execution.task_id == task_id
+    assert resumed.execution.state is LaneTaskState.QUEUED
 
 
 def test_same_task_retry_uses_validated_recovery_decision_and_supervisor_retry(

@@ -104,6 +104,30 @@ made directly in the checkout opened by Mana-Agent. Set
 `MANA_CODEX_WORKTREE_ISOLATION = true` only when a workflow requires an
 isolated managed worktree under Mana's state directory.
 
+### Staged AUTO and DEBUG inspection
+
+On 2026-12-28, NetPeek DEBUG repair `task_20261228_000033` reported
+`coding_backend=codex` at startup. Its execution journal showed internal
+read-only repository work and no Codex turn. Staged AUTO and DEBUG dispatched
+fresh inspection through `PlanService.inspect` regardless of the configured
+engine. Codex was called only when the planner reached a patch proposal.
+
+When the staged planner requests fresh repository evidence, the external
+engine now starts a Codex turn with a read-only sandbox and networking
+disabled. Codex chooses its inspection tools and cites source locations. Mana
+checks the citations through authorized repository reads before using the
+findings. Each inspection has its own decision identity within the supervised
+task. Codex errors and out-of-scope citations block the workflow. Mana still
+owns plan scope, exact patch approval, patch application, and verification.
+Explicit PLAN preparation and Batch retain their existing dispatch.
+
+**Do not reintroduce** native inspection for fresh repository evidence in
+routed AUTO and DEBUG with the external engine selected.
+
+User-owned check is
+`python -m pytest -q tests/gateway/test_codex_session_lifecycle.py tests/gateway/test_debug_plan_mode_contract.py -k 'codex or external_debug or auto_records_internal_plan or auto_uses_the_required_worktree'`.
+The agent did not run the tests or replay the live NetPeek task.
+
 ## Runtime contracts
 
 - `mana_agent.coding` contains provider-neutral task, workspace, result, event,

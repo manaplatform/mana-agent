@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterable
 from concurrent.futures import Future
 from datetime import datetime, timedelta, timezone
 import json
 import hashlib
+from math import isfinite
 from pathlib import Path
 from threading import Lock, Thread
 from time import monotonic
@@ -36,14 +38,43 @@ def _public_models(catalog: dict[str, Any], provider: str, base_url: str) -> dic
         entry = catalog.get("alibaba-token-plan")
         if not isinstance(entry, dict) or entry.get("api") != QWEN_TOKEN_PLAN_BASE_URL:
             return {}
+    elif not public_catalog_applies(provider, base_url):
+        return {}
     models = entry.get("models") if isinstance(entry, dict) else None
     return models if isinstance(models, dict) else {}
+
+
+def public_catalog_applies(provider: str, base_url: str) -> bool:
+    from mana_agent.config.model_catalog import is_qwen_token_plan
+    from mana_agent.config.provider_registry import PROVIDERS
+
+    return (base_url.rstrip("/") == PROVIDERS.get(provider).default_base_url.rstrip("/")
+            or is_qwen_token_plan(provider, base_url))
+
+
+def _unit_prices(raw: Any, fields: dict[str, str], *, scale: int = 1) -> dict[str, float]:
+    if not isinstance(raw, dict):
+        return {}
+    prices = {}
+    for name, field in fields.items():
+        value = raw.get(field)
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            price = float(value) * scale
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if isfinite(price) and price >= 0:
+            prices[name] = price
+    return prices
 
 
 def _read_cached_catalog(path: Path) -> tuple[dict[str, Any] | None, datetime | None]:
     saved = json.loads(path.read_text()) if path.exists() else None
     if not saved:
         return None, None
+    if not isinstance(saved, dict) or not isinstance(saved.get("catalog"), dict):
+        raise ValueError("Invalid cached models.dev catalog")
     observed = datetime.fromisoformat(saved["fetched_at"])
     if observed + timedelta(days=1) <= datetime.now(timezone.utc):
         return saved, None
@@ -107,11 +138,11 @@ class ModelDiscoveryService:
 
     async def refresh_metadata(self, *, provider: str, base_url: str, api_key: str,
                                model_id: str, timeout_seconds: float = _REFRESH_DEADLINE_SECONDS, default_headers: dict | None = None,
-                               query_params: dict | None = None) -> list[ModelProfile]:
+                               query_params: dict | None = None, additional_model_ids: Iterable[str] = ()) -> list[ModelProfile]:
         """Share a bounded on-demand refresh across callers and event loops."""
         binding = self._connection_binding(provider, base_url, api_key, default_headers or {}, query_params or {})
         with self._refresh_lock:
-            detail_models = frozenset(self._detail_models.get(provider, ())) | {model_id}
+            detail_models = frozenset(self._detail_models.get(provider, ())) | {model_id, *additional_model_ids}
             key = binding, tuple(sorted(detail_models))
             now = monotonic()
             self._refreshes = {
@@ -229,7 +260,7 @@ class ModelDiscoveryService:
                         break
                     response.raise_for_status()
                     payload = response.json()
-                    if not isinstance(payload.get("data"), list):
+                    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
                         raise ValueError("Provider catalog has no model records")
                     for record in payload["data"]:
                         if not isinstance(record, dict) or not isinstance(record.get("id"), str) or not record["id"]:
@@ -254,7 +285,8 @@ class ModelDiscoveryService:
                             return record
                         response.raise_for_status()
                         value = response.json()
-                        value = value.get("data", value)
+                        if isinstance(value, dict):
+                            value = value.get("data", value)
                         if not isinstance(value, dict) or value.get("id") != record["id"]:
                             raise ValueError("Provider detail identity does not match the requested model")
                         return {**record, **value}
@@ -316,7 +348,7 @@ class ModelDiscoveryService:
     async def _read_public_catalog(self, path: Path) -> tuple[dict[str, Any], datetime]:
         from mana_agent.workspaces.store import atomic_write_json
 
-        saved, observed_at = _read_cached_catalog(path)
+        saved, observed_at = await asyncio.to_thread(_read_cached_catalog, path)
         if saved and observed_at is not None:
             return saved["catalog"], observed_at
         # Reuse an injected transport for tests, but construct the public request
@@ -333,7 +365,7 @@ class ModelDiscoveryService:
                 if response.status_code == 304 and saved:
                     observed_at = datetime.now(timezone.utc)
                     saved["fetched_at"] = observed_at.isoformat()
-                    atomic_write_json(path, saved, indent=None)
+                    await asyncio.to_thread(atomic_write_json, path, saved, indent=None)
                     return saved["catalog"], observed_at
                 response.raise_for_status()
                 pieces, size = [], 0
@@ -342,11 +374,12 @@ class ModelDiscoveryService:
                     if size > 32 * 1024 * 1024:
                         raise ValueError("models.dev catalog exceeds the 32 MiB input bound")
                     pieces.append(piece)
-                catalog = json.loads(b"".join(pieces))
+                catalog = await asyncio.to_thread(json.loads, b"".join(pieces))
                 if not isinstance(catalog, dict):
                     raise ValueError("Invalid models.dev catalog")
                 observed_at = datetime.now(timezone.utc)
-                atomic_write_json(path, {"fetched_at": observed_at.isoformat(), "etag": response.headers.get("etag"), "catalog": catalog}, indent=None)
+                await asyncio.to_thread(atomic_write_json, path,
+                    {"fetched_at": observed_at.isoformat(), "etag": response.headers.get("etag"), "catalog": catalog}, indent=None)
                 return catalog, observed_at
             finally:
                 await response.aclose()
@@ -382,7 +415,6 @@ class ModelDiscoveryService:
                        default_headers: dict | None = None, query_params: dict | None = None,
                        detail_models: frozenset[str] | None = None,
                        refresh_deadline: float | None = None) -> list[ModelProfile]:
-        from mana_agent.config.user_config import save_model_cache
         from mana_agent.config.inference_provider import resolve_inference_connection
         from mana_agent.config.settings import Settings
         from mana_agent.config.provider_registry import PROVIDERS
@@ -393,16 +425,28 @@ class ModelDiscoveryService:
             query_params = connection.query_params if query_params is None else query_params
         headers, query = default_headers, query_params
         binding = self._connection_binding(provider, base_url, api_key, headers, query)
-        public_catalog = asyncio.create_task(self._public_catalog_for_refresh(refresh_deadline))
+        public_catalog = (asyncio.create_task(self._public_catalog_for_refresh(refresh_deadline))
+                          if public_catalog_applies(provider, base_url) else None)
         try:
             records = await self.fetch_records(provider=provider, base_url=base_url, api_key=api_key, timeout_seconds=timeout_seconds,
                 default_headers=headers, query_params=query, detail_models=detail_models)
-            catalog, catalog_observed_at = await public_catalog
+            catalog, catalog_observed_at = await public_catalog if public_catalog is not None else ({}, None)
         finally:
-            if not public_catalog.done():
+            if public_catalog is not None:
                 public_catalog.cancel()
-            await asyncio.gather(public_catalog, return_exceptions=True)
+                await asyncio.gather(public_catalog, return_exceptions=True)
+        return await asyncio.to_thread(self._cache_discovered_models, provider, base_url,
+            binding, records, detail_models, catalog, catalog_observed_at)
+
+    def _cache_discovered_models(
+        self, provider: str, base_url: str, binding: str, records: list[dict[str, Any]],
+        detail_models: frozenset[str] | None, catalog: dict[str, Any] | None, catalog_observed_at: datetime | None,
+    ) -> list[ModelProfile]:
+        from mana_agent.config.provider_registry import PROVIDERS
+        from mana_agent.config.user_config import save_model_cache
         from mana_agent.utils.redaction import redact_secrets
+
+        public_applicable = public_catalog_applies(provider, base_url)
         records = [{**redact_secrets(record), "id": record["id"]} for record in records]
         selected = [record for record in records if detail_models is None or record["id"] in detail_models]
         for record in records:
@@ -426,27 +470,44 @@ class ModelDiscoveryService:
                     facts = {name: fact.model_copy(update={"observed_at": catalog_observed_at, "expires_at": catalog_observed_at + timedelta(days=1)}) for name, fact in facts.items()}
                 profile = self.registry.merge(profile, facts)
             profile.endpoint = base_url
-            if isinstance(record.get("pricing"), dict):
-                now = datetime.now(timezone.utc)
-                pricing_data = record["pricing"]
-                try:
-                    input_cost = float(pricing_data.get("prompt", 0) or 0) * 1_000_000
-                    output_cost = float(pricing_data.get("completion", 0) or 0) * 1_000_000
-                    profile.metadata["catalog_pricing"] = {"input": input_cost, "output": output_cost}
-                    profile.metadata["catalog_pricing_expires_at"] = (now + timedelta(days=1)).isoformat()
-                except (ValueError, TypeError):
-                    pass
-            elif isinstance(external, dict) and isinstance(external.get("cost"), dict):
-                observed = catalog_observed_at or datetime.now(timezone.utc)
-                profile.metadata["catalog_pricing"] = external["cost"]
+            now = datetime.now(timezone.utc)
+            prices = _unit_prices(record.get("pricing"), {"input": "input_per_million", "output": "output_per_million",
+                "cache_read": "cached_input_per_million", "reasoning": "reasoning_per_million"})
+            if provider == "openrouter" and base_url.rstrip("/") == PROVIDERS.get(provider).default_base_url:
+                prices.update(_unit_prices(record.get("pricing"), {"input": "prompt", "output": "completion",
+                    "cache_read": "input_cache_read", "reasoning": "internal_reasoning"}, scale=1_000_000))
+            public_prices = (_unit_prices(external.get("cost"), {name: name for name in ("input", "output", "cache_read", "reasoning")})
+                             if isinstance(external, dict) else {})
+            from_public = public_prices.keys() - prices.keys()
+            if prices or public_prices:
+                observed = catalog_observed_at if from_public and catalog_observed_at is not None else now
+                profile.metadata["catalog_pricing"] = {**public_prices, **prices}
                 profile.metadata["catalog_pricing_expires_at"] = (observed + timedelta(days=1)).isoformat()
-            elif catalog is not None:
-                profile.metadata.pop("catalog_pricing", None)
-                profile.metadata.pop("catalog_pricing_expires_at", None)
+                profile.metadata["catalog_pricing_source"] = "provider" if prices else "models.dev"
+            elif catalog is not None or profile.metadata.get("catalog_pricing_source") != "models.dev":
+                for key in ("catalog_pricing", "catalog_pricing_expires_at", "catalog_pricing_source"):
+                    profile.metadata.pop(key, None)
             profile.metadata["availability_endpoint"] = base_url
+            profile.metadata["provider_catalog_observed_at"] = now.isoformat()
+            profile.metadata["public_catalog_applicable"] = public_applicable
+            if public_applicable and catalog is not None:
+                profile.metadata["public_catalog_observed_at"] = (catalog_observed_at or now).isoformat()
             profile.metadata.setdefault("available", True)
             self.registry.register(profile)
             profiles.append(profile)
+        for model in (detail_models or frozenset()) - {record["id"] for record in selected}:
+            # A successful catalog response can omit a previously selected
+            # model. Withdraw catalog facts until it is observed again.
+            prior = self.registry.get(provider, model, binding)
+            missing = ModelProfile(provider=provider, model_id=model, endpoint=base_url, configuration_fingerprint=binding)
+            if prior is not None:
+                for name, facts in prior.observations.items():
+                    sources = {fact.source for fact in facts} & {"provider", "models.dev"}
+                    missing.observations[name] = [fact for fact in facts if fact.source not in sources]
+                    missing.observations[name].extend(observation(None, source=source, scope=binding,
+                        method="omitted_in_refreshed_metadata") for source in sorted(sources))
+            missing.metadata["provider_catalog_observed_at"] = datetime.now(timezone.utc).isoformat()
+            self.registry.register(missing)
         self.registry.save()
         return profiles
 

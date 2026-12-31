@@ -65,11 +65,10 @@ def resolve_inference_connection(
     ).strip().lower()
     definition = PROVIDERS.get(provider_id)
     canonical_provider = definition.id
+    key_env, base_env = provider_credential_env_names(canonical_provider)
+    api_key = str(getattr(settings, key_env.lower(), "") or "")
+    base_url = str(getattr(settings, base_env.lower(), "") or definition.default_base_url)
     if canonical_provider == "openrouter":
-        api_key = str(getattr(settings, "openrouter_api_key", "") or "")
-        base_url = str(
-            getattr(settings, "openrouter_base_url", "") or definition.default_base_url
-        )
         headers = {
             key: value
             for key, value in {
@@ -78,35 +77,15 @@ def resolve_inference_connection(
             }.items()
             if value
         }
-    elif canonical_provider == "nvidia":
-        api_key = str(getattr(settings, "nvidia_api_key", "") or "")
-        base_url = str(
-            getattr(settings, "nvidia_base_url", "") or definition.default_base_url
-        )
-        headers = dict(definition.default_headers)
-    elif canonical_provider == "anthropic":
-        api_key = str(getattr(settings, "anthropic_api_key", "") or "")
-        base_url = str(
-            getattr(settings, "anthropic_base_url", "") or definition.default_base_url
-        )
-        headers = dict(definition.default_headers)
-    elif canonical_provider == "xai":
-        api_key = str(getattr(settings, "xai_api_key", "") or "")
-        base_url = str(
-            getattr(settings, "xai_base_url", "") or definition.default_base_url
-        )
-        headers = dict(definition.default_headers)
     else:
-        api_key = str(getattr(settings, "openai_api_key", "") or "")
-        base_url = str(
-            getattr(settings, "openai_base_url", "") or definition.default_base_url
-        )
         headers = dict(definition.default_headers)
     if require_api_key and not api_key:
         raise ProviderConfigurationError(
             f"{definition.display_name} authentication is not configured. "
             f"Set {definition.api_key_env}."
         )
+    if require_api_key and not base_url:
+        raise ProviderConfigurationError(f"Set an API base URL for {definition.display_name}.")
     return InferenceConnection(
         provider=canonical_provider,
         display_name=definition.display_name,

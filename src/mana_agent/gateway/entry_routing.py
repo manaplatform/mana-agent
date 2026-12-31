@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from functools import cache
 from threading import Event, Lock
 from typing import Annotated, Any, Callable, Literal, Mapping, Sequence, get_args
 
@@ -14,11 +15,13 @@ from pydantic import (
     BaseModel, ConfigDict, Field, StringConstraints, ValidationError, ValidationInfo, field_validator, model_validator,
 )
 from pydantic_core import PydanticCustomError
-from mana_agent.agent.mode import CodingWorkflowDecision
+from mana_agent.agent.mode import CODING_WORKFLOW_REASON_LIMIT, CodingWorkflowDecision
 from mana_agent.context_cost.accounting import ModelContextLimitError
 from mana_agent.context_cost.models import ContextBudgetExceeded
 from mana_agent.evals.ids import stable_hash
 from mana_agent.evals.recorder import record_current
+from mana_agent.gateway.entry_confidence import CalibrationArtifact, CalibrationBinding
+from mana_agent.llm.types import DecisionResponseEvidence
 from mana_agent.media.models import MediaOperationDecision
 from mana_agent.server.models import ServerActionKind
 from mana_agent.batch.policy import TaskExecutionPolicy
@@ -62,9 +65,38 @@ RequiredSource = Literal[
 REQUIRED_SOURCES: set[str] = set(get_args(RequiredSource))
 TOOL_SOURCES = REQUIRED_SOURCES - {"internal_knowledge", "none"}
 _REQUIRED_SOURCES_ERROR = "entry_route_required_sources"
+_CODING_WORKFLOW_ERROR = "entry_route_coding_workflow"
 _REQUIRED_SOURCES_CORRECTION = (
     'Provide a nonempty top-level required_sources array using required_source_rules for your selected route. '
     'Use ["none"] for tool-free routes and explicit source identifiers for executable routes.'
+)
+_CODING_WORKFLOW_SHAPE = (
+    "For route=coding, put mode (auto or debug), objective, investigation_scope, expected_result, "
+    "risk_and_uncertainty, verification_requirements (a list of criteria) and requested_effect (read or write) "
+    "only inside the nested coding_workflow object. Summarize the task in objective. "
+    "Keep route, confidence, reason, required_sources, source_message_ids, and runtime_capability_change "
+    "at the top level. Use a separate reason inside coding_workflow. "
+    "Set runtime_capability_change to true for changes to production capabilities and false otherwise. "
+    f"Write coding_workflow.reason as one short sentence of at most {CODING_WORKFLOW_REASON_LIMIT} characters. "
+    "Use the actual request and observed user message IDs. Example of the complete decision arguments\n"
+    """{
+  "route": "coding",
+  "confidence": 0.95,
+  "reason": "The user requested a repository repair.",
+  "required_sources": ["repository"],
+  "source_message_ids": ["<current user_message_id>"],
+  "runtime_capability_change": false,
+  "coding_workflow": {
+    "mode": "debug",
+    "objective": "Fix the parser failure.",
+    "reason": "The user reported a failing input.",
+    "investigation_scope": "The parser and its callers.",
+    "expected_result": "The reported input parses successfully.",
+    "risk_and_uncertainty": "The failing branch is unknown.",
+    "verification_requirements": ["Replay the failing input."],
+    "requested_effect": "write"
+  }
+}"""
 )
 
 
@@ -146,6 +178,7 @@ class EntryRouteContext:
 @dataclass(frozen=True, slots=True)
 class EntryRoutingDecision:
     route: EntryRouteName
+    # Raw model-reported confidence. Older decisions retain this field as-is.
     confidence: float
     reason: str
     required_sources: tuple[RequiredSource, ...]
@@ -174,6 +207,9 @@ class EntryRoutingDecision:
     response_kind: Literal["task", "status", "clarification"] = "task"
     public_summary: str = ""
     context_request: dict[str, Any] = field(default_factory=dict)
+    calibrated_confidence: float | None = None
+    confidence_status: Literal["unassessed", "uncalibrated", "uncertain", "calibrated"] = "unassessed"
+    calibration_digest: str = ""
 
     def __post_init__(self) -> None:
         if isinstance(self.coding_workflow, dict):
@@ -301,7 +337,8 @@ class EntryRoutingOutput(_StrictRoutingOutput):
     )
     coding_workflow: CodingWorkflowDecision | None = Field(
         default=None,
-        description="AUTO or DEBUG workflow details. Set runtime_capability_change at the decision root.",
+        description="Required for route=coding. Put mode, objective and all workflow details inside this object. "
+                    "Set runtime_capability_change at the decision root. Use null for other routes.",
     )
     execution_policy: TaskExecutionPolicy = Field(default_factory=TaskExecutionPolicy)
     resolved_request: str = ""
@@ -316,8 +353,11 @@ class EntryRoutingOutput(_StrictRoutingOutput):
     @classmethod
     def validate_media_route(cls, value: Any, info: ValidationInfo) -> Any:
         route = info.data.get("route")
-        if route == "media" and value is None:
+        # Models often emit {} for an unused nullable object. That is absence, not a media operation.
+        if route == "media" and value in (None, {}):
             raise PydanticCustomError("entry_route_media_request", "Provide a complete media_request for route=media.")
+        if route != "media" and value == {}:
+            return None
         if route is not None and route != "media" and value is not None:
             raise PydanticCustomError("entry_route_media_request", "Use null for media_request when route is not media.")
         return value
@@ -674,10 +714,8 @@ Examples:
 - “What can you do?” -> conversation, ["none"].
 - “check what is this?” (attached image) -> conversation, ["none"].
 - “Change this function and run its tests” -> coding, ["repository"], coding_workflow.mode=auto.
-- Every coding route requires coding_workflow with mode (auto or debug), objective, reason,
-  investigation_scope, expected_result, risk_and_uncertainty, verification_requirements
-  (a list of criteria), and requested_effect (read or write). The objective summarizes the task.
-  Set top-level runtime_capability_change beside coding_workflow: true for production capability changes, false otherwise.
+- """ + _CODING_WORKFLOW_SHAPE + """
+  Set top-level runtime_capability_change beside coding_workflow.
   Once you can select the coding workflow, route it as a task and let the workflow evaluate any
   missing implementation details. Leave clarification_question empty on a coding route. Use
   debug with read for diagnosis alone and debug with write for a requested repair. Set
@@ -728,7 +766,8 @@ def _routing_correction(validation_error: str, *, code: str = "") -> str:
         return ("Return a complete routing decision with a nonblank top-level reason explaining "
                 "why the selected route fits the request.")
     if "coding workflow" in validation_error:
-        return ("Return a complete coding_workflow for a coding route and cite the current observed "
+        return (f"{_CODING_WORKFLOW_SHAPE} Return a complete coding_workflow for a coding route "
+                "and cite the current observed "
                 "user message ID and any earlier user authorization. Use null on non-coding routes. "
                 "Use response_kind=task and an empty clarification_question on a coding route. "
                 "Do not select PLAN or infer permission from an assistant message.")
@@ -866,6 +905,11 @@ def resolve_observed_message_ids(
 
 
 
+@cache
+def entry_routing_contract() -> str:
+    return stable_hash({"prompt": ENTRY_ROUTER_PROMPT, "schema": EntryRoutingOutput.model_json_schema()})
+
+
 class EntryRouter:
     """Obtain and validate the single entry decision for one gateway turn."""
 
@@ -876,11 +920,44 @@ class EntryRouter:
         registry: EntryRouteRegistry,
         compactor: Any | None = None,
         decisions_client: Any | None = None,
+        calibration: CalibrationArtifact | None = None,
     ) -> None:
         self.llm = llm
         self.registry = registry
         self.compactor = compactor
         self.decisions_client = decisions_client
+        self.calibration = calibration
+
+    def _assess_confidence(
+        self, decision: EntryRoutingDecision, evidence: DecisionResponseEvidence | None, started: float,
+    ) -> EntryRoutingDecision:
+        binding = (
+            CalibrationBinding.from_response(evidence, entry_routing_contract())
+            if evidence is not None and not decision.context_request else None
+        )
+        profile = self.calibration.lookup(binding) if self.calibration is not None and binding is not None else None
+        if profile is None:
+            assessed = replace(decision, confidence_status="uncalibrated")
+        else:
+            calibrated = profile.curve.predict(decision.confidence)
+            assessed = replace(
+                decision, calibrated_confidence=calibrated, calibration_digest=profile.evaluation_digest,
+                confidence_status="uncertain" if calibrated < profile.uncertainty_threshold else "calibrated",
+            )
+        record_current("entry_routing.confidence", {
+            "binding": binding.model_dump() if binding is not None else None,
+            "route": decision.route,
+            "required_sources": list(decision.required_sources),
+            "workflow_mode": decision.coding_workflow.mode if decision.coding_workflow else None,
+            "requested_effect": decision.coding_workflow.requested_effect if decision.coding_workflow else None,
+            "response_kind": decision.response_kind,
+            "raw_confidence": decision.confidence,
+            "calibrated_confidence": assessed.calibrated_confidence,
+            "confidence_status": assessed.confidence_status,
+            "calibration_digest": assessed.calibration_digest,
+            "decision_latency_seconds": time.perf_counter() - started,
+        })
+        return assessed
 
     def route(
         self,
@@ -1054,6 +1131,7 @@ class EntryRouter:
                         }
                         try:
                             validated_dec = self._validate(decisions_payload, context=context)
+                            validated_dec = self._assess_confidence(validated_dec, None, started)
                             record_current(
                                 "model.decision",
                                 {
@@ -1075,10 +1153,12 @@ class EntryRouter:
                 SystemMessage(content=ENTRY_ROUTER_PROMPT),
                 UserMessage(content=json.dumps(payload, ensure_ascii=False, sort_keys=True)),
             ]
+            accepted: list[DecisionResponseEvidence] = []
             response, decision_payload = _invoke_routing_model(
                 self.llm,
                 messages,
                 control=control,
+                on_decision_accepted=accepted.append,
             )
             decision_payload = _coerce_routing_output(response)
             try:
@@ -1092,6 +1172,8 @@ class EntryRouter:
                 previous = decision_payload
                 if validation_error.code == _REQUIRED_SOURCES_ERROR:
                     previous = {"route": validation_error.details["route"]}
+                elif validation_error.code == _CODING_WORKFLOW_ERROR:
+                    previous = {"route": "coding"}
                 repair_payload = {
                     **payload,
                     "previous_invalid_decision": previous,
@@ -1117,6 +1199,9 @@ class EntryRouter:
                         and decision_payload.get("route") != "coding"):
                     raise EntryRoutingError("The coding workflow correction did not return a coding decision")
                 decision = self._validate(decision_payload, context=context)
+                # Its correction prompt is a different decision condition.
+                accepted.clear()
+            decision = self._assess_confidence(decision, accepted[-1] if accepted else None, started)
             record_current(
                 "model.decision",
                 {
@@ -1579,7 +1664,13 @@ def validate_coding_workflow(
     try:
         decision = CodingWorkflowDecision.model_validate(value)
     except ValidationError as exc:
-        raise EntryRoutingError("A coding workflow requires a complete AUTO or DEBUG decision") from exc
+        from mana_agent.llm.errors import describe_decision_validation
+
+        detail = describe_decision_validation(exc, CodingWorkflowDecision.model_json_schema())
+        raise EntryRoutingError(
+            f"A coding workflow requires a complete AUTO or DEBUG decision. {detail}",
+            code=_CODING_WORKFLOW_ERROR,
+        ) from exc
     if context is None or not context.user_message_id or context.user_message_id not in source_message_ids:
         raise EntryRoutingError("A coding workflow must cite the current user message")
     user_ids = {context.user_message_id}
@@ -1618,27 +1709,31 @@ def _routing_failure_reason(exc: BaseException) -> str:
 
 def _invoke_routing_model(
     llm: Any, messages: list[Any], *, control: EntryRoutingControl | None = None,
+    on_decision_accepted: Callable[[DecisionResponseEvidence], None] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     from copy import copy
     from mana_agent.llm.engine import NativeLLMEngine
     from mana_agent.llm.errors import InferenceCancelledError, InferenceTimeoutError
 
     if isinstance(llm, NativeLLMEngine):
+        # Keep the selected connection consistent until its response is observed.
+        llm = copy(llm)
         options = {}
         if control is not None:
             remaining = control.remaining()
             options = {"decision_timeout": remaining, "decision_cancel": control.cancelled}
-            llm = copy(llm)
             llm.timeout = min(llm.timeout, remaining)
         try:
             response = llm.decide_sync(
                 messages, EntryRoutingOutput, complex_schema=True, repair_decision=True,
+                on_decision_accepted=on_decision_accepted,
                 correction_hint=(
                     f"{_REQUIRED_SOURCES_CORRECTION} "
-                    "For a coding route, explicitly set runtime_capability_change at the top level beside "
-                    "coding_workflow. Use true for changes to production capabilities and false otherwise. "
+                    "Explicitly set runtime_capability_change at the top level beside coding_workflow "
+                    "for a coding route. "
                     "Set media_request to null unless route=media. Image and video generation require prompt, "
-                    "voice generation requires text, and generation status or cancellation requires generation_id."
+                    "voice generation requires text, and generation status or cancellation requires generation_id.\n"
+                    f"{_CODING_WORKFLOW_SHAPE}"
                 ),
                 **options,
             )

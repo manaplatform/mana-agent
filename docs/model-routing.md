@@ -1,12 +1,11 @@
 # Evidence-based model routing
 
-Mana-Agent selects inference models through the existing `mana_agent.model_routing.ModelRouter`. `GatewayRoutingAuthority` owns that router for CLI, TUI, API, Desktop, protocol, automation, and Codex execution. It adds task/session/workspace identity, persists every request/decision pair to `~/.mana/routing/decisions.jsonl`, and emits routing lifecycle events. Logical model levels and explicitly configured role models remain profile hints only. A missing, invalid, or unpersistable decision stops execution; there is no default-model bypass.
+Mana-Agent selects inference models through the existing `mana_agent.model_routing.ModelRouter`. `GatewayRoutingAuthority` owns that router for CLI, TUI, API, Desktop, protocol, automation, and Codex execution. It correlates task and session identities with execution receipts and writes allowlisted routing evidence to `~/.mana/routing/telemetry.sqlite3`. Logical model levels and explicitly configured role models remain profile hints only. A missing, invalid, or unpersistable decision stops execution; there is no default-model bypass.
 
 Spirit is resolved before this router runs and is bound to the selected
 provider/model afterward. Curious, bold, and calm are identity, not routing
 signals: they are not added to scoring, cost, risk, latency, or capability
-evaluation. Model changes therefore do not change Mana identity. Durable
-routing records store `spirit_id` and `spirit_version` only.
+evaluation. The gateway keeps the live Spirit binding and stores its ID and version for diagnostics.
 
 ## Request and profiles
 
@@ -22,7 +21,7 @@ The explicitly configured Main model receives this set with the task constraints
 and chooses a candidate, mode, and any verifier. The decision is schema validated
 and checked against the offered IDs, authorization, isolation, and total spend.
 A malformed result, an unavailable candidate, or expired evidence stops the
-operation. The router records the Main model's confidence and selection reason.
+operation. The runtime keeps the Main model’s confidence and selection reason with its live decision. Routing telemetry stores confidence and controlled reason codes.
 
 Routing modes are `single`, `single_with_verification`, `multi_agent`,
 `parallel_candidates`, and `multi_agent_with_parallel_candidates`. The request
@@ -31,8 +30,7 @@ startup uses a schema with the selected model ID, reason, and confidence. When a
 mode is available, the schema reserves that field for a parallel selection and
 requires an empty list for the other modes. A verifier must be independent of the
 selected implementation candidates. A provider circuit
-breaker still prevents repeated calls to an unhealthy provider. The selected
-configuration and budgets are recorded with its request, decision, and task IDs.
+breaker still prevents repeated calls to an unhealthy provider. The journal records the selected provider and model, execution mode, policy version, and request, decision, and task IDs.
 
 ## Budgets
 
@@ -51,7 +49,21 @@ The verifier receives normalized diffs, check outcomes, diagnostics, changed fil
 
 ## Outcome evidence and diagnostics
 
-`RoutingHistory` is an interface with in-memory and append-only JSONL implementations. Records contain model/configuration metadata, task/repository categories, score/reason, usage/cost/latency, failures/retries, verification and acceptance, and competition outcome—never prompts, source code, credentials, or raw secrets. Evidence retention is configurable.
+The gateway extends `RoutingHistory` with an indexed SQLite journal. Each entry records the eligible set, rejected model IDs and reason codes, selected action, routing policy revision, task context, and the probability of selection when the gateway knows it. The router still uses the legacy `outcomes.jsonl` reliability history. Old `decisions.jsonl` files are outside the P3 export and remain on disk. New records exclude request text, source snippets, provider payloads, free-form reasons, configuration secrets, and private reasoning.
+
+Supervisor settlement attaches task, attempt, escrow result and verification identifiers. Native provider evidence is attributed by task, attempt, provider and model. Missing provider usage, failures, retries, billed cost, or qualifying verification stays unknown. Structural completion alone cannot earn a correctness reward. The journal deduplicates writes by attempt and result ID and adopts a qualifying recheck of the same escrow result without counting another execution.
+
+## Contextual policy modes
+
+`MANA_ROUTING_LEARNING` defaults to `{"mode":"disabled"}`. Shadow mode loads a frozen local policy and records a recommendation against the admitted candidate set. It uses the existing selection for execution and makes no inference request of its own. The deterministic baseline, LinUCB and contextual Thompson sampling share that evidence contract. The live runtime performs no training or replay.
+
+Canary and active require an explicit activation ID, exact approved artifact digest, observed-data qualification, and allowlists for task categories, providers and models. Canary also needs a nonzero rollout in basis points. Assignment is stable by session by default and can use task identity. Applied decisions retain the active policy version, cohort, selection probability and recommendation. Gateway admission reruns the existing capability, context, latency, circuit, confidence and budget checks for a learned selection.
+
+The current live entry point is a fresh low-risk compound research child in the repository or search lane. The parent’s selected workflow, existing verifier, explicit model pins and active task assignments retain their authority. The gateway gives learned child assignments their own model clients. Model-directed routing decisions and required Batch execution retain their existing models. The provider registry and authorized context and spend limits still govern each call.
+
+Rollback latches the activation in the journal when the guard observes a qualifying regression, invalid admission, authorization violation, or invalid policy evidence. The next decision uses the existing safe baseline. The journal checks rollback and commits admission in the same database transaction. In-flight tasks keep their model, lease, and checkpoints.
+
+See the [P3 implementation and pending qualification](evals/p3-routing.md).
 
 Run `mana-agent doctor --only routing/models --json` to inspect enforcement, candidate validity and availability, static/bypass diagnostics, circuit state, decision/evidence persistence, budgets, task/concurrency limits, independent-verifier availability, and managed-worktree competition support.
 

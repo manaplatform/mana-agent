@@ -350,3 +350,65 @@ def test_configuration_app_keeps_manual_selection_without_invented_options() -> 
     app = ManaConfigurationApp(draft=draft)
     assert app.draft.values["OPENAI_CHAT_MODEL"] == "operator-model"
 
+
+
+@pytest.mark.parametrize("previous_provider", ["openai", "custom"])
+def test_configuration_app_saves_switch_to_xai(
+    isolated_xai_config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    previous_provider: str,
+) -> None:
+    import asyncio
+
+    from textual.widgets import Input, Select
+
+    from mana_agent.tui.configuration_app import ManaConfigurationApp
+
+    async def no_discovery(_service, **_request):
+        return {"diagnostics": {}, "refresh_at": None}
+
+    monkeypatch.setattr("mana_agent.tui.configuration_app.inspect_selected_models", no_discovery)
+    user_config.save_effective_user_config(
+        {
+            "MANA_AI_PROVIDER": previous_provider,
+            "MANA_CONFIGURED_PROVIDERS": [previous_provider],
+            "OPENAI_API_KEY": "previous-test-key",
+            "OPENAI_BASE_URL": "https://previous.example.test/v1",
+            "OPENAI_CHAT_MODEL": "previous-model",
+            "MANA_SEARCH_ENABLE_WEB": False,
+            "MANA_SEARCH_ENABLE_GITHUB": False,
+            "media": {"image": {"enabled": False, "provider": previous_provider, "model": "previous-image"}},
+            "live": {"enabled": False, "realtime_model": "previous-live"},
+        },
+        merge=False,
+    )
+    user_config.save_model_cache(
+        "xai",
+        "https://api.x.ai/v1",
+        parse_openai_compatible_model_records({"data": [{"id": "grok-4"}]}, provider="xai"),
+    )
+    app = ManaConfigurationApp()
+    errors: list[str] = []
+    monkeypatch.setattr(app, "notify", lambda message, **_kwargs: errors.append(str(message)))
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            app.query_one("#provider-select", Select).value = "xai"
+            await pilot.pause()
+            assert app.draft.values["media"]["image"]["provider"] == "xai"
+            assert app.draft.original["media"]["image"]["provider"] == previous_provider
+            assert app.draft.original["live"]["realtime_model"] == "previous-live"
+
+            app.query_one("#provider-api-key", Input).value = "xai-test-key"
+            app.query_one("#high-model", Select).value = "grok-4"
+            await pilot.pause()
+            app.action_save()
+            assert errors == []
+            assert app.saved
+
+    asyncio.run(run())
+    saved = user_config.load_user_config()
+    assert saved["MANA_AI_PROVIDER"] == "xai"
+    assert saved["MANA_PRIMARY_MODEL"] == "xai/grok-4"
+    assert saved["media"]["image"]["provider"] == "xai"
+    assert user_config.load_user_secrets()["XAI_API_KEY"] == "xai-test-key"

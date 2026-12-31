@@ -16,6 +16,7 @@ from mana_agent.services.activity_context import activity_turn, emit_activity, r
 
 import asyncio
 from contextlib import nullcontext
+from copy import copy
 import getpass
 import inspect
 import json
@@ -28,6 +29,7 @@ import uuid
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from time import perf_counter
 from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 
@@ -69,11 +71,11 @@ from mana_agent.gateway.lane_coordinator import (
     LaneCoordinatorError,
     LaneReservation,
 )
-from mana_agent.gateway.lanes import ACTIVE_LANE_STATES, LaneId, LaneTaskState, select_lane
+from mana_agent.gateway.lanes import ACTIVE_LANE_STATES, LaneId, LaneTaskState, configured_lane_contracts, select_lane
 from mana_agent.context_cost.accounting import ModelContextLimitError, TokenEstimationRequest
 from mana_agent.context_cost.models import ContextBudgetExceeded
 from mana_agent.context_cost.profiles import ModelIdentity
-from mana_agent.gateway.routing import GatewayRoutingError
+from mana_agent.gateway.routing import GatewayRoutingAuthority, GatewayRoutingError
 from mana_agent.gateway.artifact_routing import (
     artifact_handler_availability,
     artifact_routing_evidence,
@@ -1154,6 +1156,7 @@ class AgentChatGateway:
         entry_router: EntryRouter | None = None,
         entry_route_registry: EntryRouteRegistry | None = None,
     ) -> None:
+        starting = perf_counter()
         self.root = Path(root).expanduser().resolve()
         from mana_agent.human_inbox import default_human_inbox_service
         from mana_agent.human_inbox.notifications import ChatHistoryNotificationAdapter
@@ -1298,8 +1301,31 @@ class AgentChatGateway:
             raise
         self._chat_service = self._stack.chat_service
         self._coding_agent = self._stack.coding_agent
+        from mana_agent.config.agent_broadcast import load_agent_broadcast_config
+        from mana_agent.multi_agent.core.types import AgentRole
         from mana_agent.multi_agent.registry.agent_registry import AgentRegistry
-        self._execution_registry = AgentRegistry(default_main_agent_id="main")
+        from mana_agent.multi_agent.runtime.coding_pool import CodingPool
+        self._team_profile = load_agent_broadcast_config(self.settings)
+        self._execution_registry = AgentRegistry(
+            default_main_agent_id="main", max_active_agents=self._team_profile.registry_capacity(),
+            default_role_agent_ids={AgentRole.CODING: "coding-1", AgentRole.TOOL: "tools-1"},
+        )
+        self._coding_pool = (
+            CodingPool(self._execution_registry, config=self._team_profile)
+            if self._team_profile.adaptive_multi_agent_enabled else None
+        )
+        self._native_tool_workers = None
+        self._native_model_admission = None
+        if self._team_profile.adaptive_multi_agent_enabled:
+            from mana_agent.coding.scheduler import NativeToolWorkers
+            from mana_agent.llm.admission import ModelAdmission
+
+            self._native_tool_workers = NativeToolWorkers(
+                min(self._team_profile.executor_workers, self._team_profile.max_concurrent_tools),
+            )
+            self._native_model_admission = ModelAdmission(
+                self._team_profile.max_concurrent_model_calls, self.config.lane_provider_limits,
+            )
         self._tools_orchestrator = self._stack.tools_orchestrator
         self.execution_manager = self._stack.execution_manager
         self.routing_authority = self._stack.routing_authority
@@ -1335,13 +1361,23 @@ class AgentChatGateway:
 
         self._lane_coordinator = LaneCoordinator(
             self.root,
-            contracts=self.config.lane_overrides,
+            contracts=configured_lane_contracts(self.config.lane_overrides, team_profile=self._team_profile),
             event_sink=self._event_sink,
             global_worker_limit=self.config.lane_global_worker_limit,
             provider_limits=self.config.lane_provider_limits,
             session_token_budget=self.config.lane_session_token_budget,
             global_token_budget=self.config.lane_global_token_budget,
         )
+        self._broadcast_hub = None
+        if self._team_profile.broadcast_enabled:
+            from mana_agent.multi_agent.communication.broadcast import hub_for
+
+            board_store = self._lane_coordinator.taskboard.store
+            self._broadcast_hub = hub_for(board_store.root, db=board_store.db)
+            self._broadcast_hub.recover()
+        if isinstance(self.routing_authority, GatewayRoutingAuthority):
+            self._lane_coordinator.execution_supervisor.routing_observer = self.routing_authority.observe_execution
+            self._lane_coordinator.routing_denial_observer = self._observe_routing_denial
         self.fleet_config = FleetConfig.from_settings(self.settings)
         self.fleet_store = FleetStore(self.fleet_config.root)
         self.fleet_registry = FleetRegistry(self.fleet_store, self.fleet_config)
@@ -1360,10 +1396,15 @@ class AgentChatGateway:
         route_llm = getattr(
             getattr(self.get_ask_service(), "entry_router", None), "llm", None
         )
-        self._entry_router = entry_router or EntryRouter(
-            llm=route_llm or agent_decision_llm(self.get_ask_service()),
-            registry=self._entry_route_registry,
-        )
+        if entry_router is None:
+            from mana_agent.gateway.entry_confidence import CalibrationArtifact
+
+            entry_router = EntryRouter(
+                llm=route_llm or agent_decision_llm(self.get_ask_service()),
+                registry=self._entry_route_registry,
+                calibration=CalibrationArtifact.load(mana_home() / "entry-routing-calibration.json"),
+            )
+        self._entry_router = entry_router
         self._stack.context_cost_governor.set_task_budget_reconciler(
             self._recalculate_active_lane_budget
         )
@@ -1377,8 +1418,14 @@ class AgentChatGateway:
             self._dispatch_resumed_transactional_action
         )
         from mana_agent.gateway.mode_workflow import ModeWorkflow
+        from mana_agent.llm.engine import NativeLLMEngine
 
-        self.mode_workflow = ModeWorkflow(self)
+        # Turn routing rebinds the conversational clients to the execution
+        # role. Retain the Main assignment before those per-turn changes.
+        main_model = agent_decision_llm(self.get_ask_service())
+        if isinstance(main_model, NativeLLMEngine):
+            main_model = copy(main_model)
+        self.mode_workflow = ModeWorkflow(self, main_model=lambda: main_model)
         self._recover_queued_transactional_action_dispatches()
         from mana_agent.config.autonomous_config import AutonomousExecutionConfig
         from mana_agent.execution.autonomous_controller import AutonomousExecutionController
@@ -1442,6 +1489,7 @@ class AgentChatGateway:
             self.human_inbox_service.reconcile()
         except Exception:
             logger.exception("chat gateway human inbox reconciliation failed")
+        self._startup_duration_ms = round((perf_counter() - starting) * 1000)
 
     # ------------------------------------------------------------------
     # Typed media gateway operations
@@ -4882,12 +4930,12 @@ class AgentChatGateway:
                 elif action == "pause":
                     payload = self.pause_task(task_id)
                 elif action == "resume":
-                    payload = self.resume_task(task_id)
+                    payload = self.resume_task(task_id, session_id=session_id)
                 elif action == "retry":
                     payload = self.retry_task_control(task_id, session_id=session_id)
                 else:
                     payload = self.replan_task_control(task_id, session_id=session_id)
-            except LaneCoordinatorError as exc:
+            except (LaneCoordinatorError, PermissionError) as exc:
                 return f"Gateway task control failed: {exc}"
             return json.dumps(payload, indent=2, default=str)
         # Reserved verbs are not task IDs. Operators often type /task create or
@@ -5056,6 +5104,8 @@ class AgentChatGateway:
             {"source": source, "session_id": session_id},
         )
         self.close_session(session_id=session_id)
+        if self._native_tool_workers is not None:
+            self._native_tool_workers.shutdown()
         self._emit_lifecycle_event(
             "runtime.shutdown.completed",
             "Runtime shutdown completed",
@@ -5076,6 +5126,12 @@ class AgentChatGateway:
 
     def inspect_task(self, task_id: str) -> dict[str, Any]:
         diagnostics = self._lane_coordinator.scheduling_diagnostics(task_id)
+        if self._native_model_admission is not None and self._native_tool_workers is not None:
+            diagnostics["native_gateway_capacity"] = {
+                "model_requests": self._native_model_admission.diagnostics(),
+                "tool_operations": self._native_tool_workers.diagnostics(),
+                "team": self._coding_pool.status() if self._coding_pool is not None else {},
+            }
         try:
             task = self._lane_coordinator.inspect_task(task_id)
         except LaneCoordinatorError:
@@ -5104,12 +5160,19 @@ class AgentChatGateway:
 
     def _task_surface(self, execution: Any) -> dict[str, Any]:
         payload = asdict(execution)
+        payload.pop("supervisor_lease_token", None)
         try:
             task = self._lane_coordinator.taskboard.get_task(
                 execution.taskboard_task_id
             )
         except KeyError:
             return payload
+        if task.mode_workflow.get("adaptive_coding") and self._native_tool_workers is not None:
+            from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+            payload["native_jobs"] = ToolQueueStore(self._lane_coordinator.taskboard.store.db).operation_status(
+                task.task_id, now=self._lane_coordinator.execution_supervisor.clock(),
+            )
         payload.update(
             {
                 "taskboard_status": task.status.value,
@@ -5137,15 +5200,17 @@ class AgentChatGateway:
     ) -> dict[str, Any]:
         return asdict(self._lane_coordinator.pause(task_id, reason=reason))
 
-    def resume_task(self, task_id: str) -> dict[str, Any]:
+    def resume_task(self, task_id: str, *, session_id: str = "") -> dict[str, Any]:
         """Resume a paused/waiting task, or same-task retry when already stopped."""
         self._require_recovery_task(task_id)
         mode_task = self._lane_coordinator.taskboard.store.repository.get_task_or_none(task_id)
         if mode_task and mode_task.mode_workflow:
+            if session_id and session_id != mode_task.session_id:
+                raise PermissionError("Open the chat that owns this coding workflow to recover it")
             if mode_task.mode_workflow.get("plan_id"):
                 raise LaneCoordinatorError("Resume the owning plan, which checks the approved step scope")
             return self.mode_workflow.retry(task_id).model_dump()
-        execution = self._lane_coordinator.ensure_recoverable_execution(task_id)
+        execution = self._lane_coordinator.ensure_recoverable_execution(task_id, session_id=session_id or None)
         if execution.state is LaneTaskState.PAUSED:
             return asdict(self._lane_coordinator.resume(task_id))
         if execution.state in {
@@ -5180,7 +5245,7 @@ class AgentChatGateway:
         mode_task = self._lane_coordinator.taskboard.store.repository.get_task_or_none(task_id)
         if mode_task and mode_task.mode_workflow:
             if session_id and session_id != mode_task.session_id:
-                raise PermissionError("The mode task belongs to a different session")
+                raise PermissionError("Open the chat that owns this coding workflow to recover it")
             if mode_task.mode_workflow.get("plan_id"):
                 raise LaneCoordinatorError("Retry the owning plan, which checks the approved step scope")
             return self.mode_workflow.retry(task_id).model_dump()
@@ -5498,16 +5563,14 @@ class AgentChatGateway:
             if bool(item.get("waiting_for_human")):
                 continue
             if session_id and str(item.get("session_id") or "") not in {"", session_id}:
-                # Prefer the active session when one is bound, but still allow
-                # cross-session recovery when the only matches are elsewhere.
+                # Prefer the active session before considering workspace-scoped work.
                 continue
             rows.append(item)
         if not rows and session_id:
-            # Fall back to workspace-scoped recoverable tasks when the session
-            # has none; still requires exactly one candidate to auto-select.
+            # Auto-select workspace-scoped work only when it has one eligible candidate.
             for item in self._recovery_candidates(
                 lane_id=None,
-                session_id="",
+                session_id=session_id,
                 workspace_id=self._lane_coordinator.taskboard.store.workspace_id,
                 repository_id=self._lane_coordinator.taskboard.store.repository_id,
             ):
@@ -6154,15 +6217,18 @@ class AgentChatGateway:
                         "turn_id": turn_id,
                         "user_message_id": user_message_id,
                         "conversation_id": conversation_id,
+                        "gateway_startup_ms": getattr(self, "_startup_duration_ms", None),
                     },
                 )
             ask_service = self.get_ask_service()
+            recovery_started = perf_counter()
             all_rec_candidates = self._recovery_candidates(
                 lane_id=None,
                 session_id=session_id,
                 workspace_id=self._lane_coordinator.taskboard.store.workspace_id,
                 repository_id=self._lane_coordinator.taskboard.store.repository_id,
             )
+            recovery_lookup_ms = round((perf_counter() - recovery_started) * 1000)
             session_rec_candidates = [
                 item
                 for item in all_rec_candidates
@@ -6321,6 +6387,7 @@ class AgentChatGateway:
                         "turn_id": turn_id,
                         "session_id": session_id,
                         "history_injected": bool(prior_messages),
+                        "recovery_lookup_ms": recovery_lookup_ms,
                     },
                 )
             conversation_context = recent_conversation_context(
@@ -6388,6 +6455,7 @@ class AgentChatGateway:
             if ask_service is not None and getattr(ask_service, "ask_agent", None) is not None:
                 if hasattr(ask_service.ask_agent, "set_context_retrieval_tools"):
                     ask_service.ask_agent.set_context_retrieval_tools(context_retrieval_tools)
+            routing_started_at = perf_counter()
             if callable(sink):
                 sink(
                     "routing_started",
@@ -6534,6 +6602,7 @@ class AgentChatGateway:
                             "route": entry_decision.route,
                             "status": "success",
                             "detail": entry_decision.route,
+                            "duration_ms": round((perf_counter() - routing_started_at) * 1000),
                         },
                     )
                 record_current(
@@ -6908,6 +6977,8 @@ class AgentChatGateway:
                         workspace_id=str(self._stack.workspace_id or ""),
                         repository_id=str(self._stack.repository_id or ""),
                         execution_lane=entry_decision.route,
+                        workflow_mode=entry_decision.coding_workflow.mode if entry_decision.coding_workflow else "",
+                        transport_mode=entry_decision.execution_policy.mode,
                         expected_output_type="repository_patch"
                         if entry_decision.route == "coding"
                         else "artifact"
@@ -7024,6 +7095,7 @@ class AgentChatGateway:
                         session_id=session_id,
                         workspace_id=self._lane_coordinator.taskboard.store.workspace_id,
                         repository_id=self._lane_coordinator.taskboard.store.repository_id,
+                        same_session_only=workflow_coordinator,
                     )
                     # Status / follow-up classification may still see deadline-dead
                     # tasks. Resume and retry candidates never include them.
@@ -7884,6 +7956,7 @@ class AgentChatGateway:
                             policy = policy.model_copy(update={"decision_id": execution_decision.decision_id})
                         options["_selected_model"] = execution_decision.selected_model
                         options["_selected_provider"] = execution_decision.provider
+                        options["_selected_model_configuration"] = execution_decision.model_configuration
                         options["execution_policy"] = policy.model_dump(mode="json")
                         state["execution_policy"] = options["execution_policy"]
                         def save_execution_policy(current):
@@ -8532,6 +8605,14 @@ class AgentChatGateway:
         )
         return result
 
+    def _observe_routing_denial(self, task_id: str, attempt_id: str) -> None:
+        try:
+            task = self._lane_coordinator.execution_supervisor.store.get_task_or_none(task_id)
+            if task is not None and task.attempt_id == attempt_id:
+                self.routing_authority.observe_authorization_denial(task)
+        except Exception:
+            logger.warning("Routing authorization evidence could not be recorded")
+
     def _finish_lane(self, task_id: str, **kwargs: Any) -> Any:
         """Finish a lane with the provider usage accrued under its execution identity."""
         try:
@@ -8556,6 +8637,8 @@ class AgentChatGateway:
             LaneTaskState.HANDOFF, LaneTaskState.VERIFYING,
         }:
             return
+        if forecast.advisory_tokens:
+            self._synchronize_lane_usage(task_id)
         # Multi-task children often need more tokens at first real model call than
         # the provisional reservation. Expand the parent envelope first so the
         # lane coordinator's parent-remaining check does not abort a live child
@@ -8592,6 +8675,7 @@ class AgentChatGateway:
                         forecast_cost=forecast.forecast_cost,
                         accounting_reservation_id=forecast.accounting_reservation_id,
                         reason=forecast.reason,
+                        advisory_tokens=forecast.advisory_tokens,
                     )
                 return
         self._lane_coordinator.recalculate_budget(
@@ -8601,6 +8685,7 @@ class AgentChatGateway:
             forecast_cost=forecast.forecast_cost,
             accounting_reservation_id=forecast.accounting_reservation_id,
             reason=forecast.reason,
+            advisory_tokens=forecast.advisory_tokens,
         )
 
     def _synchronize_lane_usage(self, task_id: str) -> dict[str, int | float]:
@@ -8870,10 +8955,12 @@ class AgentChatGateway:
             MultiTaskChildResult,
             MultiTaskError,
             MultiTaskOrchestrator,
+            MultiTaskPlan,
         )
 
         board = self._lane_coordinator.taskboard
         normalized_request = " ".join(text.split())
+        saved_plan = None
         if not reuse_root_task_id:
             for execution in self._lane_coordinator.executions:
                 if execution.parent_task_id or execution.session_id != context.session_id:
@@ -8910,6 +8997,7 @@ class AgentChatGateway:
                 )
         if reuse_root_task_id:
             root_task = board.get_task(reuse_root_task_id)
+            saved_plan = root_task.routing_evidence.get("compound_plan")
             if root_task.status in {
                 TaskStatus.FAILED,
                 TaskStatus.BLOCKED,
@@ -8923,7 +9011,7 @@ class AgentChatGateway:
                 root_task.task_id,
                 entry_route="multi_task",
                 owning_lane="research",
-                routing_evidence=decision.to_dict(),
+                routing_evidence=dict(decision.to_dict(), **({"compound_plan": saved_plan} if saved_plan else {})),
                 aggregate_progress=root_task.aggregate_progress or "0/? completed",
             )
         else:
@@ -8964,17 +9052,20 @@ class AgentChatGateway:
             ),
         )
         try:
-            plan = orchestrator.decompose(
-                user_prompt=text,
-                context={
-                    "entry_route": decision.to_dict(),
-                    "conversation": context.to_dict(),
-                    "routes": self._entry_route_registry.snapshot(),
-                    "workspace_id": board.store.workspace_id,
-                    "repository_id": board.store.repository_id,
-                },
-            )
-        except MultiTaskError as exc:
+            if saved_plan is not None and recovery_action in {"resume_checkpoint", "retry_task"}:
+                plan = MultiTaskPlan.model_validate(saved_plan)
+            else:
+                plan = orchestrator.decompose(
+                    user_prompt=text,
+                    context={
+                        "entry_route": decision.to_dict(),
+                        "conversation": context.to_dict(),
+                        "routes": self._entry_route_registry.snapshot(),
+                        "workspace_id": board.store.workspace_id,
+                        "repository_id": board.store.repository_id,
+                    },
+                )
+        except (MultiTaskError, ValueError) as exc:
             board.update_status(root_task.task_id, TaskStatus.FAILED, reason=str(exc))
             return ChatTurnResult(
                 answer=str(exc),
@@ -9120,7 +9211,10 @@ class AgentChatGateway:
 
         def execute_child(item: Any, child_task_id: str) -> MultiTaskChildResult:
             selected_task = board.get_task(child_task_id)
-            if selected_task.task_kind in {"investigation", "understanding"}:
+            if (item.task_kind != selected_task.task_kind or item.investigation_scope != selected_task.investigation_scope):
+                return MultiTaskChildResult(item.local_id, child_task_id, selected_task.title, selected_task.entry_route,
+                                            "blocked", blocker="The child effect or scope changed after scheduling")
+            if item.task_kind in {"investigation", "understanding"}:
                 completed = self.mode_workflow.execute_investigation_task(child_task_id)
                 return MultiTaskChildResult(item.local_id, child_task_id, completed.title, completed.entry_route,
                     "completed" if completed.status == TaskStatus.DONE else "blocked", result=completed.result_summary,
@@ -9265,14 +9359,42 @@ class AgentChatGateway:
                     blocker=str(exc),
                 )
 
-        results = orchestrator.execute(
-            root_task_id=root_task.task_id,
-            plan=plan,
-            execute_child=execute_child,
-            is_cancelled=lambda: (
-                root_reservation.execution.state == LaneTaskState.CANCELLED
-            ),
-        )
+        supervisor = self._lane_coordinator.execution_supervisor
+
+        def root_cancelled() -> bool:
+            return (root_reservation.execution.state == LaneTaskState.CANCELLED
+                    or supervisor.cancellation_requested(root_reservation.execution.task_id))
+
+        def cancel_investigation(child_id: str) -> bool:
+            child = supervisor.store.get_task_or_none(child_id)
+            if child is not None and child.attempt_id and child.parent_task_id == root_task.task_id:
+                from mana_agent.execution_supervisor.errors import StaleLeaseError
+
+                try:
+                    supervisor.cancel_attempt(child_id, attempt_id=child.attempt_id, reason="Compound request was cancelled")
+                    return True
+                except StaleLeaseError:
+                    return False
+            return False
+
+        try:
+            results = orchestrator.execute(
+                root_task_id=root_task.task_id,
+                plan=plan,
+                execute_child=execute_child,
+                is_cancelled=root_cancelled,
+                cancel_investigation=cancel_investigation,
+            )
+        except MultiTaskError as exc:
+            cancelled = root_cancelled()
+            if not cancelled:
+                self._lane_coordinator.mark_blocked(root_reservation.execution.task_id, reason=str(exc))
+            return ChatTurnResult(
+                answer=str(exc), error="multi_task_cancelled" if cancelled else "multi_task_graph_blocked",
+                mode="route-multi-task-error", decision=decision,
+                payload={"route": "multi_task", "root_task_id": root_task.task_id,
+                         "overall_status": "cancelled" if cancelled else "blocked"},
+            )
         child_payloads = [asdict(item) for item in results]
         for child_result in results:
             supervised_child = (
@@ -9297,7 +9419,7 @@ class AgentChatGateway:
         ]
         finished_root_state: str = ""
         finished_root_error: str = ""
-        if root_reservation.execution.state == LaneTaskState.CANCELLED:
+        if root_cancelled():
             overall = "cancelled"
             finished_root_state = LaneTaskState.CANCELLED.value
         elif statuses <= {"completed", "skipped"}:
@@ -9463,6 +9585,15 @@ class AgentChatGateway:
             RoutingRequest(
                 role=execution_role,
                 task_description=item.request,
+                explicit_model=bool(options.get("model") or options.get("_selected_model")),
+                allow_learned_selection=(
+                    isinstance(self.routing_authority, GatewayRoutingAuthority)
+                    and self.routing_authority.rollout.config.mode in {"canary", "active"}
+                    and availability.available and decision.route in {"repository", "search"}
+                    and not decision.execution_policy.required
+                    and not decision.reuse_active_route and not decision.related_task_id
+                    and self._lane_coordinator.execution_supervisor.store.get_task_or_none(child_task_id) is None
+                ),
                 task_type="coding"
                 if decision.route == "coding"
                 else "artifact"
@@ -9487,6 +9618,8 @@ class AgentChatGateway:
                 workspace_id=self._lane_coordinator.taskboard.store.workspace_id,
                 repository_id=self._lane_coordinator.taskboard.store.repository_id,
                 execution_lane=decision.route,
+                workflow_mode=decision.coding_workflow.mode if decision.coding_workflow else "",
+                transport_mode=decision.execution_policy.mode,
                 expected_output_type="repository_patch"
                 if decision.route == "coding"
                 else "artifact"
@@ -9497,6 +9630,18 @@ class AgentChatGateway:
                 ),
             )
         )
+        if execution_decision.learned_policy_version:
+            from copy import copy
+
+            # This child's new assignment must not rebind another child or the
+            # conversation's shared inference clients.
+            ask_service = copy(ask_service)
+            ask_service.ask_agent = copy(ask_service.ask_agent)
+            ask_service.qna_chain = copy(ask_service.qna_chain)
+            self._apply_selected_model(
+                ask_service.qna_chain, execution_decision.selected_model,
+                execution_decision.provider, execution_decision.model_configuration,
+            )
         self._apply_selected_model(
             getattr(ask_service, "ask_agent", None), execution_decision.selected_model, execution_decision.provider, execution_decision.model_configuration
         )
@@ -9632,6 +9777,12 @@ class AgentChatGateway:
             child_options = dict(options)
             child_options["_lane_task_id"] = reservation.execution.task_id
             child_options["_isolated_child_prompt"] = True
+            if execution_decision.learned_policy_version or (
+                    decision.route == "coding" and getattr(self._coding_agent, "active_engine_mode", "") == "internal"):
+                child_options["_selected_model"] = execution_decision.selected_model
+                child_options["_selected_provider"] = execution_decision.provider
+                child_options["_selected_model_configuration"] = execution_decision.model_configuration
+                child_options["_routing_decision_id"] = execution_decision.decision_id
             if self._lane_coordinator.can_checkpoint(reservation.execution.task_id):
                 self._lane_coordinator.checkpoint(
                     reservation.execution.task_id,
@@ -10119,6 +10270,7 @@ class AgentChatGateway:
         session_id: str,
         workspace_id: str,
         repository_id: str,
+        same_session_only: bool = False,
     ) -> list[dict[str, Any]]:
         """List durable tasks eligible for chat-turn auto resume/retry/replan/status.
 
@@ -10129,6 +10281,8 @@ class AgentChatGateway:
         - lane projections that are blocked/paused/failed even when the durable
           state is still waiting
 
+        Coding workflows are scoped to their owning chat. Callers may require
+        the same session for all candidates. Other recovery remains workspace scoped.
         Excludes active leased/running work and human-inbox waits (those resume
         only through the durable inbox claim path).
         """
@@ -10171,6 +10325,10 @@ class AgentChatGateway:
                 if execution is not None
                 else str(task.assigned_agent).removeprefix("lane:")
             )
+            if task.session_id != session_id and (
+                same_session_only or (session_id and task.workflow_coordinator and selected_lane == LaneId.CODING)
+            ):
+                continue
             waiting_for_human = bool(getattr(task, "waiting_inbox_item_id", "") or "")
             intervention = supervisor.store.get_recovery_intervention(
                 task.recovery_intervention_id
@@ -10415,6 +10573,7 @@ class AgentChatGateway:
             execution_policy=policy.model_dump(mode="json"),
             reviewer_id=context.authenticated_user_id,
             model=str(options.get("_selected_model") or ""), provider=str(options.get("_selected_provider") or ""),
+            model_configuration=options.get("_selected_model_configuration"),
             llm=agent_decision_llm(ask_service),
         )
         result = self._mode_turn_result(rendered)

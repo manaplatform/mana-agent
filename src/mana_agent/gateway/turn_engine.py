@@ -218,10 +218,16 @@ class ChatTurnResult:
 
 def agent_decision_llm(ask_service: Any) -> Any:
     ask_agent = getattr(ask_service, "ask_agent", None)
-    if ask_agent is not None and hasattr(ask_agent, "llm"):
-        return getattr(ask_agent, "llm")
+    llm = getattr(ask_agent, "llm", None) if ask_agent is not None else None
+    if llm is not None:
+        return llm
+    entry_router = getattr(ask_service, "entry_router", None)
+    llm = getattr(entry_router, "llm", None) if entry_router is not None else None
+    if llm is not None:
+        return llm
     qna_chain = getattr(ask_service, "qna_chain", None)
-    return getattr(qna_chain, "llm", None)
+    llm = getattr(qna_chain, "llm", None) if qna_chain is not None else None
+    return llm
 
 
 def decide_chat_route(
@@ -627,7 +633,7 @@ def run_web_research_answer(
                 {
                     "tool_name": "+".join(decision.selected_tools) or "external_search",
                     "status": "ok",
-                    "args_summary": "; ".join(query.query for query in queries),
+                    "args_summary": "; ".join(query.query for query in result.decision.queries),
                     "result_summary": "0 result(s)",
                 }
             ],
@@ -647,7 +653,7 @@ def run_web_research_answer(
         {
             "tool_name": "web_search",
             "status": "ok",
-            "args_summary": "; ".join(query.query for query in queries),
+            "args_summary": "; ".join(query.query for query in result.decision.queries),
             "result_summary": (
                 f"{len(result.results)} result(s), {len(result.memory_hits)} memory hit(s)"
                 + (f", warnings={len(result.warnings)}" if result.warnings else "")

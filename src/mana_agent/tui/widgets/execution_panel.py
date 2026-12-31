@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict, deque
+from datetime import datetime, timezone
 from typing import Any
 
 from textual.containers import Vertical
@@ -181,10 +182,11 @@ class ExecutionPanel(Vertical):
             return "unverified"
         return status
 
-    def live_label(self) -> str:
+    def live_operation(self) -> dict[str, Any] | None:
         if self._terminal:
-            return ""
-        live = ""
+            return None
+        live = None
+        fallback = None
         events = self.events
         described_operations = {
             event.get("operation_id") for event in events
@@ -195,29 +197,54 @@ class ExecutionPanel(Vertical):
             status = self._status(event)
             kind = event["type"]
             if status in WAITING and ("approval" in kind or status in {"waiting_approval", "pending_approval", "waiting_permission"}):
-                return "Waiting for approval"
-            if live or status in TERMINAL or kind.startswith(("context.", "cost.", "budget.", "steering.")):
-                if kind == "steering.delivered" and not live:
-                    live = "Applying steering instruction"
+                return {**event, "title": "Waiting for approval"}
+            if status in TERMINAL or kind.startswith(("context.", "cost.", "budget.", "checkpoint.")):
                 continue
             meta = event.get("metadata") or {}
+            if meta.get("review_id") and (kind.startswith("model.") or meta.get("blocking") is False):
+                continue  # The review row remains visible in the activity list.
             parent = event.get("parent_execution_id") or meta.get("parent_execution_id")
             if parent and parent in described_operations and kind.startswith("command."):
                 continue
+            if event.get("title") == "Repository evidence saved" or kind.startswith(("task.", "loop.", "parallel.")):
+                continue
             command = event.get("command") or meta.get("command")
             if meta.get("provenance") == "native_tool_runner" and meta.get("public_summary"):
-                live = operation_title(event)
+                label = operation_title(event)
             elif kind.startswith(("test.", "verification.")):
-                live = "Running tests" if kind.startswith("test.") else "Verifying"
+                label = "Running tests" if kind.startswith("test.") else "Verifying"
             elif kind.startswith(("search.", "discovery.")):
-                live = "Searching repository"
+                label = "Searching repository"
             elif kind.startswith("file.read") or event.get("tool_name") in {"read_file", "repo_batch_read"}:
-                live = "Reading files"
+                label = "Reading files"
             elif command:
-                live = "Running command"
+                label = "Running command"
+            elif kind == "steering.delivered":
+                label = "Applying steering instruction"
             else:
-                live = str(event.get("title") or "Working")
-        return live or ("Waiting for input" if self._waiting else "")
+                label = str(event.get("title") or "Working")
+            row = {**event, "title": label}
+            if live is None and kind.startswith(("tool.", "command.", "model.", "search.", "discovery.",
+                                                 "file.", "verification.", "test.")):
+                live = row
+            if fallback is None:
+                fallback = row
+        return live or fallback
+
+    def live_label(self) -> str:
+        event = self.live_operation()
+        return str(event["title"]) if event else ("Waiting for input" if self._waiting and not self._terminal else "")
+
+    @staticmethod
+    def elapsed_seconds(event: dict[str, Any]) -> int | None:
+        value = event.get("started_at") or (event.get("metadata") or {}).get("started_at") or event.get("timestamp")
+        if not isinstance(value, str):
+            return None
+        try:
+            started = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return max(0, int((datetime.now(timezone.utc) - started).total_seconds()))
+        except (TypeError, ValueError):
+            return None
 
     def _schedule_render(self) -> None:
         if self._mounted and not self._render_pending:

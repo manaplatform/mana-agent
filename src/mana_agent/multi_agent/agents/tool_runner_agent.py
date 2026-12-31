@@ -34,14 +34,16 @@ from mana_agent.coding.models import AgentEvent, ISOLATED_CHECK_TOOL, WorkspaceC
 from mana_agent.multi_agent.core.types import AgentRole, AgentState
 from mana_agent.multi_agent.queue.locks import LockTable
 from mana_agent.multi_agent.tools.operation_policy import OperationPolicy, validate_arguments
+from mana_agent.tools.repository import normalize_discovery_tool_arguments
 from mana_agent.multi_agent.tools.tool_request import ToolOperationRequest
 from mana_agent.multi_agent.tools.tool_result import (
     FileMutationEvidence,
     PreExecutionRejection,
+    ReadOnlyCommandFailure,
     ToolOperationResult,
 )
 from mana_agent.repository_evidence.tasks import is_shallow_investigation
-from mana_agent.services.activity_context import activity_scope, current_activity_context
+from mana_agent.services.activity_context import activity_scope
 
 logger = logging.getLogger(__name__)
 _LOCKS = LockTable()
@@ -59,7 +61,10 @@ _INVESTIGATION_READ_TOOLS = frozenset({
     "read_file", "repo_read", "repo_batch_read", "batch_read_files", "ls",
     "list_files", "repo_search", "find_symbols", "call_graph", "read_symbol", "navigate_symbol", "repository_map",
 })
-_EVIDENCE_CONTEXT_TOOLS = frozenset({"repository_evidence_query", "repository_evidence_get"})
+_EVIDENCE_CONTEXT_TOOLS = frozenset({
+    "repository_evidence_query", "repository_evidence_get",
+    "evidence_read", "evidence_list", "evidence_query",
+})
 
 
 @dataclass(frozen=True)
@@ -135,6 +140,8 @@ def bind_tool_authority(*, registry, actor_id: str, task_id: str, workspace: Wor
         raise ExecutionAuthorityError("ToolRunner is not registered under the assigned specialist")
     if worker is None:
         worker = registry.register(AgentRole.TOOL_WORKER, parent_agent_id=actor_id)
+    from mana_agent.services.activity_context import current_activity_context
+
     context = current_activity_context()
     if context is not None and context.task_id and context.task_id != task_id:
         raise ExecutionAuthorityError("Tool task does not match the admitted execution")
@@ -157,11 +164,21 @@ def assert_tool_runner(tool_name: str = "") -> None:
 
 
 def _public_value(value: Any, protected: tuple[str, ...]) -> Any:
-    from mana_agent.utils.redaction import redact_secrets
+    from mana_agent.utils.redaction import REDACTED, _is_sensitive_key
     if isinstance(value, dict):
-        return {str(k): _public_value(v, protected) for k, v in redact_secrets(value).items()
-                if str(k).lower() not in {"environment", "env", "lease_token", "protected_context", "prompt", "messages"}}
-    if isinstance(value, (list, tuple)):
+        public = {str(k): _public_value(REDACTED if _is_sensitive_key(k) and v not in (None, "") else v, protected)
+                  for k, v in value.items()
+                  if str(k).lower() not in {"environment", "env", "lease_token", "protected_context", "prompt", "messages"}}
+        if isinstance(value.get("source_evidence"), dict) and isinstance(content := value.get("content"), str):
+            # Only restore CRLF when it is the sole difference after redaction.
+            # Escaped CRLF is safe in the serialized result artifact.
+            if content.replace("\r\n", "\n") == public.get("content"):
+                public["content"] = content
+            elif content != public.get("content"):
+                public.pop("bytes_read", None)
+                public.pop("byte_range", None)
+        return public
+    if isinstance(value, (list, tuple, set, frozenset)):
         return [_public_value(item, protected) for item in value]
     return safe_text(value, None, protected=protected) if isinstance(value, str) else value
 
@@ -176,7 +193,9 @@ def _protected_text(authority: ToolExecutionAuthority) -> tuple[str, ...]:
 
 def model_result(result: ToolOperationResult, authority: ToolExecutionAuthority, *, compact: bool = False) -> dict[str, Any]:
     """Bound/redact model context; full execution evidence stays in scoped artifacts."""
-    from mana_agent.repository_evidence.observations import SOURCE_OUTPUT_BYTES
+    from mana_agent.repository_evidence.observations import (
+        SOURCE_OBSERVATION_TOOLS, SOURCE_OUTPUT_BYTES, project_source_observations,
+    )
 
     remaining = 64_000
     truncated = False
@@ -201,6 +220,8 @@ def model_result(result: ToolOperationResult, authority: ToolExecutionAuthority,
             return [bounded(item, depth + 1) for item in value[:100]]
         return value
     payload = _public_value(result.result, _protected_text(authority))
+    if result.tool_name in SOURCE_OBSERVATION_TOOLS:
+        payload = project_source_observations(payload)
     if compact and isinstance(payload.get("execution"), dict):
         execution = payload["execution"]
         payload["execution"] = {key: execution[key] for key in (
@@ -244,6 +265,8 @@ class RunningOperation:
         self.sequence = 0
         self.offsets: dict[str, int] = {}
         self.references: dict[str, list[dict[str, Any]]] = {}
+        self.source_snapshots = {}
+        self.revalidated_source_ranges = {}
         self.retained_bytes = 0
         self.omitted_bytes = 0
         self.trace_complete = True
@@ -296,7 +319,7 @@ class RunningOperation:
         return _public_value({"command": str(command), "display_argv": argv or [], "cwd": str(cwd),
             "path": str(path), "coding_activity": activity.value if activity else "",
             "display_arguments": {key: value for key, value in args.items() if key in {
-                "path", "paths", "file_path", "query", "glob", "globs", "exclude_dirs", "regex", "case_sensitive",
+                "path", "paths", "file_path", "files", "query", "glob", "globs", "exclude_dirs", "regex", "case_sensitive",
                 "context", "start_line", "end_line", "limit",
                 "command", "script", "cwd", "argv", "timeout", "timeout_ms", "revision", "staged"}}, "timeout_seconds": self.request.timeout_seconds,
             "provenance": "native_tool_runner", "streaming": True,
@@ -332,6 +355,10 @@ class RunningOperation:
             with context.publication():
                 pass
 
+    def snapshot_lock(self):
+        """Serialize acquisition of a private source snapshot with ToolRunner writes."""
+        return _LOCKS.workspace_lock(self.request.workspace_root, validate=self.validate_live)
+
     @contextmanager
     def scope(self) -> Iterator[None]:
         token = _ACTIVE.set(self)
@@ -364,12 +391,25 @@ class RunningOperation:
             metadata = {**self.public, **details, "parent_execution_id": self.request.parent_execution_id,
                 "tool_identity": self.request.tool_identity, "registration_revision": self.request.registration_revision,
                 "decision_id": self.request.decision_id, "invocation_mode": self.request.invocation_mode,
+                "started_at": self.started_at.isoformat(),
                 "workspace_id": self.runner.workspace_id,
                 "execution_level": 3, "agent_role": "tool_worker", "operation_attempt_id": self.request.operation_attempt_id,
                 "operation_sequence": self.sequence, "tool_call_id": self.request.tool_call_id,
                 "trace_complete": self.trace_complete, "retained_bytes": self.retained_bytes,
                 "omitted_bytes": self.omitted_bytes}
             if evidence_result is not None and event_type in {"tool.completed", "tool.failed"}:
+                counts = evidence_result.get("files", [evidence_result])
+                if isinstance(counts, list):
+                    for key in ("reused_source_lines", "new_source_lines"):
+                        values = [row[key] for row in counts if isinstance(row, dict) and type(row.get(key)) is int]
+                        if values:
+                            metadata[key] = sum(values)
+                    if self.request.tool_name in {"read_file", "batch_read_files", "repo_batch_read"}:
+                        metadata["new_source_lines"] = sum(
+                            row.get("new_source_lines", row["end_line"] - row["start_line"] + 1)
+                            for row in counts if isinstance(row, dict) and row.get("ok")
+                            and type(row.get("start_line")) is int and type(row.get("end_line")) is int
+                        )
                 try:
                     from mana_agent.coding.adaptive_progress import action_identity
                     from mana_agent.human_inbox.models import canonical_digest
@@ -411,7 +451,7 @@ class RunningOperation:
                     self.trace_complete = False
                     logger.warning("TaskBoard execution evidence publication unavailable")
 
-    def retain(self, channel: str, text: str) -> None:
+    def retain(self, channel: str, text: str) -> str:
         """Only sanitized content enters context artifacts or public journal events."""
         from mana_agent.context_cost.artifact_store import ContextArtifactStore
         text = str(_public_value(text, self.protected))
@@ -424,7 +464,7 @@ class RunningOperation:
             if self.omitted_bytes:
                 self.trace_complete = False
             if not retained:
-                return
+                return text
             offset = self.offsets.get(channel, 0)
             reference = None
             context = self.authority.activity
@@ -446,6 +486,7 @@ class RunningOperation:
                 stream_channel=channel, stream_offset=offset, output_preview="" if channel == "verification" else retained[:3000],
                 content_reference=reference or "", content_length=len(retained), content_bytes=byte_count,
                 preview_truncated=len(retained) > 3000)
+        return text
 
 
 class ToolRunnerAgent:
@@ -470,14 +511,21 @@ class ToolRunnerAgent:
         registration = self.authority.registrations.get(name)
         context = self.authority.activity
         execution_id = str(getattr(context, "execution_id", "") or self.authority.task_id)
+        parent = current_operation()
+        parent_operation_id = (parent.request.operation_id
+                               if parent is not None and parent.request.task_id == self.authority.task_id
+                               and parent.request.attempt_id == str(getattr(context, "attempt_id", "") or "")
+                               else "")
         return ToolOperationRequest(task_id=self.authority.task_id,
             root_task_id=str(getattr(context, "root_task_id", "") or self.authority.task_id),
             parent_task_id=str(getattr(context, "parent_task_id", "") or ""), execution_id=execution_id,
-            parent_execution_id=execution_id, requested_by_agent_id=self.authority.actor_id,
+            parent_execution_id=execution_id, parent_operation_id=parent_operation_id,
+            requested_by_agent_id=self.authority.actor_id,
             agent_id=self.authority.worker_id, decision_id=decision_id, tool_call_id=call_id,
             operation_id=call_id, operation_attempt_id=call_id,
             attempt_id=str(getattr(context, "attempt_id", "") or ""),
-            attempt_generation=int(getattr(context, "attempt_generation", 0)), tool_name=name, arguments=copy.deepcopy(arguments),
+            attempt_generation=int(getattr(context, "attempt_generation", 0)), tool_name=name,
+            arguments=copy.deepcopy(normalize_discovery_tool_arguments(name, arguments)),
             tool_identity=registration.identity if registration else "",
             registration_revision=registration.revision if registration else "",
             invocation_mode=invocation_mode or self.authority.invocation_mode,
@@ -485,7 +533,7 @@ class ToolRunnerAgent:
             workspace_root=str(self.authority.workspace.worktree_path.resolve()), timeout_seconds=timeout_seconds,
             deadline=datetime.now(timezone.utc) + timedelta(seconds=timeout_seconds), cancellation_id=execution_id)
 
-    def execute(self, request: ToolOperationRequest, implementation: Callable[[dict[str, Any]], dict[str, Any]]) -> ToolOperationResult:
+    def _validate_request(self, request: ToolOperationRequest) -> OperationPolicy:
         a = self.authority
         policy = a.policies.get(request.tool_name)
         registration = a.registrations.get(request.tool_name)
@@ -587,6 +635,389 @@ class ToolRunnerAgent:
                     for item in value:
                         validate_paths(item)
             validate_paths(request.arguments)
+        return policy
+
+    def observation_authority_is_current(self) -> bool:
+        from mana_agent.execution_supervisor.errors import StaleLeaseError
+        from mana_agent.repository_evidence.tasks import validate_assignment
+
+        authority = self.authority
+        if authority.taskboard is None or authority.activity is None:
+            return False
+        node = authority.registry.agents.get(authority.actor_id)
+        if node is None or node.state == AgentState.DONE or node.role != AgentRole.CODING:
+            return False
+        try:
+            with authority.activity.publication():
+                validate_assignment(authority.taskboard, authority.task_id, expected=authority.coding_assignment)
+                task = authority.taskboard.get_task(authority.task_id)
+                return authority.actor_id in {task.owner_agent_id, *task.assigned_agent_ids, *task.assigned_subagent_ids}
+        except (StaleLeaseError, PermissionError, KeyError, ValueError):
+            return False
+
+    def producer_observation_is_current(self, request: dict[str, Any], *, status_only=False) -> bool:
+        authority = self.authority
+        context = authority.activity
+        if context is None or context.supervisor is None:
+            return False
+        record = context.supervisor.store.get_task_or_none(request["task_id"])
+        if (record is None or record.attempt_id != request["attempt_id"]
+                or record.attempt_generation != request["attempt_generation"] or record.cancellation_status and not status_only):
+            return False
+        task = authority.taskboard.store.repository.get_task_or_none(request["task_id"])
+        actor = request["requested_by_agent_id"]
+        node = authority.registry.agents.get(actor)
+        return bool(task and task.root_task_id == context.root_task_id
+                    and node and node.state != AgentState.DONE
+                    and (not node.allowed_tools or request["tool_name"] in node.allowed_tools)
+                    and request["tool_name"] not in task.forbidden_tools
+                    and (not task.allowed_tools or request["tool_name"] in task.allowed_tools)
+                    and actor in {task.owner_agent_id, *task.assigned_agent_ids, *task.assigned_subagent_ids})
+
+    def validate_observation_recipient(self, producer_request: dict[str, Any], arguments: dict[str, Any],
+                                       *, source_content: bool = True) -> None:
+        if not self.observation_authority_is_current():
+            raise ExecutionAuthorityError("Observation recipient lost its Coding assignment")
+        request = self.request(producer_request["tool_name"], arguments,
+                               call_id=producer_request["tool_call_id"], decision_id=producer_request["decision_id"],
+                               invocation_mode=producer_request["invocation_mode"])
+        if (request.tool_identity != producer_request["tool_identity"]
+                or request.registration_revision != producer_request["registration_revision"]):
+            raise ExecutionAuthorityError("Observation was produced under another tool registration")
+        policy = self._validate_request(request)
+        if source_content and (not policy.repository or policy.effect != "read_only"):
+            raise ExecutionAuthorityError("Observation is outside the permitted source read capabilities")
+
+    def validate_source_projection_scope(self, request, sharing) -> None:
+        """Keep shared observations inside the recipient's effective repository scope."""
+        from mana_agent.coding.runtime_observations import observation_scope_is_allowed
+
+        scope = self.authority.coding_assignment.get("allowed_scope") or ()
+        if not observation_scope_is_allowed(request, sharing, scope):
+            raise ExecutionAuthorityError("Shared source exceeds the effective assignment scope")
+
+    def validate_receipt_recipient(self, request, sharing):
+        """Admit bounded repository facts using the recipient's current read authority."""
+        from mana_agent.coding.adaptive import verification_registration
+        from mana_agent.repository_evidence.models import relative_source
+        from mana_agent.tool_runtime.providers import builtin_tools
+
+        name = request["tool_name"]
+        facts = sharing["facts"]
+        authority = self.authority
+        registration = authority.registrations.get(name)
+        if registration and registration.revision == request["registration_revision"] and (
+            authority.workspace.sandbox != "readOnly" or registration.effect == "read_only"
+        ):
+            if registration.observation_policy not in {"mutation", "command", "verification"}:
+                self.validate_observation_recipient(request, sharing["arguments"], source_content=False)
+                return registration
+        registration = builtin_tools().resolve(name)
+        if request["registration_revision"] == "1-snapshot" and name == ISOLATED_CHECK_TOOL:
+            registration = verification_registration(read_only=True)
+        if (registration is None or registration.identity != request["tool_identity"]
+                or registration.revision != request["registration_revision"]
+                or request["invocation_mode"] not in registration.modes
+                or registration.observation_policy not in {"mutation", "command", "verification"}
+                or not self.observation_authority_is_current()):
+            raise ExecutionAuthorityError("The producer's receipt binding is unavailable")
+        task = authority.taskboard.get_task(authority.task_id)
+        actor = authority.registry.agents[authority.actor_id]
+        if (name in task.forbidden_tools or task.allowed_tools and name not in task.allowed_tools
+                or actor.allowed_tools and name not in actor.allowed_tools):
+            raise ExecutionAuthorityError("Receipt is outside the recipient's capability scope")
+        paths = set(facts.get("verification_inputs") or facts.get("command_inputs") or ())
+        paths.update(path for row in facts.get("changes", ()) for key in ("path", "old_path") if (path := row.get(key)))
+        root = authority.workspace.worktree_path
+        if not paths:
+            # A command with no safe source binding can only be inspected by
+            # an assignment with the command's own permission.
+            self.validate_observation_recipient(request, sharing["arguments"], source_content=False)
+            return registration
+        for path in paths:
+            path = relative_source(path)
+            if (root / path).resolve() != root / path:
+                raise ExecutionAuthorityError("Receipt input is outside the canonical checkout")
+            read = self.request("read_file", {"path": path},
+                                call_id=request["tool_call_id"], decision_id=request["decision_id"])
+            self._validate_request(read)
+        return registration
+
+    def submit_job(self, request: ToolOperationRequest) -> str:
+        """Register authorized work before it competes for a worker."""
+        return self.admit_job(request)[0]
+
+    def admit_job(self, request: ToolOperationRequest, *, read_key="") -> tuple[str, str]:
+        from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+        authority = self.authority
+        policy = self._validate_request(request)
+        if read_key and (policy.effect != "read_only" or not policy.repository):
+            raise ExecutionAuthorityError("Only repository observations can share an execution")
+        context = authority.activity
+        if context is None or authority.taskboard is None:
+            raise ExecutionAuthorityError("Native tool jobs require a supervised TaskBoard assignment")
+        running = RunningOperation(request, authority, self)
+        running.validate_live()
+        store = ToolQueueStore(authority.taskboard.store.db)
+
+        with context.publication():
+            key, producer = store.admit_operation(
+                request, broadcast_hub=context.broadcast_hub, read_key=read_key,
+                read_owner_retired=partial(self._read_owner_retired, request),
+            )
+        running.emit("tool.requested", status="queued", joined_producer=producer)
+        return key, producer
+
+    def _read_owner_retired(self, request, previous):
+        from mana_agent.execution_supervisor.models import TERMINAL_STATES
+
+        supervisor = self.authority.activity.supervisor
+        if (supervisor is None or previous["root_task_id"] != request.root_task_id
+                or previous["workspace_root"] != request.workspace_root
+                or previous["tool_identity"] != request.tool_identity
+                or previous["registration_revision"] != request.registration_revision):
+            return False
+        attempt = supervisor.store.get_attempt(previous["attempt_id"])
+        task = supervisor.store.get_task_or_none(previous["task_id"])
+        if (task is None or attempt is None or attempt.task_id != task.task_id
+                or attempt.attempt_id not in task.attempt_ids
+                or attempt.generation != previous["attempt_generation"]):
+            return False
+        return (task.attempt_generation > attempt.generation or task.state in TERMINAL_STATES
+                or bool(task.lease_expires_at and task.lease_expires_at <= supervisor.clock()))
+
+    def recover_joined_read(self, request, producer, *, read_key, output_bytes):
+        from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+        context = self.authority.activity
+        if request.deadline and request.deadline <= datetime.now(timezone.utc):
+            return producer
+        store = ToolQueueStore(self.authority.taskboard.store.db)
+        state = store.shared_read_status(producer, root_task_id=request.root_task_id)
+        if state is None or state[1] not in {"ready", "claimed", "running", "expired"}:
+            return producer
+        if self.shared_read_key(request, output_bytes=output_bytes) != read_key:
+            return producer
+        with context.publication():
+            return store.recover_joined_read(
+                request, producer, read_key=read_key, broadcast_hub=context.broadcast_hub,
+                read_owner_retired=partial(self._read_owner_retired, request),
+            )
+
+    def shared_read_key(self, request: ToolOperationRequest, *, output_bytes: int) -> str:
+        """Use the effective binding, excluding the caller's retry and attempt identities."""
+        from mana_agent.coding.runtime_observations import equivalent_read_arguments, observation_input_versions
+        from mana_agent.human_inbox.models import canonical_digest
+        from mana_agent.tool_runtime.providers import builtin_tools
+
+        authority = self.authority
+        context = authority.activity
+        registration = authority.registrations.get(request.tool_name)
+        if (not context or not context.broadcast_hub or not context.supervisor or not authority.taskboard
+                or not context.conversation_id or not context.repository_id
+                or registration is None or (registration is not builtin_tools().resolve(request.tool_name)
+                                            and not registration.observation_input_fields)):
+            return ""
+        self._validate_request(request)
+        if not self.observation_authority_is_current():
+            return ""
+        versions = observation_input_versions(
+            Path(request.workspace_root), registration, request.arguments, repository_root=authority.workspace.repository_path,
+        )
+        if not versions:
+            return ""
+        task = authority.taskboard.get_task(request.task_id)
+        actor = authority.registry.agents[authority.actor_id]
+        return canonical_digest([
+            authority.taskboard.store.db.workspace_id, context.repository_id, context.conversation_id,
+            request.root_task_id, request.workspace_root, authority.workspace.sandbox, "working_tree",
+            request.tool_identity, request.registration_revision, request.invocation_mode,
+            equivalent_read_arguments(registration, request.arguments),
+            versions, output_bytes, sorted(authority.coding_assignment.get("allowed_scope") or ()),
+            sorted(task.allowed_tools or ()), sorted(task.forbidden_tools or ()), sorted(actor.allowed_tools or ()),
+            sorted(str(value) for value in actor.capabilities), _protected_text(authority),
+        ])
+
+    def consume_joined_read(self, request: ToolOperationRequest, producer: str, *, read_key: str, output_bytes: int):
+        from mana_agent.coding.runtime_observations import (
+            equivalent_read_arguments, read_result_fragments, result_artifact_ranges, versions_are_current,
+        )
+        from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+        context = self.authority.activity
+        store = ToolQueueStore(self.authority.taskboard.store.db)
+        unavailable = {"ok": False, "executed": 0, "error_code": "SHARED_READ_UNAVAILABLE",
+                       "error": "The producer has no current authorized complete result. Reconcile its receipt."}
+        origin_state = store.shared_read_status(producer, root_task_id=request.root_task_id)
+        if origin_state and origin_state[1] in {"ready", "claimed", "running"}:
+            return unavailable
+        # An unusable receipt may allow an independent read. Revoked producer
+        # authority must end this join without reading or sharing its result.
+        receipt = store.retained_observation(producer, root_task_id=request.root_task_id)
+        if not receipt or self.shared_read_key(request, output_bytes=output_bytes) != read_key:
+            return None
+        origin, result, sharing = receipt
+        if not self.producer_observation_is_current(origin):
+            return unavailable
+        fragments, spans, complete = result_artifact_ranges(result)
+        registration = self.authority.registrations[request.tool_name]
+        if (not sharing.get("source_versions") or result["status"] != "success" or not complete
+                or sharing.get("selector", {}).get("partial")
+                or origin["workspace_root"] != request.workspace_root
+                or origin["tool_identity"] != request.tool_identity
+                or origin["registration_revision"] != request.registration_revision
+                or equivalent_read_arguments(registration, sharing["arguments"]) != equivalent_read_arguments(
+                    registration, request.arguments,
+                )):
+            return None
+        try:
+            self.validate_observation_recipient({**origin, "tool_name": request.tool_name}, request.arguments)
+            self.validate_source_projection_scope(origin, sharing)
+            body = read_result_fragments(
+                fragments, session_id=context.conversation_id, repository_id=context.repository_id,
+                workspace_id=self.workspace_id, offset=0, end=spans[0][1],
+            )
+            raw = json.loads(body) if body is not None else None
+            if not self.producer_observation_is_current(origin):
+                return unavailable
+            if (not isinstance(raw, dict) or not raw.get("ok") or raw.get("truncated") or raw.get("model_context_truncated")
+                    or (registration.name == "repo_search" and raw.get("search_status") == "no_matches"
+                        and "@scope" in sharing["source_versions"] and raw.get("exhaustive") is not True)
+                    or not versions_are_current(Path(request.workspace_root),
+                                                self.authority.registrations[request.tool_name], sharing,
+                                                repository_root=self.authority.workspace.repository_path)):
+                return None
+            self.validate_observation_recipient({**origin, "tool_name": request.tool_name}, request.arguments)
+        except (OSError, ValueError):
+            return None
+        from mana_agent.repository_evidence.observations import exact_source_rows
+
+        operation = current_operation()
+        if operation is not None and operation.request == request:
+            for row in exact_source_rows(request.tool_name, raw):
+                stamp = row["source_evidence"]
+                operation.revalidated_source_ranges[stamp["path"]] = (tuple(row["source_revision"]), stamp["sha256"])
+        retained = store.is_retained_read_join(request)
+        return {**raw, "reused": True, "cache_hit": True, "joined_inflight": not retained,
+                "retained_read_reuse": retained, "executed": 0}
+
+    def watch_joined_read(self, request: ToolOperationRequest, producer: str, ready):
+        """Wait on the existing cross-process journal without holding a tool worker."""
+        from mana_agent.execution_supervisor.models import TERMINAL_STATES
+        from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+        from mana_agent.services.execution_event_hub import get_execution_event_hub
+
+        context = self.authority.activity
+        store = ToolQueueStore(self.authority.taskboard.store.db)
+        pending_status = {"ready", "claimed", "running"}
+        state = store.shared_read_status(producer, root_task_id=request.root_task_id)
+        if state is None or state[1] not in pending_status:
+            ready()
+            return lambda: None
+        task_id = state[0]
+        generation = state[2]
+        lock = threading.Lock()
+        active = True
+        timer = None
+        timeout_at = request.deadline or (datetime.now(timezone.utc) + timedelta(seconds=request.timeout_seconds))
+
+        def stop():
+            nonlocal active
+            with lock:
+                if not active:
+                    return False
+                active = False
+                if timer is not None:
+                    timer.cancel()
+            unsubscribe()
+            return True
+
+        def inspect(event=None):
+            nonlocal timer
+            if event is not None and event.get("type") != "activity.backpressure":
+                if event.get("task_id") != task_id or event.get("type") not in {
+                    "tool.receipt_committed", "task.failed", "task.completed", "task.cancelled", "task.heartbeat",
+                    "worker.claimed",
+                }:
+                    return
+            current = store.shared_read_status(producer, root_task_id=request.root_task_id)
+            origin = context.supervisor.store.get_task_or_none(task_id)
+            remaining = (timeout_at - datetime.now(timezone.utc)).total_seconds()
+            if origin is not None and origin.lease_expires_at is not None:
+                remaining = min(remaining, (origin.lease_expires_at - context.supervisor.clock()).total_seconds())
+            if (remaining <= 0 or current is None or current[1] not in pending_status or origin is None
+                    or origin.state in TERMINAL_STATES or origin.attempt_generation > generation):
+                if stop():
+                    ready()
+                return
+            with lock:
+                if not active:
+                    return
+                if timer is not None:
+                    timer.cancel()
+                timer = threading.Timer(remaining, inspect)
+                timer.daemon = True
+                timer.start()
+
+        # Subscribe before checking the durable job again. A receipt committed
+        # in between is found by the check even if its journal hint arrived first.
+        with lock:
+            unsubscribe = get_execution_event_hub().subscribe(
+                context.conversation_id, inspect, repository_id=context.repository_id,
+            )
+        inspect()
+        return stop
+
+    def consultation_source_is_current(self, reference: str) -> bool:
+        from mana_agent.coding.runtime_observations import literal_source_versions
+        from mana_agent.human_inbox.models import canonical_digest
+        from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+        authority = self.authority
+        context = authority.activity
+        try:
+            _, generation_text, revision, operation_id = reference.split(":", 3)
+            generation = int(generation_text)
+            if (not context or not context.supervisor or not context.conversation_id
+                    or not 0 < generation <= context.attempt_generation
+                    or not self.observation_authority_is_current()):
+                return False
+            store = ToolQueueStore(authority.taskboard.store.db)
+            receipt = store.retained_observation(
+                f"{context.task_id}:{generation}:{operation_id}", root_task_id=context.root_task_id,
+            )
+            if receipt is None:
+                return False
+            request, result, sharing = receipt
+            attempt = context.supervisor.store.get_attempt(request["attempt_id"])
+            active = context.supervisor.get_task(context.task_id)
+            if (not sharing or not result.get("trace_complete") or result["status"] != "success"
+                    or request["requested_by_agent_id"] != authority.actor_id
+                    or request["workspace_root"] != str(authority.workspace.worktree_path.resolve())
+                    or attempt is None or attempt.task_id != context.task_id
+                    or attempt.generation != generation or attempt.attempt_id not in active.attempt_ids):
+                return False
+            self.validate_observation_recipient(request, sharing["arguments"])
+            current = literal_source_versions(Path(request["workspace_root"]), request["tool_name"], sharing["arguments"])
+            return current == sharing["source_versions"] and revision == canonical_digest(current)
+        except (KeyError, ValueError, OSError):
+            return False
+
+    def abandon_job(self, request: ToolOperationRequest) -> None:
+        from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+        context = self.authority.activity
+        ToolQueueStore(self.authority.taskboard.store.db).abandon_unstarted_operation(
+            request, reason="Operation could not start under its admitted authority",
+            broadcast_hub=context.broadcast_hub,
+        )
+
+    def execute(self, request: ToolOperationRequest, implementation: Callable[[dict[str, Any]], dict[str, Any]],
+                *, queued: bool = False) -> ToolOperationResult:
+        a = self.authority
+        context = a.activity
+        policy = self._validate_request(request)
         fingerprint = hashlib.sha256(json.dumps(
             {"tool": request.tool_name, "arguments": request.arguments}, sort_keys=True, default=str,
         ).encode()).hexdigest()
@@ -618,12 +1049,26 @@ class ToolRunnerAgent:
             running = RunningOperation(request, a, self)
             with running.scope():
                 running.validate_live()
-                running.emit("tool.requested", status="queued")
-                lock = _LOCKS.workspace_lock(request.workspace_root, validate=running.validate_live) if policy.repository and policy.effect != "read_only" and not a.externally_locked else nullcontext()
+                if queued:
+                    from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+                    store = ToolQueueStore(a.taskboard.store.db)
+                    with context.publication():
+                        store.claim_operation(request, broadcast_hub=context.broadcast_hub)
+                else:
+                    running.emit("tool.requested", status="queued")
+                lock = nullcontext()
+                file_path = ""
+                if policy.repository and policy.effect != "read_only" and not a.externally_locked:
+                    file_path = self._scoped_edit_path(request) if queued and policy.effect == "mutation" else ""
+                    lock = _LOCKS.workspace_lock(request.workspace_root, validate=running.validate_live,
+                                                 file_path=file_path)
                 with lock:
                     running.validate_live()
+                    if file_path and self._scoped_edit_path(request) != file_path:
+                        raise ExecutionAuthorityError("The selected file changed its lock scope before execution")
                     try:
-                        result = self._execute(running, implementation, policy, fingerprint)
+                        result = self._execute(running, implementation, policy, fingerprint, queued=queued)
                     except Exception as exc:
                         running.emit("tool.interrupted", status="interrupted", error=safe_text(str(exc), protected=running.protected),
                             termination_reason="Execution stopped; reconcile any durable action receipt before retry")
@@ -634,13 +1079,60 @@ class ToolRunnerAgent:
                 self.results[request.tool_call_id] = (fingerprint, result)
             return result
 
-    def _execute(self, operation: RunningOperation, implementation, policy, fingerprint: str) -> ToolOperationResult:
+    def _scoped_edit_path(self, request: ToolOperationRequest) -> str:
+        """Only canonical, existing, single-link files admit concurrent native edits."""
+        from mana_agent.tool_runtime.providers import builtin_tools
+
+        if (request.tool_name not in {"write_file", "edit_file", "multi_edit_file"}
+                or self.authority.registrations.get(request.tool_name) is not builtin_tools().resolve(request.tool_name)):
+            return ""
+        root = Path(request.workspace_root)
+        path = request.arguments.get("path")
+        if not isinstance(path, str) or not path:
+            return ""
+        target = root / path
+        try:
+            if target.resolve() != target or not target.is_relative_to(root):
+                return ""
+            info = target.stat()
+        except (OSError, ValueError):
+            return ""
+        if not S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return ""
+        return str(target).casefold()
+
+    def _execute(self, operation: RunningOperation, implementation, policy, fingerprint: str,
+                 *, queued: bool = False) -> ToolOperationResult:
         from mana_agent.execution_supervisor.models import ActionRequestState, SideEffectClassification
         request, context = operation.request, self.authority.activity
-        observe_mutations = policy.effect == "mutation" or (
-            policy.effect == "command" and not _is_read_only_observation(request.tool_name, request.arguments)
+        from mana_agent.coding.supervision import SUBMIT_CODING_FOLLOWUP
+
+        observe_mutations = (
+            policy.effect == "mutation" and request.tool_name != SUBMIT_CODING_FOLLOWUP
+        ) or (
+            policy.effect == "command" and (
+                not _is_read_only_observation(request.tool_name, request.arguments)
+                or _is_read_only_search_command(request.tool_name, request.arguments)
+            )
         )
         root = Path(request.workspace_root)
+        share_args = None
+        source_before = None
+        registration = self.authority.registrations.get(request.tool_name)
+        if (context is not None and context.broadcast_hub is not None and registration is not None
+                and (policy.repository or registration.broadcast_fields)):
+            from mana_agent.coding.runtime_observations import observation_input_versions
+            from mana_agent.utils.redaction import redact_secrets
+
+            candidate = json.dumps(request.arguments, ensure_ascii=False, sort_keys=True)
+            clean = safe_text(json.dumps(redact_secrets(request.arguments), ensure_ascii=False, sort_keys=True),
+                              limit=None, protected=operation.protected)
+            if candidate == clean:
+                share_args = request.arguments
+                if policy.repository and policy.effect == "read_only":
+                    source_before = observation_input_versions(
+                        root, registration, share_args, repository_root=self.authority.workspace.repository_path,
+                    )
         source_candidates = policy.repository and policy.effect == "command" and (root / ".git").exists()
         before = FileSnapshot()
         baseline_error = None
@@ -693,7 +1185,9 @@ class ToolRunnerAgent:
             from mana_agent.repository_evidence.tool_queue import ToolQueueStore
             queue_store = ToolQueueStore(self.authority.taskboard.store.db)
             with context.publication() if context else nullcontext():
-                operation_key = queue_store.begin_operation(request)
+                operation_key = queue_store.begin_operation(
+                    request, queued=queued, broadcast_hub=context.broadcast_hub if context and queued else None,
+                )
         raw: dict[str, Any]
         execution_started = False
         try:
@@ -793,8 +1287,9 @@ class ToolRunnerAgent:
             if raw.get(channel) and not operation.offsets.get(channel) and not operation.public.get("child_operation_ids"):
                 operation.retain(channel, str(raw[channel]))
         public_result = _public_value(raw, operation.protected)
-        if request.tool_name != "context_read_artifact":
-            operation.retain("result", json.dumps(public_result, ensure_ascii=False, default=str))
+        serialized = None
+        if request.tool_name not in {"context_read_artifact", "retrieve_repository_evidence"}:
+            serialized = operation.retain("result", json.dumps(public_result, ensure_ascii=False, default=str))
         result = ToolOperationResult(tool_call_id=request.tool_call_id, operation_id=request.operation_id,
             operation_attempt_id=request.operation_attempt_id, task_id=request.task_id, attempt_id=request.attempt_id,
             root_task_id=request.root_task_id, parent_task_id=request.parent_task_id,
@@ -832,6 +1327,11 @@ class ToolRunnerAgent:
                     and policy.effect in {"mutation", "command"}):
                 action_state = ActionRequestState.RECONCILED
                 verification_state["execution_started"] = False
+            elif (isinstance(raw, ReadOnlyCommandFailure) and policy.repository and policy.effect == "command"
+                    and observe_mutations and before.complete and after.complete):
+                action_state = ActionRequestState.RECONCILED
+                verification_state.update(operation_id=request.operation_id, exit_code=result.exit_code,
+                                          transactional_action_id=raw["action_id"], checkout_observation_complete=True)
             elif (request.tool_name == ISOLATED_CHECK_TOOL and policy.effect == "command"
                     and before.complete and after.complete and raw.get("passed") is False
                     and raw.get("operation_id") == request.operation_id and raw.get("verification_progress_digest")):
@@ -865,19 +1365,61 @@ class ToolRunnerAgent:
         result.trace_complete = operation.trace_complete
         result.result["execution"] = result.model_dump(mode="json", exclude={"result", "mutations"})
         result.result["mutations"] = _public_value([m.model_dump() for m in mutations], operation.protected)
+        broadcast_hub = context.broadcast_hub if context else None
         if queue_store is not None and request.tool_name != "retrieve_repository_evidence":
+            from mana_agent.coding.runtime_observations import settlement_sharing
+
+            command_inputs = None
+            if (policy.effect == "command" and 0 < len(after) <= 128 and before.complete and after.complete
+                    and not mutations and all(stamp is not None for stamp in after.values())):
+                command_inputs = {path: stamp.sha256 for path, stamp in after.items()}
+            sharing = settlement_sharing(
+                root, registration, result, public_result, share_args, source_before,
+                action_id=action.action_id if action else "", repository_root=self.authority.workspace.repository_path,
+                command_inputs=command_inputs, serialized=serialized, raw_body=raw,
+            )
             with context.publication() if context else nullcontext():
-                queue_store.finish_operation(operation_key, result)
-        if (self.authority.taskboard is not None and self.authority.record_taskboard_evidence
-                and context is not None and context.attempt_id
+                published = queue_store.finish_operation(operation_key, result, broadcast_hub=broadcast_hub, sharing=sharing)
+            if published is not None and published.event_type == "tool.settled":
+                from mana_agent.repository_evidence.observations import remember_settled_snapshots
+                from mana_agent.services.activity_context import emit_activity
+
+                if status == "success" and sharing and sharing.get("source_versions"):
+                    remember_settled_snapshots(operation)
+
+                emit_activity("tool.receipt_committed", title="Repository observation committed",
+                              operation_id=request.operation_id, status=status,
+                              metadata={"job_id": operation_key, "tool_call_id": request.tool_call_id})
+            if (sharing and sharing.get("source_versions") and registration.observation_policy == "source"
+                    and result.trace_complete and result.status == "success"):
+                from mana_agent.coding.runtime_observations import source_receipt_reference
+
+                result.result["consultation_evidence_ref"] = source_receipt_reference(
+                    request.attempt_generation, request.operation_id, sharing["source_versions"],
+                )
+        from mana_agent.repository_evidence.observations import FILE_EVIDENCE_READS
+
+        managed_evidence = self.authority.taskboard is not None and context is not None and context.attempt_id
+        coding_source = self.authority.actor_role == AgentRole.CODING and (
+            request.tool_name in FILE_EVIDENCE_READS or mutations
+        )
+        if (self.authority.record_taskboard_evidence and (managed_evidence or coding_source)
                 and (policy.repository or mutations or policy.effect == "command")):
             import sqlite3
-            from mana_agent.repository_evidence.observations import ingest_operation
+            from mana_agent.repository_evidence.observations import SourceSnapshot, ingest_operation
+            from mana_agent.coding.file_evidence import EvidenceConflict as FileEvidenceConflict
             from mana_agent.repository_evidence.service import EvidenceConflict, StaleEvidenceSource
-            with context.publication():
+            with context.publication() if context else nullcontext():
                 try:
-                    ingest_operation(self.authority, result)
-                except (EvidenceConflict, StaleEvidenceSource, ValueError, sqlite3.Error) as exc:
+                    for mutation in mutations:
+                        version = after.get(mutation.path)
+                        if version is not None and version.content is not None and version.revision:
+                            operation.source_snapshots[mutation.path] = SourceSnapshot(
+                                root, mutation.path, version.revision, version.content, version.sha256,
+                            )
+                    ingest_operation(self.authority, result, snapshots=operation.source_snapshots,
+                                     revalidated_ranges=operation.revalidated_source_ranges)
+                except (EvidenceConflict, FileEvidenceConflict, StaleEvidenceSource, OSError, ValueError, sqlite3.Error) as exc:
                     if isinstance(exc, StaleEvidenceSource) and request.tool_name == "retrieve_repository_evidence":
                         from mana_agent.tools.hybrid_retrieval import mark_stale
 
@@ -887,9 +1429,30 @@ class ToolRunnerAgent:
                     )
                     logger.warning("Could not record repository evidence for %s", request.operation_id)
         if request.tool_name == "retrieve_repository_evidence":
+            settled_body = {key: value for key, value in result.result.items() if key not in {"execution", "mutations"}}
+            serialized = operation.retain("result", json.dumps(settled_body, ensure_ascii=False, default=str))
+            result.output_references = operation.references
+            result.retained_bytes = operation.retained_bytes
+            result.omitted_bytes = operation.omitted_bytes
+            result.trace_complete = operation.trace_complete
+            result.result["execution"] = result.model_dump(mode="json", exclude={"result", "mutations"})
             if queue_store is not None:
+                from mana_agent.coding.runtime_observations import settlement_sharing
+
+                sharing = settlement_sharing(
+                    root, registration, result, settled_body, share_args, source_before,
+                    repository_root=self.authority.workspace.repository_path, serialized=serialized,
+                )
                 with context.publication() if context else nullcontext():
-                    queue_store.finish_operation(operation_key, result)
+                    published = queue_store.finish_operation(
+                        operation_key, result, broadcast_hub=broadcast_hub, sharing=sharing,
+                    )
+                if published is not None and published.event_type == "tool.settled":
+                    from mana_agent.services.activity_context import emit_activity
+
+                    emit_activity("tool.receipt_committed", title="Repository evidence committed",
+                                  operation_id=request.operation_id, status=status,
+                                  metadata={"job_id": operation_key, "tool_call_id": request.tool_call_id})
             coverage = result.result.get("coverage", {})
             operation.emit("repository.retrieval", status=status,
                 retrieval={**result.result.get("retrieval_metrics", {}),
@@ -916,23 +1479,52 @@ def _is_read_only_observation(tool_name: str, arguments: dict[str, Any]) -> bool
     if action is not None and not isinstance(action, dict):
         return False
     action = action or {}
-    forms = [arguments[key] for key in ("command", "cmd", "script") if key in arguments]
+    forms = [arguments[key] for key in ("argv", "command", "cmd", "script") if key in arguments]
     forms.extend(scope["commands"] for scope in (arguments, action) if "commands" in scope)
     if len(forms) != 1:
         return False
     cmd = forms[0]
     if isinstance(cmd, list):
-        if len(cmd) != 1 or not isinstance(cmd[0], str):
+        if not cmd or not all(isinstance(item, str) for item in cmd):
             return False
-        cmd = cmd[0]
+        from mana_agent.tools.shell_exec import is_plan_mode_read_only_command
+        return is_plan_mode_read_only_command(cmd)
     from mana_agent.tools.shell_exec import is_plan_mode_read_only_command
     return isinstance(cmd, str) and "\n" not in cmd and "\r" not in cmd and is_plan_mode_read_only_command(cmd)
+
+
+def _is_read_only_search_command(tool_name: str, arguments: dict[str, Any]) -> bool:
+    """Scoped search stays read-only, but checkout observation is still required.
+
+    Invalid patterns, no-match exits, and unexpected writes during `rg`/`grep`
+    are reconciled from before/after snapshots. Git inspections do not need
+    that search-exit settlement.
+    """
+    if not _is_read_only_observation(tool_name, arguments):
+        return False
+    action = arguments.get("action") if isinstance(arguments.get("action"), dict) else {}
+    forms = [arguments[key] for key in ("argv", "command", "cmd", "script") if key in arguments]
+    forms.extend(scope["commands"] for scope in (arguments, action) if "commands" in scope)
+    if len(forms) != 1:
+        return False
+    cmd = forms[0]
+    if isinstance(cmd, str):
+        tokens = cmd.split()
+    elif isinstance(cmd, list):
+        tokens = cmd
+    else:
+        return False
+    if not tokens or not isinstance(tokens[0], str):
+        return False
+    from mana_agent.coding.adaptive import ADVANCED_SEARCH_EXECUTABLES
+    return tokens[0] in ADVANCED_SEARCH_EXECUTABLES
 
 
 @dataclass(frozen=True)
 class _FileVersion:
     sha256: str
     content: bytes | None
+    revision: tuple[int, ...] = ()
 
 
 class FileSnapshot(dict[str, _FileVersion | None]):
@@ -1047,6 +1639,12 @@ def _snapshot(root: Path, arguments: dict[str, Any], limit: int, *, source_candi
             hash_remaining -= size
         try:
             version = _file_version(target, size, capture_content=size <= content_remaining, check_active=check_active)
+            if version is not None:
+                from mana_agent.repository_evidence.observations import stat_revision
+
+                revision = stat_revision(info)
+                version = (replace(version, revision=revision)
+                           if stat_revision(target.stat()) == revision else None)
         except (InterruptedError, TimeoutError):
             raise
         except OSError:

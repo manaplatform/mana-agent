@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 
-from mana_agent.config.provider_registry import qualify_model_id, split_qualified_model_id
+from mana_agent.config.inference_provider import credentials_from_mapping
+from mana_agent.config.provider_registry import PROVIDERS, qualify_model_id, split_qualified_model_id
 from mana_agent.config.user_config import (
     SECRET_KEYS,
     invalidate_model_cache,
@@ -24,10 +26,17 @@ class ConfigurationDraft:
     values: dict[str, Any] = field(default_factory=dict)
     removed_secrets: set[str] = field(default_factory=set)
 
+    def __post_init__(self) -> None:
+        # `original` is the baseline for change detection and the conflict
+        # check in save(), so in-place edits to nested tables in `values`
+        # must never reach it.
+        self.original = deepcopy(self.original)
+
     @classmethod
     def load(cls) -> "ConfigurationDraft":
         current = load_effective_settings(include_env=False)
-        return cls(original=dict(current), values=dict(current))
+        # Nested defaults are shared with DEFAULT_USER_CONFIG; detach them too.
+        return cls(original=current, values=deepcopy(current))
 
     @property
     def dirty(self) -> bool:
@@ -80,36 +89,11 @@ class ConfigurationDraft:
         self.values.update(updates)
 
     def save(self) -> None:
-        def provider_identity(values: dict[str, Any]) -> tuple[Any, Any, Any]:
-            provider = str(values.get("MANA_AI_PROVIDER") or "openai")
-            if provider == "openrouter":
-                return (
-                    provider,
-                    values.get("OPENROUTER_BASE_URL"),
-                    values.get("OPENROUTER_API_KEY"),
-                )
-            if provider == "nvidia":
-                return (
-                    provider,
-                    values.get("NVIDIA_BASE_URL"),
-                    values.get("NVIDIA_API_KEY"),
-                )
-            if provider == "anthropic":
-                return (
-                    provider,
-                    values.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com",
-                    values.get("ANTHROPIC_API_KEY"),
-                )
-            if provider in {"xai", "x-ai", "grok"}:
-                return (
-                    "xai",
-                    values.get("XAI_BASE_URL") or "https://api.x.ai/v1",
-                    values.get("XAI_API_KEY"),
-                )
-            return provider, values.get("OPENAI_BASE_URL"), values.get("OPENAI_API_KEY")
-        old_identity = (
-            *provider_identity(self.original),
-        )
+        def provider_identity(values: dict[str, Any]) -> tuple[str, str, str]:
+            provider = PROVIDERS.get(values.get("MANA_AI_PROVIDER") or "openai").id
+            return provider, *credentials_from_mapping(values, provider=provider)
+
+        old_identity = provider_identity(self.original)
         provider = str(self.values.get("MANA_MEMORY_PROVIDER") or "mana").strip().lower()
         transient_memory_key = str(
             self.values.get("SUPERMEMORY_API_KEY")
@@ -142,8 +126,8 @@ class ConfigurationDraft:
         new_identity = provider_identity(cleaned)
         if new_identity != old_identity:
             invalidate_model_cache()
-        self.original = load_effective_settings(include_env=False)
-        self.values = dict(self.original)
+        self.original = deepcopy(load_effective_settings(include_env=False))
+        self.values = deepcopy(self.original)
         self.removed_secrets.clear()
 
 

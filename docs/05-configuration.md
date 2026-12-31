@@ -123,6 +123,14 @@ creating a second task-cost budget. Redacted analytics rotate under
 lossless permitted tool results live under
 `~/.mana/context-cache/tool-results/`; both honor `MANA_HOME`.
 
+In supervised realtime Internal AUTO and DEBUG, warning and compaction ratios
+guide context selection and reporting. Crossing a ratio or an estimated budget
+does not halt authorized work. Explicit limits remain binding.
+`MANA_CONTEXT_UTILITY_WEIGHTS` optionally sets a JSON object of weights for
+`relevance`, `provenance`, `freshness`, `dependency`, `diagnostic`, `novelty`,
+`blocker`, `verification`, or `token_cost`. Values must be finite and between
+0 and 100. An empty object or an unset value uses the built-in weights.
+
 ## Teach Mode
 
 The optional `[teach]` table controls semantic event sources, user-data storage,
@@ -202,6 +210,24 @@ When no saved user config exists, the CLI prints the Mana banner first, then sta
 - Assign model levels for Mana roles such as main, planner, coding, verifier, reviewer, tool, and summarizer.
 - Configure web and GitHub search providers.
 - Save a masked config summary for review.
+
+### Provider URLs and saved keys
+
+In Desktop, open **Settings → Models & Providers**, select an **Inference
+provider**, and edit **API base URL**. **Use default URL** fills in the named
+provider's standard endpoint. Confirm **Save API URL** to update the endpoint
+and reload its model catalog with its saved key. Then choose the model
+assignments and save the shared settings. In the configuration TUI, use the
+**Provider** tab and leave the key input empty to reuse the saved key.
+
+Choose **OpenAI-compatible provider** for QwenCloud and other compatible
+endpoints. Its settings are `CUSTOM_BASE_URL` and `CUSTOM_API_KEY`. OpenAI
+and the other named providers each keep their own URL and key. On an older
+installation, a legacy custom connection is available with its original URL
+and key, and Mana saves the pair separately when you change that configuration.
+If OpenAI or OpenRouter still displays a QwenCloud URL from an earlier setup,
+restore that provider's default URL. Confirm that its saved key is for the
+destination you select, and update the key if it belongs to QwenCloud.
 
 ### xAI (Grok)
 
@@ -317,7 +343,7 @@ Use `--no-interactive` in CI or scripts:
 mana-agent --no-interactive chat --root-dir .
 ```
 
-In non-interactive mode, Mana-Agent does not open menus or prompts. Commands that require model configuration fail clearly if the selected provider's key is missing (`OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `NVIDIA_API_KEY`, `ANTHROPIC_API_KEY`, or `XAI_API_KEY`).
+In non-interactive mode, Mana-Agent does not open menus or prompts. Commands that require model configuration fail clearly if the selected provider's key is missing (`OPENAI_API_KEY`, `CUSTOM_API_KEY`, `OPENROUTER_API_KEY`, `NVIDIA_API_KEY`, `ANTHROPIC_API_KEY`, or `XAI_API_KEY`).
 
 ## Memory providers
 
@@ -533,6 +559,39 @@ Use the Capabilities panel in `mana-agent configure` to inspect evidence,
 refresh metadata, or supply an override for an exact provider and model.
 See [the native engine guide](native-llm-engine.md) for the override format and
 settings-only capability probes.
+
+## Adaptive multi-agent broadcast
+
+Adaptive multi-agent execution, peer consultation, and board broadcast are
+enabled by default when their settings are absent. The default topology has
+1 Main, 4 Coding, and 8 Tools model slots. A slot is available for eligible
+work subject to its route and the provider and spending limits. The
+settings remain independently reversible. Internal is the default coding
+backend when no backend is configured. Set `MANA_CODING_BACKEND=external`
+to choose Codex explicitly.
+See [Multidimensional agent broadcast](multidimensional-agent-broadcast.md).
+
+```bash
+MANA_ADAPTIVE_MULTI_AGENT_ENABLED=true
+MANA_AGENT_CONSULTATION_ENABLED=true
+MANA_AGENT_BROADCAST_ENABLED=true
+MANA_CODING_SLOTS=4
+MANA_TOOLS_MODEL_SLOTS=8
+MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS=13
+MANA_AGENT_MAX_CONCURRENT_TOOLS=8
+MANA_LANE_GLOBAL_WORKER_LIMIT=8
+MANA_CODING_BACKEND=internal
+MANA_CONSULTATION_MAX_ROUNDS=1
+MANA_CONSULTATION_MAX_PEERS=2
+MANA_CONSULTATION_DEADLINE_SECONDS=60
+```
+
+Model permits apply at inference admission. Lower operator and provider
+limits still govern. When optional Main advice occupies a permit required
+by ready foreground work, the runtime requests cancellation and admits
+the required request after cleanup. Tool workers have their own capacity.
+An explicitly pinned Tools slot keeps its configured route. Unpinned
+analysis can use another equivalent configured slot.
 
 ## Adaptive model routing
 

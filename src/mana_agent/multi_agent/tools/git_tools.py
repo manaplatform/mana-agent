@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import time
+from concurrent.futures import Future
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
@@ -98,10 +99,26 @@ class GitStateMemory:
 
 
 _SESSION_COMMAND_CACHE: dict[tuple[str, str], list[str]] = {}
+_REPO_ROOT_CACHE: dict[str, Path] = {}
+_REPO_ROOT_INFLIGHT: dict[str, Future] = {}
+_GIT_OBSERVATION_CACHE: dict[str, tuple[str, GitObservation]] = {}
+_GIT_SUBPROCESS_COUNT = 0
+_GIT_CACHE_LOCK = __import__("threading").RLock()
 _DEFAULT_TIMEOUT_SECONDS = 120
 _GIT_DISPATCH_CONTEXT: ContextVar[tuple[dict[str, Any], str]] = ContextVar(
     "git_dispatch_context", default=({}, "")
 )
+_SELECTED_READ: ContextVar[bool] = ContextVar("git_selected_read", default=False)
+
+
+@contextmanager
+def selected_read():
+    """A Coding read requests its own argv, without a second implicit state survey."""
+    token = _SELECTED_READ.set(True)
+    try:
+        yield
+    finally:
+        _SELECTED_READ.reset(token)
 _READ_ONLY = {"status", "diff", "log", "show", "branch", "remote", "config", "help", "rev-parse", "rev-list", "ls-files"}
 _LOCAL_SAFE_WRITE = {"add", "restore", "stash", "switch", "checkout", "fetch"}
 _LOCAL_HISTORY_WRITE = {"commit", "merge", "revert", "tag"}
@@ -166,6 +183,9 @@ def _run_raw_git(
         merged_env.update(env)
     from mana_agent.utils.process_stream import run_streaming_process
     from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
+    global _GIT_SUBPROCESS_COUNT
+    with _GIT_CACHE_LOCK:
+        _GIT_SUBPROCESS_COUNT += 1
     runner = run_streaming_process if current_operation() is not None else subprocess.run
     return runner(
         ["git", *args],
@@ -180,14 +200,129 @@ def _run_raw_git(
     )
 
 
+def git_subprocess_count() -> int:
+    with _GIT_CACHE_LOCK:
+        return _GIT_SUBPROCESS_COUNT
+
+
+def reset_git_observation_cache() -> None:
+    with _GIT_CACHE_LOCK:
+        _REPO_ROOT_CACHE.clear()
+        _GIT_OBSERVATION_CACHE.clear()
+
+
+def invalidate_git_observations(repo_root: str | Path | None = None) -> None:
+    with _GIT_CACHE_LOCK:
+        if repo_root is None:
+            _GIT_OBSERVATION_CACHE.clear()
+            return
+        _GIT_OBSERVATION_CACHE.pop(str(Path(repo_root).resolve()), None)
+
+
+def _cheap_git_token(repo_root: Path) -> str:
+    git_dir = repo_root / ".git"
+    parts = []
+    for relative in ("HEAD", "index", "ORIG_HEAD", "MERGE_HEAD"):
+        target = git_dir / relative if git_dir.is_dir() else None
+        try:
+            if target is not None and target.exists():
+                stat = target.stat()
+                parts.append(f"{relative}:{stat.st_mtime_ns}:{stat.st_size}")
+        except OSError:
+            parts.append(f"{relative}:missing")
+    return "|".join(parts)
+
+
+def git_read_revision(repo_root: Path, *, repository_root: Path | None = None) -> str:
+    """Bind observations to the registered worktree, HEAD, index and environment."""
+    marker = repo_root / ".git"
+    common = git_dir = marker
+    try:
+        if marker.is_symlink():
+            return ""
+        if marker.is_file():
+            if repository_root is None:
+                return ""
+            common = repository_root.resolve() / ".git"
+            if not common.is_dir() or common.resolve() != common:
+                return ""
+            with marker.open("rb") as stream:
+                pointer = stream.read(4097).decode("utf-8").strip()
+            if len(pointer) > 4096 or not pointer.startswith("gitdir: "):
+                return ""
+            git_dir = (repo_root / pointer.removeprefix("gitdir: ")).resolve()
+            if git_dir.parent != common / "worktrees" or not git_dir.is_dir():
+                return ""
+        elif not marker.is_dir():
+            return ""
+
+        head_path = git_dir / "HEAD"
+        if head_path.resolve() != head_path:
+            return ""
+        with head_path.open("rb") as stream:
+            head = stream.read(512)
+        environment = {key: value for key, value in os.environ.items() if key.startswith("GIT_") or key in {
+            "HOME", "PATH", "LC_ALL", "LANG", "XDG_CONFIG_HOME",
+        }}
+        if any(key in environment for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")):
+            return ""
+        parts = [str(marker.stat().st_ino), head.hex()]
+        if head.startswith(b"ref: refs/"):
+            ref = common / head[5:].decode("utf-8").strip()
+            if ref.resolve() != ref or not ref.is_relative_to(common):
+                return ""
+            if ref.is_file():
+                with ref.open("rb") as stream:
+                    parts.append(stream.read(512).hex())
+        for base, names in (
+            (git_dir, ("index", "ORIG_HEAD", "MERGE_HEAD", "config.worktree")),
+            (common, ("packed-refs", "config", "info/exclude", "refs/heads", "refs/remotes", "refs/replace")),
+        ):
+            for name in names:
+                path = base / name
+                if path.resolve() != path:
+                    return ""
+                if path.exists():
+                    info = path.stat()
+                    parts.append(f"{base}:{name}:{info.st_ino}:{info.st_mtime_ns}:{info.st_ctime_ns}:{info.st_size}")
+        return hashlib.sha256(json.dumps([parts, environment], sort_keys=True).encode()).hexdigest()
+    except (OSError, ValueError):
+        return ""
+
+
 def resolve_repo_root(repo_path: str | Path | None = None) -> Path:
     start = Path(repo_path or ".").expanduser().resolve()
     if start.is_file():
         start = start.parent
-    completed = _run_raw_git(["rev-parse", "--show-toplevel"], cwd=start, timeout=10)
-    if completed.returncode != 0:
-        raise ValueError(f"not a git repository: {start}")
-    return Path(completed.stdout.strip()).resolve()
+    cache_key = str(start)
+    with _GIT_CACHE_LOCK:
+        cached = _REPO_ROOT_CACHE.get(cache_key)
+        if cached is not None and cached.exists():
+            return cached
+        pending = _REPO_ROOT_INFLIGHT.get(cache_key)
+        if pending is None:
+            pending = _REPO_ROOT_INFLIGHT[cache_key] = Future()
+            leader = True
+        else:
+            leader = False
+    if not leader:
+        return pending.result(timeout=10)
+    try:
+        completed = _run_raw_git(["rev-parse", "--show-toplevel"], cwd=start, timeout=10)
+        if completed.returncode != 0:
+            raise ValueError(f"not a git repository: {start}")
+        resolved = Path(completed.stdout.strip()).resolve()
+        with _GIT_CACHE_LOCK:
+            _REPO_ROOT_CACHE[cache_key] = resolved
+            _REPO_ROOT_CACHE[str(resolved)] = resolved
+        pending.set_result(resolved)
+        return resolved
+    except BaseException as exc:
+        pending.set_exception(exc)
+        raise
+    finally:
+        with _GIT_CACHE_LOCK:
+            _REPO_ROOT_INFLIGHT.pop(cache_key, None)
 
 
 def git_version(repo_root: Path | None = None) -> str:
@@ -217,8 +352,26 @@ def discover_git_commands(repo_path: str | Path | None = None, *, refresh: bool 
     return list(discovered)
 
 
-def observe_git_state(repo_path: str | Path | None = None) -> GitObservation:
+def _observation_boundary() -> str:
+    try:
+        from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
+        operation = current_operation()
+        if operation is not None:
+            return str(operation.request.operation_id or operation.request.call_id or "")
+    except Exception:
+        return ""
+    return ""
+
+
+def observe_git_state(repo_path: str | Path | None = None, *, refresh: bool = False) -> GitObservation:
     repo_root = resolve_repo_root(repo_path)
+    token = f"{_cheap_git_token(repo_root)}|{_observation_boundary()}"
+    cache_key = str(repo_root)
+    if not refresh and _observation_boundary():
+        with _GIT_CACHE_LOCK:
+            cached = _GIT_OBSERVATION_CACHE.get(cache_key)
+        if cached is not None and cached[0] == token:
+            return cached[1]
 
     def _out(args: list[str]) -> str:
         completed = _run_raw_git(args, cwd=repo_root, timeout=15)
@@ -233,13 +386,16 @@ def observe_git_state(repo_path: str | Path | None = None) -> GitObservation:
     elif (git_dir / "CHERRY_PICK_HEAD").exists():
         operation = "cherry-pick"
     status = _out(["status", "--porcelain=v1"])
-    return GitObservation(
+    observation = GitObservation(
         current_branch=_out(["branch", "--show-current"]),
         head=_out(["rev-parse", "HEAD"]),
         status_porcelain=status,
         status_hash=hashlib.sha256(status.encode("utf-8")).hexdigest(),
         operation_state=operation,
     )
+    with _GIT_CACHE_LOCK:
+        _GIT_OBSERVATION_CACHE[cache_key] = (token, observation)
+    return observation
 
 
 def _staged_index_digest(repo_root: Path, *, index_file: Path | None = None) -> str:
@@ -382,8 +538,18 @@ def _run_git_direct(
             env=env,
         )
         duration = round((time.perf_counter() - started) * 1000.0, 3)
-        observation = observe_git_state(repo_root)
-        state = observation.to_dict()
+        if risk is GitRiskLevel.READ_ONLY and _SELECTED_READ.get() and memory is None:
+            state = {}
+            if normalized == ["status", "--porcelain=v1"] and completed.returncode == 0:
+                status = completed.stdout.strip()
+                state = {"status_porcelain": status, "status_hash": hashlib.sha256(status.encode()).hexdigest()}
+        elif risk is GitRiskLevel.READ_ONLY:
+            observation = observe_git_state(repo_root)
+            state = observation.to_dict()
+        else:
+            invalidate_git_observations(repo_root)
+            observation = observe_git_state(repo_root, refresh=True)
+            state = observation.to_dict()
         if memory is not None:
             state["memory"] = memory.remember(repo_root, observation)
         return GitExecutionResult(

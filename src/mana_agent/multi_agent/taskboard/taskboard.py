@@ -112,12 +112,16 @@ class TaskBoard:
 
     @taskboard_write
     def refresh(self) -> None:
-        """Refresh unchanged cached rows without overwriting local edits."""
+        """Load newer persisted rows without replacing current objects or local edits."""
         for saved in self.store.repository.list_tasks():
             cached = self.tasks.get(saved.task_id)
-            if cached is None or self._persisted_snapshots.get(saved.task_id) == json.dumps(serialize(cached), sort_keys=True, default=str):
-                self.tasks[saved.task_id] = saved
-                self._persisted_snapshots[saved.task_id] = json.dumps(serialize(saved), sort_keys=True, default=str)
+            if cached is not None:
+                if saved.row_version <= cached.row_version:
+                    continue
+                if self._persisted_snapshots.get(saved.task_id) != json.dumps(serialize(cached), sort_keys=True, default=str):
+                    continue
+            self.tasks[saved.task_id] = saved
+            self._persisted_snapshots[saved.task_id] = json.dumps(serialize(saved), sort_keys=True, default=str)
 
     def _new_task_id(self) -> str:
         """Allocate an ID unused by this projection or an authoritative store."""
@@ -330,7 +334,9 @@ class TaskBoard:
             _append_unique(parent.depends_on, [task_id])
             _append_unique(parent.required_wiring_task_ids, [task_id])
         if decomposition_local_id:
-            parent.decomposition_id_map[decomposition_local_id] = task_id
+            # A late sibling can use the same local label without replacing
+            # the already admitted TaskBoard child or one of its aliases.
+            parent.decomposition_id_map.setdefault(decomposition_local_id, task_id)
         parent.updated_at = utc_now()
         if delegated_capsule_ids:
             if self.memory_service is None or parent_memory_principal is None:
@@ -452,10 +458,11 @@ class TaskBoard:
         investigation_scope: list[str] | None = None,
         coding_assignment: dict | None = None,
         missing_evidence: list[dict] | None = None,
+        forbidden_tools: list[str] | None = None,
         depends_on: list[str] | None = None,
         expected_version: int | None = None,
     ) -> TaskBoardItem:
-        """Update task details, progress, or assignment atomically."""
+        """Update task details, progress, or assignment atomically, adding any tool denials."""
         task = self.get_task(task_id)
         from mana_agent.repository_evidence.models import CodingAssignment, EvidenceRequirement, EvidenceRef, MissingEvidenceRequest, relative_source
         from mana_agent.repository_evidence.service import EvidenceConflict
@@ -475,6 +482,8 @@ class TaskBoard:
                 changes[field_name] = [model.model_validate(item).model_dump(mode="json") for item in value]
         if investigation_scope is not None:
             changes["investigation_scope"] = [relative_source(path) for path in investigation_scope]
+        if forbidden_tools is not None:
+            changes["forbidden_tools"] = list(dict.fromkeys([*task.forbidden_tools, *forbidden_tools]))
         if coding_assignment is not None:
             assignment = CodingAssignment.model_validate(coding_assignment)
             if assignment.task_id != task_id:
@@ -942,6 +951,16 @@ class TaskBoard:
         task.updated_at = utc_now()
         self._record("task.assigned", {"task_id": task_id, "agent_id": agent_id})
         self.save()
+        try:
+            from mana_agent.multi_agent.communication.broadcast import publish_board_change
+            publish_board_change(
+                root=self.store.root if hasattr(self.store, "root") else ".",
+                producer="taskboard", topic="task", event_type="task.assigned",
+                task_id=task_id, root_task_id=task.root_task_id or task_id,
+                payload={"agent_id": agent_id},
+            )
+        except Exception:
+            pass
 
     def assign_subagent(self, task_id: str, subagent_id: str) -> None:
         task = self.get_task(task_id)
@@ -1139,6 +1158,18 @@ class TaskBoard:
                     notification["attempt_generation"] = context.attempt_generation
                 with context.publication() if context else nullcontext():
                     get_execution_event_hub().publish(notification, authoritative=True)
+                try:
+                    from mana_agent.multi_agent.communication.broadcast import publish_board_change
+                    publish_board_change(
+                        root=self.store.root if hasattr(self.store, "root") else ".",
+                        producer="taskboard", topic="task", event_type="task.updated",
+                        task_id=notification["task_id"],
+                        root_task_id=notification.get("root_task_id") or notification["task_id"],
+                        payload={"status": notification.get("status"), "summary": notification.get("summary")},
+                        revision=str(notification.get("metadata") or {}),
+                    )
+                except Exception:
+                    logger.debug("TaskBoard broadcast projection unavailable", exc_info=True)
             except Exception:
                 # TaskBoard remains authoritative even if the view is unavailable.
                 logger.debug("TaskBoard activity projection unavailable", exc_info=True)

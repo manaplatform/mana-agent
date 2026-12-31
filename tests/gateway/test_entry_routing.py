@@ -1051,6 +1051,30 @@ def test_coding_without_valid_workflow_fails_instead_of_falling_back(choice):
         router.route(user_prompt="Implement the requested behavior", context=context)
 
 
+def test_entry_route_workflow_reason_correction_omits_rejected_text():
+    calls = []
+
+    def generate(messages):
+        calls.append(json.loads(messages[-1].content))
+        workflow = coding_choice("Fix the handler")
+        if len(calls) == 1:
+            workflow["reason"] = "private-rejected-text " * 20
+        return {"route": "coding", "confidence": 0.9, "reason": "Repair the handler",
+                "required_sources": ["repository"], "source_message_ids": ["user-1"],
+                "runtime_capability_change": False, "coding_workflow": workflow}
+
+    router = EntryRouter(llm=SimpleNamespace(generate_sync=generate), registry=_registry())
+    context = EntryRouteContext(session_id="s", conversation_id="s", turn_id="t", user_message_id="user-1")
+    decision = router.route(user_prompt="Fix the handler", context=context)
+
+    assert decision.coding_workflow.reason == "Handle repository behavior"
+    assert len(calls) == 2
+    assert calls[1]["previous_invalid_decision"] == {"route": "coding"}
+    assert "private-rejected-text" not in json.dumps(calls[1])
+    assert "maximum 240 characters" in calls[1]["validation_error"]
+    assert "coding_workflow.reason" in calls[1]["correction"]
+
+
 def test_coding_cannot_use_an_assistant_message_as_write_authority():
     response = {"route": "coding", "confidence": 0.9, "reason": "Implement", "required_sources": ["repository"],
                 "runtime_capability_change": False, "coding_workflow": coding_choice("Change the code"),
@@ -1544,6 +1568,47 @@ def test_entry_route_required_sources_schema_requires_at_least_one_source() -> N
     schema = EntryRoutingOutput.model_json_schema()
     assert "required_sources" in schema["required"]
     assert schema["properties"]["required_sources"]["minItems"] == 1
+
+
+def test_non_media_route_treats_empty_media_request_as_absent() -> None:
+    from pydantic import ValidationError
+
+    decision = EntryRoutingOutput.model_validate({
+        "route": "coding",
+        "confidence": 0.9,
+        "reason": "The user requested a repository repair.",
+        "required_sources": ["repository"],
+        "runtime_capability_change": False,
+        "media_request": {},
+        "coding_workflow": {
+            "mode": "debug",
+            "objective": "Use recon for OS detection.",
+            "reason": "The scan path is slow.",
+            "investigation_scope": "os-detect",
+            "expected_result": "Scan uses recon.",
+            "risk_and_uncertainty": "The call site is unknown.",
+            "verification_requirements": ["Replay the scan."],
+            "requested_effect": "write",
+        },
+    })
+    assert decision.route == "coding"
+    assert decision.media_request is None
+    with pytest.raises(ValidationError, match="Use null for media_request"):
+        EntryRoutingOutput.model_validate({
+            "route": "conversation",
+            "confidence": 0.9,
+            "reason": "Answer in chat.",
+            "required_sources": ["none"],
+            "media_request": {"operation": "voice.generate", "text": "Hello"},
+        })
+    with pytest.raises(ValidationError, match="Provide a complete media_request"):
+        EntryRoutingOutput.model_validate({
+            "route": "media",
+            "confidence": 0.9,
+            "reason": "Generate speech.",
+            "required_sources": ["media"],
+            "media_request": {},
+        })
 
 
 @pytest.mark.parametrize("reason_fields", [{}, {"reason": ""}, {"reason": " \t\n"}])

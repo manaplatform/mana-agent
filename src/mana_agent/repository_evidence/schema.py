@@ -30,4 +30,8 @@ STATEMENTS = (
         status TEXT NOT NULL, worker_id TEXT NOT NULL, payload TEXT NOT NULL,
         row_version INTEGER NOT NULL DEFAULT 1, kind TEXT NOT NULL DEFAULT 'queue_job')""",
     "CREATE INDEX IF NOT EXISTS tool_queue_task ON tool_queue_jobs(task_id, status)",
+    """CREATE INDEX IF NOT EXISTS tool_queue_active_read
+        ON tool_queue_jobs(json_extract(payload, '$.read_key'))
+        WHERE kind='operation' AND status IN ('ready','claimed','running')
+          AND json_extract(payload, '$.read_key') IS NOT NULL""",
 )

@@ -52,7 +52,8 @@ def observation_fingerprint(row: dict) -> str | None:
         payload = {key: result[key] for key in ("matches", "files", "context") if result.get(key)}
     else:
         payload = {key: value for key, value in result.items()
-                   if key not in {"ok", "execution", "mutations", "limit", "truncated", "repository_evidence_refs"}}
+                   if key not in {"ok", "execution", "mutations", "limit", "truncated",
+                                  "repository_evidence_refs", "file_evidence"}}
     # Empty results remain available as negative evidence but do not justify more rounds.
     if not any(payload.get(key) for key in ("content", "files", "directories", "matches", "symbols", "edges", "nodes")):
         return None

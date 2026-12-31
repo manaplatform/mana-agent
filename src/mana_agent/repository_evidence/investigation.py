@@ -9,7 +9,9 @@ from mana_agent.repository_evidence.models import (
     EvidenceCandidate, EvidenceProvenance, EvidenceQuery, EvidenceRef, EvidenceSource,
     InvestigationCitation, InvestigationResult,
 )
-from mana_agent.repository_evidence.tasks import assignment_for, is_shallow_investigation
+from mana_agent.repository_evidence.tasks import (
+    assignment_for, investigation_assignment_matches, is_shallow_investigation,
+)
 
 
 def _citation_excerpt(
@@ -76,6 +78,25 @@ def _citation_excerpt(
     return None, "file excerpt does not occur in the selected lines"
 
 
+def _current_file_observation(root: Path, repository_id: str, citation: InvestigationCitation) -> dict | None:
+    """Reuse a current file-evidence record without writing Evidence Board rows."""
+    if citation.source_kind != "file":
+        return None
+    from mana_agent.coding.file_evidence import source_digest, store_for
+    from mana_agent.repository_evidence.observations import read_source
+
+    store = store_for(root, repository_id)
+    record = store.read(citation.path)
+    live = source_digest(root, citation.path)
+    if record is None or record.get("status") != "current" or live is None or live != record.get("sha256"):
+        return None
+    result = read_source(root, citation.path, start_line=citation.start_line, end_line=citation.end_line)
+    if not result.get("ok") or not result.get("source_evidence"):
+        return None
+    result["repository_evidence_refs"] = []
+    return result
+
+
 def execute_investigation(*, taskboard, task_id, coding_agent, decision_id, validate_source, runtime=None):
     task = taskboard.get_task(task_id)
     if task.task_kind not in {"investigation", "understanding"}:
@@ -118,7 +139,8 @@ def execute_investigation(*, taskboard, task_id, coding_agent, decision_id, vali
         + json.dumps({"assignment": assignment.model_dump(mode="json"), "evidence": context,
                       "result_schema": investigation_result_schema(assignment)}, ensure_ascii=False)
     )
-    if taskboard.get_task(task_id).row_version != assignment.task_version:
+    current = taskboard.get_task(task_id)
+    if current.row_version != assignment.task_version and not investigation_assignment_matches(current, assignment):
         raise PermissionError("The investigation assignment changed before dispatch")
     worker = coding_agent.for_assignment(root=root)
     try:
@@ -171,14 +193,14 @@ def execute_investigation(*, taskboard, task_id, coding_agent, decision_id, vali
         attempt_generation=activity.attempt_generation, decision_id=decision_id,
         invocation_id=str(outcome.get("turn_id") or decision_id), agent_id=outcome.get("producing_agent_id") or task.owner_agent_id or "coding_agent", backend=backend,
         result_digest=sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest())
-    refs = []
+    findings_by_index = {}
     observations_by_finding = []
     for finding_index, finding in enumerate(report.findings):
         supporting = list(finding.supporting_evidence)
         observed = []
         for ref in supporting:
             record = board.get(ref)
-            if record.classification == "observed" and record.freshness == "current" and record.validation == "supported":
+            if record.classification == "observed" and record.usable:
                 observed.extend(record.sources)
         sources = []
         for source_index, citation in enumerate(finding.sources):
@@ -187,8 +209,11 @@ def execute_investigation(*, taskboard, task_id, coding_agent, decision_id, vali
                 if excerpt is not None:
                     break
             else:
-                # Execute only the exact scoped read selected by the model.
-                result = validate_source(citation)
+                # Reuse a current file observation when the live hash still matches.
+                result = _current_file_observation(root, task.primary_repository_id, citation)
+                if result is None:
+                    # Execute only the exact scoped read selected by the model.
+                    result = validate_source(citation)
                 stamp = result.get("source_evidence")
                 if not result.get("ok") or not stamp:
                     raise ValueError("The selected source read returned no complete source version")
@@ -198,9 +223,8 @@ def execute_investigation(*, taskboard, task_id, coding_agent, decision_id, vali
                     raise ValueError(f"Investigation source citation failed at findings[{finding_index}]."
                                      f"sources[{source_index}] ({reason})")
                 source_refs = result.get("repository_evidence_refs", [])
-                if not source_refs:
-                    raise ValueError("Source validation returned no durable observation identity")
-                supporting.extend(EvidenceRef.model_validate(item) for item in source_refs)
+                if source_refs:
+                    supporting.extend(EvidenceRef.model_validate(item) for item in source_refs)
                 observed.append(captured)
             sources.append(captured.model_copy(update={
                 "symbol": citation.symbol or captured.symbol,
@@ -210,20 +234,31 @@ def execute_investigation(*, taskboard, task_id, coding_agent, decision_id, vali
             }))
         candidate = EvidenceCandidate(**finding.model_dump(exclude={"sources", "supporting_evidence", "requirement_ids"}),
                                       sources=tuple(sources), supporting_evidence=tuple(dict.fromkeys(supporting)))
+        if candidate.classification == "inferred" and not candidate.supporting_evidence and not sources:
+            raise ValueError("Inferences require actual supporting observations")
         submitted = board.submit_findings(candidate, provenance=provenance)
-        refs.append(submitted.ref)
+        if submitted is not None and submitted.usable:
+            findings_by_index[finding_index] = submitted.ref
+        # Evidence Board writes are disabled. Investigation still validates source citations.
         observations_by_finding.append(tuple(supporting))
+    refs = list(findings_by_index.values())
     task = taskboard.get_task(task_id)
     requirements = []
     for requirement in assignment.requirements:
         selected = list(report.evidence_bindings.get(requirement.requirement_id, ()))
         for index in bindings.get(requirement.requirement_id, ()):
-            candidates = [refs[index], *observations_by_finding[index]]
-            selected.extend(ref for ref in candidates if board.get(ref).classification in requirement.acceptable_classifications
-                            and (not requirement.categories or board.get(ref).category in requirement.categories))
+            if index not in findings_by_index:
+                continue
+            candidates = [findings_by_index[index], *observations_by_finding[index]]
+            for ref in candidates:
+                record = board.get(ref)
+                if (record.usable and record.classification in requirement.acceptable_classifications
+                        and (not requirement.categories or record.category in requirement.categories)):
+                    selected.append(ref)
         bound = requirement.model_copy(update={"evidence": tuple(dict.fromkeys(selected)) or requirement.evidence})
         requirements.append(bound)
-    all_refs = tuple(dict.fromkeys([*(EvidenceRef.model_validate(item) for item in task.evidence_refs), *refs, *report.evidence,
+    all_refs = tuple(dict.fromkeys([*(EvidenceRef.model_validate(item) for item in task.evidence_refs), *refs,
+                                   *(ref for ref in report.evidence if board.get(ref).usable),
                                    *(ref for requirement in requirements for ref in requirement.evidence)]))
     with activity.publication():
         taskboard.update_task(task_id, evidence_requirements=[r.model_dump(mode="json") for r in requirements],
@@ -233,4 +268,4 @@ def execute_investigation(*, taskboard, task_id, coding_agent, decision_id, vali
     satisfied = bool(requirements) and all(board.satisfies(requirement) for requirement in requirements)
     return {"goal_satisfied": satisfied and not report.missing_evidence, "evidence_refs": [r.model_dump(mode="json") for r in refs],
             "limitations": list(report.limitations), "missing_evidence": [item.model_dump(mode="json") for item in report.missing_evidence],
-            "summary": "\n".join(f.statement for f in report.findings)}
+            "summary": "\n".join(report.findings[index].statement for index in findings_by_index)}

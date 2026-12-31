@@ -30,6 +30,14 @@ class ActivityContext:
     lease_token: str = field(default="", repr=False, compare=False)
     protected_text: tuple[str, ...] = field(default=(), repr=False, compare=False)
     execution_registry: Any = field(default=None, repr=False, compare=False)
+    broadcast_hub: Any = field(default=None, repr=False, compare=False)
+    broadcast_enabled: bool | None = None
+    model_admission: Any = field(default=None, repr=False, compare=False)
+    model_slot: str = ""
+    model_review_id: str = ""
+    model_review_phase: str = ""
+    model_advisory_stop: Any = field(default=None, repr=False, compare=False)
+    required_model_review: bool = False
     authorize_tool: Any = field(default=None, repr=False, compare=False)
     execution_lane: str = ""
     taskboard: Any = field(default=None, repr=False, compare=False)
@@ -128,7 +136,7 @@ def observed_activity(title: str):
 
 def activity_protected_text(settings: Any) -> tuple[str, ...]:
     values = (str(getattr(settings, name, "") or "") for name in (
-        "openai_api_key", "openrouter_api_key", "nvidia_api_key", "anthropic_api_key",
+        "openai_api_key", "custom_api_key", "openrouter_api_key", "nvidia_api_key", "anthropic_api_key",
         "xai_api_key", "mana_github_token", "mana_api_token",
     ))
     return tuple(value for value in values if len(value) >= 8)

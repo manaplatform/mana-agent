@@ -20,7 +20,6 @@ def test_native_reads_whole_files_and_returns_exact_bounded_ranges(tmp_path, new
     from mana_agent.coding.programmatic import ToolExecutionDispatcher
 
     small = "".join(f"setting_{line:04d} = 'default value for the module'\n" for line in range(400))
-    large = small * 20
     source_bytes = small.replace("\n", newline).encode("utf-8")
     (tmp_path / "settings.py").write_bytes(source_bytes)
     (tmp_path / "big.py").write_bytes(source_bytes * 20)
@@ -33,18 +32,54 @@ def test_native_reads_whole_files_and_returns_exact_bounded_ranges(tmp_path, new
     complete = read("settings.py")
     assert complete["complete"] and not complete["truncated"]
     assert (complete["start_line"], complete["end_line"], complete["total_lines"]) == (1, 400, 400)
-    assert complete["content"] == small
+    assert complete["content"].encode() == source_bytes
     assert complete["source_evidence"]["sha256"] == sha256(source_bytes).hexdigest()
 
     scoped = read("big.py", start_line=7900, end_line=7910)
     assert scoped["partial"] and not scoped["truncated"]
     assert (scoped["start_line"], scoped["end_line"], scoped["total_lines"]) == (7900, 7910, 8000)
-    assert scoped["content"] == "".join(large.splitlines(keepends=True)[7899:7910])
+    assert scoped["content"].encode() == b"".join((source_bytes * 20).splitlines(keepends=True)[7899:7910])
     chunk = read("big.py")
     assert chunk["truncated"] and chunk["partial"] and not chunk["complete"]
     assert len(chunk["content"].splitlines()) == chunk["end_line"]
     assert chunk["next_start_line"] == chunk["end_line"] + 1
     assert not read("alias.py")["ok"]
+
+
+@pytest.mark.parametrize("case", ["exact", "wrong_review", "changed_call", "changed_prefix", "missing_result"])
+def test_reconcile_late_mission_review_preserves_provider_receipt(case):
+    from mana_agent.coding.native_recovery import reconcile_late_mission_review
+    from mana_agent.llm.engine import _conversation_fingerprint
+    from mana_agent.llm.messages import AssistantMessage, SystemMessage, ToolResultMessage, UserMessage
+    from mana_agent.llm.types import ContinuationState
+
+    prefix = [SystemMessage("policy"), UserMessage("goal")]
+    assistant = AssistantMessage(tool_calls=[
+        {"id": "first", "name": "git_status", "args": {}},
+        {"id": "second", "name": "git_branch", "args": {}},
+    ])
+    review = UserMessage("Main coding review (CONTINUE): Check the current branch.")
+    results = [ToolResultMessage(content="{}", tool_call_id=call.id) for call in assistant.tool_calls]
+    receipt = ContinuationState(provider="openai", model="fixture", endpoint="responses", message_count=3,
+                                message_fingerprint=_conversation_fingerprint([*prefix, assistant]))
+    saved = {"native_continuation": receipt.model_dump(mode="json"), "native_pending_calls": [],
+             "native_messages": [m.model_dump(mode="json") for m in [*prefix, review, assistant, *results]]}
+    decisions = [{"point": "mission", "decision": {"summary": "Check the current branch.", "action": "CONTINUE"}}]
+    if case == "wrong_review":
+        decisions[0]["decision"]["summary"] = "Different review."
+    if case == "changed_call":
+        saved["native_messages"][3]["tool_calls"][0]["name"] = "read_file"
+    if case == "changed_prefix":
+        saved["native_messages"][1]["content"] = "different goal"
+    if case == "missing_result":
+        saved["native_messages"].pop()
+    repaired = reconcile_late_mission_review(saved, decisions)
+    if case == "exact":
+        assert repaired["native_continuation"] == saved["native_continuation"]
+        assert repaired["native_messages"] == [m.model_dump(mode="json") for m in [*prefix, assistant, *results, review]]
+        assert reconcile_late_mission_review(repaired, decisions) is repaired
+    else:
+        assert repaired is saved
 
 
 def test_native_resume_adds_refreshed_evidence_to_saved_history(tmp_path):
@@ -206,9 +241,8 @@ def test_adaptive_coding_rejects_repeated_oversized_groups_without_dispatch(tmp_
                 return SimpleNamespace(tool_calls=[{"id": "blocked", "name": CODING_RESULT_TOOL,
                     "args": {"disposition": "blocked", "summary": "The requested group exceeds the allowance."}}])
             selections = [
-                ("read_file", {"path": "app.py", "evidence_need": "Confirm the value to edit."}),
-                ("repo_search", {"query": "before", "paths": ["app.py"],
-                                 "evidence_need": "Find other occurrences that may require the same edit."}),
+                ("read_file", {"path": "app.py"}),
+                ("repo_search", {"query": "before", "paths": ["app.py"]}),
                 ("write_file", {"path": "app.py", "content": "unexpected\n"}),
             ]
             return SimpleNamespace(tool_calls=[{"id": f"{self.turns}-{index}", "name": name, "args": args}
@@ -329,6 +363,43 @@ def test_adaptive_coding_routes_shell_inspection_and_rejects_inline_verification
     assert validate_adaptive_tool(ISOLATED_CHECK_TOOL, {"argv": ["bash", "scripts/check.sh"]}) is None
 
 
+@pytest.mark.parametrize("dependency", ["after", "depends_on"])
+def test_adaptive_verification_passes_scheduling_fields_to_dependency_graph(dependency):
+    from mana_agent.coding.adaptive import validate_adaptive_group
+    from mana_agent.coding.models import ISOLATED_CHECK_TOOL
+    from mana_agent.coding.scheduler import DependencyGraph
+
+    check = {"argv": ["python", "-m", "pytest", "-v", "tests/test_cart.py"], "cwd": "."}
+    calls = [
+        {"id": "inspect", "name": "read_file", "args": {"path": "tests/test_cart.py"}},
+        {"id": "verify", "name": ISOLATED_CHECK_TOOL, "args": {**check, dependency: ["inspect"]}},
+    ]
+    selected, rejection, _ = validate_adaptive_group(calls, None, {"read_file", ISOLATED_CHECK_TOOL})
+
+    assert rejection is None
+    assert selected[1]["args"][dependency] == ["inspect"]
+    graph = DependencyGraph.build(selected)
+    assert graph.nodes["verify"].arguments == check
+    assert "inspect" in graph.nodes["verify"].dependencies
+    assert ("inspect" in graph.nodes["verify"].success_dependencies) == (dependency == "depends_on")
+
+
+def test_adaptive_verification_rejection_identifies_failed_check_without_echoing_arguments():
+    from mana_agent.coding.adaptive import validate_adaptive_tool
+    from mana_agent.coding.models import ISOLATED_CHECK_TOOL
+
+    code, detail = validate_adaptive_tool(ISOLATED_CHECK_TOOL, {
+        "argv": ["pytest"], "expected": "fail", "rejected-input-value": "private-argument-value",
+    })
+    assert code == "INVALID_VERIFICATION_COMMAND"
+    assert "extra forbidden" in detail
+    assert "rejected-input-value" not in detail
+    assert "private-argument-value" not in detail
+    assert "requires an output_marker" in validate_adaptive_tool(
+        ISOLATED_CHECK_TOOL, {"argv": ["pytest"], "expected": "fail"},
+    )[1]
+
+
 def test_slow_native_provider_is_measured_separately_from_duplicate_reads(tmp_path, monkeypatch):
     from mana_agent.coding import internal_engine
 
@@ -378,7 +449,8 @@ def test_adaptive_coding_reports_blocker_after_repeated_reads(tmp_path):
                 return SimpleNamespace(tool_calls=[{
                     "id": f"read-{self.turns}", "name": "read_file", "args": {"path": "a.py"},
                 }])
-            assert "describe the actual blocker" in messages[-1].content
+            assert f"Report the outcome through {CODING_RESULT_TOOL} by itself" in messages[-1].content
+            assert "concrete blocker" in messages[-1].content
             return SimpleNamespace(tool_calls=[{
                 "id": "blocked", "name": CODING_RESULT_TOOL,
                 "args": {"disposition": "blocked", "summary": "The required setting could not be found."},

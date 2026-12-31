@@ -71,7 +71,7 @@ class ModelCapabilityRegistry:
                 return
             if self.cache_path.exists():
                 data = json.loads(self.cache_path.read_text())
-                if data.get("schema_version") != 1:
+                if not isinstance(data, dict) or data.get("schema_version") != 1:
                     raise ValueError("Unsupported model capability cache version; refresh model settings")
                 for raw in data.get("profiles", []):
                     profile = ModelProfile.model_validate(raw)
@@ -165,9 +165,24 @@ class ModelCapabilityRegistry:
 GLOBAL_CAPABILITY_REGISTRY = ModelCapabilityRegistry()
 
 
+def observed_inference_protocol(profile: ModelProfile | None, default: str) -> str:
+    """Use a unique, explicitly advertised native API on the bound connection."""
+    if profile is None or default == "anthropic_messages":
+        return default
+    fact = profile.fact("api_endpoints")
+    if fact.state is not CapabilityState.SUPPORTED or fact.source != "provider" or not isinstance(fact.value, list):
+        return default
+    protocols = {"/v1/responses": "responses", "/responses": "responses",
+                 "/v1/chat/completions": "chat_completions", "/chat/completions": "chat_completions"}
+    advertised = {protocols[path] for path in fact.value if isinstance(path, str) and path in protocols}
+    if len(advertised) == 1:
+        return next(iter(advertised))
+    return default
+
+
 def resolve_profile(provider: str, model: str, *, endpoint: str = "", api_version: str = "", transport: str = "",
                     configuration: dict[str, Any] | None = None, credential_revision: str = "",
-                    catalog_records: Any = None) -> ModelProfile:
+                    catalog_records: Any = None, observed_only: bool = False) -> ModelProfile:
     from mana_agent.config.model_catalog import is_qwen_token_plan
     from mana_agent.config.provider_registry import PROVIDERS, inference_protocol_for_model, model_id_for_provider
     from mana_agent.config.user_config import get_setting, load_model_cache
@@ -184,7 +199,6 @@ def resolve_profile(provider: str, model: str, *, endpoint: str = "", api_versio
     credential_revision = credential_revision or hashlib.sha256(connection.api_key.encode()).hexdigest()
     api_version = api_version or connection.headers.get("anthropic-version", "") or connection.query_params.get("api-version", "")
     mode = str(get_setting("MANA_LLM_API_MODE", "auto") or "auto")
-    transport = transport or inference_protocol_for_model(provider, model, mode=mode)
     if configuration is None:
         effort = get_setting("MANA_LLM_REASONING_EFFORT", "")
         configuration = {"reasoning_effort": effort} if effort else {}
@@ -192,12 +206,45 @@ def resolve_profile(provider: str, model: str, *, endpoint: str = "", api_versio
         configuration = {"parameters": configuration,
             "headers_revision": hashlib.sha256(json.dumps(connection.headers, sort_keys=True).encode()).hexdigest(),
             "query_revision": hashlib.sha256(json.dumps(connection.query_params, sort_keys=True).encode()).hexdigest()}
+    binding = metadata_binding(provider, endpoint, credential_revision, configuration.get("headers_revision", ""), configuration.get("query_revision", ""))
+    generic = GLOBAL_CAPABILITY_REGISTRY.get(provider, model, binding)
+    if not transport:
+        transport = inference_protocol_for_model(provider, model, mode=mode)
+        if mode == "auto":
+            transport = observed_inference_protocol(generic, transport)
     deployment = str(configuration.get("deployment") or configuration.get("parameters", {}).get("deployment_id") or "")
     scope = scope_key(provider=provider, model=model, endpoint=endpoint, api_version=api_version,
         transport=transport, configuration=configuration, credential_revision=credential_revision, deployment=deployment)
-    binding = metadata_binding(provider, endpoint, credential_revision, configuration.get("headers_revision", ""), configuration.get("query_revision", ""))
-    profile = GLOBAL_CAPABILITY_REGISTRY.get(provider, model, scope) or ModelProfile(provider=provider,
+    scoped = GLOBAL_CAPABILITY_REGISTRY.get(provider, model, scope)
+    profile = ModelProfile(provider=provider,
         model_id=model, endpoint=endpoint, api_version=api_version, transport=transport, configuration_fingerprint=scope)
+    catalog_observed = generic is not None and "provider_catalog_observed_at" in generic.metadata
+    if observed_only or (catalog_observed and catalog_records is None):
+        from mana_agent.llm.discovery import public_catalog_applies
+
+        # Scoped routing profiles may contain legacy bootstrap facts. Keep the
+        # settings view grounded in actual connection metadata and scoped probes.
+        if generic is not None:
+            profile.metadata.update(generic.metadata)
+        sources = {"provider"}
+        if public_catalog_applies(provider, endpoint):
+            sources.add("models.dev")
+        for candidate, allowed in ((generic, sources), (scoped, {"probe", "override"})):
+            if candidate is None:
+                continue
+            for name, observations in candidate.observations.items():
+                for fact in observations:
+                    if fact.source not in allowed or fact.scope not in {"", candidate.configuration_fingerprint}:
+                        continue
+                    if fact.source == "probe" and fact.scope != scope:
+                        continue
+                    if observed_only and fact.source == "override" and fact.method != "user_configuration":
+                        continue
+                    profile.observations.setdefault(name, []).append(fact.model_copy(update={"scope": scope}))
+        profile.facts = {name: _winner(facts, scope) for name, facts in profile.observations.items()}
+        return _with_configured_overrides(profile)
+
+    profile = scoped or profile
     records = catalog_records
     if records is None:
         cached = load_model_cache(provider, endpoint)
@@ -219,8 +266,9 @@ def resolve_profile(provider: str, model: str, *, endpoint: str = "", api_versio
             facts = {name: fact.model_copy(update={"observed_at": observed, "expires_at": observed + timedelta(days=1)}) for name, fact in facts.items()}
         profile = GLOBAL_CAPABILITY_REGISTRY.merge(profile, facts)
     # Source profiles are reusable metadata, but never reusable endpoint-specific probes/overrides.
-    generic = GLOBAL_CAPABILITY_REGISTRY.get(provider, model, binding)
     if generic is not None:
+        for key in ("catalog_pricing", "catalog_pricing_expires_at", "catalog_pricing_source"):
+            profile.metadata.pop(key, None)
         profile.metadata.update(generic.metadata)
         for name, observations in generic.observations.items():
             for fact in observations:
@@ -274,6 +322,14 @@ def resolve_profile(provider: str, model: str, *, endpoint: str = "", api_versio
     ):
         tool_choice_fact = observation(["auto", "required", "none", "function"], source="provider", scope=scope)
         profile = GLOBAL_CAPABILITY_REGISTRY.merge(profile, {"tool_choice": tool_choice_fact})
+    return _with_configured_overrides(profile)
+
+
+def _with_configured_overrides(profile: ModelProfile) -> ModelProfile:
+    from mana_agent.config.user_config import get_setting
+
+    provider, model, endpoint = profile.provider, profile.model_id, profile.endpoint
+    scope = profile.configuration_fingerprint
     overrides = get_setting("MANA_MODEL_CAPABILITY_OVERRIDES", []) or []
     if isinstance(overrides, str):
         try:

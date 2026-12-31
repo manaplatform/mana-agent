@@ -35,9 +35,57 @@ axes:
 2. **Decision + orchestration** (flow + work queue + tool managers/workers)
 3. **Artifacts + presentation** (generated files, reports, HTML/console UI)
 
-The most recent architecture centers the *live* coding-work execution loop:
-the planner produces a sequence of gated tool jobs, and a queue runner executes
-them while a sniffer steers follow-up reads/edits/verification.
+Realtime Internal AUTO and DEBUG use one supervised coding assignment. Its
+model can move between discovery, edits, diagnostics and verification after
+each settled tool group. Explicit PLAN and staged policies use their existing
+approval workflow. Optional adaptive multi-agent execution can delegate
+independent work to additional Coding slots; a clear local edit still uses
+one coding owner. Board snapshots remain authoritative in TaskBoard, file
+evidence, locks, and verification receipts. The broadcast interface publishes
+scoped deltas and never authorizes execution. Main coding review runs on a
+background worker and delivers requested and decided events through that
+interface.
+
+### Demand-driven Internal Coding
+
+The gateway records the validated coding model assignment and the native
+worker uses it across the assignment and authorized resumes. The native engine
+reuses the offered tool binding while capabilities and offered schemas are
+unchanged. Current job observations flow through tool results and the existing
+context selector. Provider-accepted messages and the corresponding call IDs
+remain part of the continuation.
+
+For an unknown target, the model can run scoped text, symbol or hybrid search.
+For a known target, it can read the exact range, edit from sufficient current
+context, or run a diagnostic immediately. There is no required evidence count,
+repository index or investigation phase. Safe diagnostics and verification
+failures can lead back to a patch within the same assignment.
+
+ToolRunner checks the scope and records a fresh receipt even if a read can
+reuse retained lines. Reuse is scoped to one assignment and its resumes.
+The source snapshot is still checked by digest. Clipped content, a changed
+revision or missing coverage needs a fresh read. Exact structured searches
+over explicit files can reuse current results after validating those files.
+Searches over directory or repository scopes still run when their membership
+cannot be attested. Existing Evidence Board access applies to prior tasks.
+
+The existing scheduler uses registered tool effects and explicit dependencies.
+For groups that may require approval, ready reads with independent known
+scopes can finish before suspension. Potentially mutating, overlapping and
+unknown operations stay ordered. The supervisor checkpoints the read results
+and pauses at the exact action. A dependent check waits for a settled
+successful edit and required verification continues to bind to the latest
+source revision.
+Realtime groups rely on existing operation deadlines and supervisor
+cancellation. The group adds no separate investigation timer.
+
+The existing Activity surfaces report model wait, repository operations,
+edits and checks with correlated timing. Measure receipt-to-first-action and
+receipt-to-first-edit separately. Compare paired, suitable localized workloads
+against the pinned predecessor with identical acceptance criteria. Performance
+targets are 60% fewer unnecessary model calls, 70% fewer redundant reads and
+50% lower time to the first meaningful action. These targets remain
+unmeasured until a separately authorized evaluation runs.
 
 ## Major Components
 
@@ -150,11 +198,17 @@ lanes and the execution supervisor persist policy limits and estimate metadata
 without treating a lane cap as model capacity. See
 [Model-aware token accounting](model-token-accounting.md).
 
-### Prompting and flow context
+Supervised realtime Internal AUTO and DEBUG apply adaptive selection before
+native inference constructs the provider request. The coding loop keeps Working
+Context and accepted history in its existing checkpoint. The governor records
+forecasts and usage. The Supervisor still owns leases, required verification,
+and result publication. See [Adaptive context evaluation](evals/p1-e2.md).
 
-- **`src/mana_agent/agent/flow.py`** builds an `AgentFlow` (goal + phase + verification
-  plan) that drives which parts of the workflow run.
-  See: `src/mana_agent/agent/flow.py:1-109`.
+### Prompting and task memory
+
+- Task prompts carry the user request, any explicitly selected mode, and
+  available task memory. The model chooses the operation from the registered
+  tool definitions and the observed task state.
 
 - **`src/mana_agent/spirit/`** is the versioned Mana Spirit: persistent identity
   and temperament (`curious`, `bold`, `calm`). `spirit/routing.py` coordinates
@@ -414,26 +468,23 @@ The disconnected tool cards and disparate progress streams are replaced with a s
 See: `src/mana_agent/services/ask_service.py:1-448`.
 
 ### C. Coding / mutation workflows (agentic loop)
-1. **Flow building**: `build_agent_flow()` computes goal/phase/verification plan.
-   See: `src/mana_agent/agent/flow.py:1-109`.
-2. **Prompt assembly**: `prompting/builder.py` composes stable + ephemeral prompt
-   context for the coding agent.
-   See: `src/mana_agent/prompting/builder.py:1-353`.
-3. **Work queue planning/execution**:
-   - queue runner executes gated tool jobs
-   - sniffer emits additional read/edit/verify jobs on successful job completion
-   See: `src/mana_agent/multi_agent/runtime/agent_work_queue.py:1-1969`.
-4. **Mutation execution**:
-   - mutation commands compile and execute against safe repository mutation tools
-   - verification is derived from the tool execution trace
-   - missing deliverables or failed checks block the final result
-   See: `src/mana_agent/multi_agent/runtime/agent_work_queue.py` and `src/mana_agent/tools/apply_patch.py`.
+1. The gateway validates the selected workflow and opens a supervised
+   assignment. Internal AUTO and DEBUG let the model select each action.
+2. Working Context and the assignment checkpoint keep settled source,
+   changes, diagnostics, and verification results available for later
+   decisions. ToolRunner enforces each operation's scope and permission.
+3. A legacy queue preview uses the planner's decision. An unavailable
+   planner leaves the checklist empty and cannot trigger execution.
+4. Completion depends on the required current verification receipts and
+   observed changes.
+
+See [the adaptive coding runtime](adaptive-coding-runtime.md).
 
 ## Repository Layout
 
 ```text
 src/mana_agent/
-  agent/                 # flow + phase selection + verification planning
+  agent/                 # task decisions, repository investigation, and verification
   analysis/              # static analysis + chunk helpers
   commands/              # CLI/chat command surface and output format contracts
   config/                # settings, runtime config

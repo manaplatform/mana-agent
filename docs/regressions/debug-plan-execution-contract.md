@@ -33,6 +33,314 @@ parent write locks that conflict with child leases, or prose cleanup on exact
 patch content. Passing verification must come from executed checks, with
 coordinator authority for runtime integration.
 
+## Sensitive-action review aborted on a one-choice question
+
+On 2026-12-28, a DEBUG coding turn failed with “Main could not make a valid
+sensitive_action decision (ValidationError). questions.0: offer two or more
+choices, or ask a free-text question without choices.” The assigned Main model
+returned a clarification whose `choices` list had one entry. The Python
+`Question` contract already rejected that shape, but the model-facing schema
+advertised `choices` as an unconstrained array. Mission and stall reviews
+requested one bounded decision correction; sensitive-action and completion
+reviews did not. A native structured-output response therefore failed on the
+first invalid question and stopped the coding task. The proposed sensitive
+action did not run.
+
+The permanent fix advertises the empty-or-two-or-more choice rule in the
+question schema, tells Main that a clarification must omit choices or offer
+two or more, and requests the same one bounded correction for every Native
+Main review. A decision that remains invalid after that correction still
+fails closed. Do not accept a one-choice clarification, skip correction for
+sensitive-action or completion reviews, or treat a Main review as
+authorization for the sensitive action.
+
+User-owned verification:
+
+```bash
+venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'question_schema or single_choice_sensitive or decision_repair or fences_a_destructive'
+```
+
+## Sensitive-action review rejected after a successful model response
+
+On 2026-12-30, task `task_20261230_000001` recorded a successful provider
+response for its latest sensitive-action review, then stopped with
+`Main could not make a valid sensitive_action decision (ValueError)`.
+The review stayed pending and no result was recorded for that proposed
+action. The persisted diagnostics do not identify the rejected field.
+
+Native Main already had one correction for schema errors. The gateway
+checked the review ID, action eligibility, and protected text after the
+inference layer had accepted the structured response. Those checks could
+therefore reject a valid JSON payload without using the correction.
+
+The review request now supplies expected identity, phase, and content
+constraints to the typed validation boundary. The same Main model can make
+one correction. Rejection reports contain an application-authored reason
+and omit the rejected values. The gateway still checks the original task
+attempt, checkout, current source, and ToolRunner approval before using a
+decision. A second invalid reply still blocks the action.
+
+Do not move review-request validation after model acceptance or treat a
+corrected Main review as action approval.
+
+```bash
+venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'sensitive_action or fences_a_destructive'
+```
+
+## Review schema and verification selection rejected before execution
+
+On 2026-12-31, Coding task `task_20261231_000002` made six verification
+proposals that were rejected before dispatch. The log recorded the tool
+description for every rejection. The proposed arguments were unavailable
+in the incident records. OpenAI Responses separately returned HTTP 400
+for `text.format.schema` on mission, stall, and sensitive-action reviews
+using Main's assigned `gpt-6-luna`. The sensitive-action failure stopped
+the proposed shell command before dispatch.
+
+The Main decision schema included a source range represented with
+`prefixItems`. The range now uses a homogeneous integer array constrained
+to two entries. The host still checks positive, ordered bounds. Provider
+rejections surface their safe details in Main's review activity.
+
+Realtime Coding exposes `after` and `depends_on` on tool calls. Verification
+previously applied its command-only schema to those scheduler fields as
+well. It now leaves them on the call for graph validation and checks the
+command arguments separately. Rejected commands return the failed check
+and schema field without echoing argument values. Approval and acceptance
+evidence still apply at execution and completion.
+
+```bash
+venv/bin/python -m pytest -q tests/llm/test_providers.py tests/test_internal_coding_engine_workflow.py -k 'homogeneous_source_ranges or adaptive_verification'
+```
+
+## A required review stopped native AUTO after a provider response
+
+Session `session_5d95d89de9dc4d0c9a52` recorded this stop on
+2026-12-29 UTC. The root was `task_20261230_000001`, the Coding child
+was `task_20261230_000002`, and the turn was `turn-5a91a6b4c6f3`.
+Both tasks were in attempt generation 1. The startup log and native
+stack trace identify Internal Coding and OpenAI `gpt-6-luna` for
+Main and Coding. The records used in this investigation do not
+establish the loaded commit, provider transport, or effective permit
+limits for this turn.
+
+| UTC | Observed event |
+| --- | --- |
+| 22:05:43.523 | Mission review opened. Model work started 163 ms later, before the review settled at 22:05:46.553. |
+| 22:11:41.880 | The last observed stall review opened. |
+| 22:11:45.861 | The last patch settled successfully while the stall review's provider request was still active. |
+| 22:11:47.069 | Coding started another provider request. The previous review's provider request returned at 22:11:47.557. |
+| 22:11:52.493 | Coding's provider request returned. |
+| 22:11:52.592 | Sensitive-action review opened after that provider turn. |
+| 22:11:56.482 | The provider returned the sensitive-action review response after 3.80 seconds. |
+| 22:11:56.487 | Gateway validation rejected review `dc7812bcffc9…` with `ValueError`. The native loop failed and verification remained pending. |
+
+The traceback follows the tool-group-wide `review_selected_action` wait
+through `BackgroundCodingReview.wait` into Gateway decision validation.
+The log records only the exception class for that rejection. The exact
+invalid field and the composition of the last selected group are unproven.
+The observed turn proves concurrent Coding work during advisory review and
+a stop at a required gate. It does not demonstrate advisory permit
+starvation. The source also exposed a synchronous stall fallback and
+inference admission that did not give ordinary required Coding requests
+priority over advisory work on a constrained route.
+
+Gateway review setup now runs with the background request. The
+dependency scheduler waits for sensitive decisions at individual nodes.
+Independent authorized reads can settle while a protected node waits.
+The provider still gets one ordered result per original call. A malformed
+sensitive-action decision leaves that action rejected with zero executions.
+If an independent operation settled in the same turn, Coding receives both
+results and can select its next authorized action. A solo invalid gate still
+stops at the declined action. Required approval, source and lease
+validation, and final acceptance remain binding. Advisory decisions are
+consumed at settled boundaries.
+
+The AUTO and DEBUG barriers, setup and cleanup cases, and results
+from the shared admission path belong to the
+[full runtime acceptance gate](realtime-broadcast-traceability.md#full-runtime-acceptance).
+Execution is pending. No matched post-change runtime measurements
+are recorded.
+
+The later candidate adds a Gateway mission fixture for full and constrained
+role capacity and a Gateway fixture for incremental peer replies. They drive
+normal Coding and ToolRunner entry points with offline providers. The
+candidate also keeps background Main reviews in the TUI activity list while
+foreground status follows Coding or a required gate. These checks remain
+user-owned.
+
+## Later run exhausted the completion correction during verification
+
+The later native execution was `turn-1dfc826461d9` in
+`session_64ba46173019472398ad`, with root `task_20261230_000005` and
+Coding child `task_20261230_000006`. Main and Coding used OpenAI
+`gpt-6-luna`. The loaded commit, provider transport and permit limits are
+unconfirmed.
+
+| UTC | Observed event |
+| --- | --- |
+| 22:44:11.232 | A stall review opened. Main started inference at 22:44:11.567. |
+| 22:44:12.164 | Coding started its next inference while Main was active. Main delivered guidance at 22:44:19.320. |
+| 22:44:23.979 | Coding committed a patch. |
+| 22:44:32.295 | The host declined a verification selection with invalid arguments. Coding continued. |
+| 22:47:34.735 | The host rejected an invalid adjacent pair in the proposed wiring evidence. |
+| 22:48:05.364 | The corrected proposal lacked current passing coverage for ten required files. The shared terminal-rejection counter stopped Coding before any Main completion review. |
+
+`InternalCodingEngine._run_model_tool_loop` now distinguishes the
+Gateway's unmet verification prerequisite from malformed result data.
+Coding gets one correlated refusal for the current evidence revision and
+can select an authorized check. Repeating the same unverified proposal
+still fails closed. A successful proposal still goes through current
+receipt validation and the required Main completion review.
+
+## Late mission guidance broke the destructive-action test
+
+GitHub Actions job `162488769844` failed the `replan` case with a
+`JSONDecodeError` in the fake Coder. The fixture treated the last history
+message as the patch's JSON result. The coding loop can append background
+mission guidance after the correlated `MAIN_REVIEW` result, so the fake
+Coder could try to decode prose and raise before returning its next decision.
+
+The test now holds the mission review until sensitive-action review starts.
+It checks that the patch's result reports `REPLAN` and zero executions.
+It also checks that the Coder's next decision
+supplies the reported blocker, the file survives, and the supervisor records
+no action for the patch. The invalid and stale review cases still check that
+the Coder stops and the patch never executes.
+
+**Do not reintroduce** history-tail assumptions in review contract tests.
+Correlate tool results by role and call ID so later guidance can appear in
+the same model request.
+
+User-owned verification:
+
+```bash
+python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py::test_main_coding_review_fences_a_destructive_action
+```
+
+## Coding owner placeholders blocked AUTO and DEBUG
+
+On 2026-12-28, gateway AUTO and DEBUG turns failed with `No live Coding owner
+for this assignment` or `mode_blocked`. Lane tasks are stored with
+`owner_agent_id` values such as `lane:coding` and coding children start as
+`coding_agent`. Assigned-owner resolution treated those placeholders as real
+Coding identities, so `_repository_reader` and the native engine could not
+bind a live owner. Offline `mode_gateway` fixtures also omitted
+`_execution_registry`, so the activity context had no registry to resolve.
+
+The permanent fix maps empty, `coding`, `coding_agent`, `lane:*`,
+`gateway:*`, and Main identities such as `main` to the registry's live
+Coding owner, keeps a missing owner ID fail-closed, binds the engine to the
+activity registry when present, and gives `mode_gateway` the same execution
+registry production uses. Compound DEBUG children inherit the parent
+`gateway:multi_task` owner, so investigation must resolve that gateway
+identity to Coding rather than treating it as a live Coding actor. Required
+review failures fence the affected action or completion.
+
+Do not treat TaskBoard, lane, gateway, or Main placeholders as Coding agent
+IDs. A failed advisory review emits unavailable status and provides no guidance.
+
+User-owned verification:
+
+```bash
+python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_chat_gateway.py tests/gateway/test_codex_session_lifecycle.py tests/gateway/test_entry_routing.py tests/gateway/test_coding_performance_regressions.py -k 'coding_owner or coding_path or process_turn or debug or auto'
+python -m pytest -q tests/gateway/test_multi_task_orchestration.py::test_compound_debug_child_uses_the_parent_user_message_and_workflow
+```
+
+## Recovery reissued a settled stall review
+
+A DEBUG recovery replay completed successfully, then failed because Main
+recorded two `stalled` reviews. The first review started after the target
+source arrived. A later read of more lines from the same file revision
+changed the stall source key, so the first review was treated as stale and
+Main was asked again. Continued recovery could also reissue a stall review
+after the first one settled.
+
+The permanent fix keys stall reviews by retained source paths and file
+revisions, records that a stall review already applied in the current
+recovery episode, clears a pending continued-stall request when that review
+settles, skips another continued-stall review after that settlement, and
+only retries when the first review never settled. A later recovery episode,
+a newly arrived target, a changed file revision, or a material diagnostic
+can still request a new stall review.
+
+Do not treat an extra range of an already retained file revision as a new
+stall-review context, and do not request a second stall review merely
+because recovery is still open after the first review settled.
+
+User-owned verification:
+
+```bash
+python -m pytest -q "tests/gateway/test_coding_loop_replay.py::test_feedback_responsive_coding_replay[recovery]"
+```
+
+## Failing-test replay kept a repaired check on stale bytecode
+
+On 2026-12-29, `test_feedback_responsive_coding_replay[failing-test]`
+sometimes wrote the correct `app.py` repair and then repeated the same
+failed check until the fixture turn cap. The first failed check left
+timestamp bytecode for a same-size source file. Checkout verification now
+compiles through a dedicated bytecode prefix. See
+[adaptive coding](unified-adaptive-coding.md#checkout-verification-reused-stale-bytecode-after-a-same-size-repair).
+
+**Do not reintroduce** a DEBUG repair loop whose focused check can import a
+previous same-size revision from `__pycache__`.
+
+## Stall guidance arrived after the Coder had already moved on
+
+On 2026-12-29, Main stall-review fixtures failed even though the stall was
+requested. Two identical reads with `max_no_progress_cycles=1` started a
+background stall review only at the beginning of the next Coder turn. The
+Coder could write before that review was drained, the retained source key
+then changed, and the completed review was discarded. A DEBUG refresh
+fixture never stalled at all: `list_files` with the documented `path` alias
+was rejected as an unregistered argument, so the listing never settled.
+Ordinary completion reads with the default no-progress window also emitted
+`settled_decisions_without_engineering_outcome` after two progressing reads.
+
+The permanent fix starts the stall review as soon as the settled reads
+stall, keys that review by retained source paths and file revisions, allows
+another stall review when a target first arrives, and admits `path` as the
+registered `paths` alias for discovery tools. A retained-target stall now
+requires a non-meaningful inspection streak at least as long as the
+configured no-progress window. Missing-evidence resume also copies the
+current evidence requirements onto the admitted coding assignment so
+`validate_assignment` does not reject requirement drift. Identical reused
+reads keep `sha256` and `source_evidence`. A failed Main mission review
+still raises.
+
+Do not start a stall review only after the next Coder action has already
+run, do not reject a documented discovery `path` alias at admission, and do
+not stall an ordinary progressing completion read under the default
+no-progress window.
+
+User-owned verification:
+
+```bash
+venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'main_coding_review_returns_completion or main_coding_review_refreshes or main_coding_review_escalates or implementation_resumes_exact_step or debug_mode_activity_keeps_the_frontend_turn'
+venv/bin/python -m pytest -q tests/test_repository_tools.py::test_list_files_path_alias_normalizes_to_registered_paths
+```
+
+## Main review used a null Ask-agent model
+
+Gateway construction captured `agent_decision_llm()` as the Main review
+model. Dummy Ask services set `ask_agent.llm = None` while the usable model
+lived on `entry_router.llm`. The helper returned that null because the
+attribute existed. Adaptive coding then failed with “The assigned Main model
+is unavailable.” Offline entry models also lacked `provider` and `model`, so
+Main review rejected the assignment even after a usable client was found.
+
+The permanent fix skips a null Ask-agent model, falls back to the entry-router
+and QnA clients, and keeps Main review on a model with `decide_sync` plus
+provider and model identity. Do not treat a present `llm` attribute whose
+value is `None` as the assigned Main model.
+
+User-owned verification:
+
+```bash
+python -m pytest -q tests/gateway/test_chat_gateway.py -k 'coding_path or runtime_capability_feature_integration' tests/gateway/test_codex_session_lifecycle.py
+```
+
 Run `venv/bin/python -m pytest -q tests/gateway/test_entry_routing.py tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_chat_gateway.py tests/gateway/test_codex_session_lifecycle.py tests/test_codex_integration.py` for routing, supervised execution, legacy checkpoint recovery and Codex protocol fixtures. Run `node --test tests/former web client/live_chat_reducer.test.mjs` for the former web client activity reducer.
 
 The full CLI smoke suite still contains fixtures for the removed console
@@ -325,6 +633,21 @@ venv/bin/python -m pytest -q tests/llm/test_engine.py -k invalid_media_request
 
 The fixtures cover correction and repeated rejection for native structured
 output and decision tools. The agent did not run them or replay the live turn.
+
+On 2026-12-28, a coding request failed after one correction. The first
+`qwen3.8-flash` tool call put coding workflow fields at the decision root.
+The correction then failed with `Use null for media_request when route is
+not media.` The selected route was not media. An empty object is the unused
+nullable field, not a media operation. Non-media routes now treat `{}` as
+absent. A populated media operation on another route remains invalid.
+
+**Do not reintroduce** treating an empty unused `media_request` as a media
+operation, or accepting a populated media operation on another route.
+
+```sh
+python -m pytest -q tests/gateway/test_entry_routing.py -k empty_media_request
+python -m pytest -q tests/llm/test_engine.py -k invalid_media_request
+```
 
 ## Mode decision tool argument regression
 
@@ -694,6 +1017,39 @@ venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py test
 ```
 
 The agent reviewed the diff. The fixtures and live incident replay remain unverified.
+
+## AUTO worktree execution store deadlock
+
+On 2026-12-30 the macOS Gateway suite stalled in
+`test_auto_uses_the_required_worktree_and_preserves_dirty_primary_checkout`.
+A process sample showed the pytest main thread blocked in `flock`. The
+process had two open descriptors for its temporary execution store's
+`.store.lock` and no other process held a descriptor. The AUTO task had
+created the worktree and was still active.
+
+Worktree evidence publication can initialize a workspace service while
+the outer execution publication holds the supervisor store lock. Each
+`LocalExecutionStore` instance shared the path's Python reentrant mutex but
+tracked its OS lock acquisition separately. The same thread could therefore
+reenter the mutex and then block on a second descriptor for the same file.
+
+The canonical path now owns both the reentrant mutex and its file lock
+state. The outermost entry holds the OS lock until it exits, including
+exception paths. Nested access through another instance uses the existing
+lock. Other threads and processes still wait for exclusive access.
+Broadcast also resolves new workspaces outside the hub registry lock,
+because discovery can open the supervisor store. After discovery it
+rechecks the registry and preserves any binding installed concurrently.
+
+Do not reintroduce per-instance OS lock ownership for a shared store path.
+The focused regression fails immediately on an attempted second OS
+acquisition and checks that an inner exception leaves the outer lock held.
+A second regression holds workspace discovery open while another thread
+registers the Gateway's workspace database.
+
+```bash
+venv/bin/python -m pytest -q tests/execution_supervisor/test_escrow_index.py tests/multi_agent/test_broadcast.py tests/gateway/test_debug_plan_mode_contract.py -k 'nested_store_instances or hub_registration or auto_uses_the_required_worktree'
+```
 
 ## Isolated verification before the first patch
 

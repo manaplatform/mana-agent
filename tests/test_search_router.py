@@ -200,3 +200,36 @@ def test_router_decision_override_runs_selected_external_tools(tmp_path) -> None
     assert web.calls == 1
     assert github.calls == 1
     assert {item.source_type for item in result.results} == {"web", "github"}
+
+
+def test_router_rejects_protected_qualifiers_and_deduplicates_before_egress(tmp_path):
+    web, github = _WebProvider(), _GitHubProvider()
+    router = SearchRouter(root=str(tmp_path), config=_config(), providers=SearchProviders(web=web, github=github))
+    duplicate = SearchQuery("latest docs", "web")
+    restricted = SearchQuery("API documentation", "github", exclude_paths=[str(tmp_path / "secret")])
+    selection = SearchDecision(True, ["web", "github"], "Selected sources", 0.9,
+                               [duplicate, restricted, duplicate], max_results=4, mode="both")
+    result = router.run(user_query="latest docs", decision_override=selection, use_memory=False)
+    assert web.calls == 1
+    assert github.calls == 0
+    assert result.decision.queries == [duplicate]
+    assert str(tmp_path) not in " ".join(result.warnings)
+
+
+def test_final_ranking_retains_version_warning_and_originating_query(tmp_path):
+    class Provider:
+        def search_sync(self, query, *, max_results):
+            if query.startswith("Pydantic"):
+                return [SearchResult("web", "Pydantic 1.10 model configuration",
+                                     "https://docs.pydantic.dev/1.10/usage/model_config/")]
+            return [SearchResult("web", "Python typing", "https://docs.python.org/3/library/typing.html")]
+
+    router = SearchRouter(root=str(tmp_path), config=_config(), providers=SearchProviders(web=Provider(), github=None))
+    selected = SearchDecision(True, ["web"], "Look up both topics", 0.9, [
+        SearchQuery("Python typing docs", "web"),
+        SearchQuery("Pydantic 2.10 model configuration", "web"),
+    ], mode="web")
+    result = router.run(user_query="Explain typing and model configuration", decision_override=selected, use_memory=False)
+    docs = next(row for row in result.results if row.title.startswith("Pydantic"))
+    assert docs.metadata["external_ranking"]["version_mismatch"] is True
+    assert "Query: Pydantic 2.10 model configuration\n  Result title: Pydantic 1.10" in result.context_block()

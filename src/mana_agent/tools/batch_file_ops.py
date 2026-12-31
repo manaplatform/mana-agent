@@ -197,6 +197,16 @@ def batch_read_files(
     """Read multiple repository text files with per-file limits, hashing, and concurrency."""
     root = repo_root.resolve()
     requested = list(files or [])[:100]
+    if not requested:
+        return {
+            "ok": False,
+            "error_code": "EMPTY_FILE_SELECTION",
+            "error": "Select at least one repository-relative file path in files.",
+            "files": [],
+            "errors": [],
+            "total_files": 0,
+            "successful_count": 0,
+        }
     total_budget = max(1_000, min(int(max_bytes or 2_000_000), 10_000_000))
     per_file_cap = max(500, min(int(max_bytes_per_file or 150_000), total_budget))
 

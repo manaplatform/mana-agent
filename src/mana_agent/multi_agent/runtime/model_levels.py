@@ -92,8 +92,11 @@ def route_model(request: RoutingRequest, *, global_model: str, profiles=None) ->
 
         settings = Settings()
         explicit = configured_profiles(settings.mana_model_profiles)
+        selected = str(global_model or "").strip() or str(
+            getattr(settings, "mana_primary_model", "") or getattr(settings, "openai_chat_model", "") or ""
+        ).strip()
         candidates = explicit or profiles_from_legacy_configuration(
-            global_model=global_model,
+            global_model=selected,
             default_provider=getattr(settings, "mana_ai_provider", "openai") or "openai",
         )
         language_preferences = settings.mana_routing_language_preferences if isinstance(settings.mana_routing_language_preferences, dict) else {}
@@ -170,11 +173,15 @@ def resolve_model_for_role(
     workspace_id: str = "",
     repository_id: str = "",
     execution_lane: str = "",
+    slot_model: str = "",
+    slot_provider: str = "",
 ) -> ResolvedModelAssignment:
     env_var, default_level = _DEFAULT_MODEL_LEVELS[role]
     role_value = str(get_setting(env_var, "") or "").strip()
     configured = role_value or default_level
     configured_target = str(get_setting(configured, "") or "").strip() if _is_symbolic_model_level(configured) else role_value
+    if _is_symbolic_model_level(slot_model):
+        slot_model = str(get_setting(slot_model, "") or "").strip()
     migration_target = configured_target or str(global_model or "").strip()
     task_type, complexity, risk = _ROLE_TASK[role]
     from mana_agent.config.settings import Settings
@@ -200,6 +207,9 @@ def resolve_model_for_role(
             repository_id=repository_id,
             execution_lane=execution_lane or role.value,
             assignment_only=True,
+            explicit_model=bool(slot_model),
+            provider_constraint=slot_provider,
+            model_constraint=slot_model,
         )
     base_self = resolve_base_self(role=role.value, purpose=request.task_description)
     if routing_authority is not None:

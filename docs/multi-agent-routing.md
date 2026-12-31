@@ -45,6 +45,13 @@ mutation, ambiguous, or higher-risk requests open a `DecisionRoom`, where
 HeadDecisionAgent records the selected route, rationale summary, risks,
 assumptions, rejected options, assigned agents, and verification needs.
 
+Production CLI, TUI, and Desktop AUTO/DEBUG turns stay on `AgentChatGateway`.
+The gateway does not start a second MainAgent lifecycle. Optional adaptive
+multi-agent execution can address up to four Coding slots and eight advisory
+Tools model slots. Peer consultation is a model-selected, read-only operation.
+Board updates can publish through the shared broadcast interface. See
+[Multidimensional agent broadcast](multidimensional-agent-broadcast.md).
+
 ## Queue And Tools
 
 CodingAgent submits selected operations to ToolRunner. Internal sequential,
@@ -86,6 +93,8 @@ concurrency. Every child returns to the same typed entry-routing authority and
 then enters its selected specialist lane; the parent never claims child tools or
 capabilities. QueueManager, lane capacity, workspace/repository/file locks,
 permission approvals, cancellation, budgets, and verification remain in force.
+Main coding review runs in the background and publishes requested and decided
+events on the broadcast hub.
 
 Independent read-only children may overlap. Dependencies wait for successful
 prerequisites, mutations remain lock-serialized, and capability failures or

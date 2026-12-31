@@ -36,6 +36,11 @@ def test_tool_contracts_are_machine_readable() -> None:
         assert "error" in payload["error_format"]
         assert payload["safety_rules"]
         assert payload["examples"]
+    for name in ("batch_read_files", "repo_batch_read"):
+        files = next(item.input_schema for item in contracts if item.name == name)["properties"]["files"]
+        assert files["minItems"] == 1
+        assert files["items"]["anyOf"][0]["type"] == "string"
+        assert files["items"]["anyOf"][1]["properties"]["path"]["type"] == "string"
 
 
 def test_safe_file_read_rejects_outside_root_and_binary(tmp_path: Path) -> None:

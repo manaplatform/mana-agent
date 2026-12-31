@@ -90,6 +90,7 @@ def run(source, destination) -> int:
     with (
         ThreadPoolExecutor(max_workers=6, thread_name_prefix="desktop-runtime") as pool,
         ThreadPoolExecutor(max_workers=MAX_ACTIVE_TURNS, thread_name_prefix="desktop-turn") as turns,
+        ThreadPoolExecutor(max_workers=2, thread_name_prefix="desktop-model-metadata") as metadata,
     ):
         try:
             while (frame := read_frame(source)) is not None:
@@ -135,6 +136,8 @@ def run(source, destination) -> int:
                               message=safe_text(exc))
                     else:
                         turns.submit(dispatch, request, params, routing)
+                elif request.method == "settings.model_capabilities":
+                    metadata.submit(dispatch, request, params)
                 else:
                     pool.submit(dispatch, request, params)
         except (InvalidFrame, BrokenPipeError):

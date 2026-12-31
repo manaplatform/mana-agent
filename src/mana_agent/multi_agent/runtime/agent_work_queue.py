@@ -71,7 +71,6 @@ from mana_agent.multi_agent.runtime.tools_manager import (
     _looks_like_stub,
     _missing_required_files,
     _mutation_required_from_policy,
-    _mutation_required_from_text,
     _mutation_state_from_trace,
     _mutation_tool_stats,
     _resolve_mutation_target_path,
@@ -1450,52 +1449,13 @@ class QueueManager:
         pass_cap: int = 4,
         **_ignored: Any,
     ) -> dict[str, Any]:
-        """Build a pre-execution checklist and materialize it as durable todos.
-
-        Planning strategy (accuracy first, cost-bounded):
-
-        1. **Delegate to the attached decision provider** (the CodingAgent) when
-           it exposes ``preview_execution_checklist``. That path runs the LLM
-           planner *and* persists flow memory (ensure_flow / build_flow_context /
-           persist_preview_checklist) in one place, giving the most accurate
-           plan. Memory keeps it cheap: prior turns are reused as context and the
-           preview is cached on the flow.
-        2. **Deterministic fallback** when no provider is attached — still
-           memory-backed (the flow is ensured and the checklist persisted), so
-           continuity holds even without an LLM.
-
-        Either way the resulting prechecklist is synced into the todo ledger via
-        :class:`TodoService`, so the plan becomes status-tracked todos tied to
-        the flow rather than throwaway UI text.
-        """
-        _ = pass_cap
-        provider = self._decision_provider
-        if provider is not None and hasattr(provider, "preview_execution_checklist"):
-            try:
-                payload = provider.preview_execution_checklist(
-                    request,
-                    flow_id=flow_id,
-                    flow_context=flow_context,
-                )
-            except Exception as exc:  # pragma: no cover - provider failure -> deterministic
-                logger.warning("decision provider preview failed; using deterministic preview: %s", exc)
-                payload = self._deterministic_preview(
-                    request,
-                    flow_id=flow_id,
-                    flow_context=flow_context,
-                    target_files=target_files,
-                    requires_edit=requires_edit,
-                    warnings=[f"decision provider preview failed: {exc}"],
-                )
-        else:
-            payload = self._deterministic_preview(
-                request,
-                flow_id=flow_id,
-                flow_context=flow_context,
-                target_files=target_files,
-                requires_edit=requires_edit,
-            )
-
+        """Project a model-selected checklist into the durable todo ledger."""
+        preview = getattr(self._decision_provider, "preview_execution_checklist", None)
+        if not callable(preview):
+            raise RuntimeError("Model decision failed: no checklist decision provider is available.")
+        payload = preview(request, flow_id=flow_id, flow_context=flow_context)
+        if not isinstance(payload, dict):
+            raise RuntimeError("Model decision failed: the checklist provider returned an invalid result.")
         self._normalize_planner_payload_targets(payload, request, target_files)
         self._sync_preview_todos(payload)
         return payload
@@ -1519,118 +1479,6 @@ class QueueManager:
             payload.setdefault("warnings", [])
             if isinstance(payload["warnings"], list):
                 payload["warnings"].append(f"todo sync failed: {exc}")
-
-    def _deterministic_preview(
-        self,
-        request: str,
-        *,
-        flow_id: str | None,
-        flow_context: str | None,
-        target_files: Sequence[str] = (),
-        requires_edit: bool | None = None,
-        warnings: list[str] | None = None,
-    ) -> dict[str, Any]:
-        """Build a memory-backed prechecklist without an LLM.
-
-        Reuses the same deterministic deliverable/mutation analysis the run loop
-        relies on, so the preview and the execution agree on intent. The flow is
-        ensured and the checklist persisted through the memory service so the UI
-        and flow views stay consistent with the LLM-backed path.
-        """
-        warnings = list(warnings or [])
-        active_flow_id = flow_id
-        effective_flow_context = flow_context
-        memory = self.coding_memory_service
-
-        if memory is not None:
-            try:
-                active_flow_id = memory.ensure_flow(flow_id=flow_id, request=request)
-                if effective_flow_context is None:
-                    effective_flow_context = memory.build_flow_context(active_flow_id, [])
-            except Exception as exc:
-                warnings.append(f"coding memory setup failed: {exc}")
-
-        target_state = self._target_state(request, target_files)
-        deliverables = list(target_state["resolved_target_files"]) or _resolve_required_deliverables(
-            request, self.repo_root, tuple(target_files)
-        )
-        mutation_required = (
-            bool(requires_edit)
-            if requires_edit is not None
-            else _mutation_required_from_text(request) or bool(deliverables)
-        )
-
-        steps: list[dict[str, str]] = [
-            {"id": "discover", "title": f"Run planner-selected repository discovery for: {request[:120]}", "status": "pending"},
-            {"id": "read", "title": "Read the candidate files to ground the change", "status": "pending"},
-        ]
-        if mutation_required:
-            targets_label = ", ".join(deliverables) if deliverables else "the target file(s)"
-            steps.append(
-                {
-                    "id": "edit",
-                    "title": (
-                        "Apply the requested change and update all related imports, exports, "
-                        "registries, routers, commands, call sites, tests, and docs required "
-                        f"for {targets_label} to remain working"
-                    ),
-                    "status": "pending",
-                    "requires_tools": sorted(_MUTATION_TOOLS),
-                    "checks": [
-                        "target file changed/created/deleted",
-                        "related imports/usages updated",
-                        "integration path updated",
-                        "stale references removed",
-                        "verification selected and executed when possible",
-                    ],
-                }
-            )
-            steps.append(
-                {
-                    "id": "verify",
-                    "title": "Verify the change (build/tests/static checks)",
-                    "status": "pending",
-                    "requires_tools": ["verify_project"],
-                }
-            )
-        else:
-            steps.append({"id": "answer", "title": "Compose the grounded answer", "status": "pending"})
-
-        prechecklist = {
-            "objective": request.strip()[:200],
-            "requires_edit": mutation_required,
-            "target_files": list(deliverables),
-            "raw_target_files": list(target_state["raw_target_files"]),
-            "resolved_target_files": list(deliverables),
-            "unresolved_target_files": list(target_state["unresolved_target_files"]),
-            "steps": steps,
-            "source": "deterministic",
-        }
-
-        if memory is not None and active_flow_id:
-            try:
-                memory.persist_preview_checklist(
-                    flow_id=active_flow_id,
-                    user_request=request,
-                    checklist=prechecklist,
-                    source="deterministic",
-                )
-            except Exception as exc:
-                warnings.append(f"coding memory preview persistence failed: {exc}")
-
-        return {
-            "flow_id": active_flow_id,
-            "flow_context": effective_flow_context,
-            "prechecklist": prechecklist,
-            "prechecklist_source": "deterministic",
-            "prechecklist_warning": "",
-            "requires_edit": mutation_required,
-            "target_files": list(deliverables),
-            "raw_target_files": list(target_state["raw_target_files"]),
-            "resolved_target_files": list(deliverables),
-            "unresolved_target_files": list(target_state["unresolved_target_files"]),
-            "warnings": warnings,
-        }
 
     def _persist_turn_and_todos(
         self,

@@ -34,6 +34,24 @@ def _schema(properties: dict[str, Any], required: list[str] | None = None) -> di
     }
 
 
+_FILE_READ_SPEC = {
+    "type": "object",
+    "properties": {
+        "path": {"type": "string", "description": "Repository-relative file path."},
+        "file_path": {"type": "string", "description": "Alias for path."},
+        "start_line": {"type": "integer", "minimum": 1, "description": "Optional 1-based start line."},
+        "end_line": {"type": "integer", "minimum": 1, "description": "Optional 1-based end line."},
+    },
+    "additionalProperties": False,
+}
+_BATCH_READ_FILES = {
+    "type": "array",
+    "minItems": 1,
+    "maxItems": 100,
+    "description": "One or more repository-relative paths, or objects with path and optional start_line/end_line.",
+    "items": {"anyOf": [{"type": "string", "minLength": 1}, _FILE_READ_SPEC]},
+}
+
 _DISCOVERY_PROPERTIES = {
     "paths": {"type": "array", "items": {"type": "string"}, "description": "Relevant relative files or directories."},
     "glob": {"type": "string", "description": "Targeted filename or repository-relative pattern."},
@@ -53,6 +71,10 @@ _TEXT_SEARCH_PROPERTIES = {
     "context": {"type": "integer", "minimum": 0, "maximum": 10, "description": "Lines of context on either side of a match."},
     "limit": {"type": "integer"},
 }
+_SEARCH_BATCH_DESCRIPTION = (
+    "Pass patterns as an array of independent queries. Each item has query, scope in paths or a targeted glob, "
+    "and optional context from 0 through 10. Use repo_search for a single query. "
+)
 
 
 def _command_action_output() -> dict[str, Any]:
@@ -536,8 +558,9 @@ def coding_tool_registrations() -> list[ToolRegistration]:
             provider='repository', category='repository', capability='repository_read',
             effect='read_only', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
             groups=('file_system', 'inspect'),
-            description="Read multiple repository text files in one call with per-file errors and truncation metadata.",
-            schema=lambda: _schema({"files": {"type": "array"}}, ["files"]),
+            revision="2",
+            description="Read multiple repository text files in one call with per-file errors and truncation metadata. Supply at least one path in files.",
+            schema=lambda: _schema({"files": dict(_BATCH_READ_FILES)}, ["files"]),
             output=lambda: _schema({"files": {"type": "array"}, "errors": {"type": "array"}, "truncated": {"type": "boolean"}}),
             error=common_error,
             safety_rules=[
@@ -553,7 +576,7 @@ def coding_tool_registrations() -> list[ToolRegistration]:
             provider='search', category='search', capability='repository_read',
             effect='read_only', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
             groups=('file_system', 'inspect', 'search'),
-            description="Run independent scoped repository queries in one tool call. " + DISCOVERY_DESCRIPTION,
+            description=_SEARCH_BATCH_DESCRIPTION + DISCOVERY_DESCRIPTION,
             schema=lambda: _schema({"patterns": {"type": "array", "items": _schema(_TEXT_SEARCH_PROPERTIES, ["query"])}}, ["patterns"]),
             output=lambda: _schema({"results": {"type": "array"}, "errors": {"type": "array"}}),
             error=common_error,
@@ -569,10 +592,11 @@ def coding_tool_registrations() -> list[ToolRegistration]:
             lane_capabilities=('repository_read',),
             provider='repository', category='repository', capability='repository_read',
             effect='read_only', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
-            description="Read multiple repository files with per-file SHA-256 hashes and line ranges within a shared output budget.",
+            revision="2",
+            description="Read multiple repository files with per-file SHA-256 hashes and line ranges within a shared output budget. Supply at least one path in files.",
             schema=lambda: _schema(
                 {
-                    "files": {"type": "array", "description": "Array of file paths or spec objects with optional start_line/end_line"},
+                    "files": dict(_BATCH_READ_FILES),
                     "max_bytes": {"type": "integer", "description": "Maximum total bytes across all files"},
                     "max_bytes_per_file": {"type": "integer", "description": "Maximum bytes read per file"},
                     "concurrency": {"type": "integer", "description": "Concurrency limit for parallel reading"},
@@ -657,7 +681,7 @@ def coding_tool_registrations() -> list[ToolRegistration]:
             lane_capabilities=('repository_read',),
             provider='search', category='search', capability='repository_read',
             effect='read_only', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
-            description="Run multiple scoped regex or literal searches. " + DISCOVERY_DESCRIPTION,
+            description=_SEARCH_BATCH_DESCRIPTION + DISCOVERY_DESCRIPTION,
             schema=lambda: _schema(
                 {
                     "patterns": {"type": "array", "items": _schema(_TEXT_SEARCH_PROPERTIES, ["query"])},
@@ -980,6 +1004,7 @@ def coding_tool_registrations() -> list[ToolRegistration]:
             description="List immediate directories in the assigned repository without descending.",
             schema=lambda: _schema({}),
             output=lambda: _schema({"directories": {"type": "array"}}),
+            broadcast_fields=("directories",),
             error=common_error,
             safety_rules=["Read-only. Lists only immediate top-level directories."],
             examples=[{"input": {}}],
@@ -996,6 +1021,7 @@ def coding_tool_registrations() -> list[ToolRegistration]:
             ),
             schema=lambda: _schema({**_DISCOVERY_PROPERTIES, **_SEARCH_FILTER_PROPERTIES, "limit": {"type": "integer"}}),
             output=lambda: _schema({"files": {"type": "array"}, "truncated": {"type": "boolean"}}),
+            broadcast_fields=("files", "truncated"),
             error=common_error,
             safety_rules=["Read-only.", "Skip VCS, cache, virtualenv, and binary-like metadata directories."],
             examples=[{"input": {"glob": "src/**/*.py", "limit": 100}}],
@@ -1035,7 +1061,8 @@ def coding_tool_registrations() -> list[ToolRegistration]:
             provider='repository', category='repository', capability='repository_read',
             effect='read_only', repository=True, surfaces=frozenset(('coding', 'chat_catalog')),
             description="Read one symbol by qualified name and file, or by an observed path, range, and source hash.",
-            schema=lambda: _schema({**structural_location, "start_line": {"type": "integer", "minimum": 1},
+            schema=lambda: _schema({**structural_location, "query": {"type": "string"},
+                                  "start_line": {"type": "integer", "minimum": 1},
                                   "end_line": {"type": "integer", "minimum": 1}}, ["path"]),
             output=lambda: _schema({"content": {"type": "string"}, "coverage": {"type": "string"}}),
             error=common_error,
@@ -1077,8 +1104,11 @@ def coding_tool_registrations() -> list[ToolRegistration]:
             lane_capabilities=('context',),
             provider='repository', category='repository', capability='repository_read',
             effect='read_only', repository=False, surfaces=frozenset(('coding',)),
-            description=("Recover retained coding observations by artifact or evidence ID, scoped source path and range, "
-                         "symbol, previous task, operation, or diagnostic text. Current source is checked before reuse."),
+            description=("Recover retained source by path and optional line range in this assignment. "
+                         "For an exact artifact, copy the artifact_ref from a current tool result. "
+                         "Use observation_event_id with offset and limit for an authorized sibling result page. "
+                         "Other selectors include evidence ID, symbol, task, operation, or diagnostic text. "
+                         "Current source is checked before reuse."),
             schema=lambda: CodingContextSelection.model_json_schema(),
             output=lambda: _schema({}), error=common_error,
             safety_rules=["Read-only and scoped to the active coding conversation and workspace."],
@@ -1639,7 +1669,10 @@ def coding_tool_registrations() -> list[ToolRegistration]:
         ),
     ]
 
-
+    from mana_agent.multi_agent.communication.consultation import (
+        consultation_registration, tools_analysis_registration,
+    )
+    contracts.extend((consultation_registration(), tools_analysis_registration()))
     return contracts
 
 

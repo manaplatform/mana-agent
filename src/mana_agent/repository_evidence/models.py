@@ -150,6 +150,28 @@ class EvidenceProvenance(Contract):
     result_reference: str = ""
 
 
+def has_unknown_evidence(value: Any) -> bool:
+    """Inspect evidence labels without treating source text or filenames as labels."""
+    if isinstance(value, dict):
+        return any(
+            (key in {"category", "status", "freshness", "classification", "validation", "structure",
+                     "structure_classification", "structure_status", "resolution", "test_coverage", "kind"}
+             and isinstance(item, str) and item.strip().casefold() == "unknown")
+            or has_unknown_evidence(item)
+            for key, item in value.items()
+        )
+    return isinstance(value, (list, tuple)) and any(has_unknown_evidence(item) for item in value)
+
+
+def supported_observation(row: dict) -> bool:
+    return (not row.get("stale") and row.get("ok") is not False
+            and row.get("status", "success") in ("success", "applied", "current", "supported", "ok")
+            and row.get("freshness", "current") == "current"
+            and row.get("validation", "supported") == "supported"
+            and row.get("classification", "observed") in ("observed", "inferred")
+            and not has_unknown_evidence(row))
+
+
 class EvidenceRecord(Contract):
     schema_version: Literal[1] = 1
     evidence_id: str
@@ -174,6 +196,18 @@ class EvidenceRecord(Contract):
     observation: dict[str, Any] = Field(default_factory=dict)
     provenance: EvidenceProvenance
     discovered_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+    @property
+    def supported(self) -> bool:
+        return (self.validation == "supported" and bool(self.sources or self.supporting_evidence)
+                and self.classification != "hypothetical"
+                and self.category.strip().casefold() != "unknown"
+                and supported_observation(self.observation)
+                and not has_unknown_evidence(self.architecture_relationships))
+
+    @property
+    def usable(self) -> bool:
+        return self.freshness == "current" and self.supported
 
     @property
     def ref(self) -> EvidenceRef:

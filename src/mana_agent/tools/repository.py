@@ -252,6 +252,28 @@ def _selected_discovery_scope(
     raise DiscoveryScopeRequired(DISCOVERY_DESCRIPTION)
 
 
+def normalize_discovery_tool_arguments(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Accept the documented `path` alias before registered-schema admission."""
+    if not isinstance(arguments, dict):
+        return arguments
+    path = arguments.get("path")
+    if not (isinstance(path, str) and path and not arguments.get("paths")):
+        return arguments
+    try:
+        from mana_agent.tool_runtime.providers import builtin_tools
+
+        registration = builtin_tools().resolve(tool)
+        properties = (registration.input_schema() if registration is not None else {}).get("properties") or {}
+    except Exception:
+        return arguments
+    if "paths" in properties and "path" not in properties:
+        normalized = dict(arguments)
+        normalized["paths"] = [path]
+        normalized.pop("path", None)
+        return normalized
+    return arguments
+
+
 def validate_repository_discovery(args: dict[str, Any], *, tool: str = "") -> tuple[str, ...] | None:
     """Validate discovery arguments and return the resolved literal scope, if any."""
     if tool == "retrieve_repository_evidence" and args.get("mode") == "exact_path" and not args.get("paths"):
@@ -292,9 +314,11 @@ def execute_repository_discovery(
     from mana_agent.tools.repository_search import InvalidSearchPattern
 
     if tool in {"repo_batch_search", "batch_search_files"}:
+        from mana_agent.tools.repository_search import text_search_default_limit
+
         result = repo_batch_search(root, patterns=args.get("patterns") or [], model_selected=True,
                                    repository_search_allowed=repository_search_allowed,
-                                   default_limit=50 if tool == "batch_search_files" else 20)
+                                   default_limit=text_search_default_limit(tool))
         if tool == "batch_search_files":
             result["total_queries"] = len(result["results"])
         return result
@@ -401,13 +425,15 @@ def repo_search(
     deadline: float | None = None,
 ) -> dict[str, Any]:
     """Search text files within the selected repository scope."""
-    from mana_agent.tools.repository_search import directory_filters, file_filters, search_repository
+    from mana_agent.tools.repository_search import effective_text_search_options, search_repository
 
-    return search_repository(repo_root.resolve(), filters=file_filters(glob, globs),
-                             exclusions=directory_filters(exclude_dirs),
-                             limit=max(1, min(int(limit or 100), 1000)), scope=scope,
-                             query=str(query or ""), regex=regex, case_sensitive=case_sensitive,
-                             context=max(0, min(context, 10)), deadline=deadline)
+    options = effective_text_search_options("repo_search", {
+        "glob": glob, "globs": globs, "exclude_dirs": exclude_dirs, "regex": regex,
+        "case_sensitive": case_sensitive, "limit": limit, "context": context,
+    })
+    return search_repository(repo_root.resolve(), filters=tuple(options.pop("globs")),
+                             exclusions=tuple(options.pop("exclude_dirs")), scope=scope,
+                             query=str(query or ""), deadline=deadline, **options)
 
 
 def repo_batch_read(
@@ -422,6 +448,10 @@ def repo_batch_read(
 
     root = repo_root.resolve()
     requested = list(files or [])[: max(1, min(int(max_files or 20), 100))]
+    if not requested:
+        return {"ok": False, "error_code": "EMPTY_FILE_SELECTION",
+                "error": "Select at least one repository-relative file path in files.",
+                "files": [], "errors": [], "truncated": False}
     remaining = max(1, min(int(max_bytes or 300_000), 2_000_000))
     per_file_cap = max(1000, min(int(max_bytes_per_file or 80_000), remaining))
     out: list[dict[str, Any]] = []

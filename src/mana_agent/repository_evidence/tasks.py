@@ -59,47 +59,82 @@ def ensure_investigation(board, *, parent_task_id, objective, scope, requirement
 
 
 def assignment_for(board, task_id, *, backend, decision_id, plan_digest="", constraints=()):
-    task = board.get_task(task_id)
-    if backend not in {"internal", "external"}:
-        raise ValueError("Coding assignment requires its configured engine")
-    if any(board.get_task(dep).status != TaskStatus.DONE for dep in task.depends_on):
-        raise PermissionError("Coding assignment is waiting for its dependencies")
-    evidence_board = board.evidence_board(root=Path(task.execution_repo_root or board.store.root), repository_id=task.primary_repository_id)
-    requirements = tuple(EvidenceRequirement.model_validate(item) for item in task.evidence_requirements)
-    refs = tuple(dict.fromkeys([
-        *(EvidenceRef.model_validate(ref) for ref in task.evidence_refs),
-        *(ref for requirement in requirements for ref in requirement.evidence),
-    ]))
-    if task.task_kind in {"investigation", "understanding"}:
-        refs = tuple(ref for ref in refs if evidence_board.get(ref).freshness == "current"
-                     and evidence_board.get(ref).validation == "supported")
-    else:
-        for ref in refs:
-            record = evidence_board.get(ref)
-            if record.freshness != "current" or record.validation != "supported":
-                raise PermissionError("Coding assignment contains stale or contradictory repository evidence")
-    if task.missing_evidence and task.task_kind not in {"investigation", "understanding"}:
-        from mana_agent.repository_evidence.models import MissingEvidenceRequest
-        indexed = {requirement.requirement_id: requirement for requirement in requirements}
-        for item in task.missing_evidence:
-            gap = MissingEvidenceRequest.model_validate(item)
-            required = indexed.get(gap.requirement.requirement_id, gap.requirement)
-            if not evidence_board.satisfies(required):
-                raise PermissionError("The coding task still requires its reported missing repository evidence")
-    if task.task_kind not in {"investigation", "understanding"} and any(not evidence_board.satisfies(r) for r in requirements):
-        raise PermissionError("Coding assignment has unsatisfied evidence requirements")
-    assignment = CodingAssignment(task_id=task_id, task_version=task.row_version + 1,
-        objective=task.user_request, task_kind=task.task_kind, backend=backend,
-        source_view=str(evidence_board.root), evidence=refs, requirements=requirements,
-        layout_only=task.task_kind in {"investigation", "understanding"} and is_shallow_investigation(task),
-        allowed_scope=tuple(task.investigation_scope or task.files_to_inspect), dependencies=tuple(task.depends_on),
-        constraints=tuple(constraints) + tuple(str(value) for value in (
-            task.mode_workflow.get("investigation_context"), task.mode_workflow.get("initial_repository_scope")) if value),
-        expected_changes=tuple(task.implementation_targets),
-        integration_requirements=tuple(task.integration_verification), verification_criteria=tuple(task.acceptance_criteria),
-        plan_digest=plan_digest, decision_id=decision_id)
-    board.update_task(task_id, coding_assignment=assignment.model_dump(mode="json"), expected_version=task.row_version)
-    return assignment
+    from mana_agent.repository_evidence.service import EvidenceConflict
+
+    last_conflict = None
+    for _ in range(4):
+        task = board.get_task(task_id)
+        if task.coding_assignment:
+            return CodingAssignment.model_validate(task.coding_assignment)
+        if backend not in {"internal", "external"}:
+            raise ValueError("Coding assignment requires its configured engine")
+        if any(board.get_task(dep).status != TaskStatus.DONE for dep in task.depends_on):
+            raise PermissionError("Coding assignment is waiting for its dependencies")
+        evidence_board = board.evidence_board(root=Path(task.execution_repo_root or board.store.root), repository_id=task.primary_repository_id)
+        requirements = tuple(EvidenceRequirement.model_validate(item) for item in task.evidence_requirements)
+        refs = tuple(dict.fromkeys([
+            *(EvidenceRef.model_validate(ref) for ref in task.evidence_refs),
+            *(ref for requirement in requirements for ref in requirement.evidence),
+        ]))
+        if task.task_kind in {"investigation", "understanding"}:
+            refs = tuple(ref for ref in refs if evidence_board.get(ref).usable)
+        else:
+            for ref in refs:
+                record = evidence_board.get(ref)
+                if not record.usable:
+                    raise PermissionError("Coding assignment contains stale or contradictory repository evidence")
+        if task.missing_evidence and task.task_kind not in {"investigation", "understanding"}:
+            from mana_agent.repository_evidence.models import MissingEvidenceRequest
+            indexed = {requirement.requirement_id: requirement for requirement in requirements}
+            for item in task.missing_evidence:
+                gap = MissingEvidenceRequest.model_validate(item)
+                required = indexed.get(gap.requirement.requirement_id, gap.requirement)
+                if not evidence_board.satisfies(required):
+                    raise PermissionError("The coding task still requires its reported missing repository evidence")
+        if task.task_kind not in {"investigation", "understanding"} and any(not evidence_board.satisfies(r) for r in requirements):
+            raise PermissionError("Coding assignment has unsatisfied evidence requirements")
+        assignment = CodingAssignment(task_id=task_id, task_version=task.row_version + 1,
+            objective=task.user_request, task_kind=task.task_kind, backend=backend,
+            source_view=str(evidence_board.root), evidence=refs, requirements=requirements,
+            layout_only=task.task_kind in {"investigation", "understanding"} and is_shallow_investigation(task),
+            allowed_scope=tuple(task.investigation_scope or task.files_to_inspect), dependencies=tuple(task.depends_on),
+            constraints=tuple(constraints) + tuple(str(value) for value in (
+                task.mode_workflow.get("investigation_context"), task.mode_workflow.get("initial_repository_scope")) if value),
+            expected_changes=tuple(task.implementation_targets),
+            integration_requirements=tuple(task.integration_verification), verification_criteria=tuple(task.acceptance_criteria),
+            plan_digest=plan_digest, decision_id=decision_id)
+        try:
+            board.update_task(task_id, coding_assignment=assignment.model_dump(mode="json"), expected_version=task.row_version)
+        except EvidenceConflict as exc:
+            last_conflict = exc
+            continue
+        return assignment
+    if last_conflict is not None:
+        raise last_conflict
+    raise RuntimeError("Coding assignment could not be stored")
+
+
+def investigation_assignment_matches(task, assignment: CodingAssignment) -> bool:
+    """Return whether a reused investigation assignment still matches the live task."""
+    stored = getattr(task, "coding_assignment", None)
+    if not stored:
+        return False
+    admitted = CodingAssignment.model_validate(stored)
+    requirement_ids = [item.model_dump(mode="json", exclude={"evidence"}) for item in assignment.requirements]
+    if (admitted.task_id != assignment.task_id or admitted.objective != assignment.objective
+            or admitted.task_kind != assignment.task_kind or admitted.backend != assignment.backend
+            or admitted.allowed_scope != assignment.allowed_scope or admitted.layout_only != assignment.layout_only
+            or [item.model_dump(mode="json", exclude={"evidence"}) for item in admitted.requirements] != requirement_ids):
+        return False
+    scope = tuple(getattr(task, "investigation_scope", None) or getattr(task, "files_to_inspect", None) or ())
+    live_requirements = [EvidenceRequirement.model_validate(item).model_dump(mode="json", exclude={"evidence"})
+                         for item in getattr(task, "evidence_requirements", ())]
+    return (assignment.task_id == getattr(task, "task_id", assignment.task_id)
+            and assignment.objective == task.user_request
+            and assignment.task_kind == task.task_kind
+            and assignment.allowed_scope == scope
+            and assignment.layout_only == is_shallow_investigation(task)
+            and requirement_ids == live_requirements)
 
 
 def validate_assignment(board, task_id, *, expected=None):
@@ -123,6 +158,25 @@ def validate_assignment(board, task_id, *, expected=None):
             or [r.model_dump(mode="json", exclude={"evidence"}) for r in assignment.requirements] != requirements
             or any(board.store.repository.get_task(dep).status != TaskStatus.DONE for dep in task.depends_on)):
         raise PermissionError("Task scope, objective, requirements, or dependencies changed; obtain a new coding assignment")
+
+
+def refresh_assignment_evidence(board, task_id: str) -> None:
+    """Keep the admitted assignment aligned with recorded evidence requirements."""
+    task = board.get_task(task_id)
+    if not task.coding_assignment:
+        return
+    assignment = CodingAssignment.model_validate(task.coding_assignment)
+    requirements = tuple(EvidenceRequirement.model_validate(item) for item in task.evidence_requirements)
+    refs = tuple(dict.fromkeys([
+        *assignment.evidence,
+        *(EvidenceRef.model_validate(ref) for ref in task.evidence_refs),
+        *(ref for requirement in requirements for ref in requirement.evidence),
+    ]))
+    if assignment.requirements == requirements and assignment.evidence == refs:
+        return
+    board.update_task(task_id, coding_assignment=assignment.model_copy(
+        update={"requirements": requirements, "evidence": refs},
+    ).model_dump(mode="json"))
 
 
 def evidence_context(board, task, *, query=""):

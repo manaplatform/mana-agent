@@ -247,15 +247,18 @@ def run_local_chat(
         if callable(event_sink):
             event_sink(event_type, title, **kwargs)
 
+    from mana_agent.config.inference_provider import ProviderConfigurationError, resolve_inference_connection
     from mana_agent.config.settings import Settings
     from mana_agent.config.user_config import resolve_local_user_id
     from mana_agent.gateway import AgentChatGateway
 
     settings = Settings()
-    if not getattr(settings, "openai_api_key", ""):
-        message = "OPENAI_API_KEY is not configured. No model action was executed."
-        _emit("error", "Missing API key", message=message, status="failed")
-        raise RuntimeError(message)
+    try:
+        resolve_inference_connection(settings)
+    except ProviderConfigurationError as exc:
+        message = str(exc)
+        _emit("error", "Inference configuration required", message=message, status="failed")
+        raise RuntimeError(message) from None
 
     cache_key = (str(root.resolve()), str(conversation_id or "local-api-default"))
     gw = _local_gateway_cache().get(cache_key)

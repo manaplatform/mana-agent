@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 import threading
@@ -9,9 +10,11 @@ import weakref
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 from mana_agent.workspaces.paths import workspace_dir
+
+logger = logging.getLogger(__name__)
 
 
 def _utc_now_iso() -> str:
@@ -444,6 +447,7 @@ class WorkspaceDatabase:
 
         self._local = threading.local()
         self._all_connections: list[sqlite3.Connection] = []
+        self._active_connections: dict[sqlite3.Connection, int] = {}
         self._conn_lock = threading.Lock()
         self._closed = False
         self._init_db()
@@ -478,53 +482,104 @@ class WorkspaceDatabase:
             conn = self._create_connection()
             self._local.connection = conn
             self._local.tx_depth = 0
-            with self._conn_lock:
-                self._all_connections.append(conn)
+            self._all_connections.append(conn)
         return conn
 
     @contextmanager
-    def connect(self) -> Iterator[sqlite3.Connection]:
-        conn = self._get_connection()
+    def _borrow_connection(self) -> Iterator[sqlite3.Connection]:
+        with self._conn_lock:
+            conn = self._get_connection()
+            self._active_connections[conn] = self._active_connections.get(conn, 0) + 1
         try:
             yield conn
-        except Exception:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-            raise
+        finally:
+            with self._conn_lock:
+                self._active_connections[conn] -= 1
+                if not self._active_connections[conn]:
+                    self._active_connections.pop(conn)
+                    if self._closed:
+                        conn.close()
+                        self._all_connections.remove(conn)
+                        self._local.connection = None
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
-        conn = self._get_connection()
-        depth = getattr(self._local, "tx_depth", 0)
-        self._local.tx_depth = depth + 1
-        if depth == 0:
-            conn.execute("BEGIN IMMEDIATE;")
-        try:
-            yield conn
-            if depth == 0:
-                conn.commit()
-        except Exception:
-            if depth == 0:
+    def connect(self) -> Iterator[sqlite3.Connection]:
+        with self._borrow_connection() as conn:
+            try:
+                yield conn
+            except Exception:
                 try:
                     conn.rollback()
                 except Exception:
                     pass
-            raise
-        finally:
-            self._local.tx_depth = max(0, getattr(self._local, "tx_depth", 1) - 1)
+                raise
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        with self._borrow_connection() as conn:
+            depth = getattr(self._local, "tx_depth", 0)
+            if depth == 0:
+                conn.execute("BEGIN IMMEDIATE;")
+                self._local.commit_callbacks = []
+            self._local.tx_depth = depth + 1
+            committed = False
+            try:
+                yield conn
+                if depth == 0:
+                    conn.commit()
+                    committed = True
+            except Exception:
+                if depth == 0:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                raise
+            finally:
+                self._local.tx_depth = depth
+                if depth == 0:
+                    callbacks = self._local.commit_callbacks
+                    self._local.commit_callbacks = []
+                    if committed:
+                        for callback in callbacks:
+                            try:
+                                callback()
+                            except Exception:
+                                logger.warning("Workspace commit notification failed", exc_info=True)
+
+    def after_commit(self, callback: Callable[[], None]) -> None:
+        if not getattr(self._local, "tx_depth", 0):
+            raise RuntimeError("Commit notification requires an active workspace transaction")
+        self._local.commit_callbacks.append(callback)
+
+    def release_thread_connection(self) -> None:
+        """Release the SQLite connection owned by a short-lived worker."""
+        conn = getattr(self._local, "connection", None)
+        if conn is None:
+            return
+        if getattr(self._local, "tx_depth", 0):
+            raise RuntimeError("Cannot close a workspace connection inside a transaction")
+        with self._conn_lock:
+            if conn in self._active_connections:
+                raise RuntimeError("Cannot release an active workspace connection")
+            if conn in self._all_connections:
+                conn.close()
+                self._all_connections.remove(conn)
+        self._local.connection = None
 
     def close(self) -> None:
-        self._closed = True
         with self._conn_lock:
-            for conn in self._all_connections:
+            self._closed = True
+            # An active owner releases its connection after the last operation.
+            for conn in list(self._all_connections):
+                if conn in self._active_connections:
+                    continue
                 try:
                     conn.close()
                 except Exception:
                     pass
-            self._all_connections.clear()
-            if hasattr(self, "_local"):
+                self._all_connections.remove(conn)
+            if getattr(self._local, "connection", None) not in self._active_connections:
                 self._local.connection = None
                 self._local.tx_depth = 0
         with _DATABASES_LOCK:
@@ -564,6 +619,63 @@ class WorkspaceDatabase:
                     conn.execute(statement)
                 conn.execute("INSERT INTO schema_migrations VALUES (?, ?, ?, ?)",
                              (2, _utc_now_iso(), "repository_evidence_and_operation_identity", "{}"))
+            if conn.execute("SELECT 1 FROM schema_migrations WHERE version=3").fetchone() is None:
+                for statement in (
+                    """
+                    CREATE TABLE IF NOT EXISTS broadcast_events (
+                        event_id TEXT PRIMARY KEY,
+                        workspace_id TEXT NOT NULL,
+                        root_task_id TEXT NOT NULL,
+                        sequence INTEGER NOT NULL,
+                        topic TEXT NOT NULL,
+                        event_type TEXT NOT NULL,
+                        payload TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    )
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS broadcast_outbox (
+                        event_id TEXT PRIMARY KEY,
+                        sequence INTEGER NOT NULL,
+                        payload TEXT NOT NULL,
+                        committed INTEGER NOT NULL DEFAULT 0
+                    )
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS broadcast_payloads (
+                        payload_ref TEXT PRIMARY KEY,
+                        workspace_id TEXT NOT NULL,
+                        required_grant TEXT NOT NULL DEFAULT '',
+                        payload TEXT NOT NULL
+                    )
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS broadcast_cursors (
+                        subscriber_id TEXT PRIMARY KEY,
+                        cursor INTEGER NOT NULL DEFAULT 0
+                    )
+                    """,
+                    "CREATE INDEX IF NOT EXISTS idx_broadcast_events_scope ON broadcast_events (workspace_id, root_task_id, sequence)",
+                ):
+                    conn.execute(statement)
+                conn.execute("INSERT INTO schema_migrations VALUES (?, ?, ?, ?)",
+                             (3, _utc_now_iso(), "multidimensional_broadcast_outbox", "{}"))
+
+            if conn.execute("SELECT 1 FROM schema_migrations WHERE version=4").fetchone() is None:
+                conn.execute("""
+                    CREATE INDEX IF NOT EXISTS tool_queue_observation_selector
+                    ON tool_queue_jobs(task_id, json_extract(payload, '$.request.attempt_generation'),
+                                       json_extract(payload, '$.request.tool_identity'),
+                                       json_extract(payload, '$.request.operation_id'))
+                    WHERE kind = 'operation'
+                """)
+                conn.execute("""
+                    CREATE INDEX IF NOT EXISTS tool_queue_settled_read
+                    ON tool_queue_jobs(json_extract(payload, '$.read_key'))
+                    WHERE kind = 'operation' AND status = 'success'
+                """)
+                conn.execute("INSERT INTO schema_migrations VALUES (?, ?, ?, ?)",
+                             (4, _utc_now_iso(), "tool_observation_selector", "{}"))
 
 
 _DATABASES: dict[str, WorkspaceDatabase] = {}

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import builtins
 import hashlib
 import json
 import statistics
@@ -19,6 +20,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from mana_agent.coding.adaptive_progress import AdaptiveProgress, CHECKPOINT_BYTES, PROGRESS_THRESHOLD, SCORING_POLICY
 from mana_agent.coding.models import ISOLATED_CHECK_TOOL
+from mana_agent._version import get_version
 from mana_agent.evals.environment import capture_environment
 from mana_agent.evals.ids import stable_hash
 from mana_agent.evals.kpis import build_report, compare_trials, load_trial, record_stop_assessment, write_kpi_report
@@ -37,13 +39,32 @@ THRESHOLDS = (0.5, 0.75, 1.0)
 
 
 def baseline_progress():
-    # Drive the exact original policy with the same receipts and runtime. The
-    # input primitives it imports are covered by parity tests for the replay.
-    source = subprocess.check_output(["git", "show", f"{BASELINE}:{POLICY_PATH}"], cwd=ROOT)
-    module = ModuleType("p0_e1_baseline")
-    sys.modules[module.__name__] = module
-    exec(compile(source, f"{BASELINE}:{POLICY_PATH}", "exec"), module.__dict__)
+    # The original policy imports constants removed or expanded in the live
+    # adaptive module. Bind that import to the module from the same revision.
+    historical_adaptive, _ = _load_baseline_module("src/mana_agent/coding/adaptive.py", "p0_e1_adaptive")
+
+    def baseline_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if level == 0 and name == "mana_agent.coding.adaptive" and fromlist:
+            return historical_adaptive
+        return builtins.__import__(name, globals, locals, fromlist, level)
+
+    module, source = _load_baseline_module(
+        POLICY_PATH, "p0_e1_baseline", namespace={"__builtins__": {**vars(builtins), "__import__": baseline_import}},
+    )
     return module.AdaptiveProgress, hashlib.sha256(source).hexdigest()
+
+
+def _load_baseline_module(path, name, *, namespace=None):
+    source = subprocess.check_output(["git", "show", f"{BASELINE}:{path}"], cwd=ROOT)
+    module = ModuleType(name)
+    module.__dict__.update(namespace or {})
+    sys.modules[name] = module
+    try:
+        exec(compile(source, f"{BASELINE}:{path}", "exec"), module.__dict__)
+    except BaseException:
+        del sys.modules[name]
+        raise
+    return module, source
 
 
 def source_read(path, first, last):
@@ -260,7 +281,7 @@ def seal(output, case, result, *, dataset, build, dirty, policy_digest, env):
         kind="eval-lab", run_id=identity, experiment_id=dataset.fingerprint, task_id=case["id"],
         variant_id="receipt-replay", trial=1,
         inputs=EvaluationInputs(dataset=dataset, engine="scripted", mode="native-receipt-replay",
-            runtime=RuntimeIdentity(mana_version="0.19.0", mana_commit=build, mana_dirty=dirty,
+            runtime=RuntimeIdentity(mana_version=get_version(), mana_commit=build, mana_dirty=dirty,
                 repository_commit=BASELINE, workspace_dirty=False, workspace_fingerprint=dataset.fingerprint,
                 os=env.operating_system, architecture=env.architecture, python=env.python_version,
                 git=env.git_version, packages=tuple(env.packages), lockfiles=env.lockfile_hashes),

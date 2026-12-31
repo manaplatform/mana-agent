@@ -14,7 +14,7 @@ def _decimal(value: Any) -> Decimal | None:
         parsed = Decimal(str(value))
     except (InvalidOperation, ValueError):
         return None
-    return parsed if parsed >= 0 else None
+    return parsed if parsed.is_finite() and parsed >= 0 else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +102,8 @@ class ModelTokenProfileResolver:
                     max_output_tokens=int(native.max_output_tokens),
                     input_price_per_million=_decimal(native.catalog_pricing.get("input")),
                     output_price_per_million=_decimal(native.catalog_pricing.get("output")),
+                    cached_input_price_per_million=_decimal(native.catalog_pricing.get("cache_read")),
+                    reasoning_price_per_million=_decimal(native.catalog_pricing.get("reasoning")),
                     source="native-capability-evidence",
                     confidence=native.capability_confidence,
                     metadata={"native_registry": True},
@@ -137,15 +139,22 @@ class ModelTokenProfileResolver:
         if context in (None, 0) or output in (None, 0):
             return None
         pricing = combined.get("pricing") if isinstance(combined.get("pricing"), Mapping) else {}
+        observed_prices = configuration.get("token_prices")
+
+        def price(setting: str, metadata_key: str, catalog_key: str) -> Decimal | None:
+            if isinstance(observed_prices, Mapping):
+                return _decimal(observed_prices.get(setting))
+            return _decimal(getattr(source, setting, None) or combined.get(metadata_key) or pricing.get(catalog_key))
+
         return ModelTokenProfile(
             identity=ModelIdentity(provider, model, alias=combined.get("alias"), deployment_id=combined.get("deployment_id")),
             context_window=int(context),
             max_output_tokens=int(output),
             tokenizer=str(getattr(source, "tokenizer", None) or combined.get("tokenizer") or "") or None,
-            input_price_per_million=_decimal(getattr(source, "input_cost_per_million", None) or combined.get("input_price_per_million") or pricing.get("input_per_million")),
-            cached_input_price_per_million=_decimal(getattr(source, "cached_input_cost_per_million", None) or combined.get("cached_input_price_per_million") or pricing.get("cached_input_per_million")),
-            output_price_per_million=_decimal(getattr(source, "output_cost_per_million", None) or combined.get("output_price_per_million") or pricing.get("output_per_million")),
-            reasoning_price_per_million=_decimal(getattr(source, "reasoning_cost_per_million", None) or combined.get("reasoning_price_per_million") or pricing.get("reasoning_per_million")),
+            input_price_per_million=price("input_cost_per_million", "input_price_per_million", "input_per_million"),
+            cached_input_price_per_million=price("cached_input_cost_per_million", "cached_input_price_per_million", "cached_input_per_million"),
+            output_price_per_million=price("output_cost_per_million", "output_price_per_million", "output_per_million"),
+            reasoning_price_per_million=price("reasoning_cost_per_million", "reasoning_price_per_million", "reasoning_per_million"),
             supports_usage_reporting=bool(combined.get("supports_usage_reporting", True)),
             source=str(getattr(source, "source", "") or getattr(source, "source_level", "") or "configured"),
             confidence=str(combined.get("token_profile_confidence") or "high"),

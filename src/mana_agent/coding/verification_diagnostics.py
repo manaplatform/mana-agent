@@ -270,9 +270,11 @@ def command_observation(argv, output: str, *, passed: bool, exit_code: int | Non
     output = safe_text(redact_json_line(output), limit=None, protected=protected)
     observation = describe_output(argv, output, passed=passed, exit_code=exit_code, setup=setup)
     if not setup and exit_code in {0, 1, 2}:
-        from mana_agent.coding.verification_evidence import pytest_observation
+        from mana_agent.coding.verification_evidence import pytest_observation, vitest_observation
 
-        execution = pytest_observation(argv, cwd, _ANSI.sub("", output), truncated=capture_truncated)
+        plain_output = _ANSI.sub("", output)
+        execution = (pytest_observation(argv, cwd, plain_output, truncated=capture_truncated)
+                     or vitest_observation(argv, cwd, plain_output, truncated=capture_truncated))
         if execution:
             observation["test_execution"] = execution
             if execution["collection_errors"]:

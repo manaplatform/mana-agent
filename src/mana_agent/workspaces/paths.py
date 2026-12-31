@@ -86,20 +86,13 @@ def session_tombstone(session_id: str) -> Path:
 @contextmanager
 def session_write_fence(session_id: str):
     """Serialize short durable writes and tombstone creation across processes."""
-    from mana_agent.execution_supervisor.store import (
-        _acquire_file_lock, _release_file_lock, _thread_lock_for_store_path,
-    )
+    from mana_agent.execution_supervisor.store import file_write_fence
 
     tombstone = session_tombstone(session_id)
     key = hashlib.sha256(session_id.encode()).hexdigest()
     path = mana_home() / "runtime" / "session-data-locks" / f"{key}.lock"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with _thread_lock_for_store_path(path), path.open("a+b") as handle:
-        _acquire_file_lock(handle)
-        try:
-            yield tombstone
-        finally:
-            _release_file_lock(handle)
+    with file_write_fence(path):
+        yield tombstone
 
 
 def ensure_home_layout() -> Path:

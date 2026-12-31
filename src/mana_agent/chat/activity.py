@@ -70,7 +70,7 @@ _IDENTITY_FIELDS = (
 _PUBLIC_METADATA = frozenset(_IDENTITY_FIELDS) | frozenset({
     "phase", "tool_name", "name", "path", "file_path", "filePath", "command", "changed_files",
     "status", "kind", "category", "visibility", "semantic_kind", "summary_source", "evidence_status",
-    "decision_id", "public_summary", "reason", "progress", "result_summary", "verification_status",
+    "decision_id", "review_id", "blocking", "public_summary", "reason", "progress", "result_summary", "verification_status",
     "goal_satisfied", "verification_passed", "commands_run", "tests_run", "tests_passed",
     "permission_request_id", "approval_request_id", "inbox_item_id", "action_id", "decision",
     "expires_at", "permission_scope", "preview", "approval_display", "server_approval", "api_approval",
@@ -91,7 +91,9 @@ _PUBLIC_METADATA = frozenset(_IDENTITY_FIELDS) | frozenset({
     "provenance", "streaming", "mutation", "diff", "added_lines", "removed_lines", "diff_scope",
     "child_operation_ids",
     "observability_degraded", "preview_truncated", "mutations",
-    "decision_validation",
+    "decision_validation", "gateway_startup_ms", "recovery_lookup_ms", "selection_duration_ms",
+    "context_preparation_ms", "capability_prepare_ms", "first_response_ms", "request_id",
+    "reused_source_lines", "new_source_lines", "source_cache_hits", "evidence_id", "evidence_revision", "model_requests",
 })
 _FORBIDDEN = frozenset({
     "payload", "raw", "raw_payload", "instructions", "system_prompt", "developer_prompt", "prompt",

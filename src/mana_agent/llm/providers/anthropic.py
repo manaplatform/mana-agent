@@ -196,12 +196,19 @@ class AnthropicProvider:
         cached = counts.get("cache_read_input_tokens", 0) or 0
         incoming = (counts.get("input_tokens", 0) or 0) + cached + (counts.get("cache_creation_input_tokens", 0) or 0)
         outgoing = counts.get("output_tokens", 0) or 0
-        usage = Usage(input_tokens=incoming, output_tokens=outgoing, total_tokens=incoming + outgoing,
-            cached_input_tokens=cached)
+        observed = {}
+        if "input_tokens" in counts:
+            observed["input_tokens"] = incoming
+        if "output_tokens" in counts:
+            observed["output_tokens"] = outgoing
+        if len(observed) == 2:
+            observed["total_tokens"] = incoming + outgoing
+        usage = Usage(**observed, cached_input_tokens=cached)
         return ModelResponse(id=data.get("id", ""), provider=request.provider, model=request.model, content=content,
             tool_calls=calls, usage=usage, finish_reason=stop_reason or "stop",
             continuation=continuation,
-            configuration_observation={"reasoning_effort": (data.get("output_config") or {}).get("effort")})
+            configuration_observation={"reasoning_effort": (data.get("output_config") or {}).get("effort"),
+                                       "served_model": data.get("model")})
 
     def _finish(self, raw: Any, request: InferenceRequest) -> ModelResponse:
         try:

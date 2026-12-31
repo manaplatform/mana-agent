@@ -285,9 +285,10 @@ def build_chat_stack(
         profiles=pinned_profiles,
         event_sink=cfg.event_sink,
         refresh_metadata_on_init=not cfg.interactive_tui,
+        preserve_explicit_models=bool(cfg.pin_models or cfg.model or cfg.coding_model),
     )
     if cfg.interactive_tui:
-        mark_startup("repository_metadata_ready")
+        mark_startup("routing_authority_ready")
     context_cost_governor = ContextCostGovernor(
         session_id=session_id,
         repository_id=str(repository_id or ""),
@@ -297,6 +298,7 @@ def build_chat_stack(
     )
     context_cost_governor.register_model_profiles(routing_authority.router.profiles)
     routing_authority.context_cost_governor = context_cost_governor
+    context_cost_governor.routing_call_observer = routing_authority.call_observations.record
 
     routing_repository = routing_authority.repository
     cli_coding_agent_cls = _public_symbol("CodingAgent", None)
@@ -514,7 +516,7 @@ def build_chat_stack(
             ).model_copy(
                 update={"model": coding_model_assignment.resolved_model}
             )
-            default_mode = "internal" if (coding_selection and coding_selection.backend == "internal") else "external"
+            default_mode = "internal" if (coding_selection or resolve_coding_backend(settings)).backend == "internal" else "external"
             facade_cls = UnifiedCodingAgentFacade if coding_agent_cls is CodexCodingAgentShim else coding_agent_cls
             coding_decision = coding_model_assignment.routing_decision
 

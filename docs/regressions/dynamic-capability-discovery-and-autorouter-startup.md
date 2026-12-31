@@ -112,6 +112,40 @@ The [gateway router](../../src/mana_agent/gateway/entry_routing.py) now advertis
 
 Run `venv/bin/python -m pytest -q tests/gateway/test_entry_routing.py tests/llm/test_engine.py -k entry_route_reason` to check missing and blank reasons, correction through each native response strategy, and terminal failure after one correction. Then restart Mana and resend the original request with the same routing model. The agent did not run the tests or replay the live request.
 
+### Nested coding workflow and reason length
+
+On 2026-12-27, the Qwen Token Plan session recorded two `response_schema_invalid`
+rejections before any task started. The first response omitted `required_sources`
+and put workflow fields at the decision root. The correction failed because
+`coding_workflow.reason` exceeded 240 characters. The outer nullable-object
+schema check reported a generic ambiguity, and the typed diagnostic named the
+field without including its limit.
+
+The entry prompt and its one correction now specify which fields belong
+inside `coding_workflow` and state the reason limit. Tool validation still
+checks the registered schema and the typed decision. When the nullable
+object check fails, the typed field diagnostic takes precedence and includes
+the configured length bound without exposing rejected text. The gateway's
+unstructured adapter retry now carries the route and the safe field diagnostic
+in place of the rejected workflow payload.
+**Do not reintroduce** correction feedback that hides the actionable field
+under a generic union error or supplies missing model decisions. Run
+`venv/bin/python -m pytest -q tests/llm/test_engine.py tests/gateway/test_entry_routing.py -k 'qwen_token_plan_entry_route or entry_route_reason_correction or entry_route_workflow_reason_correction'`.
+Live replay remains unverified.
+
+### Repeated top-level workflow fields
+
+The reported `entry_route` error identified `mode` and `objective` as extra
+arguments after the single correction. The initial prompt and correction now
+show a complete coding decision with both fields inside `coding_workflow`.
+The model must supply the actual user message IDs, the route reason, and the
+top-level capability flag. A second flat response still stops routing.
+
+Run `venv/bin/python -m pytest -q tests/llm/test_engine.py -k flat_mode_and_objective`
+to check the examples against the typed schema and exercise both a corrected
+response and repeated rejection. Restart Mana and resend the original request
+to check the selected model's live response.
+
 ## Expired capability evidence before entry routing
 
 On 2026-11-17, a chat turn stopped at `entry_route` with `openrouter/deepseek/deepseek-v4.1-flash: output_text=STALE`. The local capability records for the model had expired. A recent model picker cache still listed the model with text output and token limits, but that list was not bound to the inference connection and could not renew its capability evidence.
@@ -122,7 +156,80 @@ The [native inference engine](../../src/mana_agent/llm/engine.py) now runs its e
 
 **Do not reintroduce** decision capability checks ahead of metadata refresh, or treat a cached token limit as current solely because it has a numerical value.
 
-Run `venv/bin/python -m pytest -q tests/llm/test_engine.py -k entry_route_refreshes_capability_evidence` to check same-model recovery, expired token limits, and failure before inference when text output is still unverified. Restart Mana and resend the original request to verify the live provider path. To recover on an older build, open `mana-agent --configure`, select OpenRouter, then use **Model capabilities → Refresh metadata** for `deepseek/deepseek-v4.1-flash`. The agent did not run the tests or replay the live request.
+Run `venv/bin/python -m pytest -q tests/llm/test_engine.py -k entry_route_refreshes_capability_evidence` to check same-model recovery, expired token limits, and failure before inference when text output is still unverified. Restart Mana and resend the original request to verify the live provider path. On the current build, select the model in terminal **Model routing** or Desktop **Models & Providers** to trigger discovery. The agent did not run the tests or replay the live request.
+
+### Automatic discovery from model settings
+
+The terminal wizard previously required an exact model ID in a separate tab to
+refresh evidence. An authenticated model list could be current while evidence
+needed for tool use was missing or expired. Separately, a provider pricing
+object with one missing field produced a zero price for that field. A new
+gateway also refreshed all configured providers and inventoried the repository
+before it knew what context the task needed.
+
+The settings selectors now request background discovery for their active
+assignments. Provider credentials and endpoint bind each observation. Fresh
+evidence is reused, and settings schedule a check at expiry. The shared registry
+retains observed token limits, protocol metadata, capabilities and prices.
+Routing treats absent prices as unknown, keeps retries on the assigned provider,
+and accepts repository context supplied by the caller. Persisted explicit
+overrides still apply. Previously cached prices without provenance require one
+metadata refresh to establish current evidence.
+
+**Do not reintroduce** mandatory inventory at gateway startup, model-name
+capability grants, implicit zero prices, or automatic paid probes from settings.
+Fixtures cover stale and current evidence, exact endpoint matching, absent price
+fields, provider-bound routing and inline TUI and Desktop behavior. Run
+`venv/bin/python -m pytest -q tests/llm/test_selected_model_capabilities.py tests/llm/test_discovery_and_probes.py tests/test_model_routing.py tests/gateway/test_routing_authority.py tests/test_tui_startup.py`
+and `npm --prefix apps/desktop run build && npm --prefix apps/desktop run test:e2e -- tests/model-selector.spec.ts`.
+Runtime verification remains pending.
+
+### Chat startup fails before provider inference
+
+On 2026-12-27 the latest CLI log stopped after `Chat command started`. An
+isolated startup using the saved settings reproduced `NameError: name
+'routing_capability_evidence' is not defined` before any network connection.
+The routing evidence helpers were imported inside candidate rejection and
+called from the separate candidate refresh method. With that corrected, startup
+also reached a missing `GatewayRoutingAuthority` import while wiring the P3
+execution observer. Candidate refresh and the gateway module now import the
+symbols they use. The isolated startup then opened a TUI session with
+`qwen3.8-flash` and registered the routing observer with no network attempts.
+**Do not reintroduce** a configured-profile path that depends on
+imports scoped to the rejection handler or an observer type check without its
+runtime import. Run
+`venv/bin/python -m pytest -q tests/test_model_routing.py tests/gateway/test_chat_gateway.py -k 'startup_routes_configured_candidate or gateway_constructs_minimally'`.
+
+### Isolated tests lost routing evidence after capability grants were removed
+
+On 2026-12-27 the suite failed gateway, CLI, and coding startup with
+`Text capability evidence is absent or expired`. Isolated tests use an empty
+Mana home, so configured models such as `openai/gpt-4.1-mini` had no observed
+facts. Routing now requires current connection-bound evidence and no longer
+grants text or tool support from a model name. Production still discovers or
+rejects missing evidence. Tests seed current fixture facts onto the same
+Settings connection binding that routing reads, then remove those facts after
+each test. Pinning a model still does not create capability evidence.
+
+The same run also showed outdated assertions: retries stay on the assigned
+provider, persisted routing history omits model configuration, settings list
+models by ID, Luna catalog renewal applies on the official OpenAI endpoint,
+pinned candidates reuse observed catalog prices only when the Settings
+credential matches discovery, realtime coding tools advertise `after` and
+`depends_on`, adaptive recovery asks for `submit_coding_result` with the
+concrete blocker, and the internal coding prompt asks the model to choose
+the most useful available action from the current goal and evidence.
+
+Role routing that skipped the gateway also saw an empty candidate list when
+isolated user config had no persisted chat model. `route_model` now uses the
+Settings default model identity in that case, matching gateway startup. It
+still requires current capability evidence for that model.
+
+**Do not reintroduce** model-name capability grants in production routing,
+isolated tests that construct a gateway without current connection-bound
+evidence, or a role-routing path that drops the Settings default model when
+user config is empty. Run
+`venv/bin/python -m pytest -q tests/gateway/test_chat_gateway.py::test_gateway_constructs_minimally tests/llm/test_selected_model_capabilities.py tests/gateway/test_routing_authority.py::test_retry_records_failure_and_creates_a_new_decision tests/test_model_routing.py::test_history_persistence_redacts_secrets tests/llm/test_engine.py::test_luna_entry_route_refreshes_despite_recent_model_list tests/test_ask_entry_router.py tests/test_mcp.py`.
 
 ## Stale tool calling with a fresh catalog
 

@@ -5,7 +5,7 @@ from pydantic import BaseModel
 from mana_agent.llm.capabilities import observation
 from mana_agent.llm.engine import NativeLLMEngine
 from mana_agent.llm.errors import CapabilityError, InvalidResponseError, InferenceTimeoutError
-from mana_agent.llm.messages import UserMessage
+from mana_agent.llm.messages import SystemMessage, UserMessage
 from mana_agent.llm.types import ModelResponse
 
 def engine(profile, monkeypatch, adapter):
@@ -450,7 +450,7 @@ def test_luna_entry_route_refreshes_despite_recent_model_list(native_profile, tm
 
     monkeypatch.setenv("MANA_HOME", str(tmp_path))
     model = NativeLLMEngine(provider="openai", model="gpt-6-luna", api_key="fixture-key",
-                            base_url="https://provider.example/v1", endpoint="responses")
+                            base_url="https://api.openai.com/v1", endpoint="responses")
     discovery = ModelDiscoveryService()
     model.metadata_discovery = discovery
     binding = discovery._connection_binding(model.provider, model.base_url, model.api_key, {}, {})
@@ -820,6 +820,7 @@ def test_native_investigation_report_uses_typed_validation(native_profile, monke
     monkeypatch.setattr(coding, "_build_tool_definitions", lambda dispatcher: [])
     session = ProgrammaticExecutionSession(task_id="task", dispatcher=SimpleNamespace(
         dispatch=lambda *args, **kwargs: pytest.fail("A terminal report must never dispatch a tool"),
+        native_observation_inbox=None,
     ))
 
     async def run():
@@ -1196,6 +1197,24 @@ def test_mode_decision_reports_provider_http_failure_without_replaying(
     assert protected not in str(activity)
 
 
+def test_responses_rejection_retains_only_safe_protocol_fields_from_http_body():
+    from types import SimpleNamespace
+
+    import httpx
+    from mana_agent.llm.errors import classify_sdk_http_failure
+
+    response = httpx.Response(400, headers={"x-request-id": "req_fixture"}, json={
+        "error": {"code": "invalid_request_error", "param": "input[21].output", "message": "private body"},
+    })
+    failure = classify_sdk_http_failure(
+        SimpleNamespace(response=response), 400, provider="openai", model="fixture", endpoint="responses",
+    )
+    assert "Parameter input[21].output." in failure.safe_message
+    assert "Provider code invalid_request_error." in failure.safe_message
+    assert "private body" not in failure.safe_message
+    assert not failure.retryable
+
+
 def test_sdk_http_failure_drops_unsafe_diagnostic_fields():
     import httpx
     from openai import APIStatusError
@@ -1275,34 +1294,47 @@ def test_anthropic_mode_decision_uses_messages_and_preserves_validation(tmp_path
 
 
 @pytest.mark.parametrize("corrected", [True, False])
-def test_qwen_token_plan_entry_route_uses_one_decision_tool(native_profile, monkeypatch, corrected):
+@pytest.mark.parametrize(
+    "first_error", ["missing_sources", "flat_workflow", "flat_mode_and_objective", "long_workflow_reason"],
+)
+def test_qwen_token_plan_entry_route_uses_one_decision_tool(native_profile, monkeypatch, corrected, first_error):
     import json
 
+    from mana_agent.agent.mode import CODING_WORKFLOW_REASON_LIMIT
     from mana_agent.config.model_catalog import QWEN_TOKEN_PLAN_BASE_URL
-    from mana_agent.gateway.entry_routing import EntryRoutingOutput, _invoke_routing_model
+    from mana_agent.gateway.entry_routing import ENTRY_ROUTER_PROMPT, EntryRoutingOutput, _invoke_routing_model
     from mana_agent.llm.errors import StructuredOutputError
     from mana_agent.llm.providers.openai import OpenAIProvider
 
     # Even when native JSON Schema is advertised, use the client tool for routing.
     native_profile.facts.pop("tool_choice")
     bodies = []
+    rejected_reason = "private-rejected-workflow-reason " * 12
+    workflow = {
+        "mode": "debug", "objective": "Repair missing output", "reason": "The user reported a failure.",
+        "investigation_scope": "Output handling", "expected_result": "The command displays the result.",
+        "risk_and_uncertainty": "The cause is unknown.",
+        "verification_requirements": ["Reproduce the failure and verify the repair."], "requested_effect": "write",
+    }
 
     class Client:
         async def create(self, **body):
             bodies.append(body)
             args = {"route": "coding", "confidence": 0.9, "reason": "Investigate and fix the failure."}
-            if corrected and len(bodies) == 2:
+            retry = len(bodies) == 2
+            if first_error == "flat_mode_and_objective" and not (corrected and retry):
+                args.update(
+                    required_sources=["repository"], source_message_ids=["user-1"],
+                    runtime_capability_change=False, mode="debug", objective=rejected_reason,
+                )
+            elif first_error == "flat_workflow" and not retry:
+                args.update(workflow)
+            elif first_error != "missing_sources" or (corrected and retry):
+                explanation = workflow["reason"] if corrected and retry else rejected_reason
                 args.update(
                     required_sources=["repository"], source_message_ids=["user-1"],
                     runtime_capability_change=False,
-                    coding_workflow={
-                        "mode": "debug", "objective": "Repair missing output",
-                        "reason": "The user reported a failure.", "investigation_scope": "Output handling",
-                        "expected_result": "The command displays the result.",
-                        "risk_and_uncertainty": "The cause is unknown.",
-                        "verification_requirements": ["Reproduce the failure and verify the repair."],
-                        "requested_effect": "write",
-                    },
+                    coding_workflow={**workflow, "reason": explanation},
                 )
             return {"choices": [{"finish_reason": "tool_calls", "message": {
                 "role": "assistant", "content": None,
@@ -1315,21 +1347,28 @@ def test_qwen_token_plan_entry_route_uses_one_decision_tool(native_profile, monk
     client.chat = client
     client.completions = client
     connection = dict(
-        provider="openrouter", base_url=QWEN_TOKEN_PLAN_BASE_URL, api_key="fixture-key",
+        provider="openrouter" if first_error == "missing_sources" else "custom",
+        base_url=QWEN_TOKEN_PLAN_BASE_URL, api_key="fixture-key",
         endpoint="chat_completions",
     )
     model = NativeLLMEngine(
         model="deepseek-v4.1-flash", adapter=OpenAIProvider(**connection, client=client), **connection,
     )
     monkeypatch.setattr(model, "profile", lambda *args, **kwargs: native_profile)
-    messages = [UserMessage("Investigate missing output and fix it.")]
+    messages = [SystemMessage(ENTRY_ROUTER_PROMPT), UserMessage("Investigate missing output and fix it.")]
     if corrected:
         decision, _ = _invoke_routing_model(model, messages)
         assert decision.route == "coding"
         assert decision.coding_workflow.mode == "debug"
     else:
-        with pytest.raises(StructuredOutputError, match="still invalid after one correction.*required_sources"):
+        field = {
+            "missing_sources": "required_sources",
+            "flat_mode_and_objective": "mode: extra forbidden",
+        }.get(first_error, r"coding_workflow\.reason")
+        with pytest.raises(StructuredOutputError, match=f"still invalid after one correction.*{field}") as failed:
             _invoke_routing_model(model, messages)
+        assert "private-rejected-workflow-reason" not in str(failed.value)
+        assert "no unambiguous registered schema" not in str(failed.value)
     assert len(bodies) == 2
     for body in bodies:
         assert "response_format" not in body
@@ -1337,7 +1376,28 @@ def test_qwen_token_plan_entry_route_uses_one_decision_tool(native_profile, monk
         tool, = body["tools"]
         assert tool["function"]["name"] == "record_decision"
         assert tool["function"]["parameters"] == EntryRoutingOutput.model_json_schema()
-    assert "missing required_sources" in bodies[1]["messages"][-1]["content"]
+    correction = bodies[1]["messages"][-1]["content"]
+    if first_error == "flat_mode_and_objective":
+        assert "mode: extra forbidden" in correction
+        assert "objective: extra forbidden" in correction
+        for prompt in (bodies[0]["messages"][0]["content"], correction):
+            example = prompt.split("Example of the complete decision arguments\n", 1)[1]
+            arguments, _ = json.JSONDecoder().raw_decode(example)
+            parsed = EntryRoutingOutput.model_validate_json(json.dumps(arguments), strict=True)
+            assert parsed.route == "coding"
+            assert parsed.coding_workflow.mode == "debug"
+            assert parsed.coding_workflow.objective
+            assert "runtime_capability_change" in arguments
+            assert "source_message_ids" in arguments
+    elif first_error == "long_workflow_reason":
+        assert f"coding_workflow.reason: string too long (maximum {CODING_WORKFLOW_REASON_LIMIT} characters)" in correction
+        assert "no unambiguous registered schema" not in correction
+    else:
+        assert "missing required_sources" in correction
+    assert "private-rejected-workflow-reason" not in correction
+    assert "nested coding_workflow object" in correction and "nested coding_workflow object" in ENTRY_ROUTER_PROMPT
+    limit = f"at most {CODING_WORKFLOW_REASON_LIMIT} characters"
+    assert limit in correction and limit in ENTRY_ROUTER_PROMPT
 
 
 def test_qwen_token_plan_entry_route_requires_tool_evidence(native_profile, monkeypatch):

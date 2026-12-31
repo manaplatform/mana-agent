@@ -597,12 +597,7 @@ def test_external_mem0_write_and_followup_recall(tmp_path: Path, monkeypatch: py
                         "id": "mem0-1",
                         "memory": "Database migration succeeded on PostgreSQL 16",
                         "score": 0.95,
-                        "metadata": {
-                            "task_id": "task_mem0_test",
-                            "user_id": "user_test",
-                            "scope": "private",
-                            "title": "Task result task_mem0_test",
-                        },
+                        "metadata": mem0_writes[0]["metadata"],
                     }
                 ]
             }
@@ -655,7 +650,7 @@ def test_external_mem0_write_and_followup_recall(tmp_path: Path, monkeypatch: py
         session_id=session_id,
         authenticated_user_id="user_test",
         capsule_service=gateway._stack.memory_service.capsules,
-        repository_id=str(tmp_path),
+        repository_id=str(gateway._stack.repository_id or ""),
         current_turn_id="turn_mem0_read",
         selected_memory_task_id=binding,
         memory_task_candidates=candidates,
@@ -664,7 +659,10 @@ def test_external_mem0_write_and_followup_recall(tmp_path: Path, monkeypatch: py
     read_payload = json.loads(read_encoded)
     assert read_payload["status"] in {"ok", "matched"}
     assert read_payload["capsules_returned"] == 1
-    assert "Database migration succeeded on PostgreSQL 16" in read_payload["capsules"][0]["summary"]
+    assert read_payload["capsules"][0]["capsule_id"] == mem0_writes[0]["metadata"]["capsule_id"]
+    assert read_payload["capsules"][0]["summary"] == turn_result.answer
+    assert len(mem0_searches) == 1
+    assert mem0_searches[0]["query"] == "migration postgresql"
 
     # Verify provider_memory_read diagnostic event
     read_events = [e for e in events if e[0] == "provider_memory_read"]
@@ -675,8 +673,9 @@ def test_external_mem0_write_and_followup_recall(tmp_path: Path, monkeypatch: py
 # ---------------------------------------------------------------------------
 # Scenario 8: external Supermemory equivalent.
 # ---------------------------------------------------------------------------
+@pytest.mark.parametrize("link_on_document", [False, True], ids=["result-metadata", "source-document-metadata"])
 def test_external_supermemory_write_and_followup_recall(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link_on_document: bool
 ) -> None:
     sm_writes: list[dict[str, Any]] = []
     sm_searches: list[dict[str, Any]] = []
@@ -689,22 +688,19 @@ def test_external_supermemory_write_and_followup_recall(
             return types.SimpleNamespace(id="sm-doc-1", status="queued")
         if method == "search":
             sm_searches.append({"kwargs": kwargs, "args": args})
+            written_metadata = sm_writes[0]["kwargs"]["metadata"]
+            document = types.SimpleNamespace(id="sm-doc-1", title=None, type=None, metadata=written_metadata)
             return types.SimpleNamespace(
                 results=[
                     types.SimpleNamespace(
                         id="sm-memory-1",
-                        memory="Redis cache cluster configured with TLS",
+                        memory="Redis cluster uses TLS 1.3",
                         chunk=None,
                         is_latest=True,
                         is_inference=False,
-                        included=None,
+                        included=types.SimpleNamespace(document=document) if link_on_document else None,
                         similarity=0.92,
-                        metadata={
-                            "task_id": "task_sm_test",
-                            "user_id": "user_test",
-                            "scope": "private",
-                            "title": "Task result task_sm_test",
-                        },
+                        metadata={} if link_on_document else written_metadata,
                         system=types.SimpleNamespace(
                             created_at="2026-10-02T10:00:00Z", updated_at="2026-10-02T10:00:00Z",
                         ),
@@ -765,7 +761,8 @@ def test_external_supermemory_write_and_followup_recall(
     read_payload = json.loads(read_encoded)
     assert read_payload["status"] in {"ok", "matched"}
     assert read_payload["capsules_returned"] == 1
-    assert "Redis cache cluster configured with TLS" in read_payload["capsules"][0]["summary"]
+    assert read_payload["capsules"][0]["capsule_id"] == sm_writes[0]["kwargs"]["metadata"]["capsule_id"]
+    assert read_payload["capsules"][0]["summary"] == turn_result.answer
     assert len(sm_searches) == 1
     assert sm_searches[0]["args"] == sm_writes[0]["args"]
     assert sm_searches[0]["kwargs"]["query"] == "redis cluster TLS"
@@ -956,6 +953,50 @@ def test_failed_running_task_resume_retry_behavior_intact(
     turn_res = gateway.process_turn(session_id, "what is the build status?")
     assert not turn_res.error
     assert "currently running" in turn_res.answer or turn_res.payload.get("status") == "running"
+
+
+@pytest.mark.parametrize("workflow_coordinator", [True, False], ids=["workflow", "legacy-coding"])
+def test_coding_turn_cannot_select_checkpoint_from_another_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workflow_coordinator: bool,
+) -> None:
+    from mana_agent.chat_commands.models import CommandResult
+
+    gateway, _ = _create_gateway(tmp_path, monkeypatch, _RouteModel("coding"), _CodingAgent())
+    monkeypatch.setattr(gateway, "_coding_agent_is_custom", False)
+    owner = gateway.create_session(frontend="test")
+    other_chat = gateway.create_session(frontend="test")
+    lane = gateway._lane_coordinator
+    request = "Repair the default value"
+    original = lane.reserve(
+        normalized_intent=request, lane_id=LaneId.CODING, session_id=owner,
+        workspace_id=lane.taskboard.store.workspace_id, repository_id=lane.taskboard.store.repository_id,
+        workflow_coordinator=workflow_coordinator,
+    )
+    old_id = original.execution.task_id
+    lane.start(original)
+    lane.checkpoint(old_id, boundary="before-edit", pending_steps=("edit",))
+    lane.finish(old_id, state=LaneTaskState.FAILED, error="worker interrupted")
+    before = lane.execution_supervisor.store.get_task(old_id).model_dump()
+
+    def reject_unexpected_recovery(*_args, **_kwargs):
+        pytest.fail("The foreign checkpoint must not reach the recovery model")
+
+    seen = []
+
+    def start_workflow(session_id, user_request, *, task_id, **_kwargs):
+        assert session_id == other_chat and user_request == request
+        assert lane.taskboard.get_task(task_id).session_id == other_chat
+        seen.append(task_id)
+        return CommandResult(status="success", message="Handled in the current chat")
+
+    monkeypatch.setattr("mana_agent.gateway.chat_gateway.CheckpointResumeDecider.decide", reject_unexpected_recovery)
+    monkeypatch.setattr(gateway.mode_workflow, "start", start_workflow)
+    reply = gateway.process_turn(other_chat, request)
+
+    assert not reply.error, reply.answer
+    new_id, = seen
+    assert new_id != old_id
+    assert lane.execution_supervisor.store.get_task(old_id).model_dump() == before
 
 
 # ---------------------------------------------------------------------------

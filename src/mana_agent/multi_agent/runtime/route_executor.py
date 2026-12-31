@@ -262,12 +262,17 @@ class RouteExecutor:
     def _external_search(self, decision: RouteDecision, context: RouteExecutionContext) -> AskResponseWithTrace:
         target = "github" if decision.kind == "github_search" else "web"
         search_router = SearchRouter(root=str(context.project_root), llm=getattr(self.router, "llm", None))
+        selected = [operation for operation in decision.tool_plan if operation.get("tool") == f"{target}_search"]
+        query = str((selected[0].get("args") or {}).get("query") or "").strip() if len(selected) == 1 else ""
+        if not query:
+            return AskResponseWithTrace(answer="The model did not supply an authorized external search query.",
+                                        sources=[], mode="external-search-blocked", trace=[])
         search_decision = SearchDecision(
             needs_search=True,
             targets=[target],  # type: ignore[list-item]
             reason=decision.reason,
             confidence=decision.confidence,
-            queries=[SearchQuery(query=context.question, target=target)],  # type: ignore[arg-type]
+            queries=[SearchQuery(query=query, target=target)],  # type: ignore[arg-type]
             mode=target,  # type: ignore[arg-type]
         )
         result = search_router.run(user_query=context.question, decision_override=search_decision)
@@ -281,7 +286,7 @@ class RouteExecutor:
             trace=[
                 ToolInvocationTrace(
                     tool_name=decision.kind,
-                    args_summary=context.question[:200],
+                    args_summary="Model-selected public search",
                     duration_ms=0.0,
                     status="ok" if context_block else "empty",
                     output_preview=answer[:300],

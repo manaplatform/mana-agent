@@ -34,6 +34,11 @@ class EventType(str, Enum):
     TOOL_FAILED = "tool.failed"
     TOOL_ADMISSION_REJECTED = "tool.admission_rejected"
     EVIDENCE_DISCOVERED = "evidence.discovered"
+    CODING_EVIDENCE = "coding.evidence"
+    CODING_SOURCE_READ = "coding.source_read"
+    CODING_INVESTIGATION = "coding.investigation"
+    CODING_FIRST_EDIT = "coding.first_edit"
+    CODING_FIRST_MUTATION = "coding.first_mutation"
     REPOSITORY_RETRIEVAL = "repository.retrieval"
     CONTEXT_UPDATED = "context.updated"
     PROGRESS_DETECTED = "progress.detected"
@@ -111,6 +116,7 @@ class TelemetryEvent(BaseModel):
     repetition_detected: bool | None = None
     regression_detected: bool | None = None
     retrieval: dict[str, int | float | bool | str | None] | None = None
+    coding: dict[str, int | float | bool | str | None] | None = None
     invocation_mode: Literal["direct", "programmatic", "delegated"] | None = None
     utility_policy: str | None = None
     utility_mode: Literal["disabled", "shadow", "advisory"] | None = None
@@ -187,6 +193,7 @@ _CODES = {
     **dict.fromkeys(("missing_dependency", "prerequisite_failed", "timeout", "lease_loss"), FailureCategory.ENVIRONMENT_FAILURE),
     **dict.fromkeys(("provider_error", "inference_timeout", "rate_limited", "authentication_failed"), FailureCategory.PROVIDER_FAILURE),
     "no_progress": FailureCategory.NO_PROGRESS,
+    "no_engineering_progress": FailureCategory.NO_PROGRESS,
     "planning_failure": FailureCategory.PLANNING_FAILURE,
     "recovery_exhausted": FailureCategory.RECOVERY_EXHAUSTED,
 }
@@ -227,6 +234,36 @@ def _scheduling_measurements(value):
     fields["ready_policy"] = safe_identifier(value.get("ready_policy"))
     fields["serialization_reason"] = safe_identifier(value.get("serialization_reason"))
     return fields
+
+
+def _coding_measurements(value):
+    fields = {}
+    for key in ("evidence_needed", "evidence_cache_hit"):
+        if type(value.get(key)) is bool:
+            fields[key] = value[key]
+    for key in ("evidence_lookup_ms", "evidence_refresh_ms", "time_to_first_edit_ms",
+                "time_to_first_successful_mutation_ms", "evidence_processing_ms", "recovery_processing_ms",
+                "host_context_ms", "model_wait_ms", "tool_execution_ms"):
+        if (measurement := _number(value.get(key))) is not None:
+            fields[key] = measurement
+    for key in ("evidence_files_reused", "evidence_files_refreshed", "redundant_reads_avoided",
+                "investigation_calls", "model_requests_before_first_edit", "source_ranges_reused"):
+        if (measurement := _number(value.get(key), integer=True)) is not None:
+            fields[key] = measurement
+    for key in ("source_read", "source_read_reason", "producer_task_id", "producer_actor_id", "producer_worker_id",
+                "producer_job_id", "producer_operation_id", "producer_attempt_id"):
+        if (identifier := safe_identifier(value.get(key))) is not None:
+            fields[key] = identifier
+    for key in ("claim_time", "producer_generation", "lines", "retained_lines"):
+        if (measurement := _number(value.get(key))) is not None:
+            fields[key] = measurement
+    reason = value.get("evidence_reason")
+    if reason in ("current", "missing_or_invalid", "revision_changed", "agent_mutation", "stale",
+                  "source_unavailable", "mixed", "deleted", "conflict"):
+        fields["evidence_reason"] = reason
+    return fields or None
+
+
 _DIGEST = re.compile(r"^[a-f0-9]{64}$")
 
 
@@ -340,6 +377,7 @@ def project_event(event_type: str, payload: dict, *, defaults: dict | None = Non
         repetition_detected=fields.get("repetition_detected") if type(fields.get("repetition_detected")) is bool else None,
         regression_detected=fields.get("regression_detected") if type(fields.get("regression_detected")) is bool else None,
         retrieval=_retrieval_measurements(fields.get("retrieval")) if kind == EventType.REPOSITORY_RETRIEVAL else None,
+        coding=_coding_measurements(fields) if family == "coding" else None,
         scheduling=_scheduling_measurements(fields.get("scheduling"))
         if kind in {EventType.SCHEDULING_GRAPH, EventType.SCHEDULING_REPAIR} else None,
         invocation_mode=fields.get("invocation_mode") if kind == EventType.REPOSITORY_RETRIEVAL

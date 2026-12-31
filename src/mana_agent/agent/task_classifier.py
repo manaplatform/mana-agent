@@ -45,6 +45,7 @@ class TaskDecision:
             "target_sections": list(self.target_sections),
             "scope": self.scope,
             "confidence": self.confidence,
+            "confidence_origin": "repository_scope_heuristic",
         }
 
 

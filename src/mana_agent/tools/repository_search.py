@@ -62,27 +62,50 @@ def file_filters(glob: str, globs: list[str] | None = None) -> tuple[str, ...]:
     return tuple(sorted(expanded))
 
 
+TEXT_SEARCH_TOOLS = frozenset({"repo_search", "repo_batch_search", "batch_search_files"})
+BATCH_SEARCH_TOOLS = TEXT_SEARCH_TOOLS - {"repo_search"}
+
+
+def text_search_default_limit(tool: str) -> int:
+    return {"repo_batch_search": 20, "batch_search_files": 50}.get(tool, 100)
+
+
+def effective_text_search_options(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Canonical options for a single admitted query, including one batch item."""
+    from mana_agent.tools.repository import _text_search_options
+
+    options = _text_search_options(args)
+    return {
+        **options,
+        "globs": list(file_filters(str(args.get("glob") or "**/*"), options["globs"])),
+        "exclude_dirs": list(directory_filters(options["exclude_dirs"])),
+        "limit": max(1, min(int(args.get("limit") or text_search_default_limit(tool)), 1000)),
+    }
+
+
 def search_selection_key(tool: str, args: dict[str, Any]) -> tuple | None:
     """Identify equivalent structured searches after validating their selected scope."""
-    from mana_agent.tools.repository import _selected_discovery_scope, _text_search_options
+    from mana_agent.tools.repository import _selected_discovery_scope
 
     try:
-        if tool in {"repo_batch_search", "batch_search_files"}:
-            default_limit = 50 if tool == "batch_search_files" else 20
-            keys = [search_selection_key("repo_search", {"limit": default_limit, **entry})
-                    for entry in (args.get("patterns") or [])[:50]]
+        if tool in BATCH_SEARCH_TOOLS:
+            default_limit = text_search_default_limit(tool)
+            keys = [
+                search_selection_key("repo_search", {**entry, "limit": entry.get("limit") or default_limit})
+                for entry in (args.get("patterns") or [])[:50]
+            ]
             return ("text_batch", frozenset(keys)) if keys and None not in keys else None
         if tool not in {"repo_search", "list_files"}:
             return None
         listing = tool == "list_files"
         scope = _selected_discovery_scope(args, allow_root_listing=listing)
-        filters = file_filters(str(args.get("glob") or "**/*"), args.get("globs"))
-        directories = directory_filters(args.get("exclude_dirs"))
-        limit = max(1, min(int(args.get("limit") or (200 if listing else 100)), 5000 if listing else 1000))
-        options = _text_search_options(args)
-        return (tool, tuple(sorted(scope)) if scope is not None else None, filters, directories, limit,
-                None if listing else (str(args.get("query") or ""), options["regex"],
-                                      options["case_sensitive"], options["context"]))
+        scope_key = tuple(sorted(scope)) if scope is not None else None
+        if listing:
+            return (tool, scope_key, file_filters(str(args.get("glob") or "**/*"), args.get("globs")),
+                    directory_filters(args.get("exclude_dirs")), max(1, min(int(args.get("limit") or 200), 5000)), None)
+        options = effective_text_search_options(tool, args)
+        return (tool, scope_key, tuple(options["globs"]), tuple(options["exclude_dirs"]), options["limit"],
+                (str(args.get("query") or ""), options["regex"], options["case_sensitive"], options["context"]))
     except (TypeError, ValueError):
         return None
 
@@ -357,6 +380,9 @@ def search_repository(
         summary = fields.get("error") or f"{len(rows)} {'files' if listing else 'matching lines'}" + (
             " (truncated)" if fields.get("truncated") else "")
         if status == "no_matches" and not listing:
+            fields["exhaustive"] = bool(scope and "." not in scope and not fields.get("truncated"))
+            if not fields["exhaustive"]:
+                fields["absence_unavailable"] = "search_has_no_bounded_complete_scope"
             fields["guidance"] = "Try a related identifier, relax a file filter within the selected scope, or read a likely file."
         return {key: [], **({"total_matches": 0, "count_complete": False} if count_all else {}),
                 "limit": limit, "truncated": False, "search_status": status,
@@ -483,8 +509,9 @@ def search_repository(
         context_rows = []
         remaining_chars = _CAPTURE_BYTES
         total_matches = 0
-        count_complete = not (completed and getattr(completed, "capture_truncated", False))
-        truncated = bool(completed and getattr(completed, "capture_truncated", False))
+        truncated = bool(completed and (getattr(completed, "capture_truncated", False)
+                                       or getattr(completed, "stopped_at_capture_limit", False)))
+        count_complete = not truncated
         last_name = None
         relative = None
         for name, number, line, is_context in records:

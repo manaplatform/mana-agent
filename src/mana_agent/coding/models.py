@@ -13,6 +13,7 @@ import uuid
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from mana_agent.coding_research_contracts import CodingDebuggingReport
+from mana_agent.config.user_config import DEFAULT_CODING_BACKEND
 
 
 def _utc_now() -> datetime:
@@ -344,7 +345,7 @@ class ExternalCodingEngineConfig(BaseModel):
 class CodingEngineSettings(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    mode: CodingEngineMode = "external"
+    mode: CodingEngineMode = DEFAULT_CODING_BACKEND
     internal: InternalCodingEngineConfig = Field(default_factory=InternalCodingEngineConfig)
     external: ExternalCodingEngineConfig = Field(default_factory=ExternalCodingEngineConfig)
 

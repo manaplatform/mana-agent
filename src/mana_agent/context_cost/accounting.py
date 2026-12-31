@@ -39,6 +39,7 @@ class TokenEstimationRequest:
     task_token_remaining: int | None = None
     session_token_remaining: int | None = None
     lane_policy_limit: int | None = None
+    advisory_capacity: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -265,7 +266,7 @@ class ModelTokenAccountingService:
         margin = max(1, int(Decimal(base_input + output) * self.safety_margin_ratio))
         component_tokens["safety_margin"] = margin
         input_tokens = base_input + margin
-        if output > profile.max_output_tokens * calls:
+        if output > profile.max_output_tokens * calls and not request.advisory_capacity:
             raise ModelContextExceededError(
                 f"requested output {output} exceeds {profile.identity.key} output capacity {profile.max_output_tokens * calls}",
                 required=output,
@@ -273,7 +274,7 @@ class ModelTokenAccountingService:
             )
         total = input_tokens + output
         model_capacity = profile.context_window * calls
-        if total > model_capacity:
+        if total > model_capacity and not request.advisory_capacity:
             raise ModelContextExceededError(
                 f"estimated run requires {total} tokens but model context capacity is {model_capacity} for {profile.identity.key}; deficit={total - model_capacity}",
                 required=total,

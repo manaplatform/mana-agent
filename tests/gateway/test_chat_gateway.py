@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from typing import Any
 import pytest   
 
-from repository_investigation_fixture import FileInvestigator, inspection
+from repository_investigation_fixture import FileInvestigator, inspection, offline_coding_review, validate_offline_decision
 
 from mana_agent.config.settings import Settings
 from mana_agent.gateway import (
@@ -104,16 +104,17 @@ class _DummyAskService:
         investigation_path = "README.md"
 
         def decide_sync(self, messages, schema, **kwargs):
+            review = offline_coding_review(messages)
+            if review is not None:
+                return validate_offline_decision(review, schema)
             if isinstance(schema, dict):
                 return _mode_decision_fixture(messages, schema, "README.md")
-            raw = self.generate_sync(messages, **kwargs)
-            if isinstance(raw, schema):
-                return raw
-            if isinstance(raw, dict):
-                return schema.model_validate(raw)
-            return schema.model_validate_json(getattr(raw, "content", raw))
+            return validate_offline_decision(self.generate_sync(messages, **kwargs), schema)
 
         def generate_sync(self, messages, **_kwargs):
+            review = offline_coding_review(messages)
+            if review is not None:
+                return SimpleNamespace(content=json.dumps(review))
             payload = json.loads(messages[-1].content)
             if "recovery_candidates" in payload or (messages and "You decide whether a new user request may resume" in str(messages[0].content)):
                 return SimpleNamespace(
@@ -565,12 +566,140 @@ def test_gateway_constructs_minimally(tmp_path: Path, monkeypatch) -> None:
     assert gw is not None
     assert gw.root == tmp_path.resolve()
     assert not gw.owns_coding_stack()
+    assert gw._lane_coordinator.execution_supervisor.routing_observer == gw.routing_authority.observe_execution
     automation_route = gw._entry_route_registry.get("automation")
     assert set(automation_route.tools) == {
         "automation_create", "automation_get", "automation_list", "automation_status",
         "automation_update", "automation_delete", "automation_enable",
         "automation_disable", "automation_run_now",
     }
+
+
+@pytest.mark.parametrize("enabled", [None, False])
+def test_gateway_initializes_effective_native_capacity(tmp_path: Path, monkeypatch, enabled) -> None:
+    from mana_agent.config.settings import Settings
+
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "mana-home"))
+    monkeypatch.setattr("mana_agent.commands.cli_internal.build_ask_service", lambda *a, **k: _DummyAskService())
+    options = {} if enabled is None else {
+        "MANA_ADAPTIVE_MULTI_AGENT_ENABLED": enabled,
+        "MANA_AGENT_CONSULTATION_ENABLED": enabled,
+        "MANA_AGENT_BROADCAST_ENABLED": enabled,
+    }
+    project = tmp_path / "project"
+    project.mkdir()
+    gateway = AgentChatGateway(project, coding_agent=False, agent_tools=False,
+                               settings=Settings(**options))
+    try:
+        profile = gateway._team_profile
+        assert profile.topology_enabled is (enabled is None)
+        if enabled is None:
+            assert gateway._broadcast_hub.db is gateway._lane_coordinator.taskboard.store.db
+            assert gateway._native_model_admission.status() == {"limit": 13, "queued": 0, "active": 0, "peak": 0}
+            assert gateway._native_tool_workers.status() == {"limit": 8, "queued": 0, "active": 0, "peak": 0}
+            assert len(gateway._coding_pool.capacity.coding) == 4
+            assert len({slot.agent_id for slot in gateway._coding_pool.capacity.tools}) == 8
+        else:
+            assert gateway._broadcast_hub is None and gateway._coding_pool is None
+            assert gateway._native_tool_workers is None and gateway._native_model_admission is None
+            assert profile.effective_coding_slots() == 1 and profile.effective_tools_slots() == 0
+    finally:
+        gateway.request_shutdown(source="offline_test")
+
+
+@pytest.mark.parametrize("model_limit,provider_limit,tool_limit,expected", [
+    (13, 13, 8, 13), (4, 13, 2, 4), (13, 2, 8, 2), (1, 13, 1, 1),
+])
+def test_gateway_admits_independent_role_and_worker_load(
+        tmp_path: Path, monkeypatch, model_limit, provider_limit, tool_limit, expected, record_property) -> None:
+    import asyncio
+    from threading import Event
+
+    from mana_agent.llm.capabilities import ModelProfile, observation
+    from mana_agent.llm.engine import NativeLLMEngine
+    from mana_agent.llm.messages import UserMessage
+    from mana_agent.llm.types import ModelResponse
+    from mana_agent.services.activity_context import ActivityContext, activity_scope, current_activity_context
+
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "mana-home"))
+    monkeypatch.setattr("mana_agent.commands.cli_internal.build_ask_service", lambda *a, **k: _DummyAskService())
+    project = tmp_path / "project"
+    project.mkdir()
+    gateway = AgentChatGateway(project, coding_agent=False, agent_tools=False, settings=Settings(
+        MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS=model_limit, MANA_AGENT_MAX_CONCURRENT_TOOLS=tool_limit,
+        MANA_LANE_PROVIDER_LIMITS={"openai": provider_limit},
+        MANA_AGENT_SLOT_OVERRIDES={role: {"model": "capacity-fixture", "provider": "openai"}
+                                  for role in ("main", "coding", "tools")},
+    ))
+    admission = gateway._native_model_admission
+    workers = gateway._native_tool_workers
+    worker_release = Event()
+    profile = ModelProfile(provider="openai", model_id="capacity-fixture", facts={
+        key: observation(value, source="provider", confidence=1)
+        for key, value in {"input_text": True, "output_text": True, "context_window": 65536,
+                           "max_output_tokens": 1024}.items()
+    })
+
+    async def exercise():
+        provider_release = asyncio.Event()
+        provider_entries, worker_entries = asyncio.Queue(), asyncio.Queue()
+        loop = asyncio.get_running_loop()
+
+        class OfflineAdapter:
+            async def generate(self, request):
+                provider_entries.put_nowait(current_activity_context().model_slot)
+                await provider_release.wait()
+                return ModelResponse(content=request.messages[-1].content)
+
+        adapter = OfflineAdapter()
+        model = NativeLLMEngine(provider="openai", model="capacity-fixture", api_key="fixture",
+                                base_url="https://example.invalid", endpoint="responses", adapter=adapter)
+        monkeypatch.setattr(model, "profile", lambda *args, **kwargs: profile)
+        slots = [entry.slot_id for entry in gateway._team_profile.slot_assignments() if entry.eligible]
+        assert len(slots) == 13
+
+        async def infer(slot):
+            context = ActivityContext("capacity-fixture", "capacity-fixture", model_admission=admission,
+                                      model_slot=slot)
+            with activity_scope(context):
+                return await model.generate([UserMessage(f"Independent offline input for {slot}")], stream=False)
+
+        def tool_work(number):
+            loop.call_soon_threadsafe(worker_entries.put_nowait, number)
+            assert worker_release.wait(8), "The runtime did not admit the expected parallel workload"
+            return number
+
+        requests = [asyncio.create_task(infer(slot)) for slot in slots]
+        jobs = [asyncio.wrap_future(workers.submit(lambda number=number: tool_work(number))) for number in range(8)]
+        try:
+            started = [await asyncio.wait_for(provider_entries.get(), 8) for _ in range(expected)]
+            started_workers = [await asyncio.wait_for(worker_entries.get(), 8) for _ in range(tool_limit)]
+            diagnostic = admission.diagnostics()
+            assert len(set(started)) == diagnostic["active"] == expected
+            assert len(set(started_workers)) == workers.status()["active"] == tool_limit
+            if expected == 13:
+                assert diagnostic["active_by_role"] == {"main": 1, "coding": 4, "tools": 8}
+            else:
+                reason = "provider_limit" if provider_limit < model_limit else "model_call_limit"
+                assert diagnostic["waiting_reasons"] == {reason: 13 - expected}
+            measurement = json.dumps({"model_limit": model_limit, "provider_limit": provider_limit,
+                                      "models": diagnostic, "workers": workers.status()})
+            record_property("gateway_capacity", measurement)
+            print(measurement)
+        finally:
+            provider_release.set()
+            worker_release.set()
+            settled = await asyncio.gather(*requests, *jobs, return_exceptions=True)
+        assert [row.content for row in settled[:13]] == [f"Independent offline input for {slot}" for slot in slots]
+        assert sorted(settled[13:]) == list(range(8))
+        assert admission.status() == {"active": 0, "queued": 0, "limit": model_limit, "peak": expected}
+        assert workers.status() == {"active": 0, "queued": 0, "limit": tool_limit, "peak": tool_limit}
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        worker_release.set()
+        gateway.request_shutdown(source="offline_test")
 
 
 def test_resumed_mcp_action_surfaces_its_result_in_chat_history(
@@ -968,7 +1097,7 @@ def test_gateway_uses_codex_shim_without_legacy_coding_workers(
             auto_execute_plan=True,
             # Stale MANA_CODEX_MODEL pin must not be reported as the runtime
             # coding model; the log must show the resolved/routed model.
-            settings=Settings(MANA_CODEX_MODEL="codex-test-model"),
+            settings=Settings(MANA_CODING_BACKEND="external", MANA_CODEX_MODEL="codex-test-model"),
         )
 
     ctx = gw.get_rich_context()
@@ -1004,7 +1133,7 @@ def test_gateway_rejects_disabled_codex_when_coding_agent_is_enabled(
             agent_tools=True,
             tool_worker_process=False,
             auto_execute_plan=False,
-            settings=Settings(MANA_CODEX_ENABLED=False, OPENAI_API_KEY="test-key"),
+            settings=Settings(MANA_CODING_BACKEND="external", MANA_CODEX_ENABLED=False, OPENAI_API_KEY="test-key"),
         )
 
 
@@ -2453,6 +2582,9 @@ def test_gateway_process_turn_runtime_capability_feature_integration_e2e(
         investigation_path = "src/main.py"
 
         def decide_sync(self, messages, schema, **kwargs):
+            review = offline_coding_review(messages)
+            if review is not None:
+                return validate_offline_decision(review, schema)
             if isinstance(schema, dict):
                 result = _mode_decision_fixture(messages, schema, "src/provider.py", operation="add")
                 decision = result.get("decision", {})
@@ -2469,14 +2601,12 @@ def test_gateway_process_turn_runtime_capability_feature_integration_e2e(
                         ],
                     }
                 return result
-            raw = self.generate_sync(messages, **kwargs)
-            if isinstance(raw, schema):
-                return raw
-            if isinstance(raw, dict):
-                return schema.model_validate(raw)
-            return schema.model_validate_json(getattr(raw, "content", raw))
+            return validate_offline_decision(self.generate_sync(messages, **kwargs), schema)
 
         def generate_sync(self, messages, **_kwargs):
+            review = offline_coding_review(messages)
+            if review is not None:
+                return SimpleNamespace(content=json.dumps(review))
             payload = json.loads(messages[-1].content)
             if "recovery_candidates" in payload:
                 return SimpleNamespace(

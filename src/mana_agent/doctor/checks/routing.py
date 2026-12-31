@@ -102,7 +102,7 @@ def model_routing(context: DoctorContext) -> list[DoctorFinding]:
         "independent_verification": independent,
         "isolated_candidate_execution": isolation,
         "task_control_persistence": {
-            "routing_decisions": str(mana_home() / "routing" / "decisions.jsonl"),
+            "routing_decisions": str(mana_home() / "routing" / "telemetry.sqlite3"),
             "healthy": (mana_home() / "routing").is_dir() or not (mana_home() / "routing").exists(),
         },
         "provider_concurrency_limits": settings.mana_lane_provider_limits,

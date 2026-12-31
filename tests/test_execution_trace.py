@@ -298,6 +298,21 @@ def test_execution_stream_exposes_live_state_and_terminal_outcome() -> None:
     assert panel._status(panel.events[0]) == "unverified"
 
 
+def test_tui_keeps_advisory_review_out_of_foreground_status() -> None:
+    """Included in the realtime Broadcast full-runtime acceptance gate."""
+    panel = ExecutionPanel(turn_id="turn-review")
+    panel.update_event({
+        "type": "coding.progress", "operation_id": "advice", "title": "Main background review", "status": "running",
+        "metadata": {"review_id": "advice", "blocking": False},
+    })
+    assert panel.events and panel.live_label() == ""
+    panel.update_event({
+        "type": "model.started", "operation_id": "coding", "title": "Waiting for Coding provider", "status": "running",
+    })
+    assert panel.live_label() == "Waiting for Coding provider"
+    assert {row["operation_id"] for row in panel.events} == {"advice", "coding"}
+
+
 def test_tui_renders_native_search_and_read_receipts_in_one_panel(tmp_path, monkeypatch):
     from textual.app import App, ComposeResult
 

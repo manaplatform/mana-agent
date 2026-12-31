@@ -4,6 +4,75 @@ from mana_agent.coding.adaptive_progress import AdaptiveProgress, action_identit
 from mana_agent.coding.models import ISOLATED_CHECK_TOOL
 
 
+def test_semantic_progress_replay_uses_pinned_adaptive_import(monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+
+    from mana_agent.coding import adaptive
+    from scripts import benchmark_semantic_progress as benchmark
+
+    legacy_policy = b"""from mana_agent.coding.adaptive import EVIDENCE_NEED, REPOSITORY_EVIDENCE_TOOLS
+
+class AdaptiveProgress:
+    identity_field = EVIDENCE_NEED
+    source_tools = REPOSITORY_EVIDENCE_TOOLS
+"""
+    legacy_adaptive = b'EVIDENCE_NEED = "evidence_need"\nREPOSITORY_EVIDENCE_TOOLS = frozenset({"read_file"})\n'
+    revision = benchmark.BASELINE
+    sources = {
+        f"{revision}:src/mana_agent/coding/adaptive.py": legacy_adaptive,
+        f"{revision}:{benchmark.POLICY_PATH}": legacy_policy,
+    }
+
+    def read_pinned_source(argv, *, cwd):
+        assert argv[:2] == ["git", "show"] and cwd == benchmark.ROOT
+        return sources[argv[2]]
+
+    monkeypatch.setattr(benchmark, "subprocess", SimpleNamespace(check_output=read_pinned_source))
+    monkeypatch.setattr(adaptive, "EVIDENCE_NEED", "candidate-only", raising=False)
+    live_tools = adaptive.REPOSITORY_EVIDENCE_TOOLS
+
+    legacy, digest = benchmark.baseline_progress()
+
+    assert legacy.identity_field == "evidence_need"
+    assert legacy.source_tools == frozenset({"read_file"})
+    assert digest == hashlib.sha256(legacy_policy).hexdigest()
+    assert adaptive.EVIDENCE_NEED == "candidate-only"
+    assert adaptive.REPOSITORY_EVIDENCE_TOOLS is live_tools
+
+
+def test_realtime_recovery_renews_guidance_without_exhausting_valid_actions():
+    progress = AdaptiveProgress()
+    for cycle in range(4):
+        assert progress.advance(False, 1, continue_after_recovery=True) == "replan"
+        assert progress.recovery_attempt == cycle + 1
+        assert progress.recovering and not progress.exhausted
+    assert progress.advance(True, 1, continue_after_recovery=True) is None
+    assert not progress.recovering
+
+
+def test_recovery_restores_task_context_from_a_legacy_checkpoint():
+    progress = AdaptiveProgress(binding="attempt-scope", relevant_paths=["app.py"])
+    assert progress.advance(False, 1, continue_after_recovery=True) == "replan"
+    saved = {**progress.checkpoint(), "recovery_observations": {"prior-read": {"call_id": "prior-read"}}}
+
+    restored = AdaptiveProgress.restore(saved, binding="attempt-scope")
+
+    assert restored.recovering
+    assert restored.relevant_paths == ["app.py"]
+    assert "recovery_observations" not in restored.checkpoint()
+
+
+def test_artifact_scope_mismatch_guides_a_new_selection_without_credit():
+    result = {"ok": False, "error_code": "ARTIFACT_SCOPE_MISMATCH"}
+    category, guidance = recovery_feedback("context_read_artifact", result)
+    assert category == "artifact_scope_mismatch"
+    assert "path" in guidance and "Omit the rejected artifact" in guidance
+    assessment = AdaptiveProgress().assess("context_read_artifact", {"path": "app.py"}, result,
+                                           goal="Fix app.py", targets={"app.py"})
+    assert assessment.ineffective and not assessment.meaningful
+
+
 def test_new_irrelevant_files_do_not_extend_recovery_and_relevant_source_can():
     progress = AdaptiveProgress()
 
@@ -25,6 +94,134 @@ def test_new_irrelevant_files_do_not_extend_recovery_and_relevant_source_can():
     assert not progress.observe("apply_patch", {}, {
         "ok": True, "mutations": [{"path": "unrelated.py", "before_sha256": "old", "after_sha256": "new"}],
     }, goal="Fix the response from handler.py", targets=set())
+
+
+def test_edit_ready_source_does_not_suppress_other_relevant_observations(tmp_path):
+    from mana_agent.repository_evidence.observations import read_source
+
+    source = tmp_path / "handler.py"
+    source.write_text("first = 1\nsecond = 2\nthird = 3\n")
+    progress = AdaptiveProgress(binding="handler-assignment")
+    targets = {"handler.py"}
+    args = {"path": "handler.py"}
+    first = read_source(tmp_path, "handler.py", start_line=1, end_line=1)
+    scope = {"goal": "Fix handler.py", "targets": targets}
+    assert progress.assess("read_file", {**args, "start_line": 1}, first, **scope).meaningful
+    progress.observe_source_context("read_file", first, targets=targets)
+    assert progress.actionable_source(tmp_path)
+    extra = read_source(tmp_path, "handler.py", start_line=2, end_line=2)
+    assert progress.assess("read_file", {**args, "start_line": 2}, extra, **scope).meaningful
+    assert progress.assess("read_file", {**args, "start_line": 2}, extra, **scope).ineffective
+    focused = read_source(tmp_path, "handler.py", start_line=3, end_line=3)
+    needed = progress.assess("read_file", {**args, "start_line": 3}, focused, **scope)
+    assert needed.meaningful
+    dependency = tmp_path / "dependency.py"
+    dependency.write_text("expected = 3\n")
+    new_source = read_source(tmp_path, "dependency.py")
+    unrelated = progress.assess("read_file", {"path": "dependency.py"}, new_source, **scope)
+    assert unrelated.ineffective and not unrelated.meaningful
+    hypothesis = progress.assess("read_file", {"path": "dependency.py"}, new_source,
+                                 goal=scope["goal"], targets=targets | {"dependency.py"})
+    assert hypothesis.meaningful
+    resumed = AdaptiveProgress.restore(progress.checkpoint(), binding="handler-assignment")
+    assert resumed.actionable_source(tmp_path)
+    source.write_text("external edit\n")
+    assert not resumed.actionable_source(tmp_path)
+
+
+@pytest.mark.parametrize("tool", ["read_file", "read_symbol", "batch_read_files", "repo_batch_read",
+                                  "investigate_repository", "context_read_artifact", "retrieve_repository_evidence"])
+def test_current_exact_source_has_the_same_readiness_across_receipts(tmp_path, tool):
+    from mana_agent.repository_evidence.observations import read_source
+
+    (tmp_path / "app.py").write_text("first = 1\nsecond = 2\n")
+    current = read_source(tmp_path, "app.py", start_line=2, end_line=2)
+    if tool == "investigate_repository":
+        receipt = {"ok": True, "observations": [{"tool": "read_file", "result": current}]}
+    elif tool in {"batch_read_files", "repo_batch_read", "retrieve_repository_evidence"}:
+        receipt = {"ok": True, "files": [current]}
+    else:
+        receipt = current
+    progress = AdaptiveProgress()
+    progress.observe_source_context(tool, receipt, targets={"app.py"})
+    assert progress.actionable_source(tmp_path)
+    assert progress.edit_ranges == {"app.py": [[2, 2]]}
+    restored = AdaptiveProgress.restore(progress.checkpoint())
+    assert restored.edit_ranges == progress.edit_ranges
+    assert not restored.actionable_source(tmp_path, scope=("other.py",))
+
+
+@pytest.mark.parametrize("change", ["preview", "truncated", "historical", "missing-revision", "failed"])
+def test_nested_excerpts_and_unqualified_results_cannot_establish_readiness(tmp_path, change):
+    from mana_agent.repository_evidence.observations import read_source
+
+    (tmp_path / "app.py").write_text("value = 1\n")
+    row = read_source(tmp_path, "app.py")
+    if change == "preview":
+        row["preview"] = row.pop("content")
+    elif change == "truncated":
+        row["truncated"] = True
+    elif change == "historical":
+        row["freshness"] = "historical"
+    elif change == "missing-revision":
+        row.pop("source_revision")
+    else:
+        row["ok"] = False
+    progress = AdaptiveProgress()
+    progress.observe_source_context("investigate_repository", {
+        "ok": True, "observations": [{"tool": "read_file", "result": row}],
+    }, targets={"app.py"})
+    assert not progress.actionable_source(tmp_path)
+
+
+def test_fresh_parallel_ranges_and_scoped_absence_preserve_an_engineering_stall(tmp_path):
+    from mana_agent.repository_evidence.observations import read_source
+
+    (tmp_path / "app.py").write_text("config = 1\n" * 15)
+    progress = AdaptiveProgress()
+    scope = {"goal": "Fix app.py", "targets": {"app.py"}}
+    for turn in range(1, 7):
+        observations = []
+        for line in (2 * turn - 1, 2 * turn):
+            result = read_source(tmp_path, "app.py", start_line=line, end_line=line)
+            observations.append(progress.assess("read_file", {"path": "app.py", "start_line": line}, result, **scope))
+            progress.observe_source_context("read_file", result, targets=scope["targets"])
+        assert all(row.meaningful for row in observations)
+        progress.advance_engineering(observations, 2, inspecting=True, target_located=turn == 1, outcome=())
+    assert progress.recovering
+    assert progress.decision_counts == {"settled": 6, "inspection": 6, "information": 6, "target_readiness": 1}
+    assert progress.edit_ranges == {"app.py": [[1, 12]]}
+    restored = AdaptiveProgress.restore(progress.checkpoint())
+    for query in ("missing_one", "missing_two"):
+        absence = restored.assess("repo_search", {"query": query, "paths": ["app.py"]},
+                                  {"ok": True, "search_status": "no_matches"}, **scope)
+        assert absence.meaningful
+        restored.advance_engineering([absence], 2, inspecting=True, target_located=False, outcome=())
+    assert absence.repetition == ("repeated_absence_in_same_scope",)
+    inconclusive = restored.assess("read_file", {"path": "other.py"}, {"ok": True}, **scope)
+    restored.advance_engineering([inconclusive], 2, inspecting=True, target_located=False, outcome=())
+    assert restored.recovering and restored.decisions_without_outcome == 9
+    assert restored.advance_engineering([absence], 2, inspecting=False, target_located=False,
+                                        outcome={"diagnostic"}) is None
+    assert not restored.recovering and restored.decisions_without_outcome == 0
+
+
+@pytest.mark.parametrize("name", ["repo_batch_search", "batch_search_files"])
+def test_batch_search_scores_the_returned_member_against_its_selected_scope(name):
+    progress = AdaptiveProgress(edit_sources={"app.py": [0, 0, 0, 0, 0]})
+    scope = {"goal": "Fix app.py", "targets": {"app.py"}}
+    limits = {"patterns": [{"query": "wrong", "paths": ["unrelated.py"]},
+                           {"query": "expected", "paths": ["dependency.py"]}]}
+    # A partial projection kept the second row. Its index still identifies
+    # the model's selected query, even though it is the first returned row.
+    row = {"index": 1, "ok": True, "search_status": "matches",
+           "matches": [{"file": "dependency.py", "line": 4, "text": "expected = 3"}]}
+    result = {"ok": False, "results": [row]}
+    assert not progress.assess(name, limits, result, **scope).meaningful
+    scope["targets"] = {"app.py", "dependency.py"}
+    assert progress.assess(name, limits, result, **scope).meaningful
+    repeat = {"ok": True, "results": [{**row, "duration_ms": 912}]}
+    assert progress.assess(name, limits, repeat, **scope).ineffective
 
 
 def test_scoped_finding_only_advances_if_followed_by_the_relevant_observation():

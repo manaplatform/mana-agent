@@ -35,15 +35,18 @@ export type ExecutionScope = SessionScope & { turn: string }
 export type Approval = SessionScope & { request: string; kind: 'transactional' | 'server' | 'api'; approve: boolean }
 export type Health = { ready: boolean; git: boolean; codex: boolean; desktopVersion: string; coreVersion: string }
 export type Settings = {
-  providers: { id: string; label: string; configured: boolean }[]
+  providers: { id: string; label: string; configured: boolean; base_url: string; default_base_url: string }[]
   provider: string; model: string; approval: string; coding_engine: string
 }
 export type CatalogModel = { id: string; capabilities: string[] }
 export type ProviderModels = { provider: string; models: CatalogModel[] }
+export type ModelCapabilitiesRequest = Pick<RuntimePreferences, 'provider' | 'model' | 'coding_model' | 'fast_model' | 'engine'> & { force?: boolean }
+export type ModelCapabilities = { diagnostics: Partial<Record<'model' | 'coding_model' | 'fast_model', string>>; refresh_at: string | null }
 export type ProjectView = 'evidence' | 'memory' | 'automations' | 'observability' | 'connectors' | 'fleet' | 'processes' | 'reports' | 'skills'
 export type RuntimePreferences = {
   activity: 'minimal' | 'normal' | 'verbose'; provider: string; model: string; coding_model: string; fast_model: string
   adaptive_routing: boolean; lane_workers: number; engine: 'internal' | 'external'; tool_limit: number;
+  adaptive_multi_agent: boolean; consultation: boolean; broadcast: boolean; coding_slots: number; tools_slots: number;
   approval: Permission; memory_timeout: number; log_retention: number
 }
 export type ComputerSettings = {
@@ -186,9 +189,11 @@ export type DesktopAPI = {
   gitDiff(params: Scope & { path: string; staged: boolean }): Promise<{ diff: string }>
   settings(): Promise<Settings>
   models(provider: string): Promise<ProviderModels>
+  modelCapabilities(request: ModelCapabilitiesRequest): Promise<ModelCapabilities>
   preferences(): Promise<RuntimePreferences>
   configureRuntime(values: RuntimePreferences): Promise<{ saved?: boolean }>
   saveCredential(provider: string, key: string): Promise<{ saved?: boolean }>
+  saveProviderUrl(values: { provider: string; base_url: string; previous_base_url: string }): Promise<{ saved: boolean }>
   integration<K extends keyof IntegrationMethods>(method: K, params: IntegrationMethods[K][0]): Promise<IntegrationMethods[K][1]>
   menuEvent(listener: (action: string) => void): () => void
 }

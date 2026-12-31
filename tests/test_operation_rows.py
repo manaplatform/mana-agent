@@ -13,7 +13,7 @@ def event(kind, sequence, **changes):
         "tool_name": "run_command", "metadata": {"command": "python streams.py", "cwd": "/workspace"}, **changes}
 
 
-def test_streaming_keeps_expanded_operation_row_and_command_identity():
+def test_streaming_keeps_expanded_operation_row_and_command_identity(wait_for_tui_widgets) -> None:
     async def scenario():
         class Application(App):
             def compose(self) -> ComposeResult:
@@ -22,12 +22,14 @@ def test_streaming_keeps_expanded_operation_row_and_command_identity():
         async with app.run_test() as pilot:
             box = app.query_one(ExecutionPanel)
             box.update_event(event("tool.started", 1))
-            await pilot.pause(.15)
+            await wait_for_tui_widgets(pilot, "ExecutionPanel OperationRow")
             row = box.query_one(OperationRow)
             row.collapsed = False
             box.update_event(event("tool.stdout", 2, output_preview="progress\n", metadata={
                 "stream_channel": "stdout", "stream_offset": 0, "content_length": 9}))
-            await pilot.pause(.15)
+            await wait_for_tui_widgets(
+                pilot, "OperationRow OperationOutput", ready=lambda: "progress" in row.output.text,
+            )
             assert box.query_one(OperationRow) is row
             assert not row.collapsed
             assert "progress" in row.output.text

@@ -12,6 +12,31 @@ from mana_agent.llm.errors import InvalidResponseError, StructuredOutputError
 def request(**values):
     return InferenceRequest(provider="openai", model="test-model", messages=[UserMessage("hello")], request_id="request-1", **values)
 
+
+@pytest.mark.parametrize("review_type", ["coding", "stall"])
+def test_main_review_responses_schema_uses_homogeneous_source_ranges(review_type):
+    from mana_agent.coding.observation_requirements import ObservationRequirement
+    from mana_agent.coding.supervision import CodingReviewDecision, StallReviewDecision
+
+    decision = CodingReviewDecision if review_type == "coding" else StallReviewDecision
+    adapter = OpenAIProvider(
+        provider="openai", api_key="test", base_url="https://example.org", endpoint="responses",
+    )
+    body = adapter.encode(request(response_schema=decision.model_json_schema()))
+    schema = body["text"]["format"]["schema"]
+    assert '"prefixItems"' not in json.dumps(schema)
+    line_range = schema["$defs"]["ObservationRequirement"]["properties"]["line_range"]
+    range_array = next(option for option in line_range["anyOf"] if option.get("type") == "array")
+    assert range_array["items"]["type"] == "integer"
+    assert range_array["minItems"] == range_array["maxItems"] == 2
+
+    requirement = {"producer": "reader", "kind": "source", "tool": "read_file", "path": "app.py"}
+    assert ObservationRequirement.model_validate({**requirement, "line_range": [3, 8]}).line_range == (3, 8)
+    for bounds in ([3], [3, 8, 9], [8, 3]):
+        with pytest.raises(ValueError):
+            ObservationRequirement.model_validate({**requirement, "line_range": bounds})
+
+
 def test_chat_encoding_preserves_exact_ids_and_provider_body():
     adapter = OpenAIProvider(provider="custom", api_key="test", base_url="https://example.org", endpoint="chat_completions")
     selected = request(parameters={"extra_body": {"chat_template_kwargs": {"thinking": False}}})
@@ -201,12 +226,13 @@ def test_incomplete_responses_are_not_success(status):
     with pytest.raises(InvalidResponseError):
         adapter.normalize({"status": status, "output": []}, request())
 
-def test_chat_stream_reassembles_arguments_and_reports_usage():
+@pytest.mark.parametrize(("second_model", "served_model"), [("served-version", "served-version"), ("other", None)])
+def test_chat_stream_reassembles_arguments_and_reports_usage(second_model, served_model):
     class Stream:
         def __aiter__(self):
             async def events():
-                yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call-1", "function": {"name": "echo", "arguments": '{"value":'}}]}}]}
-                yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": '"a"}'}}]}, "finish_reason": "tool_calls"}]}
+                yield {"model": "served-version", "choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call-1", "function": {"name": "echo", "arguments": '{"value":'}}]}}]}
+                yield {"model": second_model, "choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": '"a"}'}}]}, "finish_reason": "tool_calls"}]}
                 yield {"choices": [], "usage": {"prompt_tokens": 2, "completion_tokens": 3}}
             return events()
         async def close(self):
@@ -221,6 +247,7 @@ def test_chat_stream_reassembles_arguments_and_reports_usage():
     events = asyncio.run(collect())
     assert events[-1].response.tool_calls[0].args == {"value": "a"}
     assert events[-1].response.usage.total_tokens == 5
+    assert events[-1].response.configuration_observation["served_model"] == served_model
     assert stream.closed
 
 
@@ -641,7 +668,12 @@ def test_anthropic_signed_thinking_stays_in_volatile_receipt():
         adapter.encode(selected)
 
 
-def test_responses_stream_preserves_ids_and_checks_completed_arguments():
+@pytest.mark.parametrize("base_url,finalizes_early", [
+    ("https://api.openai.com/v1", True), ("https://provider.example/v1", False),
+])
+def test_responses_stream_preserves_ids_and_checks_completed_arguments(base_url, finalizes_early):
+    handed_off = []
+
     class Stream:
         async def __aiter__(self):
             item = {"type": "function_call", "id": "item", "call_id": "call", "name": "echo", "arguments": ""}
@@ -649,21 +681,35 @@ def test_responses_stream_preserves_ids_and_checks_completed_arguments():
             yield {"type": "response.function_call_arguments.delta", "sequence_number": 1, "output_index": 0, "item_id": "item", "delta": '{"value":'}
             yield {"type": "response.function_call_arguments.delta", "sequence_number": 2, "output_index": 0, "item_id": "item", "delta": '"a"}'}
             yield {"type": "response.function_call_arguments.done", "sequence_number": 3, "output_index": 0, "arguments": '{"value":"a"}'}
-            yield {"type": "response.completed", "sequence_number": 4, "response": {
-                "status": "completed", "output": [{**item, "arguments": '{"value":"a"}', "status": "completed"}]}}
+            final = {**item, "arguments": '{"value":"a"}', "status": "completed"}
+            yield {"type": "response.output_item.done", "sequence_number": 4, "output_index": 0, "item": final}
+            second = {**item, "id": "item-2", "call_id": "call-2"}
+            yield {"type": "response.output_item.added", "sequence_number": 5, "output_index": 1, "item": second}
+            second = {**second, "arguments": '{"value":"a"}', "status": "completed"}
+            yield {"type": "response.output_item.done", "sequence_number": 6, "output_index": 1, "item": second}
+            assert handed_off == (["call", "call-2"] if finalizes_early else [])
+            yield {"type": "response.completed", "sequence_number": 7, "response": {
+                "status": "completed", "output": [final, second]}}
         async def close(self):
             self.closed = True
     stream = Stream()
     async def create(**kwargs):
         assert kwargs["stream"] is True
         return stream
-    adapter = OpenAIProvider(provider="openai", api_key="test", base_url="https://provider.example/v1",
+    adapter = OpenAIProvider(provider="openai", api_key="test", base_url=base_url,
         endpoint="responses", client=SimpleNamespace(responses=SimpleNamespace(create=create)))
     async def collect():
-        return [event async for event in adapter.stream(request())]
+        events = []
+        async for event in adapter.stream(request()):
+            events.append(event)
+            if event.type == "tool.finalized":
+                assert event.tool_call.args == {"value": "a"}
+                handed_off.append(event.tool_call.id)
+        return events
     events = asyncio.run(collect())
     assert [event.call_id for event in events if event.type == "tool.arguments.delta"] == ["call", "call"]
     assert events[-1].response.tool_calls[0].args == {"value": "a"}
+    assert [call.id for call in events[-1].response.tool_calls] == ["call", "call-2"]
     assert stream.closed
 
 

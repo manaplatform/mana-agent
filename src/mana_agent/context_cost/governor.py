@@ -520,6 +520,7 @@ class ContextCostGovernor:
         step_id: str = "",
         apply_compaction: bool = False,
         observation_boundary: str = "admission",
+        realtime_coding: bool = False,
     ) -> tuple[str, GovernorDecision]:
         inspector_scope, inspector_epoch = self.context_inspector.stamp()
         identity = self._effective_identity(
@@ -558,6 +559,7 @@ class ContextCostGovernor:
                     else bool(historical_prediction_enabled)
                 ),
                 execution_kind=str(identity.get("execution_kind") or agent_id or "model_call"),
+                advisory_capacity=realtime_coding,
             )
 
         removed_for_fit: list[ContextSegment] = []
@@ -703,6 +705,17 @@ class ContextCostGovernor:
             task_consumed = self._task_consumed.get(task_id, 0)
             task_res = self._task_reservations.get(task_id, {})
             task_reserved = sum(task_res.values())
+            task_spending_remaining = None
+            if realtime_coding and task_id and (
+                task_cap := _positive_float_or_none(getattr(self.settings, "mana_routing_task_cost_budget", None))
+            ) is not None:
+                usage = self._task_usage.get(task_id, {})
+                task_cost = float(usage.get("actual_cost", 0)) + float(usage.get("estimated_cost", 0))
+                inflight = sum(
+                    self._reservations[identity].cost for identity, item in self._accounting_reservations.items()
+                    if item.task_id == task_id and identity in self._reservations
+                )
+                task_spending_remaining = max(0.0, task_cap - task_cost - inflight)
             task_budget_blocked = (
                 bool(task_id)
                 and configured_task_budget > 0
@@ -723,62 +736,69 @@ class ContextCostGovernor:
                 item.cost for item in self._reservations.values()
                 if item.verification == verification_call
             )
-        verification_ledger = self.ledger.children.get("verification:reserved")
-        implementation_remaining = (
-            verification_ledger.remaining_tokens
-            if verification_call and verification_ledger is not None
-            else self._implementation_tokens_remaining()
-        )
-        if implementation_remaining is not None:
-            implementation_remaining = max(0, implementation_remaining - reserved_tokens)
-        remaining_task = None if implementation_remaining is None else max(0, implementation_remaining - used)
-        implementation_cost_remaining = (
-            verification_ledger.remaining_cost
-            if verification_call and verification_ledger is not None
-            else self._implementation_cost_remaining()
-        )
-        if implementation_cost_remaining is not None:
-            implementation_cost_remaining = max(0.0, implementation_cost_remaining - reserved_cost)
-        remaining_cost = None if implementation_cost_remaining is None else max(0.0, implementation_cost_remaining - estimated_total_cost)
-        status = "blocked" if (ratio >= budget.hard_limit_ratio or task_budget_blocked or turn_budget_blocked) else "warning" if ratio >= budget.warning_ratio else "ok"
-        cost_blocked = implementation_cost_remaining is not None and (
-            token_estimate.estimated_cost is None or estimated_total_cost > implementation_cost_remaining
-        )
-        token_blocked = (
-            ratio >= budget.hard_limit_ratio
-            or (implementation_remaining is not None and used > implementation_remaining)
-            or task_budget_blocked
-            or turn_budget_blocked
-        )
-        blocked = self.mode is GovernorMode.ENFORCE and (token_blocked or cost_blocked)
-        action = (
-            "block" if blocked
-            else "compact" if apply_compaction and ratio >= budget.compact_ratio and self.mode is not GovernorMode.OBSERVE
-            else "warn" if ratio >= budget.compact_ratio and self.mode is not GovernorMode.OBSERVE
-            else "observe"
-        )
-        reason = (
-            "monetary_budget_exhausted" if cost_blocked
-            else "task_budget_exceeded" if task_budget_blocked
-            else "turn_budget_exhausted" if turn_budget_blocked
-            else "context_hard_limit" if token_blocked
-            else "context_compaction_threshold" if action == "compact"
-            else "caller_compaction_required" if action == "warn"
-            else "within_budget"
-        )
-        snapshot = BudgetSnapshot(
-            breakdown=breakdown, budget=budget, used_tokens=used,
-            remaining_tokens=max(0, budget.context_window - used), utilization_ratio=ratio,
-            cumulative_tokens=self.ledger.tokens_used, remaining_task_tokens=remaining_task,
-            cumulative_cost=self.ledger.total_cost, remaining_cost=remaining_cost,
-            estimated=True, status="blocked" if blocked else status,
-        )
-        decision = GovernorDecision(
-            action=action, reason=reason, allowed=not blocked, snapshot=snapshot,
-            segments=compacted, tokens_saved=max(0, breakdown_for_segments(segments).input_tokens - breakdown.input_tokens),
-            threshold=budget.hard_limit_ratio if blocked else budget.compact_ratio if action == "compact" else budget.warning_ratio,
-        )
-        with self._lock:
+            verification_ledger = self.ledger.children.get("verification:reserved")
+            implementation_remaining = (
+                verification_ledger.remaining_tokens
+                if verification_call and verification_ledger is not None
+                else self._implementation_tokens_remaining()
+            )
+            if implementation_remaining is not None:
+                implementation_remaining = max(0, implementation_remaining - reserved_tokens)
+            remaining_task = None if implementation_remaining is None else max(0, implementation_remaining - used)
+            implementation_cost_remaining = (
+                verification_ledger.remaining_cost
+                if verification_call and verification_ledger is not None
+                else self._implementation_cost_remaining()
+            )
+            if implementation_cost_remaining is not None:
+                implementation_cost_remaining = max(0.0, implementation_cost_remaining - reserved_cost)
+            if task_spending_remaining is not None:
+                implementation_cost_remaining = (task_spending_remaining if implementation_cost_remaining is None
+                                                 else min(task_spending_remaining, implementation_cost_remaining))
+            remaining_cost = None if implementation_cost_remaining is None else max(0.0, implementation_cost_remaining - estimated_total_cost)
+            cost_blocked = implementation_cost_remaining is not None and (
+                token_estimate.estimated_cost is None or estimated_total_cost > implementation_cost_remaining
+            )
+            token_blocked = (
+                ratio >= budget.hard_limit_ratio
+                or (implementation_remaining is not None and used > implementation_remaining)
+                or task_budget_blocked
+                or turn_budget_blocked
+            )
+            blocked = ((self.mode is GovernorMode.ENFORCE and (token_blocked or cost_blocked))
+                       if not realtime_coding else cost_blocked)
+            status = ("blocked" if blocked else "warning"
+                      if token_blocked or cost_blocked or ratio >= budget.warning_ratio else "ok")
+            if not realtime_coding and (ratio >= budget.hard_limit_ratio or task_budget_blocked or turn_budget_blocked):
+                status = "blocked"
+            action = (
+                "block" if blocked
+                else "compact" if apply_compaction and ratio >= budget.compact_ratio and self.mode is not GovernorMode.OBSERVE
+                else "warn" if ratio >= budget.compact_ratio and self.mode is not GovernorMode.OBSERVE
+                else "observe"
+            )
+            reason = (
+                "monetary_budget_exhausted" if cost_blocked
+                else "task_budget_exceeded" if task_budget_blocked
+                else "turn_budget_exhausted" if turn_budget_blocked
+                else "context_estimate_exceeded" if realtime_coding and token_blocked
+                else "context_hard_limit" if token_blocked
+                else "context_compaction_threshold" if action == "compact"
+                else "caller_compaction_required" if action == "warn"
+                else "within_budget"
+            )
+            snapshot = BudgetSnapshot(
+                breakdown=breakdown, budget=budget, used_tokens=used,
+                remaining_tokens=max(0, budget.context_window - used), utilization_ratio=ratio,
+                cumulative_tokens=self.ledger.tokens_used, remaining_task_tokens=remaining_task,
+                cumulative_cost=self.ledger.total_cost, remaining_cost=remaining_cost,
+                estimated=True, status="blocked" if blocked else status,
+            )
+            decision = GovernorDecision(
+                action=action, reason=reason, allowed=not blocked, snapshot=snapshot,
+                segments=compacted, tokens_saved=max(0, breakdown_for_segments(segments).input_tokens - breakdown.input_tokens),
+                threshold=budget.hard_limit_ratio if blocked else budget.compact_ratio if action == "compact" else budget.warning_ratio,
+            )
             self._call_snapshots[call_id] = snapshot
             if not blocked:
                 self._accounting_reservations[call_id] = accounting_reservation
@@ -810,6 +830,7 @@ class ContextCostGovernor:
                     ),
                     accounting_reservation_id=accounting_reservation.reservation_id,
                     reason="provider-call admission forecast",
+                    advisory_tokens=realtime_coding,
                 ))
             except Exception:
                 self.release_reservation(

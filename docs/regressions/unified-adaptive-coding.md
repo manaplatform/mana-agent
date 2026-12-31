@@ -1,5 +1,162 @@
 # Unified adaptive coding
 
+## Realtime inspection that never reaches an edit
+
+NetPeek attempts repeatedly inspected the repository without choosing an edit
+or a focused diagnostic. Requiring inspection metadata added repeated
+corrections. In task `000016`, the model omitted the missing-fact field on a
+batch read and a direct read. Three more calls were rejected for a missing
+or invalid predecessor reference. These rejections did not establish
+anything about scan behavior.
+
+Realtime Internal recovery now offers the registered inspection schemas and
+retains actual task evidence. Current source ranges, scoped artifacts, and
+settled diagnostics and verification results supply working memory for the
+model. It chooses the operation after seeing that memory. Repeated reads can
+return their existing source and revision without gaining progress credit.
+Older checkpoints keep accepted tool history. Retired annotations are
+discarded when resuming an exact approved operation.
+
+The scripted AUTO and DEBUG regression covers new ranges, repeated reads,
+and continued execution without inspection annotation fields. Independent
+siblings can settle despite a search-scope rejection. Completion still
+requires current qualifying verification. After the repair writes `app.py`,
+earlier source ranges become historical and no longer keep the original
+line text. A generic passing build only records its own check. An
+improvement in scan speed requires a measurement of that behavior.
+
+The same recovery change left a few contract fixtures behind: ToolsManager
+still names `changed_files` or file-change evidence, queue preview still
+needs a checklist decision provider before resolving a bare docs filename,
+the native coding prompt uses the shared model-action authority, and a
+rejected mixed shell inspection still names `read_file` and
+`verify_coding_change`.
+
+**Do not reintroduce** mandatory inspection annotations or a fixed action
+sequence. Keep source and check evidence current and preserve authorization,
+dependencies, and final acceptance. After a write, do not require historical
+source ranges to keep the original line text.
+
+```sh
+python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/coding/test_scoped_evidence_tools.py tests/coding/test_adaptive_progress.py tests/test_parallel_tool_scheduler.py -k 'realtime_recovery_keeps_working or recovery_inspections or recovery_restores_task_context or rejected_inspection_preserves_ordering or destructive_patch_resumes_the_exact_action or p1_e0_host_completion'
+```
+
+The prompt and legacy checklist cases exercise model-owned action selection.
+
+```sh
+python -m pytest -q tests/test_prompting_builder.py tests/test_prompts_contract.py tests/test_tools_manager.py tests/test_agent_work_queue.py tests/test_coding_engine_modes.py tests/gateway/test_debug_plan_mode_contract.py -k 'prompt or preview_plan or bare_docs_filename or internal_engine_model_tool_calling_loop or recovers_from_shell_inspection or realtime_recovery_keeps_working'
+```
+
+For a live comparison, start each NetPeek run from the same clean fixture
+revision and use the same provider, model, task prompt, approvals and input.
+Compare elapsed time and model calls to `first_focused_diagnostic` or
+`first_source_edit`, and retain the final qualifying acceptance receipt.
+The NetPeek check must exercise `scan` with its existing arguments and
+compare the reported slow case using equivalent controlled inputs. Capture
+the elapsed scan time and the argument assertions together. The scripted
+gateway cases check the orchestration and do not measure live scan latency.
+
+## Offline replay of implementation readiness and recovery
+
+In the starting checkout, `AdaptiveProgress.advance()` cleared a stall on
+any meaningful observation. A new range could keep a write assignment in
+inspection, even with enough current source to select a change. Compound
+investigation could earn information credit from its nested reads, while
+readiness only recognized direct read tools. The default shadow utility
+ranking recorded the signal without exposing readiness to the Coder. Main's
+extended inspection trigger could observe part of this symptom independently
+of the generic progress reset.
+
+The repair keeps progress by receipt and by Coder decision. Twelve distinct
+lines read in six parallel groups still add information. Without an
+engineering outcome, the groups can also establish a continuing stall. A
+scope or source change invalidates its affected exact ranges. A true
+dependency discovery or diagnostic can still guide the model's next action.
+There is one recovery episode for a continuing stall and one initial Main
+escalation. Follow-up feedback uses the context and outcomes already observed.
+
+A later reuse path wrote `progress_notice` for retained source before the
+engineering recovery notice was attached. The recovery replay waits for
+`settled decisions since the last engineering outcome`, so a reused read
+could hide that notice. Recovery now attaches the engineering notice first
+and uses the retained-source notice only when no engineering notice was
+issued. Do not replace an engineering recovery notice with a reuse hint.
+
+The replay uses the normal Internal gateway, separate offline Main and Coder
+fixtures, exact approvals for the fixture checks, and real Python behavior
+checks in temporary workspaces. The Coder fixture chooses an edit after it
+receives the relevant readiness or recovery observation. Its bounded read
+sequence gives the baseline a chance to finish the same assignment. It
+tests the feedback path. It cannot predict how a provider model will react.
+The fixture also exercises a write before a later dependency read, a failed
+acceptance check followed by another edit, and twelve read-only inspections.
+
+Use the same fixture against the baseline and proposed checkout. Run these
+commands from the repository with the test environment active.
+
+```sh
+baseline_dir=$(mktemp -d)/baseline
+git worktree add --detach "$baseline_dir" 315695bdd6a7c1949078d6168c0673e9193d3b45
+cp tests/gateway/test_coding_loop_replay.py "$baseline_dir/tests/gateway/"
+(cd "$baseline_dir" && MANA_CODING_REPLAY_BASELINE=1 python -m pytest -q -s tests/gateway/test_coding_loop_replay.py)
+python -m pytest -q -s tests/gateway/test_coding_loop_replay.py
+```
+
+Save the `CODING_LOOP_REPLAY` JSON rows from each run. Count Coder requests
+at edit selection and Main reviews separately. Confirm the resulting source
+and the supervisor's acceptance receipt before comparing completion times.
+The JSON also reports useful operation and diagnostic timing, tool and
+provider fixture timing, repeated observations, range reuse, recovery, and
+estimated fixture tokens. New timing fields show `null` where the baseline
+had no corresponding instrumentation. Token estimates count fixture text
+and tool calls and carry no provider billing claim.
+
+The runtime checks cover current exact source from direct, batch, nested, and
+retained reads, rejection of previews and stale ranges, source projection
+through a native provider adapter in every utility mode, current check
+receipts, and exact resumption after approval.
+
+```sh
+python -m pytest -q tests/coding/test_adaptive_progress.py tests/coding/test_scoped_evidence_tools.py tests/test_internal_coding_engine_workflow.py tests/gateway/test_debug_plan_mode_contract.py tests/test_parallel_tool_scheduler.py tests/test_prompts_contract.py tests/coding/test_tool_runner_execution.py tests/coding/test_verification_diagnostics.py
+```
+
+The reviewed reference was `9b3a5550`. The paired baseline is `315695bd`
+so Main review and read-only search reconciliation are represented on both
+sides. Keep provider behavior and live latency marked unverified until a
+representative matched run has an approved provider, model, and spending cap.
+
+## Revision-based file evidence
+
+At the file-evidence baseline, one read could maintain evidence before and
+after dispatch. Matching records rewrote their timestamps and index entries.
+A file marked as agent-modified could skip freshness validation, and a
+directory wrapper could submit redundant investigation work.
+
+The regression fixtures exercise one snapshot per source operation where the
+tool supplies it, read-only reuse of a matching record, one publication per
+changed path, and refresh after a later external edit. They also check
+concurrent record and index updates, artifact reuse without Evidence Board
+references, and omission of summaries whose source is stale or out of scope.
+The scripted AUTO and DEBUG cases cover direct edits and model-selected
+investigation before any search. They also cover a search and read after an
+edit in direct and hosted tool modes. Progress fixtures cover fresh source
+after edit context exists, partial batch-search results, repeated evidence,
+and one recovery notice per continuous stall. Compact adaptive reads keep
+the gathered `file_evidence` summary, and a coding resume still offers
+`investigate_repository` with the rest of the authorized inventory.
+
+Run from the checkout root.
+
+```sh
+python -m pytest -q tests/coding/test_file_evidence.py tests/coding/test_scoped_evidence_tools.py tests/coding/test_tool_runner_execution.py tests/coding/test_adaptive_progress.py
+python -m pytest -q tests/test_adaptive_coding_runtime.py tests/test_internal_coding_engine_workflow.py tests/test_programmatic_tool_calling.py tests/gateway/test_debug_plan_mode_contract.py tests/test_observability.py
+```
+
+Compare operation counts on equivalent tasks at the base and candidate
+revisions. A current record must have zero evidence extraction and record or
+index writes, and a confirmed mutation must refresh once. The scripted
+provider call count is separate from any live time-to-edit measurement.
+
 ## Interleaved source inspection and public progress
 
 An admitted native `git_log` call failed before reaching Git. The registered
@@ -699,6 +856,28 @@ venv/bin/python -m pytest -q tests/coding/test_tool_runner_execution.py tests/te
 venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'adaptive_checkout_build or adaptive_coding_edits_and_repairs'
 ```
 
+### Checkout verification reused stale bytecode after a same-size repair
+
+On 2026-12-29, `test_feedback_responsive_coding_replay[failing-test]`
+sometimes repaired `app.py` from `value + 4` to `value + 2` and then kept
+failing `check.py`. Both revisions have the same file size. CPython
+timestamp bytecode keeps a `.pyc` when the source rewrite stays in the same
+mtime second, so the second check imported the failed implementation. Later
+identical checks were rejected as an unchanged failed source, and the
+offline fixture exhausted its turn budget. Pytest summarized that blocked
+reply as `Changed `app.py``.
+
+Checkout verification now runs with `PYTHONDONTWRITEBYTECODE=1` and a
+dedicated `PYTHONPYCACHEPREFIX`, so each check compiles the current source.
+The failed-check receipt and unchanged-source rejection stay in place.
+
+**Do not reintroduce** checkout verification that imports repository modules
+through the checkout `__pycache__` after a same-size repair.
+
+```sh
+venv/bin/python -m pytest -q tests/coding/test_checkout_verification_bytecode.py "tests/gateway/test_coding_loop_replay.py::test_feedback_responsive_coding_replay[failing-test]"
+```
+
 ### Failed checkout checks during successful repairs
 
 After checkout verification became a supervised command, AUTO and DEBUG could
@@ -768,6 +947,38 @@ proof.
 ```sh
 python -m pytest -q tests/coding/test_tool_runner_execution.py -k 'pre_execution_rejection or execution_failure_without_preflight_proof'
 python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k adaptive_coding_edits_and_repairs
+```
+
+### A failed direct search blocked durable completion
+
+On December 28, 2026, Coding child `task_20261228_000028` reached completion
+verification while its parent `task_20261228_000027` waited. The supervisor
+listed zero blocking children and one unresolved `run_command`. The tool
+receipt and linked transactional action both recorded `rg` exiting with code
+2 after rejecting a malformed regex. ToolRunner observed no checkout
+mutations. The search ran and returned a diagnostic, so the pre-execution
+rejection and isolated checkout check handling did not apply.
+
+The dispatcher now marks normal nonzero exits from validated direct search
+utilities with a host-only receipt. ToolRunner reconciles the supervisory
+action when the before and after checkout observations are complete and show
+no mutations. The tool and transactional action still report their failure.
+The supervisor continues to require the ordinary child, acknowledgment, and
+completion checks. Interrupted commands, explicit executable paths and
+observed writes retain their blocking behavior. Historical action records
+retain their original evidence and state. This change needs no migration.
+[Dispatcher](../../src/mana_agent/coding/programmatic.py)
+[ToolRunner](../../src/mana_agent/multi_agent/agents/tool_runner_agent.py)
+
+**Do not reintroduce** an unresolved action for this settled read-only
+failure. A nonzero exit code from an arbitrary command is insufficient to
+reconcile its effects.
+
+The regression exercises transactional execution and the supervisor's child
+and parent completion paths. The agent did not run it or replay the incident.
+
+```sh
+python -m pytest -q tests/coding/test_tool_runner_execution.py -k scoped_search_exit_reconciliation
 ```
 
 ## Provider rejected shell arguments
@@ -925,6 +1136,48 @@ Run both cases on Windows with the following command. The agent did not run it.
 python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k reconciles_workspace_drift_before_dispatch
 ```
 
+## Vitest results missing from the native completion gate
+
+In Aria task `task_20261229_000013`, Coding child
+`task_20261229_000014` ran the API suite through `shell`. The retained
+output from 2026-12-29 showed ten passing test files, 101 passing tests,
+and two skipped live-model cases. Earlier runs failed a multimodal case
+and Desktop typechecking. The task recorded no `verify_coding_change`
+receipts, so every required file lacked current passing coverage when
+completion was proposed. The message displayed eight of the ten missing
+files. The stored task is cancelled.
+
+The host also had no way to credit Vitest at the verification boundary.
+Framework discovery could recommend Vitest, but the receipt parser and
+completion matcher only recognized pytest. A shell exit code cannot attest
+per-file coverage or bind the run to the exact current verification inputs.
+
+For the Aria API, the Coding model can select `verify_coding_change` with
+`cwd` set to `apps/api`, literal argv `["pnpm", "exec", "vitest", "run"]`,
+and a setup command `["pnpm", "build"]` if the compiled API is needed.
+The default Vitest reporter supplies per-file rows and final counts.
+Mana-Agent checks that the counts agree, resolves the rows against the
+package cwd, and checks the current revisions of the test, source and
+configuration inputs at completion. Whole-file coverage excludes filtered,
+truncated, incomplete, skipped and stale evidence. Each isolated receipt
+still requires a matching ToolRunner result.
+
+When those receipts are missing, the completion correction includes literal
+arguments for the affected Vitest package. For a package that declares a
+build before its Vitest run, the correction includes that prerequisite as
+`setup_argv`. Test fixtures and data files do not become required test files
+solely because they live in a test directory.
+
+Do not infer file coverage from exit status, recommendations, shell output
+alone, or skipped cases. The two Aria live-model cases in
+`active-intelligence.test.ts` and `tool-intelligence.test.ts` remain opt-in.
+
+User-owned Mana-Agent verification
+
+```bash
+venv/bin/python -m pytest -q tests/coding/test_verification_diagnostics.py tests/coding/test_verification_intelligence.py tests/gateway/test_debug_plan_mode_contract.py -k 'vitest or p1_e0_host'
+```
+
 ## Verification
 
 Run the focused regressions first.
@@ -945,6 +1198,76 @@ The gateway fixtures provide deterministic model actions. Verification
 requires Docker and an appropriate local image in a live session.
 
 ## Native verification and tool recovery
+
+### Retained source lookup after a scope rejection
+
+On 2026-12-27, a coding session recovered one source artifact and received
+two scope denials for subsequent `context_read_artifact` calls. The original
+read receipts matched the active session, repository and checkout. The
+activity log omitted the rejected IDs, so the exact references are unknown.
+The generic permission error gave the model no way to distinguish a bad
+reference from a missing grant. A path lookup could also stop at the first
+inaccessible task-linked artifact even when an older matching read was valid.
+
+The store now distinguishes scope rejection from corruption. An exact
+reference outside the active scope still fails. Coding returns a specific
+error and asks the model to select retained source by path and line range.
+Path lookup checks each matching candidate against the original scope and
+uses the first authorized result. Source freshness and assignment checks
+still apply. **Do not reintroduce** cross-scope access, implicit replacement
+of a rejected exact reference, or progress credit for a denied read.
+
+In a later session on December 27, a path-only lookup failed immediately
+after a successful read of the same file. The Evidence Board had reused an
+observation from an earlier session. Its original provenance pointed to that
+session's artifact, while the selected task's `repository.evidence.reused`
+event held the new read receipt.
+
+For path lookups without a pinned evidence ID or revision, coding now
+checks the selected task's latest 80 reuse events. A matching evidence ID
+and revision identify the task's own artifact for the shared observation.
+The store verifies the artifact's integrity and active scope before the
+existing source and range checks. Exact selectors continue to use their
+original references.
+
+User-owned verification remains pending.
+
+```sh
+venv/bin/python -m pytest -q tests/evidence/test_repository_evidence_board.py tests/coding/test_repository_intelligence.py tests/coding/test_adaptive_progress.py tests/context_cost/test_context_cost_core.py -k 'artifact_scope or artifact_path_lookup or artifact_reuse'
+```
+
+### Overlapping cached reads and rejected recovery selections
+
+On 2026-12-27, the realtime coding model requested five overlapping ranges
+from a previously inspected file. The trace showed roughly 25 seconds of
+model wait across those requests. Although the activity labeled the results
+as cached, the file reader reopened and hashed the file, and evidence
+ingestion saved some subsets as separate observations. After the same evidence
+stalled recovery, the first selection outside the terminal-only tool set
+failed immediately with a message telling the model to choose again.
+
+The admitted read implementation now retains bounded file snapshots inside
+the assignment cache. It checks file identity and change metadata before
+using retained bytes. A file change, an evicted snapshot, or a checkpoint
+resume with no live snapshot requires a fresh source read. A covered range
+can use earlier current evidence links for the same task, checkout, and source
+digest. The coding prompt shows which ranges were inspected and points to
+retained output when a repeated range is omitted from the model context.
+Mutation authorization and verification still check their required inputs.
+
+When realtime recovery offers only `submit_coding_result`, a rejected
+selection gets one correction that names the exact tool and result fields.
+Rejection still occurs before dispatch, and completion still requires current
+verification. **Do not reintroduce** duplicate evidence publication for fully
+covered ranges or a terminal-only rejection that promises a correction without
+giving the model that opportunity. Live replay remains unverified.
+
+```sh
+venv/bin/python -m pytest -q tests/coding/test_tool_runner_execution.py tests/evidence/test_repository_evidence_board.py -k 'admitted_realtime_reads or repeated_read_reuses'
+venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k realtime_recovery_corrects
+```
+
+### Verification receipts and exact patch recovery
 
 Long compiler and assertion failures were difficult to repair when the relevant
 diagnostic preceded the final 2,000 characters of command output. Checkout
@@ -1021,6 +1344,18 @@ than requiring a scan of the pending graph after each settlement.
 reuse of approval after bound input drift, independent tool schemas for the
 same admission, or cached source stamps as proof that checkout bytes stayed
 the same.
+
+### Adaptive file-change notices without a bound activity context
+
+A direct `_reconcile_adaptive_context` call that found changed files crashed
+with `'NoneType' object has no attribute 'protected_text'`. The notice path
+assumed an activity context was always bound. Reconciliation now uses the
+current activity protected text when a context exists, and otherwise falls
+back to the gateway settings redaction list.
+
+**Do not reintroduce** an unguarded `current_activity_context().protected_text`
+read on the adaptive file-change notice path. Run
+`venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'branch_creation or agent_edit or reconciles_workspace_drift'`.
 
 ```sh
 python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'resumes_verification_commands or uses_scoped_structural or runtime_acceptance'

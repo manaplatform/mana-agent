@@ -15,6 +15,7 @@ class ToolOperationRequest(BaseModel):
     parent_task_id: str = ""
     execution_id: str = Field(min_length=1)
     parent_execution_id: str = Field(min_length=1)
+    parent_operation_id: str = ""
     requested_by_agent_id: str = Field(min_length=1)
     agent_id: str = Field(min_length=1)
     execution_level: Literal[3] = 3

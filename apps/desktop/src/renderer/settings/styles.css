@@ -153,6 +153,8 @@ button.settings-back { justify-content: flex-start; color: var(--muted); }
 .settings-row-control textarea { resize: vertical; }
 .settings-row-control input[type="number"] { max-width: 115px; }
 .settings-row-control input[type="checkbox"] { width: 21px; height: 21px; cursor: pointer; }
+.settings-model-assignment { width: 100%; min-width: 0; }
+.settings-model-assignment p { margin: 5px 0 0; color: var(--muted); font-size: 13px; }
 .settings-facts { margin: 0; }
 .settings-facts > div {
   display: flex;
@@ -221,6 +223,8 @@ button.settings-provider-action { grid-area: action; min-height: 30px; padding: 
 }
 .settings-credential .settings-row { border-top: 0; }
 .settings-credential .settings-buttons { justify-content: flex-end; }
+.settings-provider-url { display: grid; width: 100%; min-width: 0; gap: 8px; }
+.settings-provider-url .settings-buttons { justify-content: flex-end; }
 .settings-catalog {
   display: flex;
   flex-wrap: wrap;

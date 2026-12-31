@@ -127,12 +127,17 @@ function ActivityPanel({ title, events, approve }: {
   if (!events.length) return null
   return <section className="activity-group" aria-label={title}>
     <h3><ActivityIcon size={16} />{title}</h3>
-    {events.slice(-35).map((event) => {
+    {visibleOperationRows(events).slice(-35).map((event) => {
       const pending = approvalKind(event)
       const detail = event.summary || event.message
+      const seconds = Math.floor((event.duration_ms ?? 0) / 1000)
       const repeatsTitle = event.metadata?.provenance === 'native_tool_runner' && detail === event.title
       return <details key={event.event_id}>
-        <summary><span>{event.title || event.type}</span><small data-tone={statusTone(event.status)}>{event.status ?? ''}</small></summary>
+        <summary><span>{event.title || event.type}</span>
+          <small data-tone={statusTone(event.status)}>
+            {event.status ?? ''}{seconds >= 1 ? ` · ${seconds}s` : ''}
+          </small>
+        </summary>
         {detail && !repeatsTitle ? <p>{detail}</p> : null}
         {pending && <div className="approval-actions">
           <Button onClick={() => approve(event, false)}>Deny</Button>
@@ -143,20 +148,16 @@ function ActivityPanel({ title, events, approve }: {
   </section>
 }
 
-function TranscriptActivity({ events, approve, sessionLevel = false }: {
-  events: Activity[]; approve: (event: Activity, approved: boolean) => void; sessionLevel?: boolean
+function ActivityPanels({ events, approve }: {
+  events: Activity[]; approve: (event: Activity, approved: boolean) => void
 }) {
   return <>
-    <ActivityPanel title={sessionLevel ? 'Session activity' : 'Activity'}
-      events={events.filter((event) => event.category !== 'coding')} approve={approve} />
-    <ActivityPanel title={sessionLevel ? 'Session coding activity' : 'Coding activity'}
-      events={events.filter((event) => event.category === 'coding')} approve={approve} />
+    <ActivityPanel title="Activity" events={events.filter((event) => event.category !== 'coding')} approve={approve} />
+    <ActivityPanel title="Coding activity" events={events.filter((event) => event.category === 'coding')} approve={approve} />
   </>
 }
 
-function ChatTranscript({ messages, events, approve }: {
-  messages: Message[]; events: Activity[]; approve: (event: Activity, approved: boolean) => void
-}) {
+function groupActivity(messages: Message[], events: Activity[]) {
   const anchors = new Map<string, Message>()
   for (const message of messages) {
     const anchor = anchors.get(message.turn_id)
@@ -177,12 +178,17 @@ function ChatTranscript({ messages, events, approve }: {
     if (group) group.push(event)
     else eventsByMessage.set(anchor, [event])
   }
+  return { eventsByMessage, sessionEvents }
+}
 
+function ChatTranscript({ messages, eventsByMessage, approve }: {
+  messages: Message[]; eventsByMessage: Map<Message, Activity[]>; approve: (event: Activity, approved: boolean) => void
+}) {
   return <>
     {messages.length === 0 && <div className="chat-start"><MessageSquare size={28} /><h2>What are we working on?</h2></div>}
     {messages.map((message) => {
       const group = eventsByMessage.get(message)
-      const activity = group && <TranscriptActivity events={group} approve={approve} />
+      const activity = group && <ActivityPanels events={group} approve={approve} />
       return <Fragment key={message.message_id}>
         {message.role !== 'user' && activity}
         <article className={'message ' + message.role}>
@@ -193,7 +199,6 @@ function ChatTranscript({ messages, events, approve }: {
         {message.role === 'user' && activity}
       </Fragment>
     })}
-    {sessionEvents.length > 0 && <TranscriptActivity events={sessionEvents} approve={approve} sessionLevel />}
   </>
 }
 
@@ -520,9 +525,38 @@ function describeRun(event?: Activity) {
   if (!event) return 'Submitting'
   if (event.type === 'model.started' && event.status === 'running') {
     const model = event.metadata?.model
+    if (event.metadata?.model_slot?.toString().startsWith('coding-') || event.title === 'Waiting for coding model') {
+      return 'Waiting for Coding provider'
+    }
     return typeof model === 'string' && model ? `Waiting for ${model}` : 'Waiting for the model'
   }
   return event.title ?? 'Working'
+}
+
+function isRunActivity(row: Activity) {
+  if (row.metadata?.provenance === 'native_tool_runner' && row.type.startsWith('tool.')) return true
+  return row.type.startsWith('model.') && row.type !== 'model.stream'
+    || /^(agent.routing|coding.progress|approval\.|file.edit|verification\.|test\.|turn\.|task.waiting|tool\.(?:started|completed|failed)|command\.started)/.test(row.type)
+      && row.title !== 'Repository evidence saved'
+}
+
+function visibleOperationRows(events: Activity[]) {
+  const rows = new Map<string, Activity>()
+  for (const event of events) {
+    const isTool = event.metadata?.provenance === 'native_tool_runner'
+      && /^tool\.(requested|started|completed|failed|cancelled|interrupted|waiting)$/.test(event.type)
+    const isModel = /^model\.(started|completed|failed|metadata)$/.test(event.type)
+    const isReview = event.type === 'coding.progress' && typeof event.metadata?.review_id === 'string'
+    const key = event.operation_id && (isTool || isModel || isReview)
+      ? `${event.attempt_id ?? ''}:${event.operation_attempt_id ?? ''}:${event.operation_id}`
+      : event.event_id
+    const previous = rows.get(key)
+    rows.set(key, previous ? {
+      ...previous, ...event, event_id: previous.event_id,
+      started_at: previous.started_at ?? event.started_at, metadata: { ...previous.metadata, ...event.metadata },
+    } : event)
+  }
+  return [...rows.values()]
 }
 
 function updateActivity(state: Activity[], rows: Activity[]) {
@@ -702,7 +736,8 @@ function App() {
   }, [hasActiveRuns])
 
   const updateRunPhase = useCallback((target: SessionScope, row: Activity) => {
-    if (row.type === 'agent.session_title' || row.type === 'activity.omitted') return
+    if (!isRunActivity(row)) return
+    if (row.metadata?.review_id && (row.type.startsWith('model.') || row.metadata.blocking === false)) return
     const active = runRef.current.get(chatKey(target))
     if (!active || (row.turn_id !== active.scope.turn && row.execution_id !== active.scope.turn)) return
     setRunPhases((all) => {
@@ -958,6 +993,7 @@ function App() {
   const executionByTask = new Map(executions.map((execution) => [execution.id, execution]))
   const localMessages = running && activeRun ? [...chat.replies, activeRun.message] : chat.replies
   const transcript = localMessages.length ? mergeTurnMessages(messages, localMessages) : messages
+  const { eventsByMessage, sessionEvents } = groupActivity(transcript, events)
   const hasReply = running && messages.some((message) => message.role === 'assistant' && message.turn_id === running)
   return <div className="app">
     {hasActiveRuns && <div className="run-list" aria-label="Active runs">
@@ -965,6 +1001,7 @@ function App() {
         const cancel = cancelState[run.scope.turn]
         const phase = runPhases[run.scope.turn]
         const modelProvider = phase?.type.startsWith('model.') && phase.metadata?.provider
+        const phaseStarted = Date.parse(String(phase?.metadata?.started_at ?? phase?.started_at ?? ''))
         const title = projectId === run.scope.project
           ? sessions.find((item) => item.session_id === run.scope.session)?.title ?? run.session.title
           : run.session.title
@@ -974,7 +1011,7 @@ function App() {
             <span>{title}</span>
             <span>{describeRun(phase)}</span>
             {typeof modelProvider === 'string' && <small>{modelProvider}</small>}
-            <time>{Math.max(0, Math.floor((now - run.started) / 1000))}s</time>
+            <time>{Math.max(0, Math.floor((now - (phaseStarted || run.started)) / 1000))}s</time>
           </span>
           {cancel?.error && <span role="alert">{cancel.error}</span>}
           <div>
@@ -1033,9 +1070,10 @@ function App() {
           {page === 'chat' && <>
             <div className="timeline" ref={timeline} onScroll={(event) => {
               const node = event.currentTarget
-              timelineAtBottom.current = node.scrollHeight - node.clientHeight - node.scrollTop < 160
+              // Allow for rounding between fractional scrollTop and integer layout heights.
+              timelineAtBottom.current = node.scrollHeight - node.clientHeight - node.scrollTop <= 1
             }}>
-              <ChatTranscript messages={transcript} events={events} approve={approve} />
+              <ChatTranscript messages={transcript} eventsByMessage={eventsByMessage} approve={approve} />
               {running && preview?.turn === running && preview.text && !hasReply &&
                 <article className="message assistant"><strong>Mana-Agent</strong><div>{preview.text}</div></article>}
               {prompt && <PlanPrompt key={prompt.inbox_id} prompt={prompt} respond={(op, args) => void respond(op, args)} />}
@@ -1108,11 +1146,15 @@ function App() {
           {page === 'inbox' && scope && <InboxPage key={scope.session} scope={scope} />}
           {page === 'project' && <ProjectData project={project} />}
         </main>
-        {prefs.right && <aside className="inspector" style={{ width: prefs.inspectorWidth }}>
+        {prefs.right && <aside className="inspector" aria-label="Execution inspector" style={{ width: prefs.inspectorWidth }}>
           <div className="resize-grip left" onPointerDown={(event) => resize('inspectorWidth', prefs.inspectorWidth, event.clientX)} />
           <div className="sidebar-section"><h2>Execution inspector</h2><Button className="icon" label="Close execution inspector"
             onClick={() => prefs.set({ right: false })}><X size={16} /></Button></div>
           <p className="inspector-status" data-tone={running ? 'progress' : undefined}><ActivityIcon size={15} />{running ? 'Running' : 'Ready'}</p>
+          {sessionEvents.length > 0 && <details key={key} className="session-activity">
+            <summary>Session activity</summary>
+            <ActivityPanels events={sessionEvents} approve={approve} />
+          </details>}
           <ExecutionSummary executions={executions} events={events} tasks={tasks}
             onActivity={() => setPage('chat')} onInbox={() => setPage('inbox')} />
           <TaskList tasks={tasks.slice(0, 12)} executions={executionByTask} compact />

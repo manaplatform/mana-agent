@@ -64,7 +64,7 @@ scope and declaration kind with `find_symbols`. Use a qualified name with
 `read_symbol` for an ambiguous method or a large source file. Text search and
 direct reads remain available.
 
-The active task and provider messages retain the user's goal, requirements, acceptance criteria, exact approvals, and continuation. Coding projects useful file identities, current edits, recent check state, and recovery status from the existing assignment checkpoint into the next decision. No additional conversation store is required. Source versions and read coverage stay tied to Evidence Board records and retained result artifacts.
+The active task and provider messages retain the user's goal, requirements, acceptance criteria, exact approvals, and continuation. Coding projects useful file identities, current edits, recent check state, and recovery status from the existing assignment checkpoint into the next decision. No additional conversation store is required. Source versions stay tied to file evidence under `~/.mana/repository/<repo-id>/evidence/` and retained result artifacts. Evidence Board writes are disabled.
 
 Use `context_read_artifact` with the returned artifact ID, evidence ID, operation, diagnostic text, path and line range, qualified symbol, or a same-conversation prior task. Artifact reads recheck the conversation, checkout scope and source identity. Historical retrieval is explicit after a content mismatch. A retained range can satisfy only the lines actually present, and a symbol truncated by the tool budget remains partial. A structurally located symbol can be read separately with `read_symbol`.
 

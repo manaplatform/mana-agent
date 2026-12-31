@@ -44,6 +44,17 @@ def _settings(**values) -> Settings:
     return Settings(**defaults)
 
 
+def test_routing_initialization_does_not_inventory_the_repository(tmp_path, monkeypatch):
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "home"))
+
+    def unexpected(*_args):
+        pytest.fail("Routing initialization should not inventory the repository")
+
+    monkeypatch.setattr("mana_agent.model_routing.repository.RepositoryMetadataInspector.inspect", unexpected)
+    authority = GatewayRoutingAuthority(tmp_path, settings=_settings(), profiles=[_profile("one", "selected", reliability=.95, cost=1)])
+    assert not authority.repository.fingerprint
+
+
 def test_gateway_authority_persists_every_invocation_and_emits_events(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -134,7 +145,7 @@ def test_retry_records_failure_and_creates_a_new_decision(
         settings=_settings(),
         profiles=(
             _profile("one", "first", reliability=0.9, cost=0.2),
-            _profile("two", "second", reliability=0.89, cost=0.3),
+            _profile("one", "second", reliability=0.89, cost=0.3),
         ),
         decision_path=tmp_path / "decisions.jsonl",
     )
@@ -156,6 +167,7 @@ def test_retry_records_failure_and_creates_a_new_decision(
 
     assert second.decision_id != first.decision_id
     assert second.request_id != first.request_id
+    assert second.provider == first.provider == "one"
     assert second.selected_model == "second"
     assert second.fallback_of_decision_id == first.decision_id
     assert second.fallback_reason == "timeout"
@@ -201,3 +213,32 @@ def test_live_task_control_validates_transitions_and_releases_locks(
     assert coordinator.budget_usage(session_id="session-1")["task_count"] == 1
     with pytest.raises(LaneCoordinatorError, match="Invalid task-state transition"):
         coordinator.transition(reservation.execution.task_id, LaneTaskState.RUNNING)
+
+
+def test_routing_journal_uses_admitted_candidates_and_excludes_request_text(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "home"))
+    authority = GatewayRoutingAuthority(
+        tmp_path,
+        settings=_settings(),
+        profiles=(
+            _profile("one", "first", reliability=0.91, cost=0.1),
+            _profile("two", "second", reliability=0.89, cost=0.2),
+            replace(_profile("three", "unavailable", reliability=0.89, cost=0.2), available=False),
+        ),
+    )
+    request = RoutingRequest(
+        role="main", task_description="Private prompt containing exact source code.",
+        estimation_components={"context": "private source line"},
+        task_type="routine", complexity=Complexity.LOW, risk=RiskLevel.LOW,
+    )
+    decision = authority.route(request)
+    row = authority.history.journal.get_decision(decision.decision_id)
+    assert set(row.eligible) == {"one/first", "two/second"}
+    assert row.rejected[0].model == "three/unavailable"
+    assert row.rejected[0].reasons == ("model_unavailable",)
+    assert row.selected_key == "one/first"
+    assert row.propensity == 1
+    assert "Private prompt" not in row.model_dump_json()
+    assert "private source line" not in row.model_dump_json()

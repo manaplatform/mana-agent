@@ -50,6 +50,7 @@ class LockMode(_ValueEnum):
     REPOSITORY_WRITE = "repository_write"
     WORKSPACE_WRITE = "workspace_write"
     FILE_READ = "file_read"
+    SNAPSHOT_READ = "snapshot_read"
     FILE_WRITE = "file_write"
 
 
@@ -142,7 +143,7 @@ class LaneContract:
             raise ValueError(f"lane {self.lane_id.value} contains an invalid budget or subagent limit")
         if self.timeout_seconds < 1:
             raise ValueError(f"lane {self.lane_id.value} timeout_seconds must be >= 1")
-        if self.requires_write_access and self.lock_policy in {LockMode.NONE, LockMode.REPOSITORY_READ, LockMode.FILE_READ}:
+        if self.requires_write_access and self.lock_policy in {LockMode.NONE, LockMode.REPOSITORY_READ, LockMode.FILE_READ, LockMode.SNAPSHOT_READ}:
             raise ValueError(f"lane {self.lane_id.value} requires write access but has a read-only lock policy")
         if not self.can_create_subagents and self.max_subagents:
             raise ValueError(f"lane {self.lane_id.value} disables subagents but max_subagents is non-zero")
@@ -287,8 +288,21 @@ _OVERRIDABLE_FIELDS = frozenset({
 })
 
 
-def configured_lane_contracts(overrides: Mapping[str, Any] | None = None) -> dict[LaneId, LaneContract]:
+def configured_lane_contracts(overrides: Mapping[str, Any] | None = None, *,
+                              team_profile=None) -> dict[LaneId, LaneContract]:
     contracts = default_lane_contracts()
+    try:
+        from mana_agent.config.agent_broadcast import load_agent_broadcast_config
+        profile = team_profile or load_agent_broadcast_config()
+        if profile.adaptive_multi_agent_enabled:
+            coding = contracts[LaneId.CODING]
+            contracts[LaneId.CODING] = replace(
+                coding,
+                max_concurrent_jobs=max(coding.max_concurrent_jobs, profile.effective_coding_slots()),
+                max_subagents=max(coding.max_subagents, profile.effective_coding_slots()),
+            ).validate()
+    except Exception:
+        pass
     for raw_lane, raw_values in (overrides or {}).items():
         try:
             lane_id = LaneId(str(raw_lane))

@@ -81,6 +81,32 @@ venv/bin/python -m pytest -q \
   tests/test_memory_architecture.py::test_configuration_tui_survives_github_status_timeout
 ```
 
+## Chat setup failed while saving the session
+
+On 2026-12-30, the interactive launcher started normally and showed
+`Chat setup failed` after first submission. The daily log stopped at
+`Chat command started` because the deferred startup handler swallowed the
+exception. An isolated reproduction reached settings initialization, then
+raised an `ImportError` in `session_write_fence` while saving the session.
+
+The execution-store reentrancy change had removed
+`_thread_lock_for_store_path`. Both session persistence and the
+non-session activity journal still imported it. Both paths now use the
+shared reentrant file fence. Session tombstones and cross-process exclusion
+continue to use their existing lock paths. Startup logs now record the
+last completed stage, exception type, and source location without raw
+exception messages.
+
+Do not reintroduce separate file-lock acquisition for a session or journal
+on a path already held by the same thread. When changing lock helpers,
+exercise deferred session creation and both durable journal paths.
+
+```sh
+venv/bin/python -m pytest -q tests/test_tui_startup.py tests/test_activity_stream.py tests/execution_supervisor/test_escrow_index.py
+```
+
+## Startup checks and measurements
+
 Run the targeted checks:
 
 ```sh

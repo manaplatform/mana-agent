@@ -151,22 +151,37 @@ class ModelRouter:
         from mana_agent.config.model_capabilities import resolve_model_capability
         from mana_agent.llm.probes import run_capability_probe, is_probe_authorized
         from mana_agent.config.settings import Settings
+        from mana_agent.model_routing.profiles import current_routing_evidence, routing_capability_evidence
         from mana_agent.startup_timing import check_runtime_startup, runtime_startup_cancellation
         import asyncio
 
         settings = getattr(self, "settings", None) or Settings()
         discovery_service = self.metadata_discovery or ModelDiscoveryService()
         updated_profiles = list(self.profiles)
+        native_capabilities = {"patch": "tool_calling", "repository_read": "tool_calling",
+            "repository_write": "tool_calling", "shell": "tool_calling", "tool_calls": "tool_calling",
+            "parallel_tools": "parallel_tool_calls", "native_structured_output": "native_structured_output",
+            "streaming": "streaming", "reasoning": "reasoning"}
+        required_evidence = {native_capabilities[name] for name in request.required_capabilities if name in native_capabilities}
+        if request.required_tools:
+            required_evidence.add("tool_calling")
 
         for idx, profile in enumerate(updated_profiles):
             check_runtime_startup()
+            if request.model_constraint and request.model_constraint != profile.model_id:
+                continue
+            if request.provider_constraint and request.provider_constraint != profile.provider:
+                continue
             desc = getattr(profile, "capability_descriptor", None)
+            overrides = profile.configuration.get("configured_capability_overrides")
+            if overrides is not None:
+                desc = routing_capability_evidence(profile.provider, profile.model_id, overrides)
+                profile = current_routing_evidence(profile, desc)
+                updated_profiles[idx] = profile
             needs_refresh = (
                 desc is None
-                or not desc.is_known
-                or not (desc.supports("input_text", allow_stale=True) and desc.supports("output_text", allow_stale=True))
-                or (desc.context_window is None or desc.max_output_tokens is None)
-                or any(desc.fact(c).state is CapabilityState.UNKNOWN for c in request.required_capabilities)
+                or any(desc.fact(name).state in {CapabilityState.UNKNOWN, CapabilityState.STALE}
+                       for name in required_evidence | {"input_text", "output_text", "context_window", "max_output_tokens"})
             )
             if not needs_refresh:
                 continue
@@ -190,7 +205,9 @@ class ModelRouter:
                                   operation_id=operation, metadata=metadata,
                                   duration_ms=int((monotonic() - started) * 1000))
             check_runtime_startup()
-            if refreshed is not None:
+            if overrides is not None:
+                desc = routing_capability_evidence(profile.provider, profile.model_id, overrides)
+            elif refreshed is not None:
                 desc = refreshed
             elif desc is None:
                 desc = resolve_model_capability(profile.provider, profile.model_id)
@@ -209,23 +226,28 @@ class ModelRouter:
                 if (runtime_startup_cancellation() is None and not desc.supports(cap, allow_stale=True)
                         and is_probe_authorized(settings, profile.provider, profile.model_id, cap)):
                     try:
-                        from mana_agent.llm.engine import NativeLLMEngine
+                        from mana_agent.llm.engine import create_model
                         from mana_agent.config.inference_provider import resolve_inference_connection
                         conn = resolve_inference_connection(settings, provider=profile.provider, require_api_key=False)
-                        engine = NativeLLMEngine(
+                        engine = create_model(
                             provider=profile.provider,
                             model=profile.model_id,
                             api_key=conn.api_key,
                             base_url=conn.base_url,
+                            default_headers=conn.headers,
+                            default_query=conn.query_params,
                         )
                         probe = run_capability_probe(engine, cap, authorized=True)
                         asyncio.run(control.wait(probe) if control is not None else probe)
-                        desc = resolve_model_capability(profile.provider, profile.model_id)
+                        desc = (routing_capability_evidence(profile.provider, profile.model_id, overrides)
+                                if overrides is not None else resolve_model_capability(profile.provider, profile.model_id))
                     except Exception:
                         if control is not None:
                             control.remaining()
 
-            if desc is not None and desc.is_known:
+            if overrides is not None:
+                updated_profiles[idx] = current_routing_evidence(profile, desc)
+            elif desc is not None and desc.is_known:
                 pricing = desc.catalog_pricing
                 pricing_known = all(profile.configuration.get(s, pricing.get(f)) is not None for s, f in
                     (("input_cost_per_million", "input"), ("output_cost_per_million", "output")))
@@ -337,6 +359,9 @@ class ModelRouter:
                 "Choose an independent verifier from verifier_candidates for single_with_verification and parallel modes. "
                 "When the schema includes verifier, use null for single mode. Use only fields in the response schema and the offered IDs."
             )
+        def rejected_choice(message: str) -> RoutingFailure:
+            return RoutingFailure(message, rejected=tuple(rejected), eligible_candidates=tuple(candidates))
+
         model = self.decision_model
         from mana_agent.llm.messages import SystemMessage, UserMessage
         offered = []
@@ -384,17 +409,17 @@ class ModelRouter:
                 detail = str(redact_secrets(str(exc)))[:300]
             else:
                 detail = f"inference failed ({type(exc).__name__})"
-            raise RoutingFailure(f"Main model selection failed for role {request.role}. Reason: {detail.rstrip('.')}. The router selected no fallback.") from exc
+            raise rejected_choice(f"Main model selection failed for role {request.role}. Reason: {detail.rstrip('.')}. The router selected no fallback.") from exc
         if choice.candidate not in candidates or choice.confidence < self.policy.minimum_confidence:
-            raise RoutingFailure("Main model selected an unoffered candidate or insufficient confidence")
+            raise rejected_choice("Main model selected an unoffered candidate or insufficient confidence")
         mode = choice.mode if isinstance(choice, ExecutionModeDecision) else RoutingMode.SINGLE
         if mode not in permitted_modes:
-            raise RoutingFailure("Main model selected an execution mode outside the admitted authority")
+            raise rejected_choice("Main model selected an execution mode outside the admitted authority")
         profile, resource = candidates[choice.candidate]
         verifier_id = choice.verifier if isinstance(choice, VerificationModeDecision) else None
         verifier = verifiers.get(verifier_id) if verifier_id is not None else None
         if verifier_id is not None and (verifier is None or verifier.key == profile.key or not verifier.can_verify):
-            raise RoutingFailure("Selected verifier is unavailable, not independent, or incapable")
+            raise rejected_choice("Selected verifier is unavailable, not independent, or incapable")
         competition = mode in {RoutingMode.PARALLEL_CANDIDATES, RoutingMode.MULTI_AGENT_WITH_PARALLEL_CANDIDATES}
         multi_agent = mode in {RoutingMode.MULTI_AGENT, RoutingMode.MULTI_AGENT_WITH_PARALLEL_CANDIDATES}
         competition_ids = tuple(choice.competition_candidates) if isinstance(choice, ModelSelectionDecision) else ()
@@ -402,13 +427,13 @@ class ModelRouter:
                 and 2 <= len(set(competition_ids)) == len(competition_ids) <= self.policy.maximum_candidate_count
                 and all(key in candidates for key in competition_ids)
                 and choice.candidate in competition_ids and verifier.key not in competition_ids):
-            raise RoutingFailure("Selected competition exceeds candidate, verifier, isolation or parallel authority")
+            raise rejected_choice("Selected competition exceeds candidate, verifier, isolation or parallel authority")
         if not competition and competition_ids:
-            raise RoutingFailure("Competition candidates were supplied for a non-competition mode")
+            raise rejected_choice("Competition candidates were supplied for a non-competition mode")
         if mode == RoutingMode.SINGLE_WITH_VERIFICATION and verifier is None:
-            raise RoutingFailure("Selected verification mode requires an independent verifier")
+            raise rejected_choice("Selected verification mode requires an independent verifier")
         if mode == RoutingMode.SINGLE and verifier is not None:
-            raise RoutingFailure("A verifier requires an explicit verification execution mode")
+            raise rejected_choice("A verifier requires an explicit verification execution mode")
         selected_profiles = [candidates[key][0] for key in competition_ids] if competition else [profile]
         request_id = request.request_id or self._stable_id("request", request)
         decision_id = self._stable_id("decision", {"request_id": request_id, "selected": profile.key, "mode": mode.value})
@@ -432,7 +457,8 @@ class ModelRouter:
                 "maximum_concurrency": min(request.maximum_concurrency, self.policy.maximum_concurrency),
                 "maximum_task_tree_depth": self.policy.maximum_task_tree_depth}, deadline_seconds=self.policy.task_timeout_seconds,
             orchestration_reasons=(choice.reason,), resource_score=resource,
-            fallback_of_decision_id=fallback_of_decision_id, fallback_reason=fallback_reason)
+            fallback_of_decision_id=fallback_of_decision_id, fallback_reason=fallback_reason,
+            eligible_candidates=tuple(candidates))
 
     def _route_deterministic(self, request: RoutingRequest, *, fallback_of_decision_id: str = "", fallback_reason: str = "") -> RoutingDecision:
         scored: list[_Scored] = []
@@ -586,6 +612,43 @@ class ModelRouter:
             resource_score=winner.resource,
             fallback_of_decision_id=fallback_of_decision_id,
             fallback_reason=fallback_reason,
+            eligible_candidates=tuple(item.profile.key for item in scored),
+        )
+
+    def learned_assignment(
+        self, request: RoutingRequest, baseline: RoutingDecision, selected: str,
+    ) -> RoutingDecision | None:
+        """Apply a ranked candidate through the same provider and budget gates."""
+        if (
+            not request.allow_learned_selection or request.explicit_model
+            or self.decision_model is not None or request.assignment_only
+            or request.risk is not RiskLevel.LOW or baseline.routing_mode is not RoutingMode.SINGLE
+            or selected == baseline.verifier_model or baseline.fallback_of_decision_id
+            or selected not in baseline.eligible_candidates
+        ):
+            return None
+        profile = next((item for item in self.profiles if item.key == selected), None)
+        if profile is None or profile.source_level == "pinned" or profile.provider != baseline.provider:
+            return None
+        resource = self._resource_score(profile, request)
+        if self._reject(profile, request, resource):
+            return None
+        candidate = self._score(profile, request, resource)
+        if candidate.confidence < self.policy.minimum_confidence:
+            return None
+        return replace(
+            baseline, selected_model=profile.model_id, provider=profile.provider,
+            model_configuration=sanitize_configuration(profile.configuration),
+            routing_score=round(candidate.score, 6), confidence=round(candidate.confidence, 6),
+            estimated_input_tokens=candidate.estimated_input, estimated_output_tokens=candidate.estimated_output,
+            estimated_cost=candidate.estimated_cost, estimate_confidence=candidate.estimate_confidence,
+            estimate_components=dict(candidate.estimate_components), estimate_assumptions=candidate.estimate_assumptions,
+            model_context_window=profile.context_window, model_max_output_tokens=profile.max_output_tokens,
+            expected_latency_class=profile.latency_class, selection_reasons=("qualified contextual policy",),
+            rejected_candidates=tuple(item for item in baseline.rejected_candidates if item.model not in baseline.eligible_candidates),
+            resource_score=resource, decision_id=self._stable_id("decision", {
+                "request_id": baseline.request_id, "selected": selected, "mode": baseline.routing_mode.value,
+            }),
         )
 
     @staticmethod
@@ -598,6 +661,10 @@ class ModelRouter:
 
     def _reject(self, profile: ModelProfile, request: RoutingRequest, resource: RoutingResourceScore) -> list[str]:
         reasons: list[str] = []
+        if request.model_constraint and request.model_constraint != profile.model_id:
+            reasons.append("The assigned slot requires a different model")
+        if request.provider_constraint and request.provider_constraint != profile.provider:
+            reasons.append("The existing routing assignment is bound to a different provider")
         if not profile.available:
             reasons.append("model is unavailable")
         if self.resource_availability is not None:
@@ -621,7 +688,7 @@ class ModelRouter:
         )
         if requires_token_accounting and (profile.context_window <= 0 or profile.max_output_tokens <= 0):
             reasons.append("context/output limits are UNKNOWN")
-        pricing_known = bool(
+        pricing_known = bool(profile.configuration.get("pricing_known")) if "token_prices" in profile.configuration else bool(
             profile.configuration.get("pricing_known")
             or profile.input_cost_per_million > 0
             or profile.output_cost_per_million > 0
@@ -637,6 +704,10 @@ class ModelRouter:
         if desc is not None:
             if desc.is_unsupported("input_text") or desc.is_unsupported("output_text"):
                 reasons.append("Text capability is explicitly unsupported")
+            elif "configured_capability_overrides" in profile.configuration and not all(
+                desc.supports(name) for name in ("input_text", "output_text")
+            ):
+                reasons.append("Text capability evidence is absent or expired")
             elif requires_token_accounting and (not desc.context_window or not desc.max_output_tokens):
                 reasons.append("Text or token-limit evidence is absent or expired")
         missing_tools = request.required_tools - profile.supported_tools
@@ -722,7 +793,7 @@ class ModelRouter:
         else:
             unit_cost = (
                 (profile.input_cost_per_million + profile.output_cost_per_million) / 2
-                if profile.input_cost_per_million or profile.output_cost_per_million
+                if profile.configuration.get("pricing_known") or profile.input_cost_per_million or profile.output_cost_per_million
                 else profile.logical_cost_per_1k_tokens
             )
             cost_score = 1.0 / (1.0 + max(0.0, unit_cost))

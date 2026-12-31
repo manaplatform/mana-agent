@@ -36,7 +36,8 @@ def test_discovery_paginates_and_checks_exact_detail_identity(tmp_path, monkeypa
     assert all(request.headers["authorization"] == "Bearer test" for request in calls)
 
 
-def test_catalog_exact_provider_and_model_identity(tmp_path, monkeypatch):
+def test_catalog_exact_provider_endpoint_and_model_identity(tmp_path, monkeypatch):
+    monkeypatch.setenv("MANA_HOME", str(tmp_path))
     registry = ModelCapabilityRegistry(tmp_path / "profiles.json")
     service = ModelDiscoveryService(registry=registry)
     async def records(**kwargs):
@@ -45,10 +46,12 @@ def test_catalog_exact_provider_and_model_identity(tmp_path, monkeypatch):
         return {"openai": {"models": {"org/model": {"tool_call": True}}}, "custom": {"models": {"model": {"reasoning": True}}}}
     monkeypatch.setattr(service, "fetch_records", records)
     monkeypatch.setattr(service, "catalog", catalog)
-    profiles = asyncio.run(service.discover(provider="openai", base_url="https://provider.example/v1", api_key="test"))
+    profiles = asyncio.run(service.discover(provider="openai", base_url="https://api.openai.com/v1", api_key="test"))
     assert profiles[0].supports("tool_calling")
     assert not profiles[1].supports("tool_calling")
     assert not profiles[1].supports("reasoning")
+    mirror = asyncio.run(service.discover(provider="openai", base_url="https://provider.example/v1", api_key="test"))
+    assert mirror[0].is_unknown("tool_calling")
 
 
 @pytest.mark.parametrize("provider", ["custom", "openai", "openrouter"])

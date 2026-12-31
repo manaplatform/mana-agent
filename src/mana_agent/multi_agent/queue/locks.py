@@ -20,12 +20,23 @@ class LockTable:
             return self._locks[key]
 
     @contextmanager
-    def workspace_lock(self, root: str, *, validate):
-        """Extend the existing lock table across IPC/application processes."""
+    def workspace_lock(self, root: str, *, validate, file_path: str = ""):
+        """Single-file edits share the workspace fence and exclusively own their file."""
+        if file_path and os.name != "nt":
+            with self._process_lock(root, validate=validate, shared=True):
+                with self._process_lock(f"{root}\0{file_path}", validate=validate):
+                    yield
+            return
+        with self._process_lock(root, validate=validate):
+            yield
+
+    @contextmanager
+    def _process_lock(self, root: str, *, validate, shared: bool = False):
         from mana_agent.workspaces.paths import mana_home
-        local = self.lock_for(f"workspace:{root}")
-        while not local.acquire(timeout=0.05):
-            validate()
+        local = None if shared else self.lock_for(f"workspace:{root}")
+        if local is not None:
+            while not local.acquire(timeout=0.05):
+                validate()
         handle = None
         acquired = False
         try:
@@ -47,7 +58,8 @@ class LockTable:
                         msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
                     else:
                         import fcntl
-                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+                        fcntl.flock(handle.fileno(), mode | fcntl.LOCK_NB)
                     acquired = True
                 except OSError as exc:
                     if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
@@ -64,4 +76,5 @@ class LockTable:
                     finally:
                         handle.close()
             finally:
-                local.release()
+                if local is not None:
+                    local.release()

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator
 from typing import Any
+from urllib.parse import urlsplit
 from mana_agent.config.model_catalog import is_qwen_token_plan
 from mana_agent.llm.errors import InvalidResponseError, StructuredOutputError
 from mana_agent.llm.messages import ToolCall
@@ -316,7 +317,7 @@ class OpenAIProvider:
                     raise InvalidResponseError(f"Unsupported Responses output item: {kind}")
             return ModelResponse(id=data.get("id", ""), provider=request.provider, model=request.model,
                 content=decode_structured("".join(content), request.response_schema) if not refusals else "", tool_calls=calls, usage=usage(data.get("usage")),
-                public_summaries=summaries, protocol_events=events, protocol_pending=not has_final_message and bool(events), configuration_observation={"reasoning_effort": (data.get("reasoning") or {}).get("effort")}, refusal="; ".join(refusals) or None,
+                public_summaries=summaries, protocol_events=events, protocol_pending=not has_final_message and bool(events), configuration_observation={"reasoning_effort": (data.get("reasoning") or {}).get("effort"), "served_model": data.get("model")}, refusal="; ".join(refusals) or None,
                 continuation=ContinuationState(provider=request.provider, model=request.model, endpoint=self.endpoint,
                     response_id=data.get("id"), mode="server" if request.parameters.get("store") is True else "stateless",
                     items=[] if request.parameters.get("store") is True else [*self.encode(request)["input"], *receipts], message_count=len(request.messages) + 1) if receipts else None)
@@ -341,7 +342,7 @@ class OpenAIProvider:
         return ModelResponse(id=data.get("id", ""), provider=request.provider, model=request.model,
             content=content, tool_calls=calls, usage=usage(data.get("usage")),
             finish_reason=finish_reason, refusal=message.get("refusal"),
-            configuration_observation={"reasoning_effort": data.get("reasoning_effort")})
+            configuration_observation={"reasoning_effort": data.get("reasoning_effort"), "served_model": data.get("model")})
 
     async def generate(self, request: InferenceRequest) -> ModelResponse:
         client = self._client()
@@ -367,8 +368,14 @@ class OpenAIProvider:
         last_sequence = -1
         sequence = 0
         response = None
+        item_types: dict[int, str] = {}
+        finalized_calls: dict[int, ToolCall] = {}
+        stable_items = self.endpoint == "responses" and self.provider == "openai" and (
+            urlsplit(self.options.get("base_url") or "https://api.openai.com/v1").hostname == "api.openai.com"
+        )
         final_usage = None
         final_reason = None
+        served_models: set[str] = set()
         try:
             async for raw in stream:
                 data = plain(raw)
@@ -385,8 +392,11 @@ class OpenAIProvider:
                     kind = data.get("type")
                     if kind == "response.output_text.delta":
                         event = dict(type="text.delta", delta=data["delta"], item_id=data.get("item_id", ""))
-                    elif kind == "response.output_item.added" and data.get("item", {}).get("type") == "function_call":
-                        calls[data["output_index"]] = dict(data["item"])
+                    elif kind == "response.output_item.added":
+                        index, item = data["output_index"], data["item"]
+                        item_types[index] = item["type"]
+                        if item["type"] == "function_call":
+                            calls[index] = dict(item)
                     elif kind == "response.function_call_arguments.delta":
                         item = calls.get(data["output_index"])
                         if item is None:
@@ -401,8 +411,25 @@ class OpenAIProvider:
                         if item.get("arguments") and json.loads(item["arguments"]) != json.loads(data["arguments"]):
                             raise InvalidResponseError("Complete tool arguments differ from the streamed fragments")
                         item["arguments"] = data["arguments"]
+                    elif kind == "response.output_item.done" and stable_items:
+                        index, item = data["output_index"], data["item"]
+                        announced = calls.get(index)
+                        if (index not in finalized_calls and announced is not None and item.get("type") == "function_call"
+                                and item.get("status") == "completed" and not item.get("caller")
+                                and all(item_types.get(i) == "reasoning" or i in finalized_calls for i in range(index))):
+                            if any(item.get(field) != announced.get(field) for field in ("id", "call_id", "name")):
+                                raise InvalidResponseError("Finalized tool call differs from its declared identity")
+                            finalized_call = _chat_tool_call(item["call_id"], item, request)
+                            if announced.get("arguments") and json.loads(announced["arguments"]) != finalized_call.args:
+                                raise InvalidResponseError("Finalized tool call differs from its streamed arguments")
+                            finalized_calls[index] = finalized_call
+                            event = dict(type="tool.finalized", item_id=item["id"], call_id=finalized_call.id,
+                                         name=finalized_call.name, tool_call=finalized_call)
                     elif kind == "response.completed":
                         response = self.normalize(data["response"], request)
+                        finalized_prefix = [call for _, call in sorted(finalized_calls.items())]
+                        if response.tool_calls[:len(finalized_prefix)] != finalized_prefix:
+                            raise InvalidResponseError("The completed response changed a finalized tool call")
                         by_id = {call.id: call for call in response.tool_calls}
                         for item in calls.values():
                             call = by_id.get(item["call_id"])
@@ -413,6 +440,9 @@ class OpenAIProvider:
                     elif kind in {"response.failed", "response.incomplete", "error"}:
                         raise InvalidResponseError(f"Provider stream failed: {kind}")
                 else:
+                    served = data.get("model")
+                    if isinstance(served, str) and served:
+                        served_models.add(served)
                     final_usage = data.get("usage") or final_usage
                     for choice in data.get("choices", []):
                         if choice.get("index", 0) != 0:
@@ -458,7 +488,8 @@ class OpenAIProvider:
                     exc.response_accepted = True
                     raise
                 response = ModelResponse(provider=request.provider, model=request.model, content="".join(texts),
-                    tool_calls=tool_calls, usage=response_usage, finish_reason=final_reason)
+                    tool_calls=tool_calls, usage=response_usage, finish_reason=final_reason,
+                    configuration_observation={"served_model": next(iter(served_models)) if len(served_models) == 1 else None})
                 if request.response_schema:
                     response.content = decode_structured(response.content, request.response_schema)
                 else:

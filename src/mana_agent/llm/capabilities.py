@@ -109,12 +109,21 @@ class ModelProfile(BaseModel):
         return False
 
     def supports_value(self, capability: str, value: str) -> bool:
+        def latest_current(name: str) -> list[CapabilityFact]:
+            latest: dict[str, CapabilityFact] = {}
+            for fact in self.observations.get(name, [self.fact(name)]):
+                if fact.scope not in {"", self.configuration_fingerprint}:
+                    continue
+                prior = latest.get(fact.source)
+                stamp = fact.observed_at.isoformat() if fact.observed_at else ""
+                earlier = prior.observed_at.isoformat() if prior is not None and prior.observed_at else ""
+                if stamp >= earlier:
+                    latest[fact.source] = fact
+            return [fact for fact in latest.values()
+                    if fact.current() and fact.state in {CapabilityState.SUPPORTED, CapabilityState.UNSUPPORTED}]
+
         choices = []
-        parents = self.observations.get(capability, [self.fact(capability)])
-        specifics = self.observations.get(f"{capability}.{value}", [self.fact(f"{capability}.{value}")])
-        for parent in parents:
-            if parent.state is CapabilityState.UNKNOWN or parent.scope not in {"", self.configuration_fingerprint}:
-                continue
+        for parent in latest_current(capability):
             if parent.state is CapabilityState.UNSUPPORTED or parent.value is False:
                 choices.append((parent, False))
             elif isinstance(parent.value, (list, tuple, set)):
@@ -127,9 +136,8 @@ class ModelProfile(BaseModel):
                     choices.append((parent, True))
             elif isinstance(parent.value, str):
                 choices.append((parent, parent.value == value))
-        for specific in specifics:
-            if specific.state is not CapabilityState.UNKNOWN and specific.scope in {"", self.configuration_fingerprint}:
-                choices.append((specific, (specific.state is CapabilityState.SUPPORTED or specific.state is CapabilityState.STALE) and specific.value is not False))
+        for specific in latest_current(f"{capability}.{value}"):
+            choices.append((specific, specific.state is CapabilityState.SUPPORTED and specific.value is not False))
         priority = {"unknown": 0, "models.dev": 1, "provider": 2, "probe": 3, "override": 4}
         choices.sort(key=lambda item: (priority.get(item[0].source, 0), item[0].observed_at.isoformat() if item[0].observed_at else ""), reverse=True)
         return choices[0][1] if choices else False
@@ -138,7 +146,7 @@ class ModelProfile(BaseModel):
         from mana_agent.llm.errors import CapabilityError
         rejected = [f"{name}={self.fact(name).state.value}" for name in capabilities if not self.supports(name)]
         if rejected:
-            raise CapabilityError(f"{self.provider}/{self.model_id}: {', '.join(rejected)}. Open model settings to refresh metadata, configure an override, or initiate a capability test.")
+            raise CapabilityError(f"{self.provider}/{self.model_id}: {', '.join(rejected)}. Check the provider connection or choose another model in settings.")
 
     def value(self, name: str, default: Any = None, *, allow_stale: bool = True) -> Any:
         fact = self.fact(name)
@@ -242,6 +250,8 @@ class ModelProfile(BaseModel):
 
     @property
     def catalog_pricing(self) -> dict[str, Any]:
+        if self.metadata.get("catalog_pricing_source") not in {"provider", "models.dev"}:
+            return {}
         timestamp = self.metadata.get("catalog_pricing_expires_at")
         if not isinstance(timestamp, str):
             return {}
@@ -275,17 +285,19 @@ def metadata_facts(record: dict[str, Any], *, source: str, scope: str = "", prov
     names = {"image_request_format": "image_request_format", "image_flexible_dimensions": "image_flexible_dimensions",
         "image_quality_levels": "image_quality_levels", "image_input_fidelity": "image_input_fidelity", "embedding": "embedding", "tool_call": "tool_calling", "tool_calling": "tool_calling", "tools": "tool_calling",
         "tool_choice": "tool_choice", "reasoning": "reasoning", "reasoning_effort": "reasoning_effort",
+        "image_input": "input_image", "vision": "input_image", "function_calling": "tool_calling",
         "thinking_control": "thinking_control",
         "structured_output": "native_structured_output", "native_structured_output": "native_structured_output",
         "structured_outputs": "native_structured_output", "response_format": "native_structured_output",
         "json_output": "json_output",
-        "tool_call_streaming": "tool_call_streaming", "streaming": "streaming",
+        "tool_call_streaming": "tool_call_streaming", "streaming": "streaming", "supports_streaming": "streaming",
         "parallel_tool_calls": "parallel_tool_calls", "context_window": "context_window",
         "context_length": "context_window", "max_output_tokens": "max_output_tokens",
         "max_completion_tokens": "max_output_tokens", "max_input_tokens": "max_input_tokens",
         "reasoning_policy": "reasoning_policy", "programmatic_tool_calling": "programmatic_tool_calling",
         "supports_batch": "batch", "decisions_api": "decisions_api", "supported_batch_endpoints": "batch_endpoints",
-        "supported_api_endpoints": "api_endpoints", "public_reasoning_summaries": "public_reasoning_summaries"}
+        "supported_api_endpoints": "api_endpoints", "api_endpoints": "api_endpoints",
+        "public_reasoning_summaries": "public_reasoning_summaries"}
     for external, native in names.items():
         if external in record:
             values[native] = record[external]
@@ -293,6 +305,8 @@ def metadata_facts(record: dict[str, Any], *, source: str, scope: str = "", prov
     if isinstance(capabilities, dict):
         for key, value in capabilities.items():
             if key in names:
+                if isinstance(value, dict) and "supported" in value:
+                    value = value["supported"] if type(value["supported"]) is bool else None
                 values[names[key]] = value
     elif isinstance(capabilities, list):
         for key in capabilities:
@@ -300,7 +314,7 @@ def metadata_facts(record: dict[str, Any], *, source: str, scope: str = "", prov
                 values[names[key]] = True
     parameters = record.get("supported_parameters")
     if isinstance(parameters, list):
-        for key, native in {"tools": "tool_calling", "tool_choice": "tool_choice", "reasoning": "reasoning", "reasoning_effort": "reasoning_effort", "structured_outputs": "native_structured_output", "response_format": "native_structured_output", "parallel_tool_calls": "parallel_tool_calls"}.items():
+        for key, native in {"tools": "tool_calling", "tool_choice": "tool_choice", "reasoning": "reasoning", "reasoning_effort": "reasoning_effort", "stream": "streaming", "structured_outputs": "native_structured_output", "response_format": "native_structured_output", "parallel_tool_calls": "parallel_tool_calls"}.items():
             if key in parameters:
                 values.setdefault(native, True)
     limits = record.get("limit")
@@ -337,4 +351,7 @@ def metadata_facts(record: dict[str, Any], *, source: str, scope: str = "", prov
     for name in ("context_window", "max_input_tokens", "max_output_tokens"):
         if name in values and (type(values[name]) is not int or values[name] <= 0):
             values[name] = None
+    for name in ("tool_choice", "reasoning_effort"):
+        if values.get(name) is True:
+            values[name] = []
     return {name: observation(value, source=source, scope=scope, provider=provider, model_id=model_id, capability=name) for name, value in values.items()}

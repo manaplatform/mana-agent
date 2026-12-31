@@ -134,6 +134,13 @@ final provider/model decision
 
 ## Adaptive task reservations and overrun finalization
 
+Supervised realtime Internal AUTO and DEBUG can continue authorized work past
+estimates of context utilization and cumulative usage. The host resizes
+provisional reservations, reports overruns, and can publish a verified result
+after an advisory overrun. Explicit lane and spending caps and required
+verification still apply. Native request admission keeps accepted message groups
+intact and distinguishes provider capacity from local estimates.
+
 The gateway recalculates an active lane reservation from the exact provider-call
 forecast before that call is made. A revision is accepted only when the revised
 token and cost forecast fits the existing task, lane, parent, session, global,

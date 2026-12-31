@@ -44,6 +44,7 @@ def model_cache_file() -> Path:
 
 SECRET_KEYS = {
     "OPENAI_API_KEY",
+    "CUSTOM_API_KEY",
     "OPENROUTER_API_KEY",
     "NVIDIA_API_KEY",
     "ANTHROPIC_API_KEY",
@@ -59,6 +60,18 @@ SECRET_KEYS = {
 }
 NON_PERSISTED_SECRET_KEYS = {"MEM0_API_KEY", "SUPERMEMORY_API_KEY"}
 MANAGED_SECRET_KEYS = frozenset(NON_PERSISTED_SECRET_KEYS)
+_LEGACY_CUSTOM_CONFIG_KEYS = frozenset({"MANA_AI_PROVIDER", "OPENAI_BASE_URL", "CUSTOM_BASE_URL"})
+
+DEFAULT_CODING_BACKEND = "internal"
+DEFAULT_TEAM_RUNTIME = {
+    "MANA_ADAPTIVE_MULTI_AGENT_ENABLED": True,
+    "MANA_AGENT_CONSULTATION_ENABLED": True,
+    "MANA_AGENT_BROADCAST_ENABLED": True,
+    "MANA_CODING_SLOTS": 4,
+    "MANA_TOOLS_MODEL_SLOTS": 8,
+    "MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS": 13,
+    "MANA_AGENT_MAX_CONCURRENT_TOOLS": 8,
+}
 
 
 DEFAULT_USER_CONFIG: dict[str, Any] = {
@@ -70,6 +83,7 @@ DEFAULT_USER_CONFIG: dict[str, Any] = {
     "MANA_PRIMARY_MODEL": "",
     "MANA_CONFIGURED_PROVIDERS": ["openai"],
     "OPENAI_BASE_URL": "https://api.openai.com/v1",
+    "CUSTOM_BASE_URL": "",
     "OPENROUTER_BASE_URL": "https://openrouter.ai/api/v1",
     "OPENROUTER_HTTP_REFERER": "https://github.com/manaplatform/mana-agent",
     "OPENROUTER_TITLE": "Mana-Agent",
@@ -93,6 +107,11 @@ DEFAULT_USER_CONFIG: dict[str, Any] = {
     "OPENAI_BATCH_RETRY_FAILED_REQUESTS": True,
     "OPENAI_BATCH_COST_OPTIMIZATION": True,
     "MANA_ADAPTIVE_ROUTING_ENABLED": True,
+    **DEFAULT_TEAM_RUNTIME,
+    "MANA_CONSULTATION_MAX_ROUNDS": 1,
+    "MANA_CONSULTATION_MAX_PEERS": 2,
+    "MANA_CONSULTATION_DEADLINE_SECONDS": 60,
+    "MANA_AGENT_SLOT_OVERRIDES": {},
     "MANA_MODEL_PROFILES": [],
     "MANA_MODEL_CAPABILITY_OVERRIDES": [],
     "MANA_CAPABILITY_PROBE_PERMISSIONS": {},
@@ -131,6 +150,7 @@ DEFAULT_USER_CONFIG: dict[str, Any] = {
     "MANA_CONTEXT_UNKNOWN_MODEL_MAX_OUTPUT_TOKENS": 4096,
     "MANA_ROUTING_BENCHMARK_WEIGHTS": {},
     "MANA_ROUTING_LANGUAGE_PREFERENCES": {},
+    "MANA_ROUTING_LEARNING": "mana_routing_learning",
     "MANA_ROUTING_EVIDENCE_RETENTION_DAYS": 90,
     "MANA_ROUTING_CIRCUIT_BREAKER_FAILURES": 3,
     "MANA_ROUTING_CIRCUIT_BREAKER_WINDOW_SECONDS": 900,
@@ -378,7 +398,7 @@ DEFAULT_USER_CONFIG: dict[str, Any] = {
         "experimental_sharing": False,
     },
     # Authoritative coding runtime: 'external' (OpenAI Codex) or 'internal' (Mana-Agent Native / Programmatic Tool Calling).
-    "MANA_CODING_BACKEND": "codex",
+    "MANA_CODING_BACKEND": DEFAULT_CODING_BACKEND,
     "MANA_CODEX_ENABLED": True,
     "MANA_CODEX_MAX_WORKERS": 2,
     "MANA_CODEX_STREAM_EVENTS": True,
@@ -393,7 +413,7 @@ DEFAULT_USER_CONFIG: dict[str, Any] = {
     "MANA_INTERNAL_MAX_TOOL_CALLS": 50,
     "MANA_TOOL_UTILITY_MODE": "shadow",
     "coding_engine": {
-        "mode": "external",
+        "mode": DEFAULT_CODING_BACKEND,
         "internal": {
             "enabled": True,
             "programmatic_tool_calling": True,
@@ -466,6 +486,8 @@ FIELD_NAME_BY_ENV: dict[str, str] = {
     "MANA_PRIMARY_MODEL": "",
     "OPENAI_API_KEY": "openai_api_key",
     "OPENAI_BASE_URL": "openai_base_url",
+    "CUSTOM_API_KEY": "custom_api_key",
+    "CUSTOM_BASE_URL": "custom_base_url",
     "OPENROUTER_API_KEY": "openrouter_api_key",
     "OPENROUTER_BASE_URL": "openrouter_base_url",
     "OPENROUTER_HTTP_REFERER": "openrouter_http_referer",
@@ -493,6 +515,17 @@ FIELD_NAME_BY_ENV: dict[str, str] = {
     "OPENAI_BATCH_RETRY_FAILED_REQUESTS": "openai_batch_retry_failed_requests",
     "OPENAI_BATCH_COST_OPTIMIZATION": "openai_batch_cost_optimization",
     "MANA_ADAPTIVE_ROUTING_ENABLED": "mana_adaptive_routing_enabled",
+    "MANA_ADAPTIVE_MULTI_AGENT_ENABLED": "mana_adaptive_multi_agent_enabled",
+    "MANA_AGENT_CONSULTATION_ENABLED": "mana_agent_consultation_enabled",
+    "MANA_AGENT_BROADCAST_ENABLED": "mana_agent_broadcast_enabled",
+    "MANA_CODING_SLOTS": "mana_coding_slots",
+    "MANA_TOOLS_MODEL_SLOTS": "mana_tools_model_slots",
+    "MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS": "mana_agent_max_concurrent_model_calls",
+    "MANA_AGENT_MAX_CONCURRENT_TOOLS": "mana_agent_max_concurrent_tools",
+    "MANA_CONSULTATION_MAX_ROUNDS": "mana_consultation_max_rounds",
+    "MANA_CONSULTATION_MAX_PEERS": "mana_consultation_max_peers",
+    "MANA_CONSULTATION_DEADLINE_SECONDS": "mana_consultation_deadline_seconds",
+    "MANA_AGENT_SLOT_OVERRIDES": "mana_agent_slot_overrides",
     "MANA_MODEL_PROFILES": "mana_model_profiles",
     "MANA_MODEL_CAPABILITY_OVERRIDES": "mana_model_capability_overrides",
     "MANA_CAPABILITY_PROBE_PERMISSIONS": "mana_capability_probe_permissions",
@@ -838,6 +871,17 @@ CONFIG_WRITE_ORDER = [
     "MANA_LANE_PROVIDER_LIMITS",
     "MANA_LANE_SESSION_TOKEN_BUDGET",
     "MANA_LANE_GLOBAL_TOKEN_BUDGET",
+    "MANA_ADAPTIVE_MULTI_AGENT_ENABLED",
+    "MANA_AGENT_CONSULTATION_ENABLED",
+    "MANA_AGENT_BROADCAST_ENABLED",
+    "MANA_CODING_SLOTS",
+    "MANA_TOOLS_MODEL_SLOTS",
+    "MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS",
+    "MANA_AGENT_MAX_CONCURRENT_TOOLS",
+    "MANA_CONSULTATION_MAX_ROUNDS",
+    "MANA_CONSULTATION_MAX_PEERS",
+    "MANA_CONSULTATION_DEADLINE_SECONDS",
+    "MANA_AGENT_SLOT_OVERRIDES",
 ]
 
 
@@ -966,8 +1010,14 @@ def _save_user_config_locked(values: dict[str, Any], *, merge: bool) -> None:
     _write_toml(config_file(), current, mode=0o600)
 
 
-def save_user_config(values: dict[str, Any], *, merge: bool = True) -> None:
+def save_user_config(
+    values: dict[str, Any], *, merge: bool = True, expected: dict[str, Any] | None = None,
+) -> None:
     with config_lock(config_file()):
+        _check_config_expectations(expected)
+        if merge and values.keys() & _LEGACY_CUSTOM_CONFIG_KEYS:
+            with config_lock(secrets_file()):
+                _save_legacy_custom_connection_locked()
         _save_user_config_locked(values, merge=merge)
 
 
@@ -1002,7 +1052,9 @@ def change_integration_secret(name: str, value: str | None) -> None:
     if name not in KEY_NAMES | {"MANA_GITHUB_TOKEN", "MANA_WEB_SEARCH_API_KEY"}:
         raise ValueError("Unknown integration credential.")
     path = secrets_file()
-    with config_lock(path):
+    with config_lock(config_file()), config_lock(path):
+        if name in {"OPENAI_API_KEY", "CUSTOM_API_KEY"}:
+            _save_legacy_custom_connection_locked()
         # Unlike the deprecated discovery reader, a broken secret file must
         # stop an edit so a partial or malformed file is never overwritten.
         current = _read_toml(path)
@@ -1123,14 +1175,20 @@ def delete_ssh_password(name: str) -> None:
             _write_toml(secrets_file(), current, mode=0o600)
 
 
+def _check_config_expectations(expected: dict[str, Any] | None) -> None:
+    if expected is not None:
+        current = load_effective_settings()
+        if any(current.get(name) != previous for name, previous in expected.items()):
+            raise UserConfigError("Shared settings changed. Reload configuration before saving.")
+
+
 def save_effective_user_config(
     values: dict[str, Any], *, merge: bool = True, expected: dict[str, Any] | None = None
 ) -> None:
     with config_lock(config_file()), config_lock(secrets_file()):
-        if expected is not None:
-            current = load_effective_settings()
-            if any(current.get(name) != previous for name, previous in expected.items()):
-                raise UserConfigError("Shared settings changed. Reload configuration before saving.")
+        _check_config_expectations(expected)
+        if merge and values.keys() & (_LEGACY_CUSTOM_CONFIG_KEYS | {"OPENAI_API_KEY", "CUSTOM_API_KEY"}):
+            _save_legacy_custom_connection_locked()
         _save_user_secrets_locked(values, merge=merge)
         _save_user_config_locked(values, merge=merge)
 
@@ -1227,22 +1285,51 @@ def resolve_local_user_id(settings: Any | None = None) -> str:
 
 
 def is_user_config_valid() -> bool:
+    from mana_agent.config.inference_provider import credentials_from_mapping
+
     effective = load_effective_settings(include_env=False)
-    provider = str(effective.get("MANA_AI_PROVIDER") or "openai").strip().lower()
-    if provider == "openrouter":
-        api_key = effective.get("OPENROUTER_API_KEY", "")
-    elif provider == "nvidia":
-        api_key = effective.get("NVIDIA_API_KEY", "")
-    elif provider == "anthropic":
-        api_key = effective.get("ANTHROPIC_API_KEY", "")
-    elif provider in {"xai", "x-ai", "grok"}:
-        api_key = effective.get("XAI_API_KEY", "")
-    else:
-        api_key = effective.get("OPENAI_API_KEY", "")
+    try:
+        api_key, base_url = credentials_from_mapping(effective)
+    except KeyError:
+        return False
     return bool(
-        str(api_key or "").strip()
+        api_key.strip() and base_url
         and str(effective.get("OPENAI_CHAT_MODEL", "") or "").strip()
     )
+
+
+def _legacy_custom_base_url(config: dict[str, Any]) -> str:
+    if "CUSTOM_BASE_URL" in config:
+        return ""
+    base_url = str(config.get("OPENAI_BASE_URL") or "").strip().rstrip("/")
+    if not base_url or str(config.get("MANA_AI_PROVIDER") or "").strip().lower() == "custom":
+        return base_url
+    from mana_agent.config.model_catalog import is_qwen_token_plan
+
+    if is_qwen_token_plan("openai", base_url):
+        return base_url
+    return ""
+
+
+def _save_legacy_custom_connection_locked() -> None:
+    """Materialize a legacy pair before an edit can change its source."""
+    from mana_agent.config.provider_credentials import key_state, read_key, set_key
+
+    config = load_user_config()
+    base_url = _legacy_custom_base_url(config)
+    if not base_url:
+        return
+    secrets = load_user_secrets()
+    if "CUSTOM_API_KEY" not in secrets and key_state("CUSTOM_API_KEY") == "absent":
+        if key_state("OPENAI_API_KEY") != "absent":
+            key = read_key("OPENAI_API_KEY")
+            if key:
+                set_key("CUSTOM_API_KEY", key)
+        else:
+            key = secrets.get("OPENAI_API_KEY", config.get("OPENAI_API_KEY"))
+            if key:
+                _save_user_secrets_locked({"CUSTOM_API_KEY": key}, merge=True)
+    _save_user_config_locked({"CUSTOM_BASE_URL": base_url}, merge=True)
 
 
 def load_effective_settings(*, include_env: bool = False) -> dict[str, Any]:
@@ -1255,6 +1342,9 @@ def load_effective_settings(*, include_env: bool = False) -> dict[str, Any]:
     """
     values = dict(DEFAULT_USER_CONFIG)
     user_values = load_user_config()
+    legacy_coding = user_values.get("coding_engine")
+    if isinstance(legacy_coding, dict) and "mode" in legacy_coding and "MANA_CODING_BACKEND" not in user_values:
+        user_values = {**user_values, "MANA_CODING_BACKEND": legacy_coding["mode"]}
     values.update(user_values)
     from mana_agent.config.provider_credentials import read_keys
 
@@ -1265,6 +1355,14 @@ def load_effective_settings(*, include_env: bool = False) -> dict[str, Any]:
         for key in set(DEFAULT_USER_CONFIG) | set(FIELD_NAME_BY_ENV) | SECRET_KEYS:
             if key not in explicit and key in os.environ:
                 values[key] = os.environ[key]
+    if not values.get("CUSTOM_BASE_URL"):
+        legacy_custom_url = _legacy_custom_base_url(user_values)
+        if legacy_custom_url:
+            values["CUSTOM_BASE_URL"] = legacy_custom_url
+            # Reuse the pair from the saved installation only. Keep unavailable
+            # or revoked managed credentials from falling back to a legacy key.
+            if "CUSTOM_API_KEY" not in values:
+                values["CUSTOM_API_KEY"] = secret_values.get("OPENAI_API_KEY", user_values.get("OPENAI_API_KEY", ""))
     if user_values.get("LLM_MODEL") and not user_values.get("OPENAI_CHAT_MODEL"):
         values["OPENAI_CHAT_MODEL"] = user_values["LLM_MODEL"]
     if not values.get("LLM_MODEL") and values.get("OPENAI_CHAT_MODEL"):
@@ -1434,16 +1532,12 @@ def validate_config_values(values: dict[str, Any]) -> dict[str, Any]:
         cleaned["live"] = LiveConfig.model_validate(raw_live).model_dump(
             mode="json"
         )
-    if cleaned.get("OPENAI_BASE_URL"):
-        cleaned["OPENAI_BASE_URL"] = validate_base_url(str(cleaned["OPENAI_BASE_URL"]))
-    if cleaned.get("OPENROUTER_BASE_URL"):
-        cleaned["OPENROUTER_BASE_URL"] = validate_base_url(
-            str(cleaned["OPENROUTER_BASE_URL"])
-        )
-    if cleaned.get("NVIDIA_BASE_URL"):
-        cleaned["NVIDIA_BASE_URL"] = validate_base_url(str(cleaned["NVIDIA_BASE_URL"]))
-    if cleaned.get("XAI_BASE_URL"):
-        cleaned["XAI_BASE_URL"] = validate_base_url(str(cleaned["XAI_BASE_URL"]))
+    from mana_agent.config.provider_registry import PROVIDERS, provider_credential_env_names
+
+    for provider in PROVIDERS.all():
+        _, base_key = provider_credential_env_names(provider.id)
+        if cleaned.get(base_key):
+            cleaned[base_key] = validate_base_url(str(cleaned[base_key]))
     if cleaned.get("MANA_AI_PROVIDER"):
         raw_p = str(cleaned["MANA_AI_PROVIDER"] or "").strip().lower()
         if raw_p in {"x-ai", "grok"}:
@@ -1460,11 +1554,21 @@ def validate_config_values(values: dict[str, Any]) -> dict[str, Any]:
         "MANA_MEMORY_TIMEOUT_SECONDS",
         "MANA_WEB_SEARCH_MAX_RESULTS",
         "MANA_LANE_GLOBAL_WORKER_LIMIT",
+        "MANA_CODING_SLOTS",
+        "MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS",
+        "MANA_AGENT_MAX_CONCURRENT_TOOLS",
+        "MANA_CONSULTATION_MAX_ROUNDS",
+        "MANA_CONSULTATION_MAX_PEERS",
+        "MANA_CONSULTATION_DEADLINE_SECONDS",
     ):
         if name in cleaned:
             cleaned[name] = validate_positive_int(
                 name, cleaned[name], minimum=1, maximum=1000
             )
+    if "MANA_TOOLS_MODEL_SLOTS" in cleaned:
+        cleaned["MANA_TOOLS_MODEL_SLOTS"] = validate_positive_int(
+            "MANA_TOOLS_MODEL_SLOTS", cleaned["MANA_TOOLS_MODEL_SLOTS"], minimum=0, maximum=8
+        )
     for name in ("MANA_LANE_SESSION_TOKEN_BUDGET", "MANA_LANE_GLOBAL_TOKEN_BUDGET"):
         if name in cleaned:
             value = int(cleaned[name] or 0)
@@ -1491,6 +1595,9 @@ def validate_config_values(values: dict[str, Any]) -> dict[str, Any]:
         "MANA_WORKER_GATEWAY_ENABLED",
         "MANA_WORKER_GATEWAY_ALLOW_INSECURE_HTTP",
         "MANA_WORKER_GATEWAY_LOCAL_DEV",
+        "MANA_ADAPTIVE_MULTI_AGENT_ENABLED",
+        "MANA_AGENT_CONSULTATION_ENABLED",
+        "MANA_AGENT_BROADCAST_ENABLED",
     ):
         if name in cleaned:
             if str(cleaned[name] or "").strip():
@@ -1529,7 +1636,7 @@ def validate_config_values(values: dict[str, Any]) -> dict[str, Any]:
         cleaned["coding_engine"] = ce_settings.model_dump(mode="json")
         mode = ce_settings.mode.lower()
         if mode in {"internal", "external", "codex"}:
-            cleaned["MANA_CODING_BACKEND"] = mode
+            cleaned.setdefault("MANA_CODING_BACKEND", mode)
         if ce_settings.internal:
             cleaned["MANA_INTERNAL_CODING_ENABLED"] = ce_settings.internal.enabled
             cleaned["MANA_INTERNAL_PROGRAMMATIC_TOOL_CALLING"] = ce_settings.internal.programmatic_tool_calling
@@ -1544,7 +1651,7 @@ def validate_config_values(values: dict[str, Any]) -> dict[str, Any]:
             raise UserConfigError(
                 f"MANA_CODING_BACKEND must be 'internal', 'external', or 'codex' (got '{backend_val}')."
             )
-        cleaned["MANA_CODING_BACKEND"] = backend_val or "codex"
+        cleaned["MANA_CODING_BACKEND"] = backend_val or DEFAULT_CODING_BACKEND
     for name in (
         "MANA_MODEL_MAIN",
         "MANA_MODEL_HEAD_DECISION",

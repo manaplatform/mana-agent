@@ -42,9 +42,6 @@ from mana_agent.multi_agent.core.types import AgentRole
 from mana_agent.multi_agent.runtime.model_levels import resolve_model_for_role
 from mana_agent.multi_agent.runtime.tools_executor import build_tools_executor_with_fallback
 from mana_agent.multi_agent.routing.agent_decision import AgentDecision, AgentDecisionEngine
-from mana_agent.search.config import SearchConfig
-from mana_agent.search.models import SearchDecision, SearchQuery
-from mana_agent.search.router import SearchRouter
 from mana_agent.cli.chat_ui import (
     ChatUIState,
     default_ui_mode,
@@ -231,10 +228,15 @@ def _build_planning_instruction(
 
 def _agent_decision_llm(ask_service):
     ask_agent = getattr(ask_service, "ask_agent", None)
-    if ask_agent is not None and hasattr(ask_agent, "llm"):
-        return getattr(ask_agent, "llm")
+    llm = getattr(ask_agent, "llm", None) if ask_agent is not None else None
+    if llm is not None:
+        return llm
+    entry_router = getattr(ask_service, "entry_router", None)
+    llm = getattr(entry_router, "llm", None) if entry_router is not None else None
+    if llm is not None:
+        return llm
     qna_chain = getattr(ask_service, "qna_chain", None)
-    return getattr(qna_chain, "llm", None)
+    return getattr(qna_chain, "llm", None) if qna_chain is not None else None
 
 
 def _decide_chat_route(
@@ -296,86 +298,9 @@ def _explicit_mcp_server_request(*, ask_service: Any, question: str) -> str | No
 
 
 def _run_web_research_answer(*, ask_service, question: str, root: Path, decision: AgentDecision) -> tuple[str, list[dict[str, str]], list[dict[str, Any]]]:
-    config = SearchConfig.from_env()
-    router = SearchRouter(root=str(root), llm=_agent_decision_llm(ask_service), config=config)
-    queries: list[SearchQuery] = []
-    web_query = str((decision.tool_inputs.get("web_search") or {}).get("query") or "").strip()
-    if "web_search" in decision.selected_tools:
-        queries.append(SearchQuery(query=web_query or question, target="web"))
-    github_input = decision.tool_inputs.get("github_search") or {}
-    github_query = str(github_input.get("query") or web_query or question).strip()
-    if "github_search" in decision.selected_tools:
-        queries.append(
-            SearchQuery(
-                query=github_query,
-                target="github",
-                github_kind=str(github_input.get("github_kind") or "repositories"),  # type: ignore[arg-type]
-                repo=str(github_input.get("repo") or "").strip() or None,
-            )
-        )
-    if not queries:
-        queries.append(SearchQuery(query=question, target="web"))
-    targets = list(dict.fromkeys(query.target for query in queries))
-    forced_decision = SearchDecision(
-        needs_search=True,
-        targets=targets,  # type: ignore[arg-type]
-        reason=decision.reasoning_summary,
-        confidence=decision.confidence,
-        queries=queries,
-        reuse_memory_first=True,
-        max_results=config.max_results,
-        mode="both" if set(targets) == {"web", "github"} else targets[0],  # type: ignore[arg-type]
-    )
-    result = router.run(
-        user_query=question,
-        repo_context=f"Repository root: {root}",
-        task_id=None,
-        decision_override=forced_decision,
-    )
-    context = result.context_block(
-        max_results=config.max_injected_results,
-        max_words=config.max_summary_words,
-    )
-    if not context:
-        warning_text = "; ".join(result.warnings)
-        return (
-            (
-                "No external search results were available for that request."
-                + (f"\n\nSearch warnings: {warning_text}" if warning_text else "")
-            ),
-            [],
-            [
-                {
-                    "tool_name": "+".join(decision.selected_tools) or "external_search",
-                    "status": "ok",
-                    "args_summary": "; ".join(query.query for query in queries),
-                    "result_summary": "0 result(s)",
-                }
-            ],
-        )
-    qna_chain = getattr(ask_service, "qna_chain", None)
-    if qna_chain is not None and hasattr(qna_chain, "run"):
-        answer = qna_chain.run(question=question, context=context)
-    else:
-        answer = context
-    sources: list[dict[str, str]] = []
-    for item in [*result.results, *result.memory_hits]:
-        title = str(getattr(item, "title", "") or "").strip()
-        url = str(getattr(item, "url", "") or "").strip()
-        if url:
-            sources.append({"title": title, "url": url})
-    trace = [
-        {
-            "tool_name": "web_search",
-            "status": "ok",
-            "args_summary": "; ".join(query.query for query in queries),
-            "result_summary": (
-                f"{len(result.results)} result(s), {len(result.memory_hits)} memory hit(s)"
-                + (f", warnings={len(result.warnings)}" if result.warnings else "")
-            ),
-        }
-    ]
-    return str(answer or "").strip(), sources, trace
+    from mana_agent.gateway.turn_engine import run_web_research_answer
+
+    return run_web_research_answer(ask_service=ask_service, question=question, root=root, decision=decision)
 
 
 def _should_use_coding_agent_turn(
@@ -1474,8 +1399,7 @@ def chat(
             )
             if coding_agent_instance is not None and hasattr(coding_agent_instance, "set_tools_manager_orchestrator"):
                 coding_agent_instance.set_tools_manager_orchestrator(tools_manager_orchestrator)
-            # Accurate, memory-backed preview planning: route preview_plan through
-            # the coding agent's LLM planner when one is available.
+            # Only a decision provider can supply the preview.
             if coding_agent_instance is not None and hasattr(tools_manager_orchestrator, "attach_decision_provider"):
                 tools_manager_orchestrator.attach_decision_provider(coding_agent_instance)
             return tools_manager_orchestrator
@@ -1592,6 +1516,13 @@ def chat(
                 else None
             )
             preview_warning = str(preview_payload.get("prechecklist_warning", "") or "").strip()
+            if preview_checklist is None:
+                return {
+                    "answer": "Auto-execute could not start because the model supplied no execution decision.",
+                    "warnings": [preview_warning] if preview_warning else [],
+                    "changed_files": [],
+                    "terminal_reason": "model_decision_unavailable",
+                }, ""
             preview_steps = (
                 preview_checklist.get("steps", [])
                 if isinstance(preview_checklist, dict) and isinstance(preview_checklist.get("steps"), list)

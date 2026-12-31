@@ -5,6 +5,8 @@ from __future__ import annotations
 from contextvars import ContextVar
 import logging
 import os
+import traceback
+from pathlib import Path
 from threading import Event
 from time import monotonic
 from typing import Callable, TypeVar
@@ -52,8 +54,24 @@ def run_startup(
     model: str | None,
     progress: Callable[[str], None],
 ) -> _Result:
-    token = _runtime_startup.set((cancelled, progress))
+    last_stage = "runtime_initialization"
+
+    def report(stage: str) -> None:
+        nonlocal last_stage
+        last_stage = stage
+        progress(stage)
+
+    token = _runtime_startup.set((cancelled, report))
     try:
         return factory(cancelled, model)
+    except Exception as error:
+        if not cancelled.is_set():
+            frame = traceback.extract_tb(error.__traceback__)[-1]
+            # Exception messages can contain configuration values. The stage
+            # and source location identify the failure without logging them.
+            _logger.error("TUI runtime setup failed after %s: %s at %s:%d (%s)",
+                          last_stage, type(error).__name__, Path(frame.filename).name,
+                          frame.lineno, frame.name)
+        raise
     finally:
         _runtime_startup.reset(token)

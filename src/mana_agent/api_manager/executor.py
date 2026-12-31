@@ -651,19 +651,10 @@ class ApiExecutor:
                                     error=f"HTTP {result.status_code}: {result.text_body[:200]}",
                                     category="API",
                                     context=f"Integration: {request.integration_id} | Operation: {request.operation_id}",
+                                    project_id=f"integration:{request.integration_id}",
                                     execution_id=request.idempotency_key or "",
                                     metadata={"status_code": result.status_code, "method": result.method, "url": result.redacted_url},
                                 )
-                            elif result.upstream_ok:
-                                prior = self.global_memory.store.find_by_action_exact(f"{result.method} {result.redacted_url}")
-                                for p in prior:
-                                    if p.is_active() and p.status.value == "CANDIDATE":
-                                        self.global_memory.record_correction(
-                                            p.id,
-                                            correction=f"{result.method} {result.redacted_url} succeeded",
-                                            evidence=f"HTTP {result.status_code}",
-                                        )
-                                        self.global_memory.verify_learning(p.id, success=True, evidence=f"HTTP {result.status_code}")
                         except Exception as gm_exc:
                             logger.debug("ApiExecutor GlobalMemory observation failed safely: %s", gm_exc)
                     return result

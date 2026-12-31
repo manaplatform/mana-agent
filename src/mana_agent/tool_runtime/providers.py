@@ -54,6 +54,7 @@ def builtin_tools() -> ToolSnapshot:
     from mana_agent.tools.taskboard_tools import taskboard_tool_registrations
     from mana_agent.context_cost.capabilities import capability_tool_registrations
     from mana_agent.coding.adaptive import verification_registration
+    from mana_agent.coding.supervision import coding_followup_registration
     from mana_agent.coding.evidence_tools import CodingEvidenceTools
     from mana_agent.repository_evidence.context_tools import evidence_context_registrations
     from .routing_tools import protocol_tool_registrations, routing_tool_registrations
@@ -65,7 +66,7 @@ def builtin_tools() -> ToolSnapshot:
         *api, *automation, *canvas,
         *(replace(item, projections=(("domain", MediaOperationDecision),)) for item in media),
         *taskboard_tool_registrations(),
-        *capability_tool_registrations(), verification_registration(),
+        *capability_tool_registrations(), verification_registration(), coding_followup_registration(),
         *(CodingEvidenceTools.registration(name) for name in CodingEvidenceTools.definitions),
         *evidence_context_registrations(),
         *routing_tool_registrations(), *protocol_tool_registrations(),

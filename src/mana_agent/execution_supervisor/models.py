@@ -678,6 +678,7 @@ class TaskRecord(StrictModel):
     cancellation_source: str = ""
     token_usage: int = Field(default=0, ge=0)
     token_budget: int | None = Field(default=None, ge=0)
+    advisory_token_forecast: bool = False
     estimated_cost: float = Field(default=0.0, ge=0)
     actual_cost: float = Field(default=0.0, ge=0)
     estimated_cost_known: bool = False
@@ -856,6 +857,7 @@ class BudgetForecast(StrictModel):
     forecast_cost: float | None = Field(default=None, ge=0)
     accounting_reservation_id: str = ""
     reason: str = Field(min_length=1)
+    advisory_tokens: bool = False
 
 
 class BudgetOverrunFinalizationDecision(StrictModel):

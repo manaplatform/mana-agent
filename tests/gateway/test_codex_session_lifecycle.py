@@ -13,6 +13,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from repository_investigation_fixture import (
+    codex_inspection_report, offline_coding_review, validate_offline_decision,
+)
 from mana_agent.coding.models import AgentEvent, CodingTask, CodingTaskResult, WorkspaceContext
 from mana_agent.gateway.chat_gateway import AgentChatGateway
 from mana_agent.integrations.codex.backend import CodexCodingBackend
@@ -29,15 +32,19 @@ class _DummyAskService:
     """Minimal stand-in so gateway construction tests do not require real LLM credentials."""
 
     class _EntryModel:
+        provider = "offline-fixture"
+        model = "codex-lifecycle"
+
         def decide_sync(self, messages, schema, **kwargs):
-            raw = self.generate_sync(messages, **kwargs)
-            if isinstance(raw, schema):
-                return raw
-            if isinstance(raw, dict):
-                return schema.model_validate(raw)
-            return schema.model_validate_json(getattr(raw, "content", raw))
+            review = offline_coding_review(messages)
+            if review is not None:
+                return validate_offline_decision(review, schema)
+            return validate_offline_decision(self.generate_sync(messages, **kwargs), schema)
 
         def generate_sync(self, messages, **_kwargs):
+            review = offline_coding_review(messages)
+            if review is not None:
+                return SimpleNamespace(content=json.dumps(review))
             payload = json.loads(messages[-1].content) if messages and messages[-1].content.startswith("{") else {}
             if "recovery_candidates" in payload or (messages and "You decide whether a new user request may resume" in str(messages[0].content)):
                 return SimpleNamespace(
@@ -243,15 +250,31 @@ def _scoped_codex_workflow(gateway, monkeypatch):
     set_approval_mode(ApprovalMode.FULL_ACCESS)
     monkeypatch.setattr(gateway._entry_router, "route", route)
     monkeypatch.setattr(PlanService, "next_decision", decide)
+    monkeypatch.setattr(PlanService, "inspect", lambda *_: pytest.fail("Codex must own fresh repository inspection"))
     monkeypatch.setattr(PlanService, "review", lambda *args, **kwargs: ScopeReview(disposition="in_scope", reason="Only README.md"))
     monkeypatch.setattr("mana_agent.gateway.mode_workflow.run_isolated_verification", verify)
 
 
-def _codex_patch_event(root, thread_id):
-    before = (root / "README.md").read_text().splitlines()[0]
-    patch = f"*** Begin Patch\n*** Update File: README.md\n@@\n-{before}\n+{before}!\n+    code example\n*** End Patch"
+def _codex_inspection_turn(params):
+    properties = (params.get("outputSchema") or {}).get("properties") or {}
+    inspecting = "findings" in properties
+    if inspecting or "sandboxPolicy" in params:
+        assert params["approvalPolicy"] == "never"
+        assert params["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}
+        return inspecting
+    assert params["sandbox"] in {"read-only", "workspace-write"}
+    return False
+
+
+def _codex_workflow_event(root, thread_id, *, inspecting):
+    if inspecting:
+        report = codex_inspection_report("README.md")
+    else:
+        before = (root / "README.md").read_text().splitlines()[0]
+        patch = f"*** Begin Patch\n*** Update File: README.md\n@@\n-{before}\n+{before}!\n+    code example\n*** End Patch"
+        report = {"patch": patch}
     return {"method": "item/completed", "params": {"threadId": thread_id,
-            "item": {"id": "response-1", "type": "agentMessage", "text": json.dumps({"patch": patch})}}}
+            "item": {"id": "response-1", "type": "agentMessage", "text": json.dumps(report)}}}
 
 
 def test_new_conversation_after_completed_codex_work_uses_thread_start(
@@ -277,11 +300,12 @@ def test_new_conversation_after_completed_codex_work_uses_thread_start(
                 threads_resumed.append(th_id)
                 return {"thread": {"id": th_id}}
             if method == "turn/start":
+                self.inspecting = _codex_inspection_turn(params)
                 return {"turn": {"id": "turn-1"}}
             return {}
 
         async def notifications(self, thread_id: str):
-            yield _codex_patch_event(tmp_path, thread_id)
+            yield _codex_workflow_event(tmp_path, thread_id, inspecting=self.inspecting)
             yield {
                 "method": "turn/completed",
                 "params": {"threadId": thread_id, "turn": {"id": "turn-1"}},
@@ -379,11 +403,12 @@ def test_codex_session_switch_reconstructs_backend_and_resumes_persisted_thread(
                 threads_resumed.append(th_id)
                 return {"thread": {"id": th_id}}
             if method == "turn/start":
+                self.inspecting = _codex_inspection_turn(params)
                 return {"turn": {"id": "turn-1"}}
             return {}
 
         async def notifications(self, thread_id: str):
-            yield _codex_patch_event(tmp_path, thread_id)
+            yield _codex_workflow_event(tmp_path, thread_id, inspecting=self.inspecting)
             yield {
                 "method": "turn/completed",
                 "params": {"threadId": thread_id, "turn": {"id": "turn-1"}},
@@ -452,11 +477,12 @@ def test_codex_explicit_delete_session_cleans_durable_state(
             if method == "thread/start":
                 return {"thread": {"id": "th-to-delete"}}
             if method == "turn/start":
+                self.inspecting = _codex_inspection_turn(params)
                 return {"turn": {"id": "tu-1"}}
             return {}
 
         async def notifications(self, thread_id: str):
-            yield _codex_patch_event(tmp_path, thread_id)
+            yield _codex_workflow_event(tmp_path, thread_id, inspecting=self.inspecting)
             yield {"method": "turn/completed", "params": {"threadId": thread_id, "turn": {"id": "tu-1"}}}
 
         async def close(self, *, wait_timeout: float = 1.0) -> None:

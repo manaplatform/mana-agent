@@ -54,9 +54,11 @@ const api: DesktopAPI = {
   gitDiff: (params) => remote('git.diff', params),
   settings: () => remote('settings.read'),
   models: (provider) => remote('settings.models', { provider }),
+  modelCapabilities: (request) => remote('settings.model_capabilities', request),
   preferences: () => remote('settings.preferences'),
   configureRuntime: (values) => ipcRenderer.invoke('mana:settings:configure', values),
   saveCredential: (provider, key) => ipcRenderer.invoke('mana:credential', provider, key),
+  saveProviderUrl: (values) => ipcRenderer.invoke('mana:settings:provider-url', values),
   integration: (method, params) => ipcRenderer.invoke('mana:integrations', method, params),
   menuEvent(listener) {
     const receive = (_event: Electron.IpcRendererEvent, action: unknown) => {

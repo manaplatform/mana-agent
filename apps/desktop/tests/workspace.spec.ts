@@ -66,6 +66,8 @@ hub.publish({**scope, "type": "tool.completed", "backend": "internal", "tool_nam
     "metadata": {"provenance": "native_tool_runner", "public_summary": read_label,
         "prompt": "fixture private reading prompt", "arguments": {"private": "fixture private argument"}}})
 hub.emit("warning", title="Workspace diagnostic", **scope)
+hub.emit("coding.progress", title="Detached coding activity", execution_id="unmatched-run",
+    status="cancelled", **scope)
 canvas = CanvasService(config=CanvasConfig(enabled=True), repository_id=record.primary_repository_id)
 canvas.create_surface(session_id=session, conversation_id=session, surface_id="portable",
     owner=OwnerRef(agent_id="test"), correlation_id="test")
@@ -147,8 +149,21 @@ LocalExecutionStore(mana_home() / "execution").create_task(TaskRecord(
     await expect(general).toHaveCount(2)
     await expect(coding.getByText('Read smoke.txt, line 1', { exact: true })).toBeVisible()
     await expect(coding).not.toContainText(/Evidence gathered|fixture private/)
-    const sessionActivity = timeline.getByRole('region', { name: 'Session activity', exact: true })
-    await expect(sessionActivity.getByText('Workspace diagnostic', { exact: true })).toBeVisible()
+    const inspector = page.getByRole('complementary', { name: 'Execution inspector' })
+    const sessionActivity = inspector.getByText('Session activity', { exact: true })
+    const diagnostic = inspector.getByText('Workspace diagnostic', { exact: true })
+    const detachedCoding = inspector.getByText('Detached coding activity', { exact: true })
+    await expect(sessionActivity).toBeVisible()
+    await expect(diagnostic).toBeHidden()
+    await expect(detachedCoding).toBeHidden()
+    await sessionActivity.click()
+    await expect(diagnostic).toBeVisible()
+    await expect(inspector.getByRole('region', { name: 'Coding activity', exact: true })
+      .getByText('Detached coding activity', { exact: true })).toBeVisible()
+    await expect(timeline.getByText(/Session activity|Workspace diagnostic|Detached coding activity/)).toHaveCount(0)
+    await sessionActivity.click()
+    await expect(diagnostic).toBeHidden()
+    await expect(detachedCoding).toBeHidden()
     await firstActivity.getByText('First routing', { exact: true }).click()
 
     runPython(`
@@ -165,6 +180,37 @@ ExecutionEventHub().emit("agent.completed", title="First routing completed", sta
     ])
     await expect(general).toHaveCount(2)
     await expect(firstActivity.locator('details').first()).toHaveJSProperty('open', true)
+
+    const appendReply = (turn: string, body: string) => runPython(`
+from mana_agent.services.chat_session_history import ChatSessionHistory
+
+ChatSessionHistory("session_desktop_smoke").append(
+    role="assistant", content=${JSON.stringify(body)}, turn_id=${JSON.stringify(turn)})
+`)
+    const scrollDistance = () => timeline.evaluate((node) => node.scrollHeight - node.clientHeight - node.scrollTop)
+    const scrollFromBottom = (distance: number) => timeline.evaluate((node, offset) => new Promise<number>((resolve) => {
+      const target = node.scrollHeight - node.clientHeight - offset
+      if (Math.abs(node.scrollTop - target) <= 1) {
+        resolve(node.scrollTop)
+        return
+      }
+      node.addEventListener('scroll', () => resolve(node.scrollTop), { once: true })
+      node.scrollTop = target
+    }), distance)
+
+    appendReply('long-turn', 'Long reply\n'.repeat(100))
+    await expect(timeline.getByText(/Long reply/)).toBeVisible()
+    expect(await scrollFromBottom(0)).toBeGreaterThan(80)
+    const readingPosition = await scrollFromBottom(48)
+
+    appendReply('paused-turn', 'Reply while reading history')
+    await expect(timeline.getByText('Reply while reading history', { exact: true })).toBeVisible()
+    await expect(timeline).toHaveJSProperty('scrollTop', readingPosition)
+
+    await scrollFromBottom(0)
+    appendReply('following-turn', 'Reply after returning to the bottom')
+    await expect(timeline.getByText('Reply after returning to the bottom', { exact: true })).toBeVisible()
+    await expect.poll(scrollDistance).toBeLessThanOrEqual(1)
 
     await page.getByRole('button', { name: 'Changes', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Commit history' })).toBeVisible()

@@ -29,7 +29,7 @@ from mana_agent.memory import CodingMemoryService, EvidenceMemory
 from mana_agent.services.search_service import SearchService
 from mana_agent.documents.service import DocumentService
 from mana_agent.search.config import SearchConfig
-from mana_agent.search.decision import SearchDecisionEngine
+from mana_agent.search.models import SearchDecision
 from mana_agent.search.router import SearchRouter, SearchRouterResult
 from mana_agent.tools import coding_tool_contracts_payload, extract_patch_touched_files
 from mana_agent.utils.tool_policy import resolve_allowed_tools
@@ -2299,6 +2299,7 @@ class AskAgent:
             system_prompt=system_prompt,
             run_id=run_id,
             disabled=bool(policy.get("disable_external_search")),
+            decision=policy.get("external_search_decision"),
         )
         if external_search_result is not None:
             context_block = external_search_result.context_block(
@@ -2488,16 +2489,13 @@ class AskAgent:
             provider=self.provider,
             model=self.model,
         )
-        applied_learning_ids: list[str] = []
         if getattr(self, "global_memory", None) is not None:
             try:
                 learned_rules = self.global_memory.retrieve_relevant(
                     question,
-                    project_id=str(self.project_root),
-                    limit=5,
+                    project_id=str(self.project_root), workspace_root=self.project_root, limit=5,
                 )
                 if learned_rules:
-                    applied_learning_ids = [m.id for m in learned_rules]
                     formatted_rules = self.global_memory.format_retrieved_rules(learned_rules)
                     if formatted_rules:
                         system_content = f"{system_content}\n\n{formatted_rules}"
@@ -3380,17 +3378,6 @@ class AskAgent:
             stop_reason=stop_reason,
             intermediate_results=intermediate_results,
         )
-        if getattr(self, "global_memory", None) is not None and result.answer:
-            for mem_id in applied_learning_ids:
-                try:
-                    self.global_memory.verify_learning(
-                        mem_id,
-                        success=True,
-                        evidence=result.answer[:200],
-                        execution_id=str(run_id or flow_id or ""),
-                    )
-                except Exception as gm_exc:
-                    logger.debug("Failed verifying learning in AskAgent: %s", gm_exc)
         if require_read_files > 0 and len(unique_read_files) < require_read_files:
             result.warnings.append(
                 f"read-file gate not satisfied: {len(unique_read_files)}/{require_read_files} unique files inspected"
@@ -3482,20 +3469,11 @@ class AskAgent:
         system_prompt: str | None,
         run_id: str | None,
         disabled: bool = False,
+        decision: SearchDecision | None = None,
     ) -> SearchRouterResult | None:
         config = getattr(self, "search_config", None) or SearchConfig.from_env()
         self.search_config = config
-        if disabled or not config.enable_ask_agent:
-            return None
-        try:
-            guardrail = SearchDecisionEngine(llm=None, config=config).decide(
-                user_query=question,
-                repo_context=system_prompt or "",
-                memory_context=f"run_id={run_id or ''}",
-            )
-        except Exception:
-            return None
-        if not guardrail.needs_search:
+        if disabled or not config.enable_ask_agent or not isinstance(decision, SearchDecision):
             return None
         try:
             router = SearchRouter(root=str(self.project_root), llm=getattr(self, "llm", None), config=config)
@@ -3504,6 +3482,7 @@ class AskAgent:
                 repo_context=system_prompt or "",
                 memory_context=f"run_id={run_id or ''}",
                 task_id=run_id,
+                decision_override=decision,
             )
         except Exception as exc:
             logger.debug("external search routing failed: %s", exc, exc_info=True)

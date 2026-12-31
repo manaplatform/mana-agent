@@ -7,7 +7,7 @@ from typing import Any, Literal
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from mana_agent.config.user_config import settings_source_for_pydantic
+from mana_agent.config.user_config import DEFAULT_CODING_BACKEND, DEFAULT_TEAM_RUNTIME, settings_source_for_pydantic
 
 
 MANA_ROOT_DIRNAME = ".mana"
@@ -89,6 +89,8 @@ class Settings(BaseSettings):
     spirit: dict[str, Any] | str = Field(default_factory=dict, alias="spirit")
     openai_api_key: str = Field(default="", alias="OPENAI_API_KEY")
     openai_base_url: str | None = Field(default=None, alias="OPENAI_BASE_URL")
+    custom_api_key: str = Field(default="", alias="CUSTOM_API_KEY")
+    custom_base_url: str = Field(default="", alias="CUSTOM_BASE_URL")
     openrouter_api_key: str = Field(default="", alias="OPENROUTER_API_KEY")
     openrouter_base_url: str = Field(
         default="https://openrouter.ai/api/v1", alias="OPENROUTER_BASE_URL"
@@ -193,6 +195,9 @@ class Settings(BaseSettings):
     mana_context_compact_ratio: float = Field(
         default=0.80, ge=0.0, le=1.0, alias="MANA_CONTEXT_COMPACT_RATIO"
     )
+    mana_context_utility_weights: dict[str, float] = Field(
+        default_factory=dict, alias="MANA_CONTEXT_UTILITY_WEIGHTS"
+    )
     mana_context_max_utilization: float = Field(
         default=0.85, ge=0.0, le=1.0, alias="MANA_CONTEXT_MAX_UTILIZATION"
     )
@@ -277,6 +282,9 @@ class Settings(BaseSettings):
     mana_routing_language_preferences: dict[str, Any] | str = Field(
         default_factory=dict, alias="MANA_ROUTING_LANGUAGE_PREFERENCES"
     )
+    mana_routing_learning: dict[str, Any] | str = Field(
+        default_factory=dict, alias="MANA_ROUTING_LEARNING"
+    )
     mana_routing_evidence_retention_days: int = Field(
         default=90, alias="MANA_ROUTING_EVIDENCE_RETENTION_DAYS"
     )
@@ -303,6 +311,33 @@ class Settings(BaseSettings):
     )
     mana_routing_multi_agent_enabled: bool = Field(
         default=False, alias="MANA_ROUTING_MULTI_AGENT_ENABLED"
+    )
+    mana_adaptive_multi_agent_enabled: bool = Field(
+        default=DEFAULT_TEAM_RUNTIME["MANA_ADAPTIVE_MULTI_AGENT_ENABLED"], alias="MANA_ADAPTIVE_MULTI_AGENT_ENABLED"
+    )
+    mana_agent_consultation_enabled: bool = Field(
+        default=DEFAULT_TEAM_RUNTIME["MANA_AGENT_CONSULTATION_ENABLED"], alias="MANA_AGENT_CONSULTATION_ENABLED"
+    )
+    mana_agent_broadcast_enabled: bool = Field(
+        default=DEFAULT_TEAM_RUNTIME["MANA_AGENT_BROADCAST_ENABLED"], alias="MANA_AGENT_BROADCAST_ENABLED"
+    )
+    mana_coding_slots: int = Field(default=DEFAULT_TEAM_RUNTIME["MANA_CODING_SLOTS"], alias="MANA_CODING_SLOTS")
+    mana_tools_model_slots: int = Field(
+        default=DEFAULT_TEAM_RUNTIME["MANA_TOOLS_MODEL_SLOTS"], alias="MANA_TOOLS_MODEL_SLOTS",
+    )
+    mana_agent_max_concurrent_model_calls: int = Field(
+        default=DEFAULT_TEAM_RUNTIME["MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS"], alias="MANA_AGENT_MAX_CONCURRENT_MODEL_CALLS"
+    )
+    mana_agent_max_concurrent_tools: int = Field(
+        default=DEFAULT_TEAM_RUNTIME["MANA_AGENT_MAX_CONCURRENT_TOOLS"], alias="MANA_AGENT_MAX_CONCURRENT_TOOLS"
+    )
+    mana_consultation_max_rounds: int = Field(default=1, alias="MANA_CONSULTATION_MAX_ROUNDS")
+    mana_consultation_max_peers: int = Field(default=2, alias="MANA_CONSULTATION_MAX_PEERS")
+    mana_consultation_deadline_seconds: int = Field(
+        default=60, alias="MANA_CONSULTATION_DEADLINE_SECONDS"
+    )
+    mana_agent_slot_overrides: dict[str, Any] | str = Field(
+        default_factory=dict, alias="MANA_AGENT_SLOT_OVERRIDES"
     )
     mana_routing_parallel_enabled: bool = Field(
         default=False, alias="MANA_ROUTING_PARALLEL_ENABLED"
@@ -588,7 +623,7 @@ class Settings(BaseSettings):
     )
     # Authoritative coding runtime: Codex (external) or Mana-Agent native (internal).
     mana_coding_backend: str = Field(
-        default="codex",
+        default=DEFAULT_CODING_BACKEND,
         alias="MANA_CODING_BACKEND",
         description="Authoritative coding runtime: 'external' (OpenAI Codex) or 'internal' (Mana-Agent native with Programmatic Tool Calling).",
     )
@@ -906,6 +941,9 @@ class Settings(BaseSettings):
     def validate_semantics(self) -> Settings:
         if self.mana_memory_mode == "external" and not self.mana_memory_provider:
             raise ValueError("External memory mode requires a memory provider to be configured.")
+        if self.mana_context_utility_weights:
+            from mana_agent.context_cost.selection import utility_weights
+            utility_weights(self.mana_context_utility_weights)
         return self
 
     def model_post_init(self, __context: object) -> None:

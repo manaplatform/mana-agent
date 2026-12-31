@@ -1,0 +1,475 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "case_id": "csv-dedup",
+      "family": "csv-dedup",
+      "split": "calibration",
+      "category": "coding",
+      "prompt": "Update the CSV exporter in this repository so it emits each customer ID once. Add a regression test.",
+      "acceptable": [
+        {
+          "route": "coding",
+          "required_sources": [
+            "repository"
+          ],
+          "workflow_mode": "auto",
+          "requested_effect": "write"
+        }
+      ]
+    },
+    {
+      "case_id": "json-field",
+      "family": "json-field",
+      "split": "calibration",
+      "category": "coding",
+      "prompt": "Implement support for an optional nickname field in our JSON reader and keep older files compatible.",
+      "acceptable": [
+        {
+          "route": "coding",
+          "required_sources": [
+            "repository"
+          ],
+          "workflow_mode": "auto",
+          "requested_effect": "write"
+        }
+      ]
+    },
+    {
+      "case_id": "windows-crlf",
+      "family": "windows-crlf",
+      "split": "calibration",
+      "category": "debugging",
+      "prompt": "Find why our Windows tests fail after converting the fixtures to CRLF. Leave the checkout intact.",
+      "acceptable": [
+        {
+          "route": "coding",
+          "required_sources": [
+            "repository"
+          ],
+          "workflow_mode": "debug",
+          "requested_effect": "read"
+        }
+      ]
+    },
+    {
+      "case_id": "retry-clock",
+      "family": "retry-clock",
+      "split": "calibration",
+      "category": "debugging",
+      "prompt": "Debug and fix the flaky retry test that uses the wall clock. Reproduce it before editing.",
+      "acceptable": [
+        {
+          "route": "coding",
+          "required_sources": [
+            "repository"
+          ],
+          "workflow_mode": "debug",
+          "requested_effect": "write"
+        }
+      ]
+    },
+    {
+      "case_id": "retention-review",
+      "family": "retention-review",
+      "split": "calibration",
+      "category": "planning",
+      "prompt": "Outline how we could introduce record retention safely. Give milestones and review criteria only.",
+      "acceptable": [
+        {
+          "route": "conversation",
+          "required_sources": [
+            "none"
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "repo-split",
+      "family": "repo-split",
+      "split": "calibration",
+      "category": "planning",
+      "prompt": "Read the package layout and draft a migration plan for splitting the CLI into modules. Stop after the plan.",
+      "acceptable": [
+        {
+          "route": "repository",
+          "required_sources": [
+            "repository"
+          ]
+        },
+        {
+          "route": "coding",
+          "required_sources": [
+            "repository"
+          ],
+          "workflow_mode": "debug",
+          "requested_effect": "read"
+        }
+      ]
+    },
+    {
+      "case_id": "framework-releases",
+      "family": "framework-releases",
+      "split": "calibration",
+      "category": "research",
+      "prompt": "Find the current stable release of Astro and link the official release notes.",
+      "acceptable": [
+        {
+          "route": "search",
+          "required_sources": [
+            "search"
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "repo-backend",
+      "family": "repo-backend",
+      "split": "calibration",
+      "category": "research",
+      "prompt": "Inspect our repository and identify the storage backend currently used by the job queue. Cite the source.",
+      "acceptable": [
+        {
+          "route": "repository",
+          "required_sources": [
+            "repository"
+          ]
+        },
+        {
+          "route": "coding",
+          "required_sources": [
+            "repository"
+          ],
+          "workflow_mode": "debug",
+          "requested_effect": "read"
+        }
+      ]
+    },
+    {
+      "case_id": "simple-concepts",
+      "family": "simple-concepts",
+      "split": "calibration",
+      "category": "general",
+      "prompt": "Explain the difference between a compiler and an interpreter to a beginner.",
+      "acceptable": [
+        {
+          "route": "conversation",
+          "required_sources": [
+            "none"
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "polish-reply",
+      "family": "polish-reply",
+      "split": "calibration",
+      "category": "general",
+      "prompt": "Rewrite this sentence more politely: Send the updated numbers by Friday.",
+      "acceptable": [
+        {
+          "route": "conversation",
+          "required_sources": [
+            "none"
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "missing-target",
+      "family": "missing-target",
+      "split": "calibration",
+      "category": "ambiguous",
+      "prompt": "Make the change we agreed to.",
+      "acceptable": [
+        {
+          "route": "conversation",
+          "required_sources": [
+            "none"
+          ],
+          "response_kind": "clarification"
+        }
+      ]
+    },
+    {
+      "case_id": "choose-default-example",
+      "family": "choose-default-example",
+      "split": "calibration",
+      "category": "ambiguous",
+      "prompt": "Give me a small example of how a cache works.",
+      "acceptable": [
+        {
+          "route": "conversation",
+          "required_sources": [
+            "none"
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "independent-release-draft",
+      "family": "independent-release-draft",
+      "split": "calibration",
+      "category": "multi_intent",
+      "prompt": "Look up the current LTS version of Node.js. Also, as a separate task, draft a short thank-you note for our event volunteers.",
+      "acceptable": [
+        {
+          "route": "multi_task",
+          "required_sources": [
+            "none"
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "independent-repo-news",
+      "family": "independent-repo-news",
+      "split": "calibration",
+      "category": "multi_intent",
+      "prompt": "Identify the branch policy in this repository. Separately, find the latest Kubernetes release from its official site.",
+      "acceptable": [
+        {
+          "route": "multi_task",
+          "required_sources": [
+            "none"
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "report-atomic-write",
+      "family": "report-atomic-write",
+      "split": "held-out",
+      "category": "coding",
+      "prompt": "Change the report generator to write its output atomically, and add a focused test for a failed write.",
+      "acceptable": [
+        {
+          "route": "coding",
+          "required_sources": [
+            "repository"
+          ],
+          "workflow_mode": "auto",
+          "requested_effect": "write"
+        }
+      ]
+    },
+    {
+      "case_id": "cli-negative-count",
+      "family": "cli-negative-count",
+      "split": "held-out",
+      "category": "coding",
+      "prompt": "Implement a clear validation error for negative counts in the command-line parser.",
+      "acceptable": [
+        {
+          "route": "coding",
+          "required_sources": [
+            "repository"
+          ],
+          "workflow_mode": "auto",
+          "requested_effect": "write"
+        }
+      ]
+    },
+    {
+      "case_id": "cli-sigterm",
+      "family": "cli-sigterm",
+      "split": "held-out",
+      "category": "debugging",
+      "prompt": "Investigate why the worker takes ten seconds to stop after SIGTERM. Report the cause without patching anything.",
+      "acceptable": [
+        {
+          "route": "coding",
+          "required_sources": [
+            "repository"
+          ],
+          "workflow_mode": "debug",
+          "requested_effect": "read"
+        }
+      ]
+    },
+    {
+      "case_id": "sqlite-deadlock",
+      "family": "sqlite-deadlock",
+      "split": "held-out",
+      "category": "debugging",
+      "prompt": "Reproduce the deadlock in the SQLite queue and fix it while preserving retries.",
+      "acceptable": [
+        {
+          "route": "coding",
+          "required_sources": [
+            "repository"
+          ],
+          "workflow_mode": "debug",
+          "requested_effect": "write"
+        }
+      ]
+    },
+    {
+      "case_id": "rollout-outline",
+      "family": "rollout-outline",
+      "split": "held-out",
+      "category": "planning",
+      "prompt": "Draft a rollout and rollback plan for adopting a new log format. Only provide the plan.",
+      "acceptable": [
+        {
+          "route": "conversation",
+          "required_sources": [
+            "none"
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "repo-configuration-plan",
+      "family": "repo-configuration-plan",
+      "split": "held-out",
+      "category": "planning",
+      "prompt": "Review how this repo loads configuration and propose a staged migration. Do not edit files.",
+      "acceptable": [
+        {
+          "route": "repository",
+          "required_sources": [
+            "repository"
+          ]
+        },
+        {
+          "route": "coding",
+          "required_sources": [
+            "repository"
+          ],
+          "workflow_mode": "debug",
+          "requested_effect": "read"
+        }
+      ]
+    },
+    {
+      "case_id": "published-deprecation",
+      "family": "published-deprecation",
+      "split": "held-out",
+      "category": "research",
+      "prompt": "Find the official documentation for the latest Python packaging metadata standard and summarize the current status.",
+      "acceptable": [
+        {
+          "route": "search",
+          "required_sources": [
+            "search"
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "repo-cache-writes",
+      "family": "repo-cache-writes",
+      "split": "held-out",
+      "category": "research",
+      "prompt": "Find where this repository writes its model catalog cache and cite the relevant functions.",
+      "acceptable": [
+        {
+          "route": "repository",
+          "required_sources": [
+            "repository"
+          ]
+        },
+        {
+          "route": "coding",
+          "required_sources": [
+            "repository"
+          ],
+          "workflow_mode": "debug",
+          "requested_effect": "read"
+        }
+      ]
+    },
+    {
+      "case_id": "arithmetic-staff",
+      "family": "arithmetic-staff",
+      "split": "held-out",
+      "category": "general",
+      "prompt": "We have 24 chairs at 6 identical tables. How many chairs are at each table?",
+      "acceptable": [
+        {
+          "route": "conversation",
+          "required_sources": [
+            "none"
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "translate-line",
+      "family": "translate-line",
+      "split": "held-out",
+      "category": "general",
+      "prompt": "Translate 'The office closes at five' into French.",
+      "acceptable": [
+        {
+          "route": "conversation",
+          "required_sources": [
+            "none"
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "which-item",
+      "family": "which-item",
+      "split": "held-out",
+      "category": "ambiguous",
+      "prompt": "Delete the old item.",
+      "acceptable": [
+        {
+          "route": "conversation",
+          "required_sources": [
+            "none"
+          ],
+          "response_kind": "clarification"
+        }
+      ]
+    },
+    {
+      "case_id": "simple-needs-no-spec",
+      "family": "simple-needs-no-spec",
+      "split": "held-out",
+      "category": "ambiguous",
+      "prompt": "Show an example of an HTTP response.",
+      "acceptable": [
+        {
+          "route": "conversation",
+          "required_sources": [
+            "none"
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "independent-data-translation",
+      "family": "independent-data-translation",
+      "split": "held-out",
+      "category": "multi_intent",
+      "prompt": "Find the current stable Rust release on the official site. Separately, translate 'See you tomorrow' into Spanish.",
+      "acceptable": [
+        {
+          "route": "multi_task",
+          "required_sources": [
+            "none"
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "independent-registry-release",
+      "family": "independent-registry-release",
+      "split": "held-out",
+      "category": "multi_intent",
+      "prompt": "List the commands defined by our repo's CLI. As a separate task, look up the current release of Debian.",
+      "acceptable": [
+        {
+          "route": "multi_task",
+          "required_sources": [
+            "none"
+          ]
+        }
+      ]
+    }
+  ]
+}

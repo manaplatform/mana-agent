@@ -69,6 +69,33 @@ jobs:
             -k "resumes_after_a_model_wait_failure or destructive_patch_resumes_the_exact_action or realtime_coding_continues_past_usage_estimates" \
             --junitxml="$RUNNER_TEMP/p1-e1/runtime-recovery.xml"
 
+      - name: Calibrate and evaluate adaptive context selection
+        run: |
+          python scripts/benchmark_adaptive_context.py --split calibration --require-clean --output "$RUNNER_TEMP/p1-e2/calibration"
+          python scripts/benchmark_adaptive_context.py --split held-out --require-clean --output "$RUNNER_TEMP/p1-e2/held-out"
+          python -m pytest -q tests/context_cost/test_adaptive_selection.py \
+            tests/gateway/test_debug_plan_mode_contract.py \
+            -k 'adaptive_selection or honors_host_accounting_denial or verifies_after_advisory_usage or checkout_identity' \
+            --junitxml="$RUNNER_TEMP/p1-e2/runtime.xml"
+
+      - name: Replay entry-routing confidence contracts against P1-E2
+        run: |
+          python scripts/benchmark_entry_routing_confidence.py --require-clean --output "$RUNNER_TEMP/p2-e0"
+          python -m pytest -q tests/gateway/test_entry_confidence.py tests/evals/test_entry_routing_confidence.py \
+            tests/gateway/test_entry_routing.py tests/gateway/test_debug_plan_mode_contract.py \
+            --junitxml="$RUNNER_TEMP/p2-e0/runtime.xml"
+
+      - name: Replay P2 external search and verify runtime contracts offline
+        run: |
+          python scripts/benchmark_external_search.py --split calibration --require-clean --output "$RUNNER_TEMP/p2/calibration"
+          python scripts/benchmark_external_search.py --split held-out --require-clean --output "$RUNNER_TEMP/p2/held-out"
+          python -m pytest -q tests/test_search_decision.py tests/test_search_router.py \
+            tests/gateway/test_turn_engine_search.py tests/test_ask_agent.py \
+            tests/memory/test_scoped_capsules.py tests/test_global_learning_memory.py \
+            tests/gateway/test_evidence_driven_orchestration.py tests/gateway/test_multi_task_orchestration.py \
+            tests/execution_supervisor/test_escrow_index.py \
+            --junitxml="$RUNNER_TEMP/p2/runtime.xml"
+
       - name: Calibrate and evaluate verification intelligence
         run: |
           python scripts/benchmark_verification_intelligence.py --split calibration --require-clean --output "$RUNNER_TEMP/p1-e0/calibration"
@@ -159,6 +186,12 @@ jobs:
             ${{ runner.temp }}/p1-e1/**/*.jsonl
             ${{ runner.temp }}/p1-e1/**/*.md
             ${{ runner.temp }}/p1-e1/**/*.xml
+            ${{ runner.temp }}/p1-e2/**/*.json
+            ${{ runner.temp }}/p1-e2/**/*.xml
+            ${{ runner.temp }}/p2-e0/**/*.json
+            ${{ runner.temp }}/p2-e0/**/*.xml
+            ${{ runner.temp }}/p2/**/*.json
+            ${{ runner.temp }}/p2/**/*.xml
 
   live-representative:
     if: github.event_name == 'workflow_dispatch' && inputs.run_live && github.ref_name == github.event.repository.default_branch

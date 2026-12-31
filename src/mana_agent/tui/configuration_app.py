@@ -3,13 +3,14 @@ from __future__ import annotations
 import shutil
 import os
 import asyncio
+from datetime import datetime, timezone
 from typing import Any
 
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Button, Footer, Header, Input, Label, Select, Static, Switch, TabbedContent, TabPane
+from textual.widgets import Button, Collapsible, Footer, Header, Input, Label, Select, Static, Switch, TabbedContent, TabPane
 from textual.worker import WorkerFailed
 
 from mana_agent.config.catalog_service import (
@@ -21,11 +22,28 @@ from mana_agent.config.catalog_service import (
 )
 from mana_agent.config.inference_provider import credentials_from_mapping
 from mana_agent.config.model_catalog import ModelPurpose, filter_models, search_models
-from mana_agent.config.provider_registry import PROVIDERS, provider_credential_env_names
+from mana_agent.config.provider_registry import PROVIDERS, provider_credential_env_names, split_qualified_model_id
+from mana_agent.config.selected_model_capabilities import (
+    TEXT_REQUIREMENTS, TOOL_REQUIREMENTS, SelectedModel, inspect_selected_models,
+)
 from mana_agent.config.session import ConfigurationDraft
-from mana_agent.config.user_config import migrate_legacy_config
+from mana_agent.config.user_config import DEFAULT_CODING_BACKEND, migrate_legacy_config
+from mana_agent.llm.discovery import ModelDiscoveryService
 from mana_agent.search.registry import SEARCH_PROVIDERS
 from mana_agent.tui.theme import ManaThemeApp
+
+
+_MODEL_ROLES = ("role-main", "role-head", "role-planner", "role-coding", "role-verifier", "role-reviewer",
+                "role-tool", "role-summarizer")
+_MEDIA_MODEL_SETTINGS = {
+    "media-image": ("media-image-model", ("output_image",)),
+    "media-voice": ("media-voice-model", ("text_to_speech",)),
+    "media-video": ("media-video-model", ("output_video",)),
+    "live": ("live-model", ("realtime",)),
+    "media-transcription": ("media-transcription-model", ("speech_to_text",)),
+}
+_MODEL_SETTINGS = {"high-model", "coding-model", "fast-model", "live-delegation-model", *_MODEL_ROLES,
+                   *(selector for selector, _ in _MEDIA_MODEL_SETTINGS.values())}
 
 
 def validate_memory_connection(values: dict[str, Any]) -> None:
@@ -113,6 +131,11 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
         migrate_legacy_config()
         self.draft = draft or ConfigurationDraft.load()
         self.catalog_service = catalog_service or ModelCatalogService()
+        self._model_discovery = ModelDiscoveryService()
+        self._model_capability_timer = None
+        self._model_capability_generation = 0
+        self._tested_model_connection: tuple[str, str, str] | None = None
+        self._force_model_refresh = False
         self.saved = False
         self._models: list[Any] = []
         self._github_status_loaded = False
@@ -182,46 +205,28 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
                 fast_opts = self._initial_model_options("OPENAI_TOOL_WORKER_MODEL")
                 fast_val = self._initial_model_value("OPENAI_TOOL_WORKER_MODEL", fast_opts)
                 yield Label("Recommended logical levels", classes="section-title")
-                yield Static("Choose the Main, Coding and Tool models. Inspect missing capability evidence in Model capabilities.", classes="hint")
+                yield Static("Choose the Main, Coding and Tool models.", classes="hint")
                 yield Select(high_opts, value=high_val, id="high-model", allow_blank=True)
+                yield self._model_diagnostic("high-model")
                 yield Select(coding_opts, value=coding_val, id="coding-model", allow_blank=True)
+                yield self._model_diagnostic("coding-model")
                 yield Select(fast_opts, value=fast_val, id="fast-model", allow_blank=True)
+                yield self._model_diagnostic("fast-model")
                 yield Static(self._role_mapping_text(), id="role-mapping")
-                yield Label("Advanced role mappings", classes="section-title")
-                yield Static("Assign a logical level or a direct configured model to each role.", classes="hint")
-                yield Select(self._role_options("MANA_MODEL_MAIN"), id="role-main", allow_blank=False)
-                yield Select(self._role_options("MANA_MODEL_HEAD_DECISION"), id="role-head", allow_blank=False)
-                yield Select(self._role_options("MANA_MODEL_PLANNER"), id="role-planner", allow_blank=False)
-                yield Select(self._role_options("MANA_MODEL_CODING"), id="role-coding", allow_blank=False)
-                yield Select(self._role_options("MANA_MODEL_VERIFIER"), id="role-verifier", allow_blank=False)
-                yield Select(self._role_options("MANA_MODEL_REVIEWER"), id="role-reviewer", allow_blank=False)
-                yield Select(self._role_options("MANA_MODEL_TOOL"), id="role-tool", allow_blank=False)
-                yield Select(self._role_options("MANA_MODEL_SUMMARIZER"), id="role-summarizer", allow_blank=False)
-            with TabPane("Model capabilities", id="model-capabilities"):
-                yield Label("Capability evidence", classes="section-title")
-                yield Input(placeholder="Exact model ID (uses the selected provider)", id="capability-model")
-                yield Select([(name.replace("_", " "), name) for name in (
-                    "tool_calling", "tool_choice", "native_structured_output", "tool_call_streaming", "reasoning_effort")],
-                    value="tool_calling", id="capability-name", allow_blank=False)
-                yield Input(placeholder="Reasoning effort to test, if selected", id="capability-effort")
-                yield Select([(mode, mode) for mode in ("required", "function", "auto", "none")],
-                    value="required", id="capability-choice-mode", allow_blank=False)
-                yield Static("Tests make one paid request with at most 256 output tokens. They never execute tools or run during chat.", classes="hint")
-                yield Switch(False, id="capability-probe-consent")
-                yield Label("Allow this model's bounded capability tests")
-                yield Button("Inspect evidence", id="capability-inspect")
-                yield Button("Refresh metadata", id="capability-refresh")
-                yield Button("Test selected capability", id="capability-probe", variant="warning")
-                yield Button("Cancel test", id="capability-cancel")
-                yield Input(placeholder='Capability override JSON, e.g. {"tool_calling": true}', id="capability-overrides")
-                yield Button("Apply overrides to draft", id="capability-save")
-                yield Static("Select a model to inspect evidence", id="capability-status", classes="status")
+                with Collapsible(title="Advanced role mappings"):
+                    for selector, setting in zip(_MODEL_ROLES, ("MANA_MODEL_MAIN", "MANA_MODEL_HEAD_DECISION",
+                        "MANA_MODEL_PLANNER", "MANA_MODEL_CODING", "MANA_MODEL_VERIFIER", "MANA_MODEL_REVIEWER",
+                        "MANA_MODEL_TOOL", "MANA_MODEL_SUMMARIZER")):
+                        current = str(values.get(setting) or "MODEL_LEVEL_3_HIGH_REASONING")
+                        yield Select(self._role_options(setting), value=current, id=selector, allow_blank=False)
+                        yield self._model_diagnostic(selector)
             with TabPane("Image generation", id="media-image"):
                 yield Switch(value=bool(image_media.get("enabled", False)), id="media-image-enabled")
                 yield Label("Enable image generation", classes="hint")
                 yield Static(self._active_provider_text(), id="media-image-active-provider", classes="hint")
                 yield Input(placeholder="Search compatible image models", id="media-image-search")
                 yield Select(self._media_model_options(image_media, "gpt-image-1", purpose="image"), id="media-image-model", allow_blank=False)
+                yield self._model_diagnostic("media-image-model")
                 yield Input(value=str(image_media.get("timeout_seconds") or 120), placeholder="Timeout seconds", id="media-image-timeout")
                 yield Input(value=str(image_media.get("max_output_bytes") or 52428800), placeholder="Maximum output bytes", id="media-image-max-bytes")
                 yield Input(value=str((image_media.get("defaults") or {}).get("size") or "1024x1024"), placeholder="Default size", id="media-image-default-size")
@@ -234,6 +239,7 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
                 yield Static(self._active_provider_text(), id="media-voice-active-provider", classes="hint")
                 yield Input(placeholder="Search compatible voice models", id="media-voice-search")
                 yield Select(self._media_model_options(voice_media, "gpt-4o-mini-tts", purpose="voice"), id="media-voice-model", allow_blank=False)
+                yield self._model_diagnostic("media-voice-model")
                 yield Input(value=str(voice_media.get("timeout_seconds") or 120), placeholder="Timeout seconds", id="media-voice-timeout")
                 yield Input(value=str(voice_media.get("max_output_bytes") or 52428800), placeholder="Maximum output bytes", id="media-voice-max-bytes")
                 yield Input(value=str((voice_media.get("defaults") or {}).get("voice") or "alloy"), placeholder="Default voice", id="media-voice-default")
@@ -245,6 +251,7 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
                 yield Static(self._active_provider_text(), id="media-video-active-provider", classes="hint")
                 yield Input(placeholder="Search compatible video models", id="media-video-search")
                 yield Select(self._media_model_options(video_media, "sora-2", purpose="video"), id="media-video-model", allow_blank=False)
+                yield self._model_diagnostic("media-video-model")
                 yield Input(value=str(video_media.get("timeout_seconds") or 600), placeholder="Timeout seconds", id="media-video-timeout")
                 yield Input(value=str(video_media.get("max_output_bytes") or 524288000), placeholder="Maximum output bytes", id="media-video-max-bytes")
                 yield Input(value="" if video_media.get("max_duration_seconds") is None else str(video_media.get("max_duration_seconds")), placeholder="Maximum duration seconds (optional)", id="media-video-max-duration")
@@ -256,9 +263,11 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
                 yield Static(self._active_provider_text(), id="live-active-provider", classes="hint")
                 yield Input(placeholder="Search compatible realtime models", id="live-model-search")
                 yield Select(self._media_model_options(live_config, "gpt-4o-realtime-preview", purpose="realtime", config_key="realtime_model"), id="live-model", allow_blank=False)
+                yield self._model_diagnostic("live-model")
                 yield Label("Realtime voice model (e.g. gpt-4o-realtime-preview, gpt-live)", classes="hint")
                 yield Input(placeholder="Search delegation model for code/tasks", id="live-delegation-model-search")
                 yield Select(self._media_model_options(live_config, "", purpose="agent", config_key="delegation_model", allow_none=True), id="live-delegation-model", allow_blank=True)
+                yield self._model_diagnostic("live-delegation-model")
                 yield Label("Delegation model for code/backend tasks (e.g. gpt-4o, o3, gpt-5.6-luna)", classes="hint")
                 yield Select(
                     [("Alloy", "alloy"), ("Ash", "ash"), ("Ballad", "ballad"),
@@ -285,11 +294,12 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
                 yield Static(self._active_provider_text(), id="media-transcription-active-provider", classes="hint")
                 yield Input(placeholder="Search compatible transcription models", id="media-transcription-search")
                 yield Select(self._media_model_options(transcription_media, "", purpose="transcription"), id="media-transcription-model", allow_blank=False)
+                yield self._model_diagnostic("media-transcription-model")
             with TabPane("Coding runtime", id="coding-runtime"):
                 yield Label("Coding backend", classes="section-title")
                 ce_val = values.get("coding_engine")
                 mode_from_ce = ce_val.get("mode") if isinstance(ce_val, dict) else None
-                raw_mode = str(values.get("MANA_CODING_BACKEND") or mode_from_ce or "codex").strip().lower()
+                raw_mode = str(values.get("MANA_CODING_BACKEND") or mode_from_ce or DEFAULT_CODING_BACKEND).strip().lower()
                 backend_val = "internal" if raw_mode == "internal" else "codex"
                 yield Select(
                     [
@@ -303,6 +313,15 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
                 yield Static(
                     "Select the active coding engine: Codex (External) or Internal (Mana-Agent Native with Programmatic Tool Calling).",
                     id="coding-backend-hint",
+                    classes="hint",
+                )
+                yield Label("Adaptive multi-agent", classes="section-title")
+                yield Switch(value=bool(values.get("MANA_ADAPTIVE_MULTI_AGENT_ENABLED")), id="adaptive-multi-agent")
+                yield Switch(value=bool(values.get("MANA_AGENT_CONSULTATION_ENABLED")), id="agent-consultation")
+                yield Switch(value=bool(values.get("MANA_AGENT_BROADCAST_ENABLED")), id="agent-broadcast")
+                yield Static(
+                    "Leave these off for the current default concurrency. Enable the 1/4/8 topology only after reviewing the operator runbook.",
+                    id="adaptive-multi-agent-hint",
                     classes="hint",
                 )
             with TabPane("Memory", id="memory"):
@@ -413,9 +432,101 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
         self._update_memory_fields()
 
     def on_tabbed_content_tab_activated(self, event: TabbedContent.TabActivated) -> None:
+        self._schedule_selected_model_discovery()
         if event.pane.id == "github" and not self._github_status_loaded:
             self._github_status_loaded = True
             self.run_worker(self._load_github_cli_status(), group="github-status")
+
+    @staticmethod
+    def _model_diagnostic(selector: str) -> Static:
+        widget = Static("", id=f"{selector}-diagnostic", markup=False, classes="status")
+        widget.display = False
+        return widget
+
+    def _schedule_selected_model_discovery(self) -> None:
+        if self._model_capability_timer is not None:
+            self._model_capability_timer.stop()
+        self._model_capability_generation += 1
+        self.workers.cancel_group(self, "selected-model-metadata")
+        tab = self.query_one(TabbedContent).active
+        if tab != "models" and tab not in _MEDIA_MODEL_SETTINGS:
+            return
+        generation = self._model_capability_generation
+
+        def start_discovery() -> None:
+            self.run_worker(self._discover_selected_models(tab, generation), group="selected-model-metadata", exclusive=True)
+
+        self._model_capability_timer = self.set_timer(0.15, start_discovery)
+
+    def _model_selection(self, tab: str) -> dict[str, SelectedModel]:
+        def value(selector: str) -> str:
+            return self._select_value(self.query_one(f"#{selector}", Select))
+
+        if tab in _MEDIA_MODEL_SETTINGS:
+            selector, required = _MEDIA_MODEL_SETTINGS[tab]
+            enabled = self.query_one(f"#{tab}-enabled", Switch).value
+            result = {selector: SelectedModel(value(selector), required if enabled else ())}
+            if tab == "live":
+                result["live-delegation-model"] = SelectedModel(value("live-delegation-model"), TEXT_REQUIREMENTS if enabled else ())
+            return result
+
+        coding = TOOL_REQUIREMENTS if value("coding-backend") == "internal" else ()
+        main = value("high-model")
+        selections = {
+            "high-model": SelectedModel(main, TEXT_REQUIREMENTS),
+            "coding-model": SelectedModel(value("coding-model") or main, coding),
+            "fast-model": SelectedModel(value("fast-model") or main, TOOL_REQUIREMENTS),
+        }
+        levels = {"MODEL_LEVEL_3_HIGH_REASONING", "MODEL_LEVEL_2_CODING", "MODEL_LEVEL_1_FAST_TOOL"}
+        for selector in _MODEL_ROLES:
+            selected = value(selector)
+            required = {"role-coding": coding, "role-tool": TOOL_REQUIREMENTS}.get(selector, TEXT_REQUIREMENTS)
+            selections[selector] = SelectedModel("" if selected in levels else selected, required)
+        return selections
+
+    async def _discover_selected_models(self, tab: str, generation: int) -> None:
+        provider = self._select_value(self.query_one("#provider-select", Select))
+        saved_key, saved_url = credentials_from_mapping(self.draft.original, provider=provider)
+        key = self.query_one("#provider-api-key", Input).value.strip() or self._provider_api_key(self.draft.values, provider)
+        url = self.query_one("#provider-base-url", Input).value.strip().rstrip("/") or PROVIDERS.get(provider).default_base_url
+        selections = self._model_selection(tab)
+        grouped: dict[str, dict[str, SelectedModel]] = {}
+        for role, selection in selections.items():
+            self.query_one(f"#{role}-diagnostic", Static).display = False
+            if not selection.model:
+                continue
+            target, model = (split_qualified_model_id(selection.model, default_provider=provider)
+                             if role in _MODEL_ROLES else (provider, selection.model))
+            grouped.setdefault(target, {})[role] = SelectedModel(model, selection.required)
+
+        semaphore = asyncio.Semaphore(2)
+
+        async def discover(target: str, assignments: dict[str, SelectedModel]):
+            if target != provider:
+                target_key, target_url = credentials_from_mapping(self.draft.original, provider=target)
+            else:
+                target_key, target_url = key, url
+                if key and (provider, key, url) not in {(provider, saved_key, saved_url), self._tested_model_connection}:
+                    return {"diagnostics": {role: "Test the connection in Provider to check this model’s required capabilities."
+                            for role, selection in assignments.items() if selection.required}, "refresh_at": None}
+            async with semaphore:
+                return await inspect_selected_models(self._model_discovery, provider=target, base_url=target_url,
+                    api_key=target_key, selections=assignments, force=self._force_model_refresh)
+
+        results = await asyncio.gather(*(discover(target, assignments) for target, assignments in grouped.items()))
+        if generation != self._model_capability_generation:
+            return
+        if results:
+            self._force_model_refresh = False
+        for result in results:
+            for role, message in result["diagnostics"].items():
+                widget = self.query_one(f"#{role}-diagnostic", Static)
+                widget.update(message)
+                widget.display = True
+        refresh_at = min((result["refresh_at"] for result in results if result["refresh_at"]), default=None)
+        if refresh_at:
+            delay = (datetime.fromisoformat(refresh_at) - datetime.now(timezone.utc)).total_seconds()
+            self._model_capability_timer = self.set_timer(max(1, delay), self._schedule_selected_model_discovery)
 
     async def _load_github_cli_status(self) -> None:
         status = await self._github_cli_status()
@@ -458,7 +569,7 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
 
     def _inference_model_options(self, models: list[Any], *, current: str = "") -> list[tuple[str, str]]:
         options = [("Select an inference model", "")]
-        options.extend((self._model_label(model), model.id) for model in models if model.available)
+        options.extend((model.id, model.id) for model in models if model.available)
         if current and current not in {value for _, value in options}:
             options.append((f"{current} · configured", current))
         return options
@@ -591,7 +702,7 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
             f"Web search        {search}\n"
             f"GitHub            {github}\n"
             f"Memory            {memory}"
-            f"\nCoding backend    {v.get('MANA_CODING_BACKEND') or 'codex'}"
+            f"\nCoding backend    {v.get('MANA_CODING_BACKEND') or DEFAULT_CODING_BACKEND}"
         )
 
     def _role_mapping_text(self) -> str:
@@ -640,8 +751,9 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
                 "MANA_MEMORY_PROVIDER": "mana" if str(self.query_one("#memory-mode", Select).value) == "internal" else str(self.query_one("#memory-provider", Select).value),
                 "MANA_MEMORY_FALLBACK_TO_INTERNAL": False,
                 "MANA_CODING_BACKEND": str(self.query_one("#coding-backend", Select).value),
-                "MANA_CODEX_ENABLED": True,
-                "MANA_INTERNAL_CODING_ENABLED": True,
+                "MANA_ADAPTIVE_MULTI_AGENT_ENABLED": bool(self.query_one("#adaptive-multi-agent", Switch).value),
+                "MANA_AGENT_CONSULTATION_ENABLED": bool(self.query_one("#agent-consultation", Switch).value),
+                "MANA_AGENT_BROADCAST_ENABLED": bool(self.query_one("#agent-broadcast", Switch).value),
                 "MEM0_ORG_ID": self.query_one("#mem0-org-id", Input).value.strip(),
                 "MEM0_PROJECT_ID": self.query_one("#mem0-project-id", Input).value.strip(),
                 "MEM0_BASE_URL": self.query_one("#mem0-base-url", Input).value.strip(),
@@ -789,88 +901,13 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
             fast=self._select_value(self.query_one("#fast-model", Select)),
         )
 
-    async def _capability_action(self, action: str) -> None:
-        import asyncio
-        import json
-        from mana_agent.llm.engine import create_model
-        from mana_agent.llm.capabilities import CapabilityFact
-        from mana_agent.llm.probes import run_capability_probe
-        from mana_agent.context_cost import ContextCostGovernor
-        from mana_agent.config.settings import Settings
-        from mana_agent.utils.redaction import redact_secrets
-        status = self.query_one("#capability-status", Static)
-        try:
-            self._collect()
-            provider = str(self.draft.values.get("MANA_AI_PROVIDER") or "")
-            model_id = self.query_one("#capability-model", Input).value.strip()
-            if not model_id:
-                raise ValueError("Enter the exact model ID for the selected provider")
-            engine = create_model(provider=provider, model=model_id,
-                api_key=self._provider_api_key(self.draft.values, provider),
-                base_url=self._provider_base_url(self.draft.values, provider))
-            engine.context_cost_governor = ContextCostGovernor(session_id="model-settings", mode="enforce", settings=Settings())
-            profile = engine.profile()
-            if action == "capability-save":
-                overrides = json.loads(self.query_one("#capability-overrides", Input).value)
-                if not isinstance(overrides, dict):
-                    raise ValueError("Overrides must be a JSON object of capability names and values")
-                allowed = {"tool_calling", "tool_choice", "reasoning", "reasoning_effort", "reasoning_policy", "thinking_control",
-                    "native_structured_output", "streaming", "tool_call_streaming", "parallel_tool_calls",
-                    "context_window", "max_output_tokens", "max_input_tokens", "input_text", "input_image",
-                    "input_audio", "input_video", "input_pdf", "output_text", "output_image", "output_audio",
-                    "output_video", "input_modalities", "output_modalities", "programmatic_tool_calling",
-                    "image_request_format", "image_flexible_dimensions", "image_quality_levels", "image_input_fidelity",
-                    "public_reasoning_summaries", "decisions_api", "batch", "batch_endpoints", "batch_completion_windows"}
-                unknown = {
-                    k for k in overrides
-                    if k not in allowed and not ("." in k and k.split(".", 1)[0] in allowed)
-                }
-                if unknown:
-                    raise ValueError("Unknown capability override name")
-                for value in overrides.values():
-                    if isinstance(value, dict):
-                        CapabilityFact.model_validate(value)
-                rows = list(self.draft.values.get("MANA_MODEL_CAPABILITY_OVERRIDES") or [])
-                rows = [row for row in rows if row.get("scope") != profile.configuration_fingerprint]
-                rows.append({"provider": provider, "model_id": engine.model, "endpoint": engine.base_url,
-                    "scope": profile.configuration_fingerprint, "capabilities": overrides})
-                self.draft.values["MANA_MODEL_CAPABILITY_OVERRIDES"] = rows
-                status.update("Overrides applied to draft. Save configuration to persist and activate them.")
-                return
-            if action == "capability-inspect":
-                status.update(json.dumps(redact_secrets(profile.model_dump(mode="json", exclude={"metadata"})), ensure_ascii=False, indent=2))
-                return
-            if action == "capability-refresh":
-                from mana_agent.llm.discovery import ModelDiscoveryService
-                await ModelDiscoveryService().discover(provider=engine.provider, base_url=engine.base_url, api_key=engine.api_key,
-                    default_headers=engine.headers, query_params=engine.query)
-                refreshed = engine.profile().model_dump(mode="json", exclude={"metadata"})
-                status.update(json.dumps(redact_secrets(refreshed), ensure_ascii=False, indent=2))
-                return
-            self._capability_cancel = asyncio.Event()
-            status.update("Running one bounded capability request; no tool implementation will execute")
-            result = await run_capability_probe(engine, str(self.query_one("#capability-name", Select).value),
-                user_initiated=True, consent=self.query_one("#capability-probe-consent", Switch).value,
-                effort=self.query_one("#capability-effort", Input).value.strip(),
-                tool_choice=str(self.query_one("#capability-choice-mode", Select).value), cancel=self._capability_cancel)
-            status.update(f"{result.capability}: {result.state.value} · {result.diagnostic}")
-        except asyncio.CancelledError:
-            status.update("Capability test cancelled. Its request will not be replayed.")
-            raise
-        except Exception as exc:
-            status.update(str(redact_secrets(f"Capability action failed: {exc}")))
-
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         button_id = event.button.id
-        if button_id == "capability-cancel":
-            if getattr(self, "_capability_cancel", None) is not None:
-                self._capability_cancel.set()
-            return
-        if button_id in {"capability-inspect", "capability-probe", "capability-save", "capability-refresh"}:
-            self.run_worker(self._capability_action(button_id), group="capabilities", exclusive=True)
-            return
         if button_id == "test-provider":
             self._collect()
+            provider = str(self.draft.values["MANA_AI_PROVIDER"])
+            api_key = self._provider_api_key(self.draft.values, provider)
+            base_url = self._provider_base_url(self.draft.values, provider)
             status = self.query_one("#provider-status", Static)
             status.update("Testing…")
 
@@ -888,9 +925,9 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
             try:
                 models = await self.run_worker(
                     lambda: capture_catalog_error(lambda: self.catalog_service.refresh(
-                        provider=str(self.draft.values["MANA_AI_PROVIDER"]),
-                        base_url=self._provider_base_url(self.draft.values, str(self.draft.values["MANA_AI_PROVIDER"])),
-                        api_key=self._provider_api_key(self.draft.values, str(self.draft.values["MANA_AI_PROVIDER"])),
+                        provider=provider,
+                        base_url=base_url,
+                        api_key=api_key,
                         timeout_seconds=int(self.draft.values.get("MANA_SEARCH_TIMEOUT_SECONDS") or 15),
                     )),
                     thread=True,
@@ -939,6 +976,8 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
 
             self._models = models
             self._provider_validated = True
+            self._tested_model_connection = (provider, api_key, base_url.rstrip("/"))
+            self._force_model_refresh = True
             text_models = filter_models(models, ModelPurpose.AGENT)
             embedding_models = filter_models(models, ModelPurpose.EMBEDDING)
             media_models = {
@@ -951,13 +990,9 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
             for selector in ("#high-model", "#coding-model", "#fast-model"):
                 widget = self.query_one(selector, Select)
                 current = str(widget.value) if widget.value != Select.BLANK else ""
-                options = [(self._model_label(item), item.id) for item in text_models]
-                if not options:
-                    options = [("No compatible models discovered", "")]
-                elif current and current not in {value for _, value in options}:
-                    options.append((f"{current} · manual", current))
+                options = self._inference_model_options(text_models, current=current)
                 widget.set_options(options)
-                widget.value = current if current in {value for _, value in options} else options[0][1]
+                widget.value = current
             for selector, compatible in media_models.items():
                 widget = self.query_one(selector, Select)
                 current = str(widget.value) if widget.value != Select.BLANK else ""
@@ -1009,6 +1044,9 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
             }[button_id]
             self.draft.remove_secret(key)
             event.button.label = "Credential will be removed"
+            if button_id == "remove-provider-secret":
+                self.query_one("#provider-api-key", Input).value = ""
+                self._schedule_selected_model_discovery()
             return
         if button_id == "test-search":
             self._collect()
@@ -1046,7 +1084,6 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
                 "overview",
                 "providers",
                 "models",
-                "model-capabilities",
                 "media-image",
                 "media-voice",
                 "media-video",
@@ -1133,7 +1170,8 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
             empty_options = [("Test provider to discover models", "")]
             descriptors = self.catalog_service.cached_or_maintained(provider=provider, base_url=base_url)
             text_models = filter_models(descriptors, ModelPurpose.AGENT)
-            text_options = empty_options + [(self._model_label(item), item.id) for item in text_models]
+            text_options = empty_options + [(item.id, item.id) for item in text_models]
+            self.query_one("#provider-api-key", Input).value = ""
             for selector in (
                 "#high-model",
                 "#coding-model",
@@ -1203,6 +1241,8 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
                     self.query_one(sid, Static).update(self._active_provider_text(provider))
                 except Exception:
                     pass
+        elif event.select.id in _MODEL_SETTINGS or event.select.id == "coding-backend":
+            self._schedule_selected_model_discovery()
         elif event.select.id == "search-provider":
             self._search_validated = False
         elif event.select.id == "github-source":
@@ -1210,6 +1250,10 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
         elif event.select.id in {"memory-mode", "memory-provider"}:
             self._memory_validated = str(self.query_one("#memory-mode", Select).value) == "internal"
             self._update_memory_fields()
+
+    def on_switch_changed(self, event: Switch.Changed) -> None:
+        if event.switch.id == f"{self.query_one(TabbedContent).active}-enabled":
+            self._schedule_selected_model_discovery()
 
     def on_input_changed(self, event: Input.Changed) -> None:
         media_search = {
@@ -1239,8 +1283,10 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
                 else options[0][1]
             )
             return
-        if event.input.id in {"provider-api-key", "provider-base-url"} and event.value:
-            self._provider_validated = False
+        if event.input.id in {"provider-api-key", "provider-base-url"}:
+            if event.value:
+                self._provider_validated = False
+            self._schedule_selected_model_discovery()
         elif event.input.id in {"search-api-key", "search-engine-id", "search-endpoint"} and event.value:
             self._search_validated = False
         elif event.input.id in {"github-token", "github-secret-ref"} and event.value:

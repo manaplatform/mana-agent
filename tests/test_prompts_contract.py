@@ -1,6 +1,9 @@
 from importlib import import_module
 
+from mana_agent.coding.prompts import INTERNAL_CODING_SYSTEM_INSTRUCTION
 from mana_agent.multi_agent.runtime import prompts
+from mana_agent.prompting.layers import MODEL_ACTION_AUTHORITY
+from mana_agent.prompting.mode_rules import render_mode_rules
 
 
 _REQUIRED_PROMPTS = [
@@ -42,7 +45,7 @@ def test_toolsmanager_prompt_mentions_parallel_independence_and_ordering() -> No
     assert "true blockers" in text
 
 
-def test_coding_prompts_enforce_noop_retry_flow() -> None:
+def test_coding_prompts_require_evidence_of_completion() -> None:
     system_text = str(getattr(prompts, "SYSTEM_PROMPT", "") or "").lower()
     recog_text = str(getattr(prompts, "CODING_AGENT_RECOGNITION_PROMPT", "") or "").lower()
     assert "no-op" in system_text
@@ -52,7 +55,7 @@ def test_coding_prompts_enforce_noop_retry_flow() -> None:
     assert "no-op" in recog_text
     assert "edit_file" in recog_text and "multi_edit_file" in recog_text
     assert "apply_patch" in recog_text and "create_file" in recog_text and "write_file" in recog_text and "delete_file" in recog_text
-    assert "execute the edit in the same turn" in recog_text
+    assert "report the observed changes" in recog_text
     assert "codex patch" in system_text
     assert "codex patch" in recog_text
     assert "old_start" not in system_text
@@ -66,3 +69,17 @@ def test_coding_language_tooling_prompt_covers_python_node_and_ignores() -> None
     assert "node_modules" in text
     assert "npm install" in text
     assert "npm test" in text
+
+
+def test_tool_prompts_leave_action_selection_to_the_model() -> None:
+    for instruction in (
+        INTERNAL_CODING_SYSTEM_INSTRUCTION, prompts.SYSTEM_PROMPT, prompts.ASK_AGENT_SYSTEM_PROMPT,
+        prompts.CONVERSATION_SYSTEM_PROMPT, prompts.BROWSER_AGENT_SYSTEM_PROMPT, prompts.TOOL_FIRST,
+        prompts.CODING_AGENT_RECOGNITION_PROMPT, prompts.HEAD_TOOLS_PLANNER_PROMPT,
+    ):
+        assert MODEL_ACTION_AUTHORITY in instruction
+    assert "Default investigation path" not in prompts.TOOL_FIRST
+    assert "Mutation priority" not in prompts.CODING_AGENT_RECOGNITION_PROMPT
+    assert "execute the edit in the same turn" not in prompts.CODING_AGENT_RECOGNITION_PROMPT
+    assert "Mutation-only mode" not in prompts.TOOLSMANAGER_PROMPT
+    assert "record the internal plan" not in render_mode_rules("auto")

@@ -4,11 +4,96 @@
 
 After the gateway validates an AUTO or DEBUG decision, realtime Internal
 Coding receives one Coding-lane assignment. The native loop chooses its tools
-from the authority of that assignment. It can read, edit, run a diagnostic,
+from the authority of that assignment. When adaptive multi-agent execution is
+enabled and Main names independent assignments, the same owner can run up to
+four Coding slots. Consultation and Tools-model analysis remain optional
+model selections. It can read, edit, run a diagnostic,
 or verify immediately. TaskBoard retains progress and tool receipts, and the
 Execution Supervisor fences the attempt and confirms completion. Explicit PLAN
 retains its exact-revision approval boundary. External Codex, explicit Batch,
 and existing staged tasks keep their staged execution contracts.
+
+### Main review
+
+In realtime Internal AUTO and DEBUG, Main reviews the validated mission on a
+background worker and publishes `review.requested` and `review.decided` on the
+broadcast hub. The Coder starts ordinary work without waiting for that mission
+decision. The Main role uses its configured model assignment and makes a
+separate decision even when both roles use the same model. The Coder chooses
+tools and implementation details. ToolRunner validates and executes authorized
+calls and records their results.
+
+Main reviews settled stalls, extended inspection after current source is
+available, sensitive tool proposals, and proposed completion. Stall review also
+runs in the background; the Coder consumes the settled decision from broadcast
+at the next loop boundary. Ordinary tool calls proceed without a supervisory
+model round trip. Review covers destructive file operations, Git writes,
+external effects, and unclassified commands before dispatch. Those sensitive
+actions and completion proposals still wait for their own Main decision before
+the gated step. The existing authorization and exact human approval still
+govern execution. An approved action resumes through its original scoped
+receipt. When adaptive multi-agent execution is enabled, the assignment waits
+for the background mission decision before dispatching independent Coding
+slots.
+
+Main receives the task goal, recent operation outcomes, source versions,
+and check receipts. It can ask the Coder to continue or replan, request
+material user input, report a blocker, or accept a completion proposal.
+Main can return a completion proposal to the same Coder with a correlated
+tool result. The gateway independently verifies current source and acceptance
+receipts before recording success. Help and version commands do not qualify
+as acceptance receipts.
+
+Review decisions record the Main model, parent and child attempts, and the
+observed state on the existing task. Mission and stall reviews may settle after
+the Coder has continued; sensitive-action and completion reviews still fence
+the checkout they observed. If a required review fails or the checkout or task
+changes during a gated review, the assignment retains its settled checkpoint.
+Resume it in the owning chat after the reported condition is resolved.
+
+Each review point uses its own decision contract. Mission, sensitive-action,
+and completion reviews use `CodingReviewDecision`. Stall reviews use
+`StallReviewDecision` and the START_EDIT, CHECK_ONE_FACT, or BLOCKED
+directive. Mission instructions do not ask for stall fields. Native Main
+mission and stall reviews may use one bounded schema repair. An invalid
+decision still fails closed and names the rejected schema fields.
+
+### Implementation readiness and stalled inspection
+
+Realtime Internal AUTO and DEBUG give the Coder a compact observation of
+current exact source ranges, recent diagnostics, applied changes, and pending
+verification. Scoped direct, batch, compound, and retained reads can establish
+exact coverage with current revision and line-range proof. Search previews and
+evidence excerpts still inform investigation. A change to the source, checkout,
+scope, or objective can invalidate prior readiness. Utility rankings are
+independent of this observation. ToolRunner still validates each selection and
+its authority.
+
+New information can help the model while the assignment is still waiting for
+an edit, a useful diagnostic, or an acceptance result. The runtime tracks
+those outcomes separately and counts a parallel result group as one settled
+model decision. During a persistent stall, the Coder sees the located targets,
+current source and checks, and the results of recent ineffective strategies.
+The existing Main review receives the first escalation for that episode.
+The Coder keeps its authorized tools and can return to investigation when a
+missing fact would affect its decision. Read-only and explicit PLAN workflows
+keep their own progress contracts.
+
+The timing record distinguishes the Coder's edit selection, a successful
+mutation, and verified completion. Provider activity measures request wait and
+provider-context preparation separately. Coding telemetry also records local
+context preparation, evidence processing, retained range reuse, and recovery
+processing. Main mission and reviews have their own request and timing records.
+[Offline replay and regression commands](regressions/unified-adaptive-coding.md#offline-replay-of-implementation-readiness-and-recovery)
+
+### Checkpoints and verification
+
+Automatic coding recovery selects checkpoints from the current chat. To
+recover a coding workflow after restarting the terminal, open its owning
+chat using `mana-agent chat --root-dir <checkout> --session <session-id>`.
+When its saved state permits operator recovery, use `/task resume <task-id>`
+in that chat. Session ownership is checked before requeueing the task or
+acquiring a lease.
 
 `verify_coding_change` runs selected arguments in the assigned checkout for
 realtime write tasks. Read-only verification uses the isolated Docker verifier.
@@ -25,7 +110,8 @@ require source-backed runtime reachability and existing integration verification
 
 Realtime Internal coding can choose scoped reads, batch reads, text or
 symbol searches, top-level listings, Git observations, edits, and diagnostics
-from the assignment's registered tools. `evidence_need` is optional context.
+from the assignment's registered tools. Inspection uses the tool's registered
+arguments in normal execution and recovery.
 Read a known file or line range directly. When the location is unknown, search
 by filename, symbol, or text using literal repository-relative paths or targeted
 globs. The model can choose any currently offered action after a result. A Git
@@ -59,12 +145,19 @@ Equivalent searches within the same source state are stopped before a
 second command launches. A write or detected checkout drift allows a new
 search. An executed, complete, goal-relevant empty search can narrow an
 investigation within its selected scope. Repeating the same negative search
-adds no evidence. Coding can report a concrete blocker if recovery runs out.
+adds no evidence. Coding can report a concrete blocker when it cannot continue.
 
-The Evidence Board retains bounded observed match locations and provenance.
-When coding memory is enabled, the adaptive attempt mirrors supported search
-observations using their evidence references. Read or cite current source
-when verifying a finding.
+Scoped tool receipts retain bounded match locations and provenance. Read or
+cite current source when verifying a finding.
+
+In realtime AUTO and DEBUG write assignments, the model chooses between
+available reads, searches, edits, diagnostics, verification, and compound
+investigation on each turn. Source coverage informs that choice. Each tool
+admission checks its arguments and the assignment's authority. Compound
+investigation validates the literal scope of every nested operation and
+uses direct calling. The same choice applies with utility scoring disabled
+and when other tools can be called from a hosted program. Explicit
+investigation and read-only PLAN use their existing paths.
 
 ### Progress, recovery, and resources
 
@@ -82,14 +175,53 @@ changes can accompany the same failure. A mutation can advance implementation
 while independent verification remains outstanding.
 
 The configured no-progress threshold counts consecutive groups with
-corroborated ineffective results. The model receives a bounded recovery
-window with the retained observations and guidance. Useful new evidence
-clears that window. Pending approvals, timeouts, mismatched environments, and
-inconclusive results leave the execution and budget authorities in charge.
-Exhausting recovery leaves the typed result available for a verified outcome
-or a concrete blocker. A blocked result in supervised realtime Coding names
-the kind of work obstacle. Accounting and provider admission report their own
-failures. [Scoring, regression fixtures, and rollout evidence](evals/p0-e1.md)
+corroborated ineffective results. It requests another model decision while
+the tools remain available within their existing scope.
+
+The runtime returns observations and the registered tool definitions. The
+model chooses every next action, including whether to measure existing
+behavior, investigate a hypothesis, or edit. A baseline result states the
+criterion it exercised. Settled source ranges, source versions, diagnostics,
+and verification receipts are kept in the assignment's Working Context and
+checkpoint. The model can retrieve the corresponding scoped artifacts.
+Checkout and source changes invalidate stale observations. Progress counts
+are runtime measurements. The evidence for a decision comes from the actual
+positions, contents, changes, and check results retained for the task.
+
+A call missing the required search scope receives a correction before dispatch.
+Independent valid calls can run in the same group. A call whose
+`depends_on` prerequisite was rejected receives a dependency failure, and
+`after` treats rejection as a settled outcome. All calls retain their
+original result IDs.
+
+Reading a covered range in the same revision reuses the scoped source and its
+provenance without earning progress credit. Source identity is independent of
+the tool that first observed it, so `read_file`, `read_symbol`, batch reads,
+investigation, retained artifacts and authorized shell inspection share the
+same current coverage when authorization, worktree and revision match. The
+bounded assignment cache keeps version-checked source past the ordinary
+operation-cache TTL. If compression omitted retained text, the runtime
+restores the minimum relevant authorized ranges before the next model
+request. `context_read_artifact` remains available for explicit historical or
+selector-based recovery. Continued inspection
+and passing baselines leave recovery active. A meaningful diagnostic or settled change
+clears the episode. The selected edit or check uses its existing authority
+checks, and completion requires qualifying acceptance evidence on the final
+revision. Pending approvals and settled receipts stay attached to their
+original call IDs on resume. Staged workflows retain their bounded recovery
+policy.
+
+`repo_batch_search` and `batch_search_files` put each query, scope, and
+optional `context` from 0 through 10 inside an item of `patterns`. Provider
+corrections give this shape and the range when a batch call is malformed.
+[Scoring, regression fixtures, and rollout evidence](evals/p0-e1.md)
+
+The realtime Internal coding coordinator and its child omit the default
+assignment deadline. Explicit deadlines and deadlines inherited from another
+active workflow still apply. Supervisor leases, cancellation, provider
+requests, individual operation limits, and independent verification retain
+their existing controls. An eligible stopped realtime task can adopt the new
+policy during a same-task resume after normal receipt and checkpoint checks.
 
 Failures include stable tool error codes and recovery guidance. A correction
 is keyed to the normalized operation and relevant observed source version.
@@ -100,7 +232,8 @@ supervisor continues to own reconciliation of uncertain side effects.
 Structured inspection tools remain available after a shell selection fails.
 For advanced `rg` or `grep` use direct `argv` with `-e` and name the source
 files after `--`. The command policy and exact approval flow still apply.
-Invalid tool groups dispatch nothing. A connection failure before provider
+Malformed provider replies, invalid dependencies, and authorization failures
+reject the group before dispatch. A connection failure before provider
 acceptance can retry once. When the native context governor rejects the request
 for window capacity, the loop can compact large, unaccepted source results
 with their evidence references and retry once. The provider-accepted prefix
@@ -162,10 +295,17 @@ reads from budget-truncated ranges, returns the actual line boundaries and
 file hash, and provides the next line when needed. Files beyond the
 2,000,000-byte source-provenance limit require a narrower artifact or search.
 
-The Repository Evidence Board saves source-backed observations as tools return
-and checks their hashes before reuse. Duplicate observations reference existing
-results, and invalid references return a correction diagnostic. On recovery,
-the supervisor resumes the saved Coding assignment when action receipts reconcile.
+Native Coding maintains file summaries under
+`~/.mana/repository/<repo-id>/evidence/`. Evidence maintenance uses the
+authorized read or mutation snapshot. A matching verified revision returns
+the current record through a read-only lookup. A settled mutation refreshes
+its record, and a later external change invalidates that revision. Current
+summaries are filtered to relevant authorized files.
+
+Exact source is retained in ToolRunner artifacts. Reuse checks the task,
+session, repository, checkout, range, and live digest. Historical Evidence
+Board links remain readable. On recovery, the supervisor resumes the saved
+Coding assignment when action receipts reconcile.
 If a previously observed source file changes between tools or during a model
 request, Coding retains the completed operations, marks stale reads, and asks
 the model to select its next action from the current workspace. It discards a
@@ -180,11 +320,21 @@ from this comparison. Tracked files and explicit file edits remain in scope.
 Coding Activity labels reads, searches, edits, diagnostics, checks, and review
 in one stream. See the [workspace drift regression](regressions/unified-adaptive-coding.md#workspace-changes-after-a-tool-receipt).
 
+Coding telemetry records evidence lookup and refresh time, file reuse, avoided
+reads, investigations, model requests before the first edit selection, and
+timing for the first edit selection and successful mutation. The existing
+model, tool, and verification events measure their own work.
+
 ### Part 1 verification and follow-on compatibility
 
 The realtime regression fixtures cover direct editing, repair after failed
 verification, scoped recovery, operation identity, accounting, cancellation,
 approval replay, provider continuation, and stale source.
+
+The realtime recovery cases pass the previous no-progress cutoff and cross the
+default assignment duration before selecting an edit and reaching verified
+completion. Other fixtures cover older checkpoints, explicit expiry, and the
+leases and operation receipts used during a resume.
 
 ```bash
 venv/bin/python -m pytest -q tests/coding/test_adaptive_progress.py tests/test_internal_coding_engine_workflow.py tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_checkpoint_resume_invariants.py tests/llm/test_engine.py tests/llm/test_providers.py
@@ -366,7 +516,7 @@ When a model response returns multiple tool calls within a single turn, the engi
 ### Batch Filesystem Layer
 
 High-throughput batch tools allow models to perform multiple operations in a single tool call:
-- `batch_read_files`: Concurrently reads multiple repository files with per-file SHA-256 hashes, line range slicing, and size caps.
+- `batch_read_files`: Concurrently reads multiple repository files with per-file SHA-256 hashes, line range slicing, and size caps. `files` must contain at least one path or range object.
 - `batch_write_files`: Staged atomic writes into temporary files with optimistic concurrency check (`expected_sha256`) and transactional rollback on partial failure.
 - `batch_apply_patches`: Multi-file Codex patch application with dry-run validation pass and rollback support.
 - `batch_search_files`: Scoped regex or literal searches with per-query results and one shared deadline.

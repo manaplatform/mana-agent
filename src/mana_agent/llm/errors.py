@@ -16,6 +16,13 @@ class InferenceError(RuntimeError):
 class CapabilityError(InferenceError):
     pass
 
+
+class ProviderContextDeficit(CapabilityError):
+    """A provider rejected the request containing only mandatory context."""
+
+    def __init__(self) -> None:
+        super().__init__("context_limit_deficit: Mandatory context cannot fit the selected provider's capacity.")
+
 class InvalidResponseError(InferenceError):
     def __init__(self, message: str, *, public_detail: str = "", reason_code: str = ""):
         super().__init__(message)
@@ -45,7 +52,7 @@ def describe_decision_validation(error: ValidationError, schema: dict[str, Any])
                 collect(value)
 
     collect(schema)
-    errors = error.errors(include_input=False, include_context=False, include_url=False)
+    errors = error.errors(include_input=False, include_context=True, include_url=False)
     inspection_requests = ("decision", "inspect", "requests")
     invalid_inspection_item = any(issue["loc"][:3] == inspection_requests and len(issue["loc"]) > 3
                                   for issue in errors)
@@ -61,12 +68,14 @@ def describe_decision_validation(error: ValidationError, schema: dict[str, Any])
             if invalid_inspection_item:
                 continue
             message = "Include at least one inspection request or select another allowed action."
-        elif code.startswith(("mode_", "source_citation_", "coding_result_", "runtime_wiring_")) or code in {
+        elif code.startswith(("mode_", "source_citation_", "coding_result_", "runtime_wiring_", "main_review_")) or code in {
             "entry_route_media_request", "media_operation_input",
         }:
             message = issue["msg"]
         elif code in {"union_tag_invalid", "union_tag_not_found"}:
             message = "Select an action or tool declared in the schema."
+        elif code == "string_too_long" and type(limit := issue.get("ctx", {}).get("max_length")) is int:
+            message = f"string too long (maximum {limit} characters)"
         else:
             message = code.replace("_", " ")
         issues.append(f"{path or 'decision'}: {message}")
@@ -102,6 +111,8 @@ _REQUEST_VALIDATION_CODES = frozenset({
     "context_length_exceeded", "invalid_function_parameters", "invalid_json", "invalid_parameter",
     "invalid_schema", "invalid_type", "invalid_value", "missing_required_parameter", "unknown_parameter",
     "unsupported_feature", "unsupported_parameter", "unsupported_value",
+    "invalid_request_error", "invalid_prompt", "invalid_tool_call", "invalid_encrypted_content",
+    "invalid_previous_response_id", "missing_tool_output", "invalid_tool_output",
 })
 
 
@@ -129,13 +140,24 @@ def classify_sdk_http_failure(
     details = []
     if status in {400, 422}:
         body = getattr(exc, "body", None)
+        if not isinstance(body, dict):
+            response = getattr(exc, "response", None)
+            try:
+                if response is not None and len(response.content) <= 8192:
+                    body = response.json()
+            except (AttributeError, RuntimeError, ValueError):
+                pass
         error = body.get("error", body) if isinstance(body, dict) else None
-        if isinstance(error, dict):
-            code = error.get("code")
+        if isinstance(error, dict) or getattr(exc, "code", None) or getattr(exc, "param", None):
+            error = error if isinstance(error, dict) else {}
+            code = error.get("code") or getattr(exc, "code", None)
             if isinstance(code, str) and code in _REQUEST_VALIDATION_CODES:
                 details.append(f"Provider code {code}.")
+                if code == "context_length_exceeded":
+                    failure = replace(failure, error_code=code)
             parameter = protocol_field(
-                error.get("param"), r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+|\[[0-9]+\])*",
+                error.get("param") or getattr(exc, "param", None),
+                r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+|\[[0-9]+\])*",
             )
             if parameter:
                 details.append(f"Parameter {parameter}.")

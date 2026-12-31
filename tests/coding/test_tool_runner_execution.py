@@ -171,6 +171,395 @@ def supervised_tools(tmp_path, monkeypatch):
     return root, supervisor, parent, start_task(parent.task_id)
 
 
+@pytest.mark.parametrize("case", ["allowed", "paged", "fragmented", "truncated", "changed",
+                                 "denied", "foreign", "joined", "revoked_join", "joined_journal", "joined_symbol",
+                                 "joined_retired"])
+def test_durable_native_job_and_scoped_sibling_observation(supervised_tools, monkeypatch, case):
+    from mana_agent.coding.runtime_observations import NativeObservationInbox
+    from mana_agent.multi_agent.communication.broadcast import BroadcastScope, hub_for
+    from mana_agent.multi_agent.taskboard.taskboard import TaskBoard
+    from mana_agent.repository_evidence.service import EvidenceConflict
+    from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+    root, supervisor, parent, producer = supervised_tools
+    board = TaskBoard(root)
+    registry = producer.execution_registry
+    owner = registry.find_by_role(AgentRole.CODING)
+    recipient = registry.create_subagent(AgentRole.CODING, owner.parent_agent_id, list(owner.capabilities))
+    board.create_task(task_id=parent.task_id, title="Mission", owner_agent_id=owner.agent_id)
+    board.create_child_task(parent.task_id, task_id=producer.task_id, title="Producer", owner_agent_id=owner.agent_id)
+    receiver_task = supervisor.create_task(parent_task_id=parent.task_id, workspace_path=root)
+    supervisor.queue(receiver_task.task_id)
+    claimed, lease = supervisor.acquire_lease(receiver_task.task_id, owner=recipient.agent_id)
+    supervisor.start(receiver_task.task_id, attempt_id=claimed.attempt_id, lease_token=lease)
+    board.create_child_task(parent.task_id, task_id=receiver_task.task_id, title="Receiver",
+                            owner_agent_id=recipient.agent_id)
+    hub = hub_for(root, db=board.store.db)
+    store = ToolQueueStore(board.store.db)
+    common = {"taskboard": board, "repository_id": board.store.repository_id, "broadcast_hub": hub}
+    producer = replace(producer, **common)
+    receiver = replace(producer, task_id=receiver_task.task_id, attempt_id=claimed.attempt_id,
+                       attempt_generation=claimed.attempt_generation, lease_token=lease,
+                       root_task_id="unrelated" if case == "foreign" else parent.root_task_id)
+
+    def dispatcher_for(context, agent):
+        dispatcher = ToolExecutionDispatcher(repo_root=root, task_id=context.task_id)
+        dispatcher.bind_runtime(registry=registry, actor_id=agent.agent_id, task_id=context.task_id, taskboard=board)
+        return dispatcher
+
+    marker = "UNIQUE_NATIVE_BROADCAST_OBSERVATION"
+    (root / "app.py").write_text(f"VALUE = '{marker}'\n")
+    if case in {"fragmented", "truncated"}:
+        from mana_agent.multi_agent.agents.tool_runner_agent import RunningOperation
+
+        retain = RunningOperation.retain
+
+        def retain_result(operation, channel, data):
+            if channel != "result":
+                return retain(operation, channel, data)
+            retain(operation, channel, data[:64])
+            if case == "fragmented":
+                retain(operation, channel, data[64:])
+            else:
+                operation.omitted_bytes += len(data[64:].encode())
+                operation.trace_complete = False
+
+        monkeypatch.setattr(RunningOperation, "retain", retain_result)
+    if case in {"joined", "revoked_join", "joined_journal", "joined_symbol", "joined_retired"}:
+        from mana_agent.coding.scheduler import NativeToolWorkers
+        from mana_agent.tool_runtime.gateway import schedule_admitted
+
+        workers = NativeToolWorkers(2)
+        follower_workers = NativeToolWorkers(2) if case == "joined_journal" else workers
+        started, release = threading.Event(), threading.Event()
+        physical = []
+        name = "read_symbol" if case == "joined_symbol" else "read_file"
+        arguments = {"path": "app.py", **({"symbol": "VALUE"} if case == "joined_symbol" else {})}
+
+        def source(args):
+            physical.append(args["path"])
+            started.set()
+            assert release.wait(5)
+            return {"ok": True, "content": (root / args["path"]).read_text()}
+
+        def submit(context, actor, call_id):
+            with activity_scope(context):
+                runner = dispatcher_for(context, actor).runner
+                if case == "revoked_join" and call_id == "consumer-read":
+                    consume = runner.consume_joined_read
+
+                    def revoke_before_read(request, producer_key, **options):
+                        board.update_task(producer.task_id, owner_agent_id=recipient.agent_id)
+                        return consume(request, producer_key, **options)
+
+                    monkeypatch.setattr(runner, "consume_joined_read", revoke_before_read)
+                return schedule_admitted(
+                    workers if call_id == "producer-read" else follower_workers, runner, name, arguments, source,
+                    call_id=call_id, decision_id=call_id, defer=True, read_output_bytes=16000,
+                )
+
+        try:
+            first = submit(producer, owner, "producer-read")
+            assert started.wait(5)
+            second = submit(receiver, recipient, "consumer-read")
+            assert workers.status()["active"] == 1
+            if follower_workers is not workers:
+                assert follower_workers.status()["active"] == 0
+                assert not second.done()
+            assert follower_workers.submit(lambda: "free").result(timeout=5) == "free"
+            if case == "joined_retired":
+                supervisor.cancel_attempt(producer.task_id, attempt_id=producer.attempt_id, reason="Retire test owner")
+            release.set()
+            if case == "joined_retired":
+                from mana_agent.execution_supervisor.errors import StaleLeaseError
+
+                with pytest.raises(StaleLeaseError):
+                    first.result(timeout=5)
+            else:
+                assert first.result(timeout=5).status == "success"
+            reply = second.result(timeout=5)
+            assert reply.tool_call_id == "consumer-read"
+            receipt, = store.operation_receipts(receiver.task_id)
+            if case == "joined_retired":
+                assert physical == ["app.py", "app.py"]
+                assert reply.status == "success" and marker in reply.result["content"]
+                assert "joined_producer" not in receipt
+                assert receipt["replaced_producer"].endswith(":producer-read")
+                assert store.shared_read_status(
+                    f"{producer.task_id}:{producer.attempt_generation}:producer-read",
+                    root_task_id=parent.root_task_id,
+                ) == (producer.task_id, "expired", producer.attempt_generation)
+                return
+            assert physical == ["app.py"]
+            assert receipt["joined_producer"].endswith(":producer-read")
+            if case != "revoked_join":
+                assert reply.result["joined_inflight"] and marker in reply.result["content"]
+                assert receipt["joined_inflight"]
+            else:
+                assert reply.result["error_code"] == "SHARED_READ_UNAVAILABLE"
+        finally:
+            release.set()
+            workers.shutdown()
+            if follower_workers is not workers:
+                follower_workers.shutdown()
+        return
+    with activity_scope(producer):
+        dispatcher = dispatcher_for(producer, owner)
+        runner = dispatcher.runner
+        request = runner.request("repo_search", {"query": "VALUE", "paths": ["app.py"]},
+                                 call_id="fast", decision_id="model-fast")
+        key = runner.submit_job(request)
+        events = hub.snapshot(BroadcastScope(hub.workspace_id, parent.root_task_id))["events"]
+        assert [row["event_type"] for row in events if row.get("job_id") == key] == ["job.ready"]
+        forged = request.model_copy(update={"agent_id": "other-worker"})
+        with pytest.raises(EvidenceConflict):
+            store.claim_operation(forged, broadcast_hub=hub)
+        result = runner.execute(request, lambda args: dispatcher._execute_builtin_tool("repo_search", args), queued=True)
+        assert result.result["matches"][0]["text"].find(marker) >= 0
+        if case != "truncated":
+            reference = result.result["consultation_evidence_ref"]
+            assert runner.consultation_source_is_current(reference)
+    recorded = [row for row in hub.snapshot(BroadcastScope(hub.workspace_id, parent.root_task_id))["events"]
+                if row.get("job_id") == key]
+    assert [row["event_type"] for row in recorded] == ["job.ready", "job.claimed", "job.running", "tool.settled"]
+    result_id = recorded[-1]["event_id"]
+    if case in {"paged", "fragmented", "truncated"}:
+        monkeypatch.setattr("mana_agent.coding.runtime_observations.INLINE_SOURCE_BYTES", 128)
+    if case == "changed":
+        (root / "app.py").write_text("VALUE = 'updated'\n")
+    with activity_scope(receiver):
+        dispatcher = dispatcher_for(receiver, recipient)
+        if case == "denied":
+            dispatcher.allowed_tools = frozenset({"read_file"})
+        inbox = NativeObservationInbox(dispatcher, receiver)
+        try:
+            observations = list(inbox.drain())
+            assert not list(inbox.drain())
+            if case in {"paged", "fragmented", "truncated"}:
+                observation, = observations
+                assert observation["page_available"] and "result" not in observation
+                assert observation["complete_result_retained"] is (case != "truncated")
+                chunks = []
+                offset = 0
+                while offset is not None:
+                    page = inbox.read_page(result_id, offset=offset, limit=128)
+                    assert page["ok"] and len(page["result_page"]) <= 128
+                    chunks.append(page["result_page"])
+                    offset = page["next_offset"]
+                if case == "truncated":
+                    assert not page["complete_result_retained"] and page["total_characters"] is None
+                    assert sum(map(len, chunks)) == 64
+                else:
+                    assert marker in json.loads("".join(chunks))["matches"][0]["text"]
+            elif case != "allowed":
+                assert inbox.read_page(result_id, offset=0, limit=128)["error_code"] == "OBSERVATION_PAGE_UNAVAILABLE"
+        finally:
+            inbox.close()
+    if case == "allowed":
+        observation, = observations
+        assert marker in observation["result"]["matches"][0]["text"]
+        assert observation["producer_task_id"] == producer.task_id
+    elif case not in {"paged", "fragmented", "truncated"}:
+        assert observations == []
+    if case == "changed":
+        with activity_scope(producer):
+            assert not runner.consultation_source_is_current(reference)
+
+
+@pytest.mark.parametrize("change_finished_source", [False, True])
+@pytest.mark.parametrize("started_shared_read", [False, True])
+def test_native_restart_restores_settled_read_and_requeues_unstarted_read(
+        supervised_tools, monkeypatch, change_finished_source, started_shared_read):
+    from datetime import timedelta
+    from mana_agent.coding.native_recovery import dispatch_checkpoint, restore_pending_tools
+    from mana_agent.execution_supervisor.models import RecoveryAction, RecoveryDecision, RetryCategory
+    from mana_agent.llm.messages import AssistantMessage, UserMessage
+    from mana_agent.multi_agent.communication.broadcast import hub_for
+    from mana_agent.multi_agent.taskboard.taskboard import TaskBoard
+    from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+    root, supervisor, parent, old = supervised_tools
+    board = TaskBoard(root)
+    owner = old.execution_registry.find_by_role(AgentRole.CODING)
+    board.create_task(task_id=parent.task_id, title="Mission", owner_agent_id=owner.agent_id)
+    board.create_child_task(parent.task_id, task_id=old.task_id, title="Read sources", owner_agent_id=owner.agent_id)
+    (root / "pending.py").write_text("pending source\n")
+    hub = hub_for(root, db=board.store.db)
+    old = replace(old, taskboard=board, repository_id=board.store.repository_id, broadcast_hub=hub)
+    calls = [
+        {"id": "finished", "name": "read_file", "args": {"path": "app.py"}},
+        {"id": "pending", "name": "read_file", "args": {"path": "pending.py"}},
+    ]
+    history = [UserMessage("Read the two paths."), AssistantMessage(content="", tool_calls=calls)]
+    with activity_scope(old):
+        dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=root, task_id=old.task_id)
+        runner = dispatcher.runner
+        manifest = dispatch_checkpoint(runner, calls, None)
+        first = runner.request("read_file", calls[0]["args"], call_id="finished", decision_id="finished")
+        second = runner.request("read_file", calls[1]["args"], call_id="pending", decision_id="pending")
+        runner.submit_job(first)
+        if started_shared_read:
+            store = ToolQueueStore(board.store.db)
+            runner.admit_job(second, read_key="shared-source-fixture")
+            with old.publication():
+                store.claim_operation(second, broadcast_hub=hub)
+                store.begin_operation(second, queued=True, broadcast_hub=hub)
+        else:
+            runner.submit_job(second)
+        runner.execute(first, lambda args: dispatcher._execute_builtin_tool("read_file", args), queued=True)
+
+    if change_finished_source:
+        (root / "app.py").write_text("current version\n")
+    supervisor.transition(old.task_id, ExecutionState.FAILED, reason="Offline fixture lost the worker")
+    retry = supervisor.retry(old.task_id, RecoveryDecision(
+        decision_id="recover-tools", task_id=old.task_id, action=RecoveryAction.RETRY,
+        retry_category=RetryCategory.LEASE_LOSS, reason="Recover the authorized turn", same_task_retry_authorized=True,
+        safe_to_continue=True,
+    ))
+    monkeypatch.setattr(supervisor, "clock", lambda: retry.retry_not_before + timedelta(seconds=1))
+    supervisor.release_retry(old.task_id)
+    new, token = supervisor.acquire_lease(old.task_id, owner=owner.agent_id)
+    supervisor.start(old.task_id, attempt_id=new.attempt_id, lease_token=token)
+    resumed = replace(old, attempt_id=new.attempt_id, attempt_generation=new.attempt_generation, lease_token=token)
+    executed = []
+    execute = ToolExecutionDispatcher._execute_builtin_tool
+
+    def observe(self, name, args):
+        executed.append(args.get("path"))
+        return execute(self, name, args)
+
+    monkeypatch.setattr(ToolExecutionDispatcher, "_execute_builtin_tool", observe)
+    with activity_scope(resumed):
+        dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=root, task_id=old.task_id)
+        messages, operations = restore_pending_tools(dispatcher, {
+            "native_pending_calls": ["finished", "pending"], "native_dispatch": manifest,
+        }, history)
+    assert executed == ([] if started_shared_read else ["pending.py"])
+    assert [m.tool_call_id for m in messages[-2:]] == ["finished", "pending"]
+    restored, resumed_result = (json.loads(m.content) for m in messages[-2:])
+    assert restored["recovered_receipt"] and restored["execution"]["attempt_id"] == old.attempt_id
+    assert restored.get("content") == (None if change_finished_source else "original\n")
+    if started_shared_read:
+        assert resumed_result["error_code"] == "INTERRUPTED_READ"
+    else:
+        assert resumed_result["content"] == "pending source\n"
+    assert [row["call_id"] for row in operations] == ["finished", "pending"]
+    retired = ToolQueueStore(board.store.db).recovery_operation(
+        old.task_id, "pending", first_generation=old.attempt_generation, current_generation=new.attempt_generation,
+    )
+    assert retired["status"] == "expired"
+    if started_shared_read:
+        from mana_agent.repository_evidence.service import EvidenceConflict
+
+        with pytest.raises(EvidenceConflict):
+            store.begin_operation(second, queued=True, broadcast_hub=hub)
+        with activity_scope(resumed):
+            next_read = dispatcher.runner.request("read_file", calls[1]["args"], call_id="new", decision_id="new")
+            _, producer = dispatcher.runner.admit_job(next_read, read_key="shared-source-fixture")
+            assert not producer
+            dispatcher.runner.abandon_job(next_read)
+
+
+@pytest.mark.parametrize("change_source", [False, True])
+def test_finalize_streamed_read_executes_once_before_provider_turn_settles(supervised_tools, monkeypatch, change_source):
+    from mana_agent.coding.native_stream import NativeStreamRead
+    from mana_agent.coding.programmatic import ProgrammaticExecutionSession
+    from mana_agent.coding.scheduler import NativeToolWorkers
+    from mana_agent.llm.messages import ToolCall
+    from mana_agent.multi_agent.taskboard.taskboard import TaskBoard
+
+    root, _, parent, child = supervised_tools
+    board = TaskBoard(root)
+    owner = child.execution_registry.find_by_role(AgentRole.CODING)
+    board.create_task(task_id=parent.task_id, title="Mission", owner_agent_id=owner.agent_id)
+    board.create_child_task(parent.task_id, task_id=child.task_id, title="Read source", owner_agent_id=owner.agent_id)
+    child = replace(child, taskboard=board, repository_id=board.store.repository_id)
+    executed = []
+    execute = ToolExecutionDispatcher._execute_builtin_tool
+
+    def observe(self, name, args):
+        executed.append(name)
+        return execute(self, name, args)
+
+    monkeypatch.setattr(ToolExecutionDispatcher, "_execute_builtin_tool", observe)
+    workers = NativeToolWorkers(2)
+    try:
+        with activity_scope(child):
+            dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=root, task_id=child.task_id)
+            dispatcher.native_tool_workers = workers
+            (root / "other.py").write_text("other\n")
+            read = NativeStreamRead(dispatcher, {"read_file", "edit_file"}, threading.Event(), limit=3)
+            read.admit(ToolCall(id="first", name="read_file", args={"path": "app.py"}))
+            read.admit(ToolCall(id="second", name="read_file", args={"path": "other.py"}))
+            read.admit(ToolCall(id="effect", name="edit_file", args={"path": "app.py"}))
+            read.admit(ToolCall(id="after-effect", name="read_file", args={"path": "app.py"}))
+            assert set(read.reads) == {"first", "second"}
+            assert read.reads["first"].pending.future.result(timeout=5).result["content"] == "original\n"
+            assert read.reads["second"].pending.future.result(timeout=5).result["content"] == "other\n"
+            assert executed == ["read_file", "read_file"]
+            if change_source:
+                (root / "app.py").write_text("current\n")
+            session = ProgrammaticExecutionSession(task_id=child.task_id, dispatcher=dispatcher)
+            reply = session.handle_function_call({"name": "read_file", "arguments": {"path": "app.py"},
+                                                  "call_id": "first"}, prepared_result=read.project)
+            result = json.loads(reply["output"])
+            assert executed == ["read_file", "read_file"]
+            if change_source:
+                assert result["error_code"] == "STALE_SOURCE_OBSERVATION"
+            else:
+                assert result["content"] == "original\n"
+    finally:
+        workers.shutdown()
+
+
+def test_admitted_realtime_reads_reuse_current_overlap_and_reject_changed_source(supervised_tools, monkeypatch):
+    from mana_agent.repository_evidence import observations
+
+    root, _, _, child = supervised_tools
+    source = root / "app.py"
+    source.write_text("one\ntwo\nthree\nfour\n")
+    loads = []
+    read_bytes = observations._source_bytes
+
+    def count_read(root, path):
+        loads.append(path)
+        return read_bytes(root, path)
+
+    monkeypatch.setattr(observations, "_source_bytes", count_read)
+    with activity_scope(child):
+        dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=root, task_id=child.task_id)
+        dispatcher.count_admitted_tools = True
+        first = dispatcher.dispatch("read_file", {"path": "app.py", "start_line": 1, "end_line": 2}, call_id="first")
+        second = dispatcher.dispatch("read_file", {"path": "app.py", "start_line": 2, "end_line": 3}, call_id="overlap")
+        cached = dispatcher.dispatch("read_file", {"path": "app.py", "start_line": 2, "end_line": 2}, call_id="covered")
+        source.write_text("one\nTWO\nthree\nfour\n")
+        current = dispatcher.dispatch("read_file", {"path": "app.py", "start_line": 2, "end_line": 3}, call_id="changed")
+    assert first["content"] == "one\ntwo\n"
+    assert second["content"] == "two\nthree\n" and second["reused_source_lines"] == second["new_source_lines"] == 1
+    assert cached["content"] == "two\n" and cached["reused"] and cached["new_source_lines"] == 0
+    assert cached["execution"]["operation_id"] == "covered"
+    assert current["content"] == "TWO\nthree\n" and not current.get("reused_source_lines")
+    assert current["sha256"] != first["sha256"]
+    assert loads[0] == "app.py" and loads[-1] == "app.py"
+    assert 1 <= len(loads) <= 2
+
+
+def test_exact_file_search_reuse_checks_current_scope_bytes(supervised_tools):
+    root, _, _, child = supervised_tools
+    source = root / "app.py"
+    query = {"query": "target", "paths": ["app.py"]}
+    with activity_scope(child):
+        dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=root, task_id=child.task_id)
+        dispatcher.count_admitted_tools = True
+        absent = dispatcher.dispatch("repo_search", query, call_id="absent")
+        repeated = dispatcher.dispatch("repo_search", query, call_id="reused-absence")
+        source.write_text("target\n")
+        present = dispatcher.dispatch("repo_search", query, call_id="present")
+    assert absent["search_status"] == repeated["search_status"] == "no_matches"
+    assert repeated["reused"] and repeated["execution"]["operation_id"] == "reused-absence"
+    assert present["search_status"] == "matches" and not present.get("reused")
+
+
 @pytest.mark.parametrize(("tool", "arguments", "error_code"), [
     pytest.param("run_command", {"argv": ["python", "-V"], "cmd": "python -V"},
                  "TOOL_EXECUTION_ERROR", id="mixed-command-forms"),
@@ -240,6 +629,84 @@ def test_execution_failure_without_preflight_proof_still_blocks_completion(super
     manifest = supervisor.store.artifact_manifest(child.task_id)
     gate, = manifest["verification"]["checks"]
     assert gate["observed_condition"]["unresolved_action_ids"] == [action.action_id]
+
+
+@pytest.mark.parametrize(("executable", "exit_code", "observation", "expected_state"), [
+    pytest.param("rg", 2, "unchanged", ActionRequestState.RECONCILED, id="invalid-pattern"),
+    pytest.param("rg", 1, "unchanged", ActionRequestState.RECONCILED, id="no-matches"),
+    pytest.param("rg", -15, "unchanged", ActionRequestState.FAILED, id="signal"),
+    pytest.param("./rg", 2, "unchanged", ActionRequestState.FAILED, id="unverified-executable"),
+    pytest.param("rg", 2, "changed", ActionRequestState.OUTCOME_UNKNOWN, id="observed-write"),
+    pytest.param("rg", 2, "incomplete", ActionRequestState.FAILED, id="incomplete-observation"),
+])
+def test_scoped_search_exit_reconciliation(supervised_tools, monkeypatch, executable, exit_code,
+                                           observation, expected_state):
+    from mana_agent.multi_agent.agents import tool_runner_agent
+    from mana_agent.transactional_actions.approvals import ApprovalRegistry
+    from mana_agent.transactional_actions.gateway import ActionGateway
+    from mana_agent.transactional_actions.models import ActionState
+    from mana_agent.transactional_actions.policy import ActionPolicy, PolicyConfig
+    from mana_agent.transactional_actions.store import ActionStore
+
+    root, supervisor, parent, child = supervised_tools
+    state = root.parent / "transactions"
+    gateway = ActionGateway(
+        store=ActionStore(state), approvals=ApprovalRegistry(state / "approvals"),
+        policy=ActionPolicy(PolicyConfig(workspace_roots=(root,), always_approve=True)),
+    )
+    pattern = "absent" if exit_code == 1 else "("
+    search_args = ["-n", "-e", pattern, "--", "app.py"]
+    original_snapshot = tool_runner_agent._snapshot
+
+    def run_search(argv, *, cwd, **_kwargs):
+        assert cwd == root.resolve()
+        assert argv == [executable, "--no-config", *search_args]
+        if observation == "changed":
+            (root / "app.py").write_text("changed during search\n", encoding="utf-8")
+        elif observation == "incomplete":
+            def incomplete_snapshot(*args, **kwargs):
+                snapshot = original_snapshot(*args, **kwargs)
+                snapshot.complete = False
+                return snapshot
+
+            monkeypatch.setattr(tool_runner_agent, "_snapshot", incomplete_snapshot)
+        return subprocess.CompletedProcess(argv, exit_code, "", "search diagnostic")
+
+    monkeypatch.setattr("mana_agent.transactional_actions.runtime.default_action_gateway", lambda _: gateway)
+    monkeypatch.setattr("mana_agent.utils.process_stream.run_streaming_process", run_search)
+    with activity_scope(replace(child, defer_action_approval=True)):
+        dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=root, task_id=child.task_id)
+        outcome = dispatcher.dispatch("run_command", {
+            "argv": [executable, *search_args],
+        }, call_id="search-exit")
+
+    assert outcome["ok"] is False
+    assert outcome["returncode"] == exit_code
+    assert outcome["stderr"] == "search diagnostic"
+    command = gateway.store.get_action(outcome["action_id"])
+    assert command.state is ActionState.FAILED
+    assert command.execution_result["returncode"] == exit_code
+    action, = supervisor.store.actions_for_task(child.task_id)
+    assert action.request_state is expected_state
+    assert action.verification_state["status"] == "failed"
+
+    child_result = supervisor.submit_result(
+        child.task_id, attempt_id=child.attempt_id, lease_token=child.lease_token, payload={},
+    )
+    if expected_state is ActionRequestState.RECONCILED:
+        assert action.verification_state["transactional_action_id"] == command.action_id
+        assert action.verification_state["exit_code"] == exit_code
+        assert child_result.state is ExecutionState.COMPLETED
+        parent_result = supervisor.submit_result(
+            parent.task_id, attempt_id=parent.attempt_id, lease_token=parent.lease_token, payload={},
+        )
+        assert parent_result.state is ExecutionState.COMPLETED
+        ack = supervisor.store.get_acknowledgement(child_result.result_id)
+        assert ack is not None and ack.consumer_execution_id == parent.task_id
+    else:
+        assert child_result.state is ExecutionState.COMPLETED_PENDING_VERIFICATION
+        gate, = supervisor.store.artifact_manifest(child.task_id)["verification"]["checks"]
+        assert gate["observed_condition"]["unresolved_action_ids"] == [action.action_id]
 
 
 def test_command_output_streams_before_exit_with_separate_channels(tmp_path, monkeypatch):
@@ -627,7 +1094,7 @@ def test_evidence_activity_uses_returned_ranges_and_omits_private_text(tmp_path,
     for call_id in ("read", "cached"):
         read = dispatcher.dispatch("read_file", selection, call_id=call_id)
         assert read["ok"], read
-        assert read["content"] == "first\n"
+        assert read["content"].encode() == first_line
         assert read["bytes_read"] == len(first_line) and read["truncated"]
 
     for call_id, query, regex in (("protected", "fixtureSecretToken", False),

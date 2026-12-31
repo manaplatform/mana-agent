@@ -1779,10 +1779,6 @@ def _trace_status(row: dict[str, Any]) -> str:
     return str(row.get("status") or row.get("result") or "").strip().lower()
 
 
-_MUTATION_INTENT_RE = re.compile(
-    r"\b(create|update|edit|change|modify|delete|remove|write|generate\s+file|add(?:\s+file)?|patch|fix|refactor|rename|replace|implement)\b",
-    re.IGNORECASE,
-)
 _EXPLICIT_FILE_RE = re.compile(r"(?P<path>(?:[\w.-]+/)*[\w.-]+\.(?:md|txt|py|json|toml|yaml|yml|ini|cfg))\b")
 _CREATE_FILE_IN_DIR_RE = re.compile(
     r"\b(?:create|write|generate|add)\b(?:\s+(?:a|an|the|file))?\s+"
@@ -1829,10 +1825,6 @@ def _mutation_required_from_policy(tool_policy: dict[str, Any] | None, requires_
         return True
     nested = tool_policy.get("tool_policy")
     return isinstance(nested, dict) and bool(nested.get("mutation_required"))
-
-
-def _mutation_required_from_text(text: str) -> bool:
-    return bool(_MUTATION_INTENT_RE.search(str(text or "")))
 
 
 def _safe_relative_path(repo_root: Path, raw: str) -> str:

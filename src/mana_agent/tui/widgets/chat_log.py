@@ -273,7 +273,8 @@ class ChatLog(VerticalScroll):
             panel = self._execution_panels.get(self._current_turn_id)
             if panel is not None and not panel._waiting:
                 panel = None
-        label = panel.live_label() if panel else ""
+        operation = panel.live_operation() if panel else None
+        label = str(operation["title"]) if operation else (panel.live_label() if panel else "")
         startup_pending = bool(self._startup_progress) and not self._active_turn
         if startup_pending:
             label = self._startup_progress
@@ -284,6 +285,8 @@ class ChatLog(VerticalScroll):
         elif self._active_turn and not label and not (panel and panel._terminal):
             label = "Thinking"
         elapsed = int(time.monotonic() - self._live_started) if self._live_started is not None else None
+        if operation and (operation_elapsed := panel.elapsed_seconds(operation)) is not None:
+            elapsed = operation_elapsed
         if label:
             suffix = []
             if elapsed is not None:

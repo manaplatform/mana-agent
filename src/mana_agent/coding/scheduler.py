@@ -30,14 +30,16 @@ import json
 import logging
 import ntpath
 import posixpath
-import threading
-from collections import deque
-from contextvars import ContextVar
 import re
+import threading
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections import Counter, deque
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +53,212 @@ DEFAULT_READY_POLICY = "fifo"
 _CACHE_MAX_ENTRIES = 256
 _SHELL_TOOLS = {"run_command", "run_script_once", "shell"}
 _SCHEDULABLE_SHELL_READS = {"cat", "head", "ls", "pwd", "stat", "tail", "wc"}
+_native_tool_worker: ContextVar[object | None] = ContextVar("native_tool_worker", default=None)
+
+
+class NativeToolWorkers:
+    """Gateway-owned capacity for already selected deterministic operations."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self._pool = ThreadPoolExecutor(max_workers=limit, thread_name_prefix="mana-native-tool")
+        self._lock = threading.Lock()
+        self._queued = 0
+        self._active = 0
+        self._peak = 0
+        self._outcomes = Counter()
+        self._queue_delay = 0.0
+        self._dispatch_idle = 0.0
+        self._dispatch_idle_at = None
+        self._read_flights: dict[str, Future] = {}
+        self._read_waiters: dict[str, str] = {}
+        self._closed = False
+
+    def _observe_capacity(self, now):
+        if self._dispatch_idle_at is not None:
+            self._dispatch_idle += now - self._dispatch_idle_at
+        self._dispatch_idle_at = now if self._queued and self._active < self.limit else None
+
+    def submit(self, operation):
+        context = copy_context()
+        enqueued = time.monotonic()
+
+        def execute():
+            with self._lock:
+                self._queued -= 1
+                self._active += 1
+                self._peak = max(self._peak, self._active)
+                now = time.monotonic()
+                self._queue_delay += now - enqueued
+                self._observe_capacity(now)
+            token = _native_tool_worker.set(self)
+            status, reused = "interrupted", False
+            try:
+                result = operation()
+                status = getattr(result, "status", "success")
+                body = getattr(result, "result", {})
+                reused = bool(isinstance(body, dict) and (body.get("reused") or body.get("cache_hit")))
+                return result
+            finally:
+                _native_tool_worker.reset(token)
+                with self._lock:
+                    self._active -= 1
+                    self._outcomes[status] += 1
+                    if reused:
+                        self._outcomes["reused"] += 1
+                    self._observe_capacity(time.monotonic())
+
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Native tool workers are shutting down")
+            self._queued += 1
+            self._observe_capacity(time.monotonic())
+            try:
+                future = self._pool.submit(context.run, execute)
+            except RuntimeError:
+                self._queued -= 1
+                self._observe_capacity(time.monotonic())
+                raise
+
+        def cancelled(future):
+            if future.cancelled():
+                with self._lock:
+                    self._queued -= 1
+                    self._outcomes["cancelled_before_start"] += 1
+                    self._observe_capacity(time.monotonic())
+
+        future.add_done_callback(cancelled)
+        return future
+
+    def run(self, operation):
+        if _native_tool_worker.get() is self:
+            return operation()
+        return self.submit(operation).result()
+
+    def schedule_read(self, job_id, admit, execute, abandon, *, watch_producer=None, recover_producer=None):
+        """Attach followers to a durable producer without parking a tool worker."""
+        context = copy_context()
+        result = Future()
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Native tool workers are shutting down")
+            if job_id in self._read_flights:
+                raise ValueError("The selected read is already admitted under this operation ID")
+            self._read_flights[job_id] = result
+
+        def forget(_):
+            with self._lock:
+                self._read_flights.pop(job_id, None)
+                self._read_waiters.pop(job_id, None)
+
+        result.add_done_callback(forget)
+        try:
+            producer = admit()
+        except BaseException as exc:
+            result.set_exception(exc)
+            raise
+        result.add_done_callback(lambda done: context.copy().run(abandon) if done.cancelled() else None)
+
+        def settle(worker):
+            try:
+                if worker.cancelled():
+                    context.run(abandon)
+                value = worker.result()
+            except BaseException as exc:
+                result.set_exception(exc)
+            else:
+                result.set_result(value)
+
+        def failed(exc):
+            if result.set_running_or_notify_cancel():
+                try:
+                    context.run(abandon)
+                finally:
+                    result.set_exception(exc)
+
+        def ready(owner):
+            if result.cancelled():
+                return
+            if owner and recover_producer is not None:
+                try:
+                    replacement = context.copy().run(recover_producer, owner)
+                except Exception as exc:
+                    failed(exc)
+                    return
+                if replacement and replacement != owner:
+                    bind(replacement)
+                    return
+                owner = replacement
+            with self._lock:
+                self._read_waiters.pop(job_id, None)
+            if not result.set_running_or_notify_cancel():
+                return
+            if _native_tool_worker.get() is self:
+                try:
+                    result.set_result(context.run(execute, owner))
+                except BaseException as exc:
+                    result.set_exception(exc)
+                return
+            try:
+                worker = context.run(self.submit, partial(execute, owner))
+            except RuntimeError as exc:
+                try:
+                    context.run(abandon)
+                finally:
+                    result.set_exception(exc)
+            else:
+                worker.add_done_callback(settle)
+
+        def bind(owner):
+            with self._lock:
+                if result.cancelled():
+                    return
+                pending = self._read_flights.get(owner)
+                if owner and _native_tool_worker.get() is not self:
+                    self._read_waiters[job_id] = owner
+            if _native_tool_worker.get() is self:
+                # A nested operation cannot suspend its own execution pool.
+                ready(owner)
+            elif pending is not None:
+                pending.add_done_callback(lambda _: ready(owner))
+            elif owner and watch_producer is not None:
+                try:
+                    unsubscribe = watch_producer(owner, partial(ready, owner))
+                except Exception as exc:
+                    failed(exc)
+                else:
+                    result.add_done_callback(lambda _: unsubscribe())
+            else:
+                ready(owner)
+
+        bind(producer)
+        return result
+
+    def status(self) -> dict[str, int]:
+        with self._lock:
+            return {"limit": self.limit, "queued": self._queued, "active": self._active, "peak": self._peak}
+
+    def diagnostics(self) -> dict[str, Any]:
+        with self._lock:
+            self._observe_capacity(time.monotonic())
+            return {
+                "limit": self.limit, "queued": self._queued, "active": self._active, "peak": self._peak,
+                "queue_delay_total_ms": round(self._queue_delay * 1000),
+                "runnable_with_free_worker_ms": round(self._dispatch_idle * 1000),
+                "awaiting_shared_reads": len(self._read_waiters),
+                "outcomes": dict(self._outcomes),
+                "state": "capacity" if self._queued and self._active >= self.limit else
+                         "dispatching" if self._queued else "executing" if self._active else
+                         "shared_read" if self._read_waiters else "idle",
+            }
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._closed = True
+            flights = list(self._read_flights.values())
+        for flight in flights:
+            flight.cancel()
+        self._pool.shutdown(wait=True)
 
 
 class OperationKind(str, Enum):
@@ -109,6 +317,12 @@ def _scope_key(path: str) -> str:
 def _paths_overlap(left: set[str], right: set[str]) -> bool:
     return any(a == "." or b == "." or a == b or a.startswith(b + "/") or b.startswith(a + "/")
                for a in left for b in right)
+
+
+def repository_scopes_overlap(left: list[str], right: list[str]) -> bool:
+    """Use the same conservative resource aliases as host tool scheduling."""
+    return _paths_overlap({_scope_key(path) for path in left} or {"."},
+                          {_scope_key(path) for path in right} or {"."})
 
 
 def _command_tokens(arguments: dict[str, Any]) -> list[str] | str | None:
@@ -183,6 +397,10 @@ _DISPATCH_STOP: ContextVar[threading.Event | None] = ContextVar("coding_dispatch
 def dispatch_stopping() -> bool:
     stop = _DISPATCH_STOP.get()
     return stop is not None and stop.is_set()
+
+
+def dispatch_cancellation() -> threading.Event | None:
+    return _DISPATCH_STOP.get()
 
 
 async def settled_thread(function, *args, **kwargs):
@@ -317,7 +535,7 @@ class ToolOperationNode:
     approval_dependencies: set[str] = field(default_factory=set)
     failed_prerequisites: set[str] = field(default_factory=set)
     dependents: set[str] = field(default_factory=set)
-    status: str = "pending"  # pending, running, completed, failed, skipped, cancelled, superseded
+    status: str = "pending"  # pending, running, completed, failed, rejected, skipped, cancelled, superseded
     result: dict[str, Any] | None = None
     duration_ms: int = 0
     error: str | None = None
@@ -642,12 +860,14 @@ class OperationReadCache:
         self.workspace_id = workspace_id
         self.task_id = task_id
         self._cache: dict[str, tuple[float, dict[str, Any], set[str]]] = {}
+        self._lock = threading.RLock()
 
     def bind(self, *, workspace_id: str = "", task_id: str = "") -> None:
-        if workspace_id != self.workspace_id or task_id != self.task_id:
-            self.clear()
-        self.workspace_id = workspace_id
-        self.task_id = task_id
+        with self._lock:
+            if workspace_id != self.workspace_id or task_id != self.task_id:
+                self._cache.clear()
+            self.workspace_id = workspace_id
+            self.task_id = task_id
 
     def _make_key(self, tool_name: str, args: dict[str, Any]) -> str:
         try:
@@ -657,24 +877,62 @@ class OperationReadCache:
         return f"{self.workspace_id}:{self.task_id}:{tool_name}:{serialized}"
 
     def get(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any] | None:
-        key = self._make_key(tool_name, args)
-        entry = self._cache.get(key)
-        if not entry:
-            return None
-        t_stamp, result, _ = entry
-        if time.time() - t_stamp > self.ttl_seconds:
-            self._cache.pop(key, None)
-            return None
-        return dict(result)
+        with self._lock:
+            key = self._make_key(tool_name, args)
+            entry = self._cache.get(key)
+            if not entry:
+                return None
+            t_stamp, result, _ = entry
+            # The native source reader checks the snapshot's stat revision
+            # after ToolRunner admits the read, so age alone cannot invalidate it.
+            if tool_name != "source_snapshot" and time.time() - t_stamp > self.ttl_seconds:
+                self._cache.pop(key, None)
+                return None
+            return dict(result)
 
     def put(self, tool_name: str, args: dict[str, Any], result: dict[str, Any], touched_paths: set[str]) -> None:
         if not result.get("ok"):
             return
-        key = self._make_key(tool_name, args)
-        self._cache[key] = (time.time(), dict(result), set(touched_paths))
-        while len(self._cache) > self.max_entries:
-            oldest = min(self._cache, key=lambda item: self._cache[item][0])
-            self._cache.pop(oldest, None)
+        with self._lock:
+            key = self._make_key(tool_name, args)
+            self._cache[key] = (time.time(), dict(result), set(touched_paths))
+            while len(self._cache) > self.max_entries:
+                oldest = min(self._cache, key=lambda item: self._cache[item][0])
+                self._cache.pop(oldest, None)
+
+    def remember_source(self, row: dict[str, Any]) -> None:
+        stamp = row.get("source_evidence")
+        if (not row.get("ok") or row.get("truncated") or row.get("model_context_truncated")
+                or row.get("stale") or not isinstance(stamp, dict)):
+            return
+        path, digest = stamp.get("path"), stamp.get("sha256")
+        first, last = stamp.get("start_line"), stamp.get("end_line")
+        content = row.get("content")
+        empty = (row.get("complete") is True and row.get("total_lines") == 0 and content == ""
+                 and (first, last) in {(None, None), (1, 0), (0, 0)})
+        if not isinstance(path, str) or not path or not isinstance(digest, str) or len(digest) != 64:
+            return
+        if empty:
+            first, last = 1, 0
+        elif (type(first) is not int or type(last) is not int or not 0 < first <= last
+                or not isinstance(content, str) or len(content.splitlines()) != last - first + 1):
+            return
+        revision = row.get("source_revision")
+        stored = {"ok": True, "path": path, "sha256": digest, "start_line": first, "end_line": last,
+                  "content": content, "bytes_read": row.get("bytes_read"), "byte_range": row.get("byte_range"),
+                  "repository_evidence_refs": row.get("repository_evidence_refs", []),
+                  "complete": bool(row.get("complete")), "truncated": False,
+                  "total_lines": row.get("total_lines") if type(row.get("total_lines")) is int else last}
+        if isinstance(revision, (list, tuple)) and len(revision) == 5:
+            stored["source_revision"] = list(revision)
+        self.put("source_range", {"path": path, "sha256": digest, "first": first, "last": last}, stored, {path})
+
+    def source_ranges(self, path: str) -> tuple[dict[str, Any], ...]:
+        """Return bounded assignment-local ranges for digest validation by the source reader."""
+        with self._lock:
+            prefix = f"{self.workspace_id}:{self.task_id}:source_range:"
+            return tuple(row for key, (_, row, paths) in self._cache.items()
+                         if key.startswith(prefix) and path in paths)
 
     def invalidate_paths(self, modified_paths: set[str]) -> int:
         """Invalidate any cached reads overlapping with modified paths."""
@@ -682,15 +940,16 @@ class OperationReadCache:
             return 0
         norm_modified = {_scope_key(p) for p in modified_paths if p}
         evicted = 0
-        for k in list(self._cache.keys()):
-            _, _, paths = self._cache[k]
-            if _paths_overlap(paths or {"."}, norm_modified):
-                self._cache.pop(k, None)
-                evicted += 1
+        with self._lock:
+            for k, (_, _, paths) in list(self._cache.items()):
+                if _paths_overlap(paths or {"."}, norm_modified):
+                    self._cache.pop(k, None)
+                    evicted += 1
         return evicted
 
     def clear(self) -> None:
-        self._cache.clear()
+        with self._lock:
+            self._cache.clear()
 
 
 def _select_ready(ready: list[str], graph: DependencyGraph, policy: str, ready_at: dict[str, float],
@@ -747,28 +1006,37 @@ class ParallelToolExecutor:
         *,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
         cancel_ev: asyncio.Event | None = None,
-        timeout_seconds: float = 120.0,
+        timeout_seconds: float | None = 120.0,
         ledger: SchedulingLedger | None = None,
         fingerprints: dict[str, str] | None = None,
         source_revision: Callable[[ToolOperationNode], str] | None = None,
         utility: dict[str, float] | None = None,
         ready_policy: str | None = None,
+        awaiting_approval: Callable[[dict[str, Any]], bool] | None = None,
+        concurrency_limit: int | None = None,
+        prepared_result: Callable[[str, dict[str, Any], str], dict[str, Any] | None] | None = None,
+        before_dispatch: Mapping[str, Callable[[], Awaitable[dict | None]]] | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Execute all nodes in the DependencyGraph according to dependency order and concurrency bounds."""
         policy = ready_policy if ready_policy in READY_POLICIES else self.ready_policy
+        concurrency = min(self.max_concurrency, max(1, concurrency_limit)) if concurrency_limit is not None else self.max_concurrency
+        approval_wait = False
         completed_nodes: set[str] = {cid for cid, node in graph.nodes.items() if node.status == "completed"}
-        failed_nodes: set[str] = set()
+        failed_nodes: set[str] = {cid for cid, node in graph.nodes.items() if node.status == "rejected"}
         unresolved = {
-            cid: len([pred for pred in node.dependencies if graph.nodes[pred].status != "completed"])
+            cid: len(node.dependencies - completed_nodes)
             for cid, node in graph.nodes.items()
         }
-        ready_queue = [cid for cid in graph.order if not unresolved[cid] and graph.nodes[cid].status != "completed"]
+        waiting_statuses = {"pending", "rejected"}
+        ready_queue = [cid for cid in graph.order if not unresolved[cid] and graph.nodes[cid].status in waiting_statuses]
         ready_at = {cid: time.monotonic() for cid in ready_queue}
 
         total_nodes = len(graph.nodes)
         started = time.monotonic()
-        deadline = started + timeout_seconds
+        deadline = started + timeout_seconds if timeout_seconds is not None else None
         running_tasks: dict[asyncio.Task, str] = {}
+        review_tasks: dict[asyncio.Task, str] = {}
+        cleared_reviews: set[str] = set()
         active_concurrency = 0
         peak_concurrency = 0
         construction_ms = 0
@@ -778,7 +1046,7 @@ class ParallelToolExecutor:
                 "group.started",
                 {
                     "total_operations": total_nodes,
-                    "max_concurrency": self.max_concurrency,
+                    "max_concurrency": concurrency,
                     "ready_policy": policy,
                     "dependency_count": len(graph.edges),
                     "reused_count": 0,
@@ -790,7 +1058,9 @@ class ParallelToolExecutor:
             )
 
         async def _run_single_node(node: ToolOperationNode) -> None:
-            nonlocal active_concurrency, peak_concurrency
+            nonlocal active_concurrency, peak_concurrency, approval_wait
+            if node.status == "rejected":
+                return
             if node.status == "completed" and node.reused:
                 completed_nodes.add(node.call_id)
                 return
@@ -813,7 +1083,7 @@ class ParallelToolExecutor:
                     )
                 return
 
-            if (cancel_ev is not None and cancel_ev.is_set()) or time.monotonic() >= deadline:
+            if (cancel_ev is not None and cancel_ev.is_set()) or deadline is not None and time.monotonic() >= deadline:
                 node.status = "cancelled"
                 node.result = {"ok": False, "error_code": "CANCELLED", "executed": 0}
                 return
@@ -838,6 +1108,10 @@ class ParallelToolExecutor:
 
             t0 = time.perf_counter()
             try:
+                selected_dispatch = getattr(dispatcher, "dispatch_selected", None)
+                dispatch = partial(selected_dispatch, node) if callable(selected_dispatch) else partial(
+                    dispatcher.dispatch, node.tool_name, node.arguments, call_id=node.call_id,
+                )
                 result: dict[str, Any]
                 is_cached = False
                 identity = (fingerprints or {}).get(node.call_id, "")
@@ -850,16 +1124,18 @@ class ParallelToolExecutor:
                         result = cached
                         is_cached = True
 
-                if retained is not None:
+                prepared = await settled_thread(prepared_result, node.tool_name, node.arguments, node.call_id) if prepared_result else None
+                if prepared is not None:
+                    result = prepared
+                elif retained is not None:
                     result = await settled_thread(
-                        dispatcher.dispatch, node.tool_name, node.arguments, call_id=node.call_id,
+                        dispatch,
                         _cached_result=retained, _cached_source_revision=revision,
                     )
-                    node.reused = result.get("cache_hit") is True
                 elif is_cached:
-                    result = await settled_thread(dispatcher.dispatch, node.tool_name, node.arguments, call_id=node.call_id, _cached_result=result)
+                    result = await settled_thread(dispatch, _cached_result=result)
                 else:
-                    result = await settled_thread(dispatcher.dispatch, node.tool_name, node.arguments, call_id=node.call_id)
+                    result = await settled_thread(dispatch)
 
                     if node.kind != OperationKind.READ and not node.read_only_effect:
                         modified = node.target_paths | set(result.get("files_changed") or result.get("changed_files") or [])
@@ -872,6 +1148,14 @@ class ParallelToolExecutor:
 
                 node.duration_ms = int((time.perf_counter() - t0) * 1000)
                 node.result = result
+                node.reused = result.get("cache_hit") is True
+                if awaiting_approval is not None and awaiting_approval(result):
+                    approval_wait = True
+                    node.status = "waiting_approval"
+                    if on_event is not None:
+                        on_event("tool.waiting", {"call_id": node.call_id, "tool_name": node.tool_name,
+                                                  "duration_ms": node.duration_ms, "result": result})
+                    return
 
                 is_ok = result.get("ok") is True and not result.get("permission_required")
                 if node.tool_name in {"approval_request", "request_user_approval", "wait_for_approval"}:
@@ -943,50 +1227,94 @@ class ParallelToolExecutor:
         cancel_wait = asyncio.create_task(cancel_ev.wait()) if cancel_ev is not None else None
         stop_reason = "CANCELLED"
         try:
-            while ready_queue or running_tasks:
+            while ready_queue or running_tasks or review_tasks:
                 if cancel_ev is not None and cancel_ev.is_set():
                     break
-                if time.monotonic() >= deadline:
+                if deadline is not None and time.monotonic() >= deadline:
                     stop_reason = "TOOL_GROUP_TIMEOUT"
                     break
-                while ready_queue and len(running_tasks) < self.max_concurrency:
-                    ready_cid = _select_ready(ready_queue, graph, policy, ready_at, utility)
+                while ready_queue and len(running_tasks) < concurrency:
+                    candidates = ready_queue
+                    if awaiting_approval is not None:
+                        # Only registered reads with a known scope can pass an approval boundary.
+                        readers = [cid for cid in ready_queue if graph.nodes[cid].kind == OperationKind.READ
+                                   and graph.nodes[cid].scope_complete]
+                        if any(graph.nodes[cid].kind != OperationKind.READ or not graph.nodes[cid].scope_complete
+                               for cid in running_tasks.values()):
+                            break
+                        if running_tasks or review_tasks or approval_wait:
+                            candidates = readers
+                        else:
+                            first = min(ready_queue, key=lambda cid: graph.nodes[cid].index)
+                            candidates = readers if first in readers else [first]
+                    if not candidates:
+                        break
+                    ready_cid = _select_ready(candidates, graph, policy, ready_at, utility)
                     ready_queue.remove(ready_cid)
-                    running_tasks[asyncio.create_task(_run_single_node(graph.nodes[ready_cid]))] = ready_cid
-                waiting = set(running_tasks) | ({cancel_wait} if cancel_wait is not None else set())
+                    review = (before_dispatch or {}).get(ready_cid)
+                    node = graph.nodes[ready_cid]
+                    if (review is not None and ready_cid not in cleared_reviews and node.status == "pending"
+                            and not (node.failed_prerequisites or node.success_dependencies - completed_nodes)):
+                        review_tasks[asyncio.create_task(review())] = ready_cid
+                        continue
+                    running_tasks[asyncio.create_task(_run_single_node(node))] = ready_cid
+                if not running_tasks and not review_tasks:
+                    break
+                waiting = set(running_tasks) | set(review_tasks) | ({cancel_wait} if cancel_wait is not None else set())
                 done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED,
-                                             timeout=max(0, deadline - time.monotonic()))
+                                             timeout=None if deadline is None else max(0, deadline - time.monotonic()))
                 if cancel_wait in done:
                     break
                 if not done:
                     stop_reason = "TOOL_GROUP_TIMEOUT"
                     break
-                for finished in sorted(done, key=lambda task: graph.nodes[running_tasks[task]].index):
+                for finished in sorted(done & review_tasks.keys(), key=lambda task: graph.nodes[review_tasks[task]].index):
+                    cid = review_tasks.pop(finished)
+                    if rejection := finished.result():
+                        graph.nodes[cid].status = "rejected"
+                        graph.nodes[cid].result = rejection
+                        failed_nodes.add(cid)
+                    cleared_reviews.add(cid)
+                    ready_queue.append(cid)
+                for finished in sorted(done & running_tasks.keys(), key=lambda task: graph.nodes[running_tasks[task]].index):
                     await finished
                     node = graph.nodes[running_tasks.pop(finished)]
-                    if node.status == "failed" and node.dependents:
+                    if node.status == "waiting_approval":
+                        continue
+                    if node.status in {"failed", "rejected"} and node.dependents:
                         repair = graph.repair(failed=node.call_id, success_only=True)
                         if on_event is not None and len(repair["affected"]) > 1:
                             on_event("group.repaired", repair)
                     for child in sorted(node.dependents, key=lambda cid: graph.nodes[cid].index):
                         unresolved[child] -= 1
-                        if not unresolved[child] and graph.nodes[child].status == "pending":
+                        if not unresolved[child] and graph.nodes[child].status in waiting_statuses:
                             ready_queue.append(child)
                             ready_at[child] = time.monotonic()
         finally:
             if cancel_wait is not None:
                 cancel_wait.cancel()
-            for running in running_tasks:
+            inflight = [*running_tasks, *review_tasks]
+            for running in inflight:
                 running.cancel()
-            await asyncio.gather(*running_tasks, *([cancel_wait] if cancel_wait is not None else []),
+            await asyncio.gather(*inflight, *([cancel_wait] if cancel_wait is not None else []),
                                  return_exceptions=True)
             for node in graph.nodes.values():
+                never_started = node.status in {"pending", "skipped", "rejected"} or (
+                    node.status == "cancelled" and node.result and node.result.get("executed") == 0
+                )
                 if node.result is None or node.status == "cancelled":
-                    uncertain = node.status == "cancelled" and node.duration_ms > 0 and node.kind != OperationKind.READ
-                    node.status = "cancelled"
-                    node.result = {"ok": False, "error_code": stop_reason,
-                                   "error": "Tool group stopped before a publishable result.",
-                                   "reconciliation_required": uncertain}
+                    if approval_wait and node.status == "pending":
+                        node.status = "deferred"
+                        node.result = {"ok": False, "executed": 0, "error_code": "WAITING_FOR_APPROVAL",
+                                       "error": "This call was not dispatched while an action awaits approval."}
+                    else:
+                        uncertain = node.status == "cancelled" and node.duration_ms > 0 and node.kind != OperationKind.READ
+                        node.status = "cancelled"
+                        node.result = {"ok": False, "error_code": stop_reason,
+                                       "error": "Tool group stopped before a publishable result.",
+                                       "reconciliation_required": uncertain}
+                if never_started and callable(getattr(dispatcher, "publish_undispatched", None)):
+                    dispatcher.publish_undispatched(node.tool_name, node.call_id, node.result)
         makespan_ms = int((time.monotonic() - started) * 1000)
         if on_event is not None and total_nodes > 1:
             on_event(

@@ -150,7 +150,9 @@ class SessionService:
         with session_write_fence(session_id) as tombstone:
             atomic_write_json(tombstone, {"session_id": session_id, "deleted": True})
 
-    def delete(self, session_id: str, *, gateway: Any | None = None) -> None:
+    def delete(
+        self, session_id: str, *, gateway: Any | None = None, memory_service: Any | None = None,
+    ) -> None:
         with session_writer(session_id):
             record = self.workspaces.store.get_session(session_id)
             if gateway is not None and gateway.status(session_id) == "running":
@@ -168,7 +170,7 @@ class SessionService:
                 for frontend, active in list(self._active_by_frontend.items()):
                     if active == session_id:
                         self._active_by_frontend.pop(frontend, None)
-            self._clear_memory(record)
+            self._clear_memory(record, memory_service=memory_service)
             from mana_agent.canvas.store import CanvasStore
 
             try:
@@ -210,9 +212,9 @@ class SessionService:
             self.workspaces.delete_session(session_id)
             return new_record
 
-    def _clear_memory(self, record: SessionRecord) -> None:
+    def _clear_memory(self, record: SessionRecord, *, memory_service: Any | None = None) -> None:
         self._fence_session(record.session_id)
-        memory = self.memory_service
+        memory = memory_service if memory_service is not None else self.memory_service
         if memory is None or not hasattr(memory, "clear"):
             return
         scope = MemoryScope(session_id=record.session_id)

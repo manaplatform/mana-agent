@@ -1,17 +1,18 @@
 """Mode-specific contracts for the supervised native tool loop."""
 
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import takewhile
 import json
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from pydantic_core import PydanticCustomError
 
 from mana_agent.agent.mode import VerificationCommand
 from mana_agent.agent.plan_service import Question
-from mana_agent.coding.evidence_tools import INTEGRATE, INVESTIGATE
+from mana_agent.coding.evidence_tools import FILE_EVIDENCE_TOOLS, INTEGRATE, INVESTIGATE
 from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
 from mana_agent.coding.scheduler import OperationKind, classify_tool_operation
 from mana_agent.repository_evidence.models import RuntimeWiringEvidence
@@ -23,35 +24,34 @@ REPOSITORY_EVIDENCE_TOOLS = frozenset({
     "repo_search", "repo_batch_search", "batch_search_files", "find_symbols", "call_graph",
     "read_symbol", "navigate_symbol", "repository_map", "context_read_artifact",
     "repository_evidence_query", "retrieve_repository_evidence", EVIDENCE_REFERENCE_TOOL, INVESTIGATE, INTEGRATE,
+    *FILE_EVIDENCE_TOOLS,
 })
-SCOPED_SOURCE_TOOLS = frozenset({"ls", "read_file", "repo_search", "find_symbols", "call_graph",
-                                  "read_symbol", "navigate_symbol", "repository_map", "retrieve_repository_evidence"})
 SCOPED_DISCOVERY_TOOLS = frozenset({
     "repo_search", "list_files", "find_symbols", "call_graph", "read_symbol", "navigate_symbol", "repository_map",
     "repo_batch_search", "batch_search_files", "batch_list_files", "retrieve_repository_evidence",
 })
-EVIDENCE_NEED = "evidence_need"
-EVIDENCE_NEED_MAX_LENGTH = 500
-EVIDENCE_NEED_DESCRIPTION = "Name the missing fact and the specific edit or check the answer could change."
+# Earlier checkpoints can contain these provider-side annotations. They
+# were stripped before dispatch and are not part of an exact tool approval.
+LEGACY_INSPECTION_METADATA = frozenset({"evidence_need", "evidence_from", "recovery_probe"})
+SCHEDULING_METADATA = frozenset({"after", "depends_on"})
 SHELL_TOOL_NAMES = frozenset({"run_command", "run_script_once", "shell"})
 USE_REPOSITORY_TOOL = "USE_REPOSITORY_TOOL"
 REPOSITORY_INSPECTION_DESCRIPTION = (
-    "Use read_file for a known range and repo_search for text. Select retrieve_repository_evidence "
-    "to rank scoped source ranges or follow bounded dependency relationships. For an ambiguous identifier or a type "
-    "definition, use find_symbols with the owning package and declaration kind. For a known method in "
-    "a large file, read_symbol with its qualified name. Use navigate_symbol for references or callers. "
-    "For advanced rg or grep, select run_command with literal argv, using -e for the pattern and -- before explicit source files. "
-    "Use ls for the top-level layout, git_status or git_diff for checkout state, and git_log for history. "
-    f"Select {ISOLATED_CHECK_TOOL} separately with direct argv for a build or check."
+    "read_file returns source lines. repo_search finds text. retrieve_repository_evidence ranks scoped source "
+    "ranges and dependency relationships. find_symbols locates definitions, read_symbol returns symbol source, "
+    "and navigate_symbol resolves references and callers. ls lists the root. git_status and git_diff show checkout "
+    "state, and git_log shows history. run_command accepts advanced rg or grep with literal argv, -e for the pattern, "
+    f"and -- before explicit source files. {ISOLATED_CHECK_TOOL} runs a build or check from literal argv."
 )
 VERIFICATION_DESCRIPTION = (
-    "Run a focused check for the changed behavior in its owning package. Broaden for shared interfaces, "
-    "integration risk or required checks. Select a baseline or diagnostic when investigating. "
-    "Use literal argv, a relative cwd, and setup_argv for prerequisites. For pytest file coverage, "
-    "use -v and whole-file or directory selectors so the receipt can identify individual outcomes."
+    "Runs a focused check in the assigned checkout. Baseline records existing behavior, diagnostic tests a "
+    "hypothesis, and acceptance checks the requested outcome. The command takes literal argv, a relative cwd, "
+    "and optional setup_argv. Use whole-file or directory selectors, pytest -v, or Vitest run with the default "
+    "reporter from the package cwd, for example pnpm exec vitest run. Shell output alone cannot attest coverage."
 )
 
 
+@lru_cache(maxsize=2)
 def verification_registration(*, read_only: bool = False):
     from mana_agent.tool_runtime.registry import ToolRegistration
 
@@ -84,7 +84,8 @@ def compact_tool_schema(schema: dict) -> dict:
         compact[key] = value
     return compact
 _PATCH_TOOLS = frozenset({"apply_patch", "apply_patch_batch", "batch_apply_patches"})
-_SOURCE_INSPECTION_PROGRAMS = frozenset({"cat", "find", "grep", "egrep", "fgrep", "head", "ls", "rg", "sed", "tail", "wc"})
+ADVANCED_SEARCH_EXECUTABLES = frozenset({"rg", "grep", "egrep", "fgrep"})
+_SOURCE_INSPECTION_PROGRAMS = ADVANCED_SEARCH_EXECUTABLES | {"cat", "find", "head", "ls", "sed", "tail", "wc"}
 _POSIX_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish"})
 _WINDOWS_SHELLS = frozenset({"cmd", "powershell", "pwsh"})
 _SEARCH_FORMAT_OPTIONS = frozenset({
@@ -165,7 +166,7 @@ def isolated_check_follows_latest_write(operations: list[dict[str, Any]]) -> boo
 
 def validate_adaptive_group(
     calls: list[dict[str, Any]], budget: AdaptiveWriteBudget | None, offered_names: set[str],
-    *, unauthorized_names: frozenset[str] = frozenset(),
+    *, unauthorized_names: frozenset[str] = frozenset(), allow_partial_inspection: bool = False,
 ) -> tuple[list[dict[str, Any]], tuple[str, str] | None, str | None]:
     from mana_agent.tools.repository import DiscoveryScopeRequired, validate_delegated_discovery
     from mana_agent.tools.repository_search import InvalidSearchPattern
@@ -187,10 +188,11 @@ def validate_adaptive_group(
     validated = []
     for call in calls:
         name = call["name"]
+        if name == INVESTIGATE:
+            caller = call.get("caller") or {}
+            if caller.get("type") not in {None, "direct"} or caller.get("caller_id") or caller.get("call_id"):
+                return [], ("INVALID_TOOL_CALLER", "Select investigate_repository as a direct tool call."), call["id"]
         args = dict(call.get("args") or {})
-        need = args.pop(EVIDENCE_NEED, None)
-        if need is not None and (not isinstance(need, str) or len(need) > EVIDENCE_NEED_MAX_LENGTH):
-            return [], ("INVALID_EVIDENCE_NEED", EVIDENCE_NEED_DESCRIPTION), call["id"]
         rejection = validate_adaptive_tool(name, args)
         if not rejection and name in SCOPED_DISCOVERY_TOOLS:
             try:
@@ -203,9 +205,13 @@ def validate_adaptive_group(
                              "Use ls if the top-level location is unknown.")
             except (TypeError, ValueError) as exc:
                 rejection = "INVALID_SEARCH_SCOPE", f"{exc} Use ls if the top-level location is unknown."
+        selected = {"id": call["id"], "name": name, "args": args, "caller": call.get("caller")}
         if rejection:
-            return [], rejection, call["id"]
-        validated.append({"id": call["id"], "name": name, "args": args, "caller": call.get("caller")})
+            code, detail = rejection
+            if not allow_partial_inspection or code != "SCOPED_EVIDENCE_REQUIRED":
+                return [], rejection, call["id"]
+            selected["inspection_rejection"] = {"ok": False, "executed": 0, "error_code": code, "error": detail}
+        validated.append(selected)
     return validated, None, None
 
 
@@ -247,7 +253,7 @@ def validate_advanced_inspection(argv: list[str], root: Path, cwd: Path) -> list
     executable = PurePosixPath(argv[0].replace("\\", "/")).name.lower().removesuffix(".exe")
     if executable not in _SOURCE_INSPECTION_PROGRAMS:
         return argv
-    if executable not in {"rg", "grep", "egrep", "fgrep"}:
+    if executable not in ADVANCED_SEARCH_EXECUTABLES:
         raise ValueError(REPOSITORY_INSPECTION_DESCRIPTION)
     options = iter(argv[1:])
     patterns = 0
@@ -307,7 +313,7 @@ class AdaptiveVerificationCommand(VerificationCommand):
     setup_argv: tuple[tuple[str, ...], ...] = Field(default=(), max_length=4)
     timeout: int = Field(default=120, ge=1, le=3600)
     purpose: Literal["acceptance", "baseline", "diagnostic"] = "acceptance"
-    criterion: str = Field(default="", max_length=300, description="Behavior or requirement this check covers.")
+    criterion: str = Field(default="", max_length=300, description="What the command checks or measures.")
     inputs: tuple[str, ...] = Field(default=(), max_length=32, description="Repository-relative test, config or other input files to bind to this receipt.")
     repeat_reason: str = Field(default="", max_length=300, description="New reason to repeat a failed check on the same observed inputs.")
     output_marker: str = Field(default="", description="Required literal output when expected is fail.")
@@ -323,19 +329,23 @@ class AdaptiveVerificationCommand(VerificationCommand):
         from mana_agent.agent.mode import repository_relative_path
 
         if self.image:
-            raise ValueError("Checkout verification runs locally without an image.")
+            raise PydanticCustomError("mode_verification_image", "Omit image for checkout verification.")
         for path in self.inputs:
             repository_relative_path(path)
         for argv in (*self.setup_argv, self.argv):
             if not argv or not argv[0].strip() or any("\x00" in argument for argument in argv):
-                raise ValueError("Each setup or verification command needs a literal argv array.")
+                raise PydanticCustomError(
+                    "mode_verification_argv", "Each setup and verification command needs a nonempty literal argv array.",
+                )
             executable = PurePosixPath(argv[0].replace("\\", "/")).name.lower().removesuffix(".exe")
             flags = tuple(takewhile(lambda argument: argument.startswith("-") and argument != "--", argv[1:]))
             if (executable in _POSIX_SHELLS and any("c" in flag[1:] for flag in flags if not flag.startswith("--"))
                     or executable in _WINDOWS_SHELLS and any(
                         flag.lower() in {"/c", "/k", "-c", "-command", "-encodedcommand", "-enc"} for flag in argv[1:]
                     )):
-                raise ValueError("Select direct argv commands and use setup_argv for prerequisites.")
+                raise PydanticCustomError(
+                    "mode_verification_shell", "Select direct argv commands and use setup_argv for prerequisites.",
+                )
         return self
 
 
@@ -357,10 +367,16 @@ def validate_adaptive_tool(name: str, arguments: dict[str, Any]) -> tuple[str, s
                 return ("INVALID_PATCH_FORMAT", f"Patch {index}: {exc}. Use *** Begin Patch, a Codex file operation, "
                         "and *** End Patch. Use multi_edit_file for exact replacements in one file.")
     elif name == ISOLATED_CHECK_TOOL:
+        from mana_agent.llm.errors import describe_decision_validation
+
+        # The dependency graph owns these fields. Keep them on the original
+        # call for scheduling, while validating only the command arguments.
+        command_arguments = {key: value for key, value in arguments.items() if key not in SCHEDULING_METADATA}
         try:
-            command = AdaptiveVerificationCommand.model_validate(arguments)
-        except ValueError:
-            return "INVALID_VERIFICATION_COMMAND", VERIFICATION_DESCRIPTION
+            command = AdaptiveVerificationCommand.model_validate(command_arguments)
+        except ValidationError as exc:
+            detail = describe_decision_validation(exc, AdaptiveVerificationCommand.model_json_schema())
+            return "INVALID_VERIFICATION_COMMAND", f"Verification command rejected. {detail}"
         if command.uses_git_checkout or any(VerificationCommand(argv=argv).uses_git_checkout for argv in command.setup_argv):
             return "INVALID_VERIFICATION_COMMAND", "Use a project build or check for verification."
     elif name in SHELL_TOOL_NAMES:

@@ -363,6 +363,32 @@ python -m pytest -q tests/test_tui_tool_card_layout.py::test_activity_updates_on
 python -m pytest -q tests/test_tui_tool_card_layout.py
 ```
 
+### Ubuntu CI streaming operation row timing
+
+The [Ubuntu Python 3.12 job](https://github.com/manaplatform/mana-agent/actions/runs/52536813314/job/162544081946)
+failed in `test_streaming_keeps_expanded_operation_row_and_command_identity`.
+After submitting `tool.started`, the test paused for 150 ms and queried the
+panel for a row. Textual raised `NoMatches` at that first query. The panel
+schedules rendering on a 50 ms timer, and Textual mounts the row during the
+deferred render. The pause gave the test no guarantee that the mount had
+finished. The same assumption applied to the pause after `tool.stdout`.
+
+The test uses `wait_for_tui_widgets` to wait for one mounted and laid-out
+operation row, then waits for the expanded output to show the streamed text.
+It still checks that the same row stays expanded and keeps the original
+command and working directory.
+
+**Do not reintroduce.** Keep the test synchronized with the operation row
+mount and its rendered output. A fixed pause cannot establish either state.
+
+Run from the checkout root with Python 3.12. Pytest and CI have not been
+run against this change.
+
+```sh
+python -m pytest -q tests/test_operation_rows.py::test_streaming_keeps_expanded_operation_row_and_command_identity
+python -m pytest -q tests/test_operation_rows.py
+```
+
 ### Restored activity below its assistant reply
 
 The reported Linux Python 3.11 suite restored both saved messages, but the

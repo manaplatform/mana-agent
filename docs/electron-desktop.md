@@ -170,6 +170,37 @@ Computer Control uses a separate save action under **Tools & Permissions**
 and becomes available when a session is open. The **About** page reports the
 installed Desktop and Core versions.
 
+### Provider URLs and legacy custom connections
+
+In **Models & Providers**, changing the inference provider used to refresh the
+catalog without exposing the saved API URL. OpenAI and the custom
+OpenAI-compatible provider shared the same URL and credential slots. An
+installation configured with QwenCloud could therefore show QwenCloud's catalog
+under OpenAI, and replacing the OpenAI settings could overwrite the custom
+connection. OpenRouter also supports its own explicit URL override, which the
+old Desktop settings could read but could not edit.
+
+Desktop now shows the selected provider's URL, offers its standard URL when
+available, and saves URL changes independently of model assignments and keys.
+The native confirmation identifies the destination for the saved key. The
+shared settings recognize an older custom selection or the exact QwenCloud
+Token Plan URL in the old OpenAI slot and preserve that pair in the custom
+slots on related settings writes. Existing named-provider overrides can be
+restored in Settings. The credential's original storage tier is retained
+when preserving a legacy pair. [Provider configuration](05-configuration.md#provider-urls-and-saved-keys)
+
+**Do not reintroduce** a shared credential slot for OpenAI and the custom
+provider. Model refresh and inference must use the selected provider's saved
+connection, and a URL edit must preserve its stored key. The regression tests
+cover URL isolation, saved-key reuse, invalid and stale edits, and legacy
+migration. Verification is user-owned.
+
+```sh
+venv/bin/python -m pytest -q tests/runtime/test_desktop_settings_and_stream.py tests/runtime/test_provider_credentials.py tests/test_configuration_session.py
+npm --prefix apps/desktop run build
+MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- settings.spec.ts -g 'edits and restores API URLs'
+```
+
 ### Settings draft and native shell regressions
 
 The previous settings screen used the workspace content column. Its computer
@@ -266,6 +297,19 @@ links to the conversation's Activity panel for tool output and to the inbox for
 pending approvals.
 
 ### Desktop smoke regressions
+
+Run 52396006694 reported the same three smoke failures on Linux, macOS, and
+Windows. Registered Tools loaded repository evidence lazily and hit a
+Python 3.12 import error. The frame validator rejected the underscore in
+`settings.model_capabilities`, which closed the sidecar during model selection.
+Deleting a chat without a live gateway used to start model routing and failed
+without an eligible provider. The idle deletion path uses the session service
+with scoped memory and Codex cleanup. The project writer, session fence, and
+unfinished-task check still govern deletion. [CI run](https://github.com/manaplatform/mana-agent/actions/runs/52396006694)
+
+After building with `npm --prefix apps/desktop run build`, run
+`npm --prefix apps/desktop run test:e2e -- integrations.spec.ts model-selector.spec.ts run-responsiveness.spec.ts`
+with `MANA_DESKTOP_PYTHON` pointing to the Python 3.12 runtime under test.
 
 The macOS smoke tests opened projects and reached **Open shell**, but the
 terminal view never appeared. The locked node-pty 1.1.0 release ships its
@@ -450,10 +494,9 @@ each event's turn identity.
 Desktop matches loaded events to the chat turn and places the panels directly
 after its user message, ahead of the reply. Live updates and events from earlier
 turns use the same placement as saved events. When the prompt is outside the
-loaded transcript, matching activity appears above the saved reply. Events with
-no matching message appear in session activity. The smoke test checks replay of
-interleaved events, a late update to an earlier turn, and preservation of an
-expanded activity row.
+loaded transcript, matching activity appears above the saved reply. The smoke
+test checks replay of interleaved events, a late update to an earlier turn, and
+preservation of an expanded activity row.
 
 A follow-up CI run failed on Linux, macOS, and Windows when the test counted
 every activity row in the timeline. The separate Live Canvas fixture writes
@@ -462,18 +505,44 @@ the two valid session rows changed the transcript assertion's count. The test
 now checks exact message and turn-activity order and asserts the session
 diagnostic independently. [Desktop CI run](https://github.com/manaplatform/mana-agent/actions/runs/46690564412)
 
-**Do not reintroduce** conversation-wide panels for events with a matching turn.
-Keep those panels anchored by turn identity as transcript and activity reads
-arrive independently. Scope the turn-order test to messages and their panels.
+Events with no matching message used to fall back to panels at the end of chat.
+This put background events such as cancellation and heartbeat records next to
+the composer. Open **Execution inspector → Session activity** to see these
+records. The section starts collapsed, uses the recent activity already loaded
+for the selected session, and keeps its existing activity controls. The smoke
+test covers a session diagnostic and a cancelled coding event with no matching
+message, including opening and closing the section.
+
+**Do not reintroduce** a session-wide activity panel in the chat timeline. Keep
+turn activity anchored by identity as transcript and activity reads arrive
+independently, and keep the session fallback in the inspector.
 Verify with `npm --prefix apps/desktop run build` and
 `MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- workspace.spec.ts`.
 
 
+### Chat scroll position
+
+While reading chat history, incoming records used to pull the reader back to
+the latest message if they had scrolled up less than 160 pixels. Desktop now
+follows updates from the bottom of the timeline with a one-pixel allowance for
+layout rounding. Scrolling back to the bottom resumes following.
+
+**Do not reintroduce** a broad bottom threshold that overrides a reader's
+scroll position. The workspace smoke case moves 48 pixels above the bottom,
+appends a saved reply during transcript polling, and checks that the reader's
+position stays put. It then returns to the bottom and checks the next reply.
+This fixture covers saved transcript updates in Electron. Verify with
+`npm --prefix apps/desktop run build` and
+`MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- workspace.spec.ts`.
+
 ## Provider credentials and models
 
 In **Settings → Models & Providers**, select an inference provider and choose Main,
-Coding, and Fast/Tool models from its fetched catalog. **Refresh models**
-reloads that provider's models. Coding and Fast/Tool can inherit the Main model.
+Coding, and Fast/Tool models from its fetched catalog. Capability and pricing
+metadata for the selected models loads in the background. **Refresh models**
+reloads the provider catalog and requests a fresh evidence check. A diagnostic
+appears next to a selection when its role requires missing or unsupported
+capability evidence. Coding and Fast/Tool can inherit the Main model.
 Saving the selection updates the shared configuration used by
 `mana-agent configure`. The chat composer uses that configuration by default
 and supports an explicit provider and model override.
@@ -524,9 +593,8 @@ still require current evidence for the requested operation.
 
 The observed public catalog reported tool calling for 15 of the 17 text IDs.
 It lacked entries for `auto` and `decision-model`. Tool calling alone grants
-no tool-choice modes. Use **Model capabilities → Refresh metadata** to update
-the evidence for a model. **Test selected capability** requires consent and
-uses a paid request. [Qwen4-Max specifications](https://docs.qwencloud.com/developer-guides/getting-started/latest-model)
+no tool-choice modes. Select the exact upstream ID in model settings to trigger
+the background check. [Qwen4-Max specifications](https://docs.qwencloud.com/developer-guides/getting-started/latest-model)
 
 For `deepseek-v4.1-flash`, the cached Token Plan entry reports function
 calling, reasoning, image input, a 1M-token context and a 384K-token output

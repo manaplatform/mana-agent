@@ -14,11 +14,14 @@ from mana_agent.chat.attachments import ChatAttachment
 from mana_agent.chat.history import ChatHistory
 from mana_agent.commands import chat_cli, main_cli
 from mana_agent.commands.cli import app as cli
+from mana_agent.config.session import ConfigurationDraft
 from mana_agent.coding.facade import UnifiedCodingAgentFacade
 from mana_agent.gateway.chat_gateway import RichChatContext
+from mana_agent.gateway.config import ChatGatewayConfig
 from mana_agent.llm.discovery import ModelDiscoveryService
 from mana_agent.llm.registry import ModelCapabilityRegistry
 from mana_agent.services.chat_session_history import ChatSessionHistory
+from mana_agent.startup_timing import mark_startup
 from mana_agent.tui.app import ManaChatApp
 from mana_agent.tui.configuration_app import ManaConfigurationApp
 from mana_agent.tui.startup import TuiRuntime
@@ -55,6 +58,48 @@ def test_terminal_entry_opens_tui_without_constructing_runtime(monkeypatch, argu
     assert warmups == [True]
 
 
+def test_interactive_runtime_persists_the_session_on_first_submission(tmp_path, monkeypatch):
+    launches = []
+    opened_sessions = []
+
+    class Gateway:
+        def __init__(self, root, *, config, settings):
+            assert root == tmp_path.resolve()
+            self.config = config
+
+        def get_stack(self):
+            return SimpleNamespace(tool_worker_client=None)
+
+        def set_index_dirs(self, **kwargs):
+            pass
+
+        def create_session(self, *, frontend, session_id):
+            assert frontend == "tui"
+            assert session_id == self.config.session_id
+            opened_sessions.append(WorkspaceService().store.get_session(session_id))
+
+        def close_session(self, session_id):
+            pass
+
+    monkeypatch.setattr(chat_cli, "AgentChatGateway", Gateway)
+    monkeypatch.setattr(chat_cli, "_warm_public_model_catalog", lambda: None)
+    monkeypatch.setattr("mana_agent.tui.app.run_chat_tui", lambda **kwargs: launches.append(kwargs))
+    chat_cli._launch_interactive_chat(root_dir=str(tmp_path), config=ChatGatewayConfig(auto_index_missing=False),
+                                     initial_prompt=None, ephemeral_index=False, planning_mode=False)
+
+    launch, = launches
+    assert not opened_sessions
+    runtime = launch["runtime_factory"](Event(), None)
+    assert runtime is not None
+    try:
+        session, = opened_sessions
+        assert session.session_id == launch["composer_session_id"] == runtime.session_id
+        assert session.status == "active"
+    finally:
+        runtime.close()
+    assert WorkspaceService().store.get_session(session.session_id).status == "closed"
+
+
 def fake_runtime(app, closed):
     return TuiRuntime(
         SimpleNamespace(get_rich_context=lambda _: RichChatContext(chat_service=None)),
@@ -63,7 +108,7 @@ def fake_runtime(app, closed):
     )
 
 
-def test_tui_keeps_early_message_and_attachments_through_retry(tmp_path, monkeypatch):
+def test_tui_keeps_early_message_and_attachments_through_retry(tmp_path, monkeypatch, caplog):
     async def run():
         started = Event()
         release = Event()
@@ -76,6 +121,7 @@ def test_tui_keeps_early_message_and_attachments_through_retry(tmp_path, monkeyp
             if len(calls) == 1:
                 started.set()
                 assert release.wait(timeout=5)
+                mark_startup("settings_ready")
                 raise RuntimeError("provider offline")
             return fake_runtime(app, closed)
 
@@ -99,6 +145,8 @@ def test_tui_keeps_early_message_and_attachments_through_retry(tmp_path, monkeyp
             release.set()
             await asyncio.wait_for(app.workers.wait_for_complete(), timeout=3)
             assert "setup failed" in app._startup_text
+            assert "TUI runtime setup failed after settings_ready: RuntimeError" in caplog.text
+            assert "provider offline" not in caplog.text
             assert app.input.value == ""
             assert [event.content for event in app.history.get_events() if event.__class__.__name__ == "UserMessageEvent"] == ["hi"]
             assert not app.attachment_bar.attachments
@@ -186,6 +234,37 @@ def test_setup_checks_github_only_when_tab_opens(monkeypatch):
             await pilot.pause()
             assert tabs.active == "overview"
         assert cancelled.is_set()
+
+    asyncio.run(run())
+
+
+def test_setup_discovers_selected_models_inline_without_a_capability_tab(monkeypatch):
+    async def run():
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def inspect(_service, **request):
+            assert request["selections"]["high-model"].model == "fixture-model"
+            started.set()
+            await release.wait()
+            return {"diagnostics": {"fast-model": "Unsupported: Tool calling. Choose another model for this role."},
+                    "refresh_at": None}
+
+        monkeypatch.setattr("mana_agent.tui.configuration_app.inspect_selected_models", inspect)
+        values = {"MANA_AI_PROVIDER": "openai", "OPENAI_API_KEY": "fixture-key", "OPENAI_CHAT_MODEL": "fixture-model"}
+        app = ManaConfigurationApp(draft=ConfigurationDraft(original=dict(values), values=values))
+        async with app.run_test(size=(200, 40)) as pilot:
+            tabs = app.query_one(TabbedContent)
+            assert len(app.query("#model-capabilities")) == 0
+            await pilot.click(tabs.get_tab("models"))
+            await asyncio.wait_for(started.wait(), 3)
+            diagnostic = app.query_one("#fast-model-diagnostic", Static)
+            assert not diagnostic.display
+            release.set()
+            await pilot.pause()
+            assert diagnostic.display
+            assert "Unsupported: Tool calling" in str(diagnostic.renderable)
+            assert not app.query_one("#high-model-diagnostic", Static).display
 
     asyncio.run(run())
 

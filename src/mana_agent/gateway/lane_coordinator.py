@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
+import sqlite3
 import tempfile
 import threading
 import time
@@ -218,6 +220,8 @@ class GatewayLockManager:
             return False
         if LockMode.REPOSITORY_WRITE in {left.mode, right.mode}:
             return True
+        if LockMode.SNAPSHOT_READ in {left.mode, right.mode}:
+            return False
         repo_modes = {LockMode.REPOSITORY_READ, LockMode.REPOSITORY_WRITE}
         if left.mode in repo_modes and right.mode in repo_modes:
             return False
@@ -326,6 +330,7 @@ class LaneCoordinator:
         else:
             self.contracts = configured_lane_contracts(contracts)  # type: ignore[arg-type]
         self.event_sink = event_sink
+        self.routing_denial_observer: Callable[[str, str], None] | None = None
         self.global_worker_limit = max(1, int(global_worker_limit))
         self.provider_limits = {str(key): max(1, int(value)) for key, value in (provider_limits or {}).items()}
         self.session_token_budget = session_token_budget
@@ -337,7 +342,7 @@ class LaneCoordinator:
         self._waiters: list[dict[str, Any]] = []
         self._wait_sequence = 0
         self._claiming_waiters: dict[str, tuple[LaneId, float]] = {}
-        self._synchronous_steps: dict[str, str] = {}
+        self._synchronous_steps: dict[str, set[str]] = {}
         supervisor_config = ExecutionSupervisorConfig.from_settings(Settings())
         self.execution_supervisor = execution_supervisor or ExecutionSupervisor(
             supervisor_config,
@@ -420,19 +425,26 @@ class LaneCoordinator:
             structured_response=structured_response,
         )
         with self._condition:
+            # A response can be replayed by the inbox while its continuation is
+            # already running. Only the current queued claim may clear lane ownership.
+            if task is not None and resume_claim_id in task.human_resume_claim_ids:
+                current = self.execution_supervisor.store.get_task(task_id)
+                if (current.state is not SupervisorState.QUEUED
+                        or current.human_inputs[-1]["resume_claim_id"] != resume_claim_id):
+                    return current
             execution = self._executions[task_id]
             execution.worker_id = ""
             execution.supervisor_attempt_id = ""
             execution.supervisor_lease_token = ""
             execution.updated_at = _iso()
             self._persist_locked()
-        if execution.state is LaneTaskState.RUNNING:
-            self.transition(
-                task_id,
-                LaneTaskState.WAITING,
-                reason=f"waiting for approval inbox item {inbox_item_id}",
-            )
-        self.transition(task_id, LaneTaskState.QUEUED, reason="durable human response received")
+            if execution.state is LaneTaskState.RUNNING:
+                self.transition(
+                    task_id,
+                    LaneTaskState.WAITING,
+                    reason=f"waiting for approval inbox item {inbox_item_id}",
+                )
+            self.transition(task_id, LaneTaskState.QUEUED, reason="durable human response received")
         self._dispatch_human_resume(
             task_id,
             inbox_item_id=inbox_item_id,
@@ -636,6 +648,7 @@ class LaneCoordinator:
         important_constraints: Sequence[str] = (),
         execution_workspace: Path | None = None,
         workflow_coordinator: bool = False,
+        apply_default_deadline: bool = True,
     ) -> LaneReservation:
         assigned_root = execution_workspace.resolve() if execution_workspace is not None else self.root
         if assigned_root != self.root:
@@ -668,7 +681,7 @@ class LaneCoordinator:
         selected_priority = priority or contract.default_priority
         with self._condition:
             reuses_parent = bool(parent_task_id and taskboard_task_id
-                                 and self._synchronous_steps.get(parent_task_id) == taskboard_task_id)
+                                 and taskboard_task_id in (self._synchronous_steps.get(parent_task_id) or ()))
             self._wait_sequence += 1
             waiter = {
                 "waiter_id": f"wait_{uuid.uuid4().hex}",
@@ -842,6 +855,7 @@ class LaneCoordinator:
                 estimate_confidence=budget.estimate_confidence,
                 estimate_source=budget.estimate_source,
                 monetary_budget=contract.cost_budget,
+                apply_default_deadline=apply_default_deadline,
                 execution_fingerprint=fingerprint,
                 session_id=session_id,
                 workspace_id=workspace_id,
@@ -917,6 +931,16 @@ class LaneCoordinator:
         assigned_task = self.taskboard.get_task(execution.task_id)
         if assigned_task.task_kind in {"investigation", "understanding"} and paths:
             mode = LockMode.FILE_READ
+        if (mode == LockMode.FILE_WRITE and "repository_write" not in execution.capabilities
+                and execution.owning_lane == LaneId.CODING
+                and (assigned_task.mode_workflow.get("adaptive_pool_child")
+                     or assigned_task.mode_workflow.get("assignment_effect") == "verification")):
+            workflow = assigned_task.mode_workflow
+            if paths and workflow.get("assignment_effect") == "verification" and workflow.get("assignment_verification_command"):
+                # The preselected check binds its inputs inside a private snapshot.
+                mode = LockMode.SNAPSHOT_READ
+            elif workflow.get("adaptive_pool_child") and not {"shell_write", "git_write"}.intersection(execution.capabilities):
+                mode = LockMode.FILE_READ if paths else LockMode.REPOSITORY_READ
         if mode == LockMode.NONE and "repository_write" in execution.capabilities:
             mode = LockMode.FILE_WRITE
         elif mode == LockMode.NONE and "repository_read" in execution.capabilities:
@@ -998,11 +1022,20 @@ class LaneCoordinator:
             interval = self.execution_supervisor.config.heartbeat_seconds
             while not stop.wait(interval):
                 try:
-                    self.execution_supervisor.heartbeat(
+                    renewed = self.execution_supervisor.heartbeat(
                         execution.task_id,
                         attempt_id=attempt_id,
                         lease_token=lease_token,
                     )
+                    if execution.owning_lane == LaneId.CODING and not stop.is_set():
+                        from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+                        try:
+                            ToolQueueStore(self.taskboard.store.db).refresh_operation_leases(renewed)
+                        except (OSError, ValueError, sqlite3.Error):
+                            logging.getLogger(__name__).warning(
+                                "Could not refresh the job lease projection for %s", execution.task_id,
+                            )
                 except Exception as exc:
                     # Lifecycle transitions revoke a lease before their caller
                     # stops this thread (e.g. suspension or completion). A
@@ -1579,6 +1612,7 @@ class LaneCoordinator:
         forecast_cost: float | None,
         accounting_reservation_id: str = "",
         reason: str = "provider-call forecast",
+        advisory_tokens: bool = False,
     ) -> LaneExecution:
         """Atomically grow a reservation only when every immutable cap admits it.
 
@@ -1608,7 +1642,7 @@ class LaneCoordinator:
                 raise LaneBudgetError("recalculated budget exceeds the global token limit")
 
             delta_total = next_total - budget.reserved_tokens
-            if delta_total > 0 and budget.turn_budget_tokens > 0:
+            if not advisory_tokens and delta_total > 0 and budget.turn_budget_tokens > 0:
                 if budget.turn_consumed_tokens + budget.turn_reserved_tokens + delta_total > budget.turn_budget_tokens:
                     raise LaneBudgetError("recalculated budget exceeds the turn token limit")
 
@@ -1627,7 +1661,7 @@ class LaneCoordinator:
                         child_estimated_cost=forecast_cost,
                         reason="parent envelope for child recalculation",
                     )
-            if next_total <= budget.reserved_tokens and next_cost <= budget.estimated_cost:
+            if not advisory_tokens and next_total <= budget.reserved_tokens and next_cost <= budget.estimated_cost:
                 return execution
             previous_total = budget.reserved_tokens
             try:
@@ -1636,6 +1670,7 @@ class LaneCoordinator:
                     token_budget=next_total,
                     estimated_cost=(next_cost if forecast_cost is not None else None),
                     reason=reason,
+                    advisory_token_forecast=advisory_tokens,
                     evidence={
                         "forecast_input_tokens": max(0, int(forecast_input_tokens)),
                         "forecast_output_tokens": max(0, int(forecast_output_tokens)),
@@ -1643,6 +1678,16 @@ class LaneCoordinator:
                         "accounting_reservation_id": accounting_reservation_id,
                     },
                 )
+                if advisory_tokens and execution.parent_task_id in self._executions:
+                    parent = self._executions[execution.parent_task_id]
+                    if parent.workflow_coordinator and parent.owning_lane is LaneId.CODING:
+                        record = self.execution_supervisor.get_task(parent.task_id)
+                        if not record.advisory_token_forecast:
+                            self.execution_supervisor.revise_budget(
+                                parent.task_id, token_budget=record.token_budget or 0,
+                                estimated_cost=record.estimated_cost if record.estimated_cost_known else None,
+                                reason=reason, evidence={"child_task_id": task_id}, advisory_token_forecast=True,
+                            )
             except BudgetExceededError as exc:
                 raise LaneBudgetError(str(exc)) from exc
             budget.reserved_input_tokens = next_input
@@ -2273,7 +2318,7 @@ class LaneCoordinator:
             self._persist_locked()
             self._condition.notify_all()
 
-    def ensure_recoverable_execution(self, task_id: str) -> LaneExecution:
+    def ensure_recoverable_execution(self, task_id: str, *, session_id: str | None = None) -> LaneExecution:
         """Return the lane projection, rehydrating it from the supervisor when needed.
 
         Recovery candidates are listed from the durable supervisor store. After a
@@ -2286,6 +2331,11 @@ class LaneCoordinator:
         if durable is None:
             raise LaneCoordinatorError(f"Task {task_id} has no saved execution record for recovery")
         existing = self._executions.get(task_id)
+        lane_token = (existing.owning_lane if existing is not None
+                      else str(durable.assigned_agent or "").removeprefix("lane:"))
+        if (session_id is not None and durable.workflow_coordinator and lane_token == LaneId.CODING
+                and durable.session_id != session_id):
+            raise PermissionError("Open the chat that owns this coding workflow to recover it")
         if existing is not None:
             return existing
         if durable.state in {
@@ -2298,8 +2348,6 @@ class LaneCoordinator:
                 f"durable task {task_id} is still active in the supervisor and cannot "
                 "be rehydrated for recovery yet"
             )
-        agent = str(durable.assigned_agent or "")
-        lane_token = agent.removeprefix("lane:") if agent.startswith("lane:") else agent
         try:
             lane_id = LaneId(lane_token) if lane_token else LaneId.RESEARCH
         except ValueError:
@@ -2379,6 +2427,30 @@ class LaneCoordinator:
             allow_explicit_retry_seed=allow_explicit_retry_seed,
         )
 
+    def prepare_supervised_retry(self, task_id: str, *, session_id: str) -> LaneExecution:
+        """Refresh the lane projection for a retry already admitted by the supervisor."""
+        execution = self.ensure_recoverable_execution(task_id, session_id=session_id)
+        durable = self.execution_supervisor.get_task(task_id)
+        if (durable.session_id != session_id or durable.state not in {SupervisorState.QUEUED, SupervisorState.RETRY_SCHEDULED}
+                or durable.lease_token):
+            raise LaneCoordinatorError("The supervisor has no unleased retry for this assignment")
+        if durable.checkpoint_id:
+            eligibility = self.execution_supervisor.validate_checkpoint_resume(
+                task_id, durable.checkpoint_id, allow_explicit_retry_seed=True,
+            )
+            if not eligibility.resumable:
+                raise LaneCoordinatorError(f"Checkpoint recovery validation failed: {eligibility.reason}")
+        self._stop_supervisor_heartbeats(task_id)
+        self.lock_manager.release_task(task_id)
+        with self._condition:
+            execution.state = LaneTaskState.QUEUED
+            execution.supervisor_attempt_id = ""
+            execution.supervisor_lease_token = ""
+            execution.worker_id = ""
+            execution.updated_at = _iso()
+            self._persist_locked()
+        return execution
+
     def resume_checkpoint(
         self,
         task_id: str,
@@ -2387,7 +2459,7 @@ class LaneCoordinator:
         session_id: str,
     ) -> LaneReservation:
         """Requeue the exact checkpoint selected by a validated model decision."""
-        execution = self.ensure_recoverable_execution(task_id)
+        execution = self.ensure_recoverable_execution(task_id, session_id=session_id)
         durable = self.execution_supervisor.store.get_task(task_id)
         if not durable.checkpoint_id or durable.checkpoint_id != decision.resume_checkpoint_id:
             raise LaneCoordinatorError(
@@ -2422,7 +2494,7 @@ class LaneCoordinator:
             raise LaneCoordinatorError(
                 "same-task retry requires an explicit authorized retry decision"
             )
-        execution = self.ensure_recoverable_execution(task_id)
+        execution = self.ensure_recoverable_execution(task_id, session_id=session_id)
         if execution.state not in self._RETRYABLE_LANE_STATES:
             raise LaneCoordinatorError("model-selected task is not in a retryable stopped state")
         return self._retry_existing_task(
@@ -2443,7 +2515,7 @@ class LaneCoordinator:
         """Requeue the same stopped task after a model-selected plan revision."""
         if decision.action is not RecoveryAction.REPLAN:
             raise LaneCoordinatorError("same-task replan requires an explicit replan decision")
-        execution = self.ensure_recoverable_execution(task_id)
+        execution = self.ensure_recoverable_execution(task_id, session_id=session_id)
         if execution.state not in self._RETRYABLE_LANE_STATES:
             raise LaneCoordinatorError("model-selected task is not in a replannable stopped state")
         return self._retry_existing_task(
@@ -2729,6 +2801,8 @@ class LaneCoordinator:
                 task_capabilities=tuple(execution.capabilities),
             )
         except PermissionError as exc:
+            if self.routing_denial_observer is not None:
+                self.routing_denial_observer(task_id, execution.supervisor_attempt_id)
             self.emit("lane.permission_denied", task_id=task_id, lane_id=execution.owning_lane, tool_name=tool_name, reason=str(exc))
             raise
         held_modes = {lease.mode for lease in self._locks.values() if lease.task_id == task_id}
@@ -2738,14 +2812,19 @@ class LaneCoordinator:
             self.emit("lane.permission_denied", task_id=task_id, lane_id=execution.owning_lane, tool_name=tool_name, reason="required write lock is not held")
             raise LaneCoordinatorError(f"Tool {tool_name} requires a gateway write lock")
         if "repository_read" in capabilities and not held_modes.intersection(
-            {LockMode.FILE_READ, LockMode.FILE_WRITE, LockMode.REPOSITORY_READ, LockMode.REPOSITORY_WRITE, LockMode.WORKSPACE_WRITE}
+            {LockMode.FILE_READ, LockMode.SNAPSHOT_READ, LockMode.FILE_WRITE, LockMode.REPOSITORY_READ,
+             LockMode.REPOSITORY_WRITE, LockMode.WORKSPACE_WRITE}
         ):
             self.emit("lane.permission_denied", task_id=task_id, lane_id=execution.owning_lane, tool_name=tool_name, reason="required read lock is not held")
             raise LaneCoordinatorError(f"Tool {tool_name} requires a gateway repository lock")
         lane_limit = self.contracts[execution.owning_lane].token_budget
+        forecast_exceeded = execution.budget.consumed_tokens >= execution.budget.reserved_tokens
+        if forecast_exceeded:
+            record = self.execution_supervisor.store.get_task_or_none(task_id)
+            forecast_exceeded = record is None or not record.advisory_token_forecast
         if (
             (lane_limit is not None and execution.budget.consumed_tokens >= lane_limit)
-            or execution.budget.consumed_tokens >= execution.budget.reserved_tokens
+            or forecast_exceeded
         ):
             self.emit("lane.budget_exhausted", task_id=task_id, lane_id=execution.owning_lane)
             raise LaneBudgetError("task token budget is exhausted")
@@ -2894,7 +2973,7 @@ class LaneCoordinator:
             and item.state != LaneTaskState.VERIFYING
         ]
         active_ids = {item.task_id for item in active}
-        suspended = {parent for parent, child in self._synchronous_steps.items() if child in active_ids}
+        suspended = {parent for parent, children in self._synchronous_steps.items() if children & active_ids}
         return [item for item in active if item.task_id not in suspended]
 
     @contextmanager
@@ -2906,15 +2985,20 @@ class LaneCoordinator:
             return
         with self._condition:
             child = self.taskboard.get_task(child_id)
+            children = self._synchronous_steps.get(task_id) or set()
             if (parent.state != LaneTaskState.RUNNING or child.parent_task_id != task_id
-                    or task_id in self._synchronous_steps):
+                    or child_id in children):
                 raise LaneCapacityError("Only a running coordinator can lend its worker to its current step")
-            self._synchronous_steps[task_id] = child_id
+            self._synchronous_steps.setdefault(task_id, set()).add(child_id)
         try:
             yield
         finally:
             with self._condition:
-                self._synchronous_steps.pop(task_id, None)
+                remaining = self._synchronous_steps.get(task_id)
+                if remaining is not None:
+                    remaining.discard(child_id)
+                    if not remaining:
+                        self._synchronous_steps.pop(task_id, None)
                 self._condition.notify_all()
 
     def _ordered_waiters_locked(self) -> list[dict[str, Any]]:

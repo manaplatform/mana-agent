@@ -76,6 +76,8 @@ class ToolRegistration:
     cost_class: CostClass = "unknown"
     output_kind: OutputKind = "unknown"
     cancellation: str = "existing_policy"
+    broadcast_fields: tuple[str, ...] = ()
+    observation_input_fields: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         for field_name in ("schema", "output", "error"):
@@ -87,10 +89,43 @@ class ToolRegistration:
         ))
         object.__setattr__(self, "examples", tuple(_freeze_schema_value(self.examples)))
         object.__setattr__(self, "safety_rules", tuple(self.safety_rules))
+        if self.broadcast_fields:
+            fields = tuple(dict.fromkeys(self.broadcast_fields))
+            if (self.effect != "read_only" or len(fields) > 12
+                    or not set(fields) <= self.output_schema().get("properties", {}).keys()):
+                raise ValueError("Broadcast fields must name registered read-only result properties")
+            object.__setattr__(self, "broadcast_fields", fields)
+        if self.observation_input_fields:
+            inputs = tuple(dict.fromkeys(self.observation_input_fields))
+            if (not self.repository or self.effect != "read_only" or not self.broadcast_fields or len(inputs) > 8
+                    or not set(inputs) <= self.input_schema().get("properties", {}).keys()):
+                raise ValueError("Observation input fields require a registered scoped repository read projection")
+            object.__setattr__(self, "observation_input_fields", inputs)
         if self.cost_class not in {"unknown", "cheap", "moderate", "expensive"}:
             object.__setattr__(self, "cost_class", "unknown")
         if self.output_kind not in {"unknown", "matches", "source", "candidates", "diagnostics", "mutation", "listing"}:
             object.__setattr__(self, "output_kind", "unknown")
+
+    @property
+    def observation_policy(self) -> str:
+        """First-party semantics or explicitly declared extension fields."""
+        if self.provider == "search" and self.name == "retrieve_repository_evidence":
+            return "evidence"
+        if self.category == "verify" and self.repository:
+            return "verification"
+        if self.repository and self.effect == "read_only":
+            if self.name in {"ls", "list_files"} and self.provider == "repository":
+                return "listing"
+            if self.category == "git":
+                return "git"
+            if self.name in {"read_file", "repo_search", "read_symbol", "find_symbols", "navigate_symbol",
+                             "call_graph", "repo_batch_read", "batch_read_files", "repo_batch_search", "batch_search_files"}:
+                return "source"
+        if self.broadcast_fields:
+            return "projection"
+        if self.repository and self.effect in {"mutation", "command"}:
+            return self.effect
+        return "status"
 
     @property
     def identity(self) -> str:
@@ -118,10 +153,22 @@ class ToolRegistration:
     def contract(self):
         from mana_agent.tools.contracts import ToolContract
 
+        error_format = deepcopy(_schema_value(self.error)) or {
+            "ok": False, "error": {"code": "string", "message": "string", "details": "object"},
+        }
+        if not isinstance(error_format, dict) or "error" not in error_format:
+            error_format = {
+                "ok": False, "error": {"code": "string", "message": "string", "details": "object"},
+            }
+        safety_rules = list(self.safety_rules) or [
+            "Host admission is required before this tool can execute.",
+        ]
+        examples = _copy_schema_value(self.examples) or [{"input": {}}]
+        output_schema = self.output_schema() or {"type": "object"}
         return ToolContract(name=self.name, description=self.description, input_schema=self.input_schema(),
-                            output_schema=self.output_schema(), error_format=deepcopy(_schema_value(self.error)),
+                            output_schema=output_schema, error_format=error_format,
                             required_capability=self.capability, effect=self.effect, repository_operation=self.repository,
-                            safety_rules=list(self.safety_rules), examples=_copy_schema_value(self.examples))
+                            safety_rules=safety_rules, examples=examples)
 
     def policy(self):
         from mana_agent.multi_agent.tools.operation_policy import OperationPolicy
@@ -137,6 +184,9 @@ class ToolRegistration:
             "effect": self.effect, "modes": sorted(self.modes), "revision": self.revision, "trust": self.trust,
             "cost_class": self.cost_class, "output_kind": self.output_kind, "cancellation": self.cancellation,
             "approval": self.approval, "repository": self.repository,
+            "broadcast_fields": list(self.broadcast_fields),
+            "observation_policy": self.observation_policy,
+            "observation_input_fields": list(self.observation_input_fields),
         }
 
 

@@ -9,9 +9,18 @@ from mana_agent.spirit.registry import default_spirit_ref
 
 
 class AgentRegistry:
-    def __init__(self, *, max_depth: int = 5, max_active_agents: int = 16, default_main_agent_id: str | None = None) -> None:
+    def __init__(self, *, max_depth: int = 5, max_active_agents: int | None = None,
+                 default_main_agent_id: str | None = None,
+                 default_role_agent_ids: dict[AgentRole, str] | None = None) -> None:
         self._default_main_agent_id = default_main_agent_id
+        self._default_role_agent_ids = dict(default_role_agent_ids or {})
         self.max_depth = max_depth
+        if max_active_agents is None:
+            try:
+                from mana_agent.config.agent_broadcast import load_agent_broadcast_config
+                max_active_agents = load_agent_broadcast_config().registry_capacity()
+            except Exception:
+                max_active_agents = 16
         self.max_active_agents = max_active_agents
         self.agents: dict[str, AgentNode] = {}
         self._bootstrapping_defaults = False
@@ -32,7 +41,8 @@ class AgentRegistry:
             AgentRole.REVIEWER,
             AgentRole.SUMMARIZER,
         ):
-            self.register(role, parent_agent_id=main.agent_id if role == AgentRole.CODING else head.agent_id)
+            self.register(role, parent_agent_id=main.agent_id if role == AgentRole.CODING else head.agent_id,
+                          agent_id=self._default_role_agent_ids.get(role))
         self._bootstrapping_defaults = False
 
     def register(
@@ -107,6 +117,23 @@ class AgentRegistry:
             if node.role == role:
                 return node
         raise AgentRegistryError(f"agent role not registered: {role.value}")
+
+    def resolve_coding_owner(self, actor_id: str = "") -> AgentNode:
+        """Return the assigned Coding owner. Extra coding slots must not steal the first node."""
+        identity = str(actor_id or "").strip()
+        # Lane, TaskBoard, and Main identities are not Coding agent identities.
+        if (not identity or identity in {"coding_agent", "coding", "main", self._default_main_agent_id}
+                or identity.startswith("lane:") or identity.startswith("gateway:")):
+            return self.find_by_role(AgentRole.CODING)
+        node = self.agents.get(identity)
+        if node is not None and node.role == AgentRole.MAIN and node.state != AgentState.DONE:
+            return self.find_by_role(AgentRole.CODING)
+        if node is None or node.role != AgentRole.CODING or node.state == AgentState.DONE:
+            raise AgentRegistryError("No live Coding owner for this assignment")
+        return node
+
+    def find_all_by_role(self, role: AgentRole) -> list[AgentNode]:
+        return [node for node in self.agents.values() if node.role == role]
 
     def hierarchy(self) -> dict[str, list[str]]:
         tree: dict[str, list[str]] = {}

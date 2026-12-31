@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
 
 from mana_agent.config.catalog_service import ProviderConnectionFailedError
+from mana_agent.config.inference_provider import resolve_inference_connection
 from mana_agent.config.session import ConfigurationDraft
-from mana_agent.config.user_config import load_model_cache, load_user_config, save_user_secrets
+from mana_agent.config.user_config import load_model_cache, load_user_config, save_effective_user_config, save_user_secrets
 from mana_agent.llm.types import ModelResponse, StreamEvent
 from mana_agent.multi_agent.runtime.qna_chain import QnAChain
 from mana_agent.runtime import desktop, protocol as p
@@ -77,6 +79,68 @@ def test_desktop_catalog_reuses_the_selected_providers_configure_credentials(tmp
     with pytest.raises(ValueError, match="Timed out") as error:
         runtime.settings_models(p.ModelCatalogRequest(provider="nvidia"))
     assert key not in str(error.value)
+
+
+def test_desktop_provider_url_preserves_saved_keys_and_refreshes_the_selected_catalog(tmp_path, monkeypatch):
+    monkeypatch.setenv("MANA_HOME", str(tmp_path))
+    monkeypatch.setattr(desktop.ModelDiscoveryService, "warm_public_catalog", lambda _: None)
+    save_effective_user_config({
+        "MANA_AI_PROVIDER": "custom",
+        "OPENAI_BASE_URL": "https://openai-proxy.example.test/v1",
+        "OPENAI_API_KEY": "fixture-openai-key",
+        "OPENROUTER_API_KEY": "fixture-openrouter-key",
+        "CUSTOM_BASE_URL": "https://custom.example.test/compatible-mode/v1",
+        "CUSTOM_API_KEY": "fixture-custom-key",
+    }, merge=False)
+    secrets_before = (tmp_path / "secrets.toml").read_text()
+    seen = []
+
+    def fetch(*, provider, base_url, api_key, timeout_seconds):
+        seen.append((provider, base_url, api_key))
+        return [{"id": "fixture-chat", "output_modalities": ["text"]}]
+
+    monkeypatch.setattr("mana_agent.tui.model_picker.fetch_provider_models", fetch)
+    with closing(desktop.DesktopRuntime()) as runtime:
+        status = runtime.settings_read(p.Parameters())
+        providers = {item["id"]: item for item in status["providers"]}
+        assert providers["openai"]["base_url"] == "https://openai-proxy.example.test/v1"
+        assert all(providers[provider]["configured"] for provider in ("custom", "openai", "openrouter"))
+        assert "fixture-custom-key" not in repr(status)
+
+        change = p.ProviderURL(provider="openai", base_url=providers["openai"]["default_base_url"] + "/",
+                               previous_base_url=providers["openai"]["base_url"])
+        assert runtime.settings_provider_url(change) == {"saved": True}
+        assert (tmp_path / "secrets.toml").read_text() == secrets_before
+        assert runtime.settings_read(p.Parameters())["provider"] == "custom"
+        with pytest.raises(ValueError, match="API URL changed"):
+            runtime.settings_provider_url(change)
+        for provider in ("openai", "openrouter", "custom"):
+            runtime.settings_models(p.ModelCatalogRequest(provider=provider))
+            connection = resolve_inference_connection(desktop.Settings(), provider=provider)
+            assert seen[-1] == (provider, connection.base_url, connection.api_key)
+
+    assert seen == [
+        ("openai", "https://api.openai.com/v1", "fixture-openai-key"),
+        ("openrouter", "https://openrouter.ai/api/v1", "fixture-openrouter-key"),
+        ("custom", "https://custom.example.test/compatible-mode/v1", "fixture-custom-key"),
+    ]
+
+
+@pytest.mark.parametrize("value", [
+    "file:///tmp/provider", "https://user:secret@fixture.test/v1", "https://fixture.test/v1?key=secret",
+    "https://fixture.test/v1#token", "https://fixture.test:99999/v1",
+])
+def test_desktop_rejects_invalid_provider_urls(tmp_path, monkeypatch, value):
+    monkeypatch.setenv("MANA_HOME", str(tmp_path))
+    runtime = desktop.DesktopRuntime()
+    try:
+        with pytest.raises(ValueError, match="Enter an HTTP or HTTPS API base URL"):
+            runtime.settings_provider_url(p.ProviderURL(
+                provider="openai", base_url=value, previous_base_url="https://api.openai.com/v1",
+            ))
+        assert not load_user_config()
+    finally:
+        runtime.close()
 
 
 def test_chat_model_override_uses_explicit_provider_and_reloads_shared_settings(tmp_path, monkeypatch):

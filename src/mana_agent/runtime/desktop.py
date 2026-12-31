@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import getpass
 import logging
 import os
@@ -11,15 +12,17 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from time import monotonic
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
 
 from mana_agent.chat.activity import safe_text
 from mana_agent.chat.attachments import AttachmentStore, ChatAttachment, DEFAULT_MAX_FILE_SIZE_BYTES
 from mana_agent.config.inference_provider import credentials_from_mapping, resolve_inference_connection
-from mana_agent.config.provider_registry import PROVIDERS, qualify_model_id
+from mana_agent.config.provider_registry import PROVIDERS, provider_credential_env_names, qualify_model_id
 from mana_agent.config.settings import Settings
 from mana_agent.config.user_config import load_effective_settings, resolve_local_user_id
+from mana_agent.connectors.browser.session import default_browser_manager
 from mana_agent.gateway import AgentChatGateway, ChatGatewayConfig
 from mana_agent.gateway.entry_routing import EntryRoutingControl, EntryRoutingError
 from mana_agent.llm.discovery import ModelDiscoveryService
@@ -34,11 +37,26 @@ from mana_agent.sessions import SessionService
 from mana_agent.sessions.migration import LegacyConversationMigration
 from mana_agent.utils.redaction import redact_secrets
 from mana_agent.utils.tool_results import json_safe_tool_payload
+from mana_agent.workspaces.models import SessionRecord
 
 _ENTRY_ROUTING_TIMEOUT_SECONDS = 45
 MAX_ACTIVE_TURNS = 4
 _UNTITLED = {"", "New chat", "New conversation"}
 logger = logging.getLogger(__name__)
+
+
+def _provider_base_url(value: str) -> str:
+    value = value.strip()
+    if len(value) <= 2048 and not any(ord(char) < 33 or char.isspace() or char in "\\?#" for char in value):
+        try:
+            endpoint = urlsplit(value)
+            if (endpoint.scheme in {"http", "https"} and endpoint.hostname
+                    and endpoint.username is None and endpoint.password is None
+                    and (endpoint.port is None or endpoint.port > 0)):
+                return value.rstrip("/")
+        except ValueError:
+            pass
+    return ""
 
 
 class SessionTitle(BaseModel):
@@ -47,7 +65,7 @@ class SessionTitle(BaseModel):
 
 class DesktopRuntime:
     def __init__(self, activity_sink=None) -> None:
-        self.sessions = SessionService()
+        self.sessions = SessionService(browser_closer=lambda session: default_browser_manager().close(session))
         self.projects = self.sessions.workspaces.store
         self.hub = get_execution_event_hub()
         self._selected_projects: dict[str, Path] = {}
@@ -73,6 +91,7 @@ class DesktopRuntime:
         self._last_retention: float | None = None
         self._closing = False
         self._catalog_warmup_started = False
+        self._selected_model_discovery = ModelDiscoveryService()
         from mana_agent.runtime.integrations import DesktopIntegrations
 
         self.integrations = DesktopIntegrations(self)
@@ -244,16 +263,16 @@ class DesktopRuntime:
             gateway_lock = self._gateway_locks.setdefault(params.session, threading.RLock())
         # Also exclude older clients whose turn holds only the checkout lock.
         with gateway_lock, workspace_writer(root), session_writer(params.session):
-            self._session(params, include_archived=True)
+            record = self._session(params, include_archived=True)
             if any(task.session_id == params.session
                    for task in LocalExecutionStore(mana_home() / "execution").list_tasks(incomplete_only=True)):
                 raise WorkspaceBusyError("Resolve this session's unfinished tasks before deleting it.")
             with self._lock:
                 gateway = self._gateways.get(params.session)
             if gateway is None:
-                config = ChatGatewayConfig(session_id=params.session, memory_user_id=resolve_local_user_id())
-                gateway = AgentChatGateway(root, config=config)
-            gateway.delete_session(params.session)
+                self._delete_idle_session(root, record)
+            else:
+                gateway.delete_session(params.session)
             with self._lock:
                 self._gateways.pop(params.session, None)
                 self._preferences.pop(params.session, None)
@@ -261,6 +280,24 @@ class DesktopRuntime:
                 self._preview.pop(params.session, None)
                 self._title_attempted.discard(params.session)
         return {"deleted": True}
+
+    def _delete_idle_session(self, root: Path, record: SessionRecord) -> None:
+        from mana_agent.integrations.codex.runtime_environment import cleanup_codex_session_home
+        from mana_agent.memory.service import MemoryService
+
+        memory = MemoryService(
+            root=root, session_id=record.session_id, workspace_id=record.workspace_id,
+            repository_id=record.primary_repository_id, user_id=resolve_local_user_id(),
+            enable_compatibility=False,
+        )
+        try:
+            self.sessions.delete(record.session_id, memory_service=memory)
+            cleanup_codex_session_home(record.primary_repository_id, record.session_id)
+        finally:
+            try:
+                memory.close_blocking()
+            except Exception as exc:
+                logger.warning("Desktop session memory close failed (%s)", type(exc).__name__)
 
     def session_events(self, params: p.Events) -> list[dict]:
         self._session(params)
@@ -767,9 +804,12 @@ class DesktopRuntime:
 
     def settings_read(self, params: p.Parameters) -> dict:
         settings = load_effective_settings()
-        providers = [{"id": item.id, "label": item.display_name,
-                      "configured": bool(str(settings.get(item.api_key_env) or "").strip())}
-                     for item in PROVIDERS.all()]
+        providers = []
+        for item in PROVIDERS.all():
+            api_key, base_url = credentials_from_mapping(settings, provider=item.id)
+            providers.append({"id": item.id, "label": item.display_name, "configured": bool(api_key.strip()),
+                              "base_url": _provider_base_url(base_url),
+                              "default_base_url": item.default_base_url})
         if not self._catalog_warmup_started and any(item["configured"] for item in providers):
             with self._lock:
                 if not self._catalog_warmup_started and not self._closing:
@@ -781,9 +821,30 @@ class DesktopRuntime:
                 "approval": settings.get("MANA_AGENT_APPROVAL_MODE"),
                 "coding_engine": settings.get("MANA_CODING_BACKEND")}
 
-    def settings_models(self, params: p.ModelCatalogRequest) -> dict:
-        from urllib.parse import urlsplit
+    def settings_provider_url(self, params: p.ProviderURL) -> dict:
+        from mana_agent.config.provider_credentials import CredentialStoreUnavailable
+        from mana_agent.config.user_config import save_user_config
 
+        base_url = _provider_base_url(params.base_url)
+        if not base_url:
+            raise ValueError("Enter an HTTP or HTTPS API base URL without credentials, a query, or a fragment.")
+        provider = PROVIDERS.get(params.provider)
+        _, base_key = provider_credential_env_names(provider.id)
+        with self._lock:
+            if self._active:
+                raise WorkspaceBusyError("Finish the current run before changing the provider API URL.")
+            settings = load_effective_settings()
+            _, stored_url = credentials_from_mapping(settings, provider=provider.id)
+            if _provider_base_url(stored_url) != params.previous_base_url:
+                raise ValueError("The provider API URL changed. Reload provider settings before saving.")
+            try:
+                save_user_config({base_key: base_url}, expected={base_key: settings.get(base_key)})
+            except CredentialStoreUnavailable as exc:
+                raise ValueError(str(exc)) from None
+            self._drop_idle_gateways()
+        return {"saved": True}
+
+    def settings_models(self, params: p.ModelCatalogRequest) -> dict:
         from mana_agent.config.catalog_service import ModelCatalogService, ProviderValidationError
         from mana_agent.config.model_catalog import ModelPurpose, filter_models
 
@@ -791,16 +852,9 @@ class DesktopRuntime:
         api_key, base_url = credentials_from_mapping(load_effective_settings(), provider=provider.id)
         if not api_key.strip():
             raise ValueError(f"Save a provider key for {provider.display_name} in Settings to fetch its models.")
-        try:
-            endpoint = urlsplit(base_url)
-            valid_endpoint = (
-                endpoint.scheme in {"http", "https"} and endpoint.hostname and not endpoint.username
-                and not endpoint.password and not endpoint.query and not endpoint.fragment
-            )
-        except ValueError:
-            valid_endpoint = False
-        if not valid_endpoint:
-            raise ValueError(f"Set a valid {provider.display_name} base URL in mana-agent configure.")
+        base_url = _provider_base_url(base_url)
+        if not base_url:
+            raise ValueError(f"Set a valid {provider.display_name} API base URL in Settings to fetch its models.")
         try:
             # The shared catalog may try four endpoints within the Desktop IPC deadline.
             descriptors = ModelCatalogService().refresh(
@@ -813,6 +867,20 @@ class DesktopRuntime:
             for model in filter_models(descriptors, ModelPurpose.AGENT)
             if len(model.id) <= 250 and api_key not in model.id
         ]}
+
+    def settings_model_capabilities(self, params: p.ModelCapabilitiesRequest) -> dict:
+        from mana_agent.config.selected_model_capabilities import (
+            TEXT_REQUIREMENTS, TOOL_REQUIREMENTS, SelectedModel, inspect_selected_models,
+        )
+
+        api_key, base_url = credentials_from_mapping(load_effective_settings(), provider=params.provider)
+        coding_requirements = TOOL_REQUIREMENTS if params.engine == "internal" else ()
+        return asyncio.run(inspect_selected_models(self._selected_model_discovery, provider=params.provider,
+            base_url=base_url, api_key=api_key, force=params.force, selections={
+                "model": SelectedModel(params.model, TEXT_REQUIREMENTS),
+                "coding_model": SelectedModel(params.coding_model or params.model, coding_requirements),
+                "fast_model": SelectedModel(params.fast_model or params.model, TOOL_REQUIREMENTS),
+            }))
 
     def close(self) -> None:
         with self._lock:

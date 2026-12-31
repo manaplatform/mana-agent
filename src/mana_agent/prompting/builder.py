@@ -6,12 +6,9 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from mana_agent import __version__ as MANA_AGENT_VERSION
-from mana_agent.agent.flow import build_agent_flow
-from mana_agent.agent.task_context import render_task_context
 from mana_agent.multi_agent.runtime.prompts import (
     CODING_AGENT_LANGUAGE_TOOLING_PROMPT,
     CODING_AGENT_RECOGNITION_PROMPT,
-    CODING_FLOW_MEMORY_PROMPT,
     FULL_AUTO_EXECUTION_PROMPT,
 )
 from mana_agent.prompting.layers import (
@@ -82,8 +79,7 @@ def _behavior_rules(*, full_auto_mode: bool = False) -> str:
     sections = [
         "Agent Behavior Rules\n"
         "- Keep continuity through compact summaries and durable memory, not by appending old turns to the system prompt.\n"
-        "- Inspect before editing, use repository-scoped tools, and preserve unrelated user changes.\n"
-        "- Prefer batch tools: repo_batch_read for multiple files, repo_batch_search for multiple queries, run_script_once for grouped commands, and apply_patch_batch for related multi-file patches.\n"
+        "- Preserve unrelated user changes.\n"
         "- Keep per-turn task details, retrieved files, tool outputs, and temporary plans out of the stable prompt.\n"
         "- Summarize oversized context before continuing.",
         CODING_AGENT_RECOGNITION_PROMPT,
@@ -328,7 +324,7 @@ def build_coding_system_prompt(
     base_prompt: str,
     request: str,
     repo_root: str | Path | None = None,
-    flow_context: str | None = None,
+    recent_summary: str | None = None,
     full_auto_mode: bool = False,
     include_edit_rules: bool = False,
     explicit_mode: str | None = None,
@@ -340,12 +336,7 @@ def build_coding_system_prompt(
     agent_name: str | None = None,
     agent_role: str | None = None,
 ) -> str:
-    flow = build_agent_flow(
-        request,
-        repo_root=repo_root,
-        explicit_mode=explicit_mode,
-        flow_context=flow_context,
-    )
+    mode = explicit_mode.strip().lower().replace("-", "_") if explicit_mode else "model_directed"
     stable = get_or_build_stable_prompt(
         base_prompt=base_prompt,
         repo_root=repo_root,
@@ -358,21 +349,18 @@ def build_coding_system_prompt(
         agent_name=agent_name,
         agent_role=agent_role,
     )
-    temporary_constraints = [
-        render_mode_rules(flow.context.mode),
-        render_output_contract(flow.context.mode),
-    ]
+    temporary_constraints = [render_output_contract(mode)]
+    if explicit_mode:
+        temporary_constraints.insert(0, render_mode_rules(mode))
     if include_edit_rules:
-        temporary_constraints.append("Current task has edit intent; inspect, patch, and verify.")
-    if flow_context:
-        temporary_constraints.append(_join_sections(CODING_FLOW_MEMORY_PROMPT, f"Active Flow Context\n{flow_context.strip()}"))
+        temporary_constraints.append("The current task has an implementation outcome.")
     ephemeral = build_ephemeral_context(
-        render_task_context(flow.context),
-        mode=flow.context.mode,
+        f"Current Task Context\n{request.strip()}",
+        mode=mode,
         retrieved_files=[
             render_memory_snapshot(repo_root=repo_root),
         ],
-        recent_summary=flow_context,
+        recent_summary=recent_summary,
         temporary_constraints=temporary_constraints,
     )
     stable_text = compose_stable_prompt(stable)

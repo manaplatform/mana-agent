@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+from math import isfinite
 import re
 import uuid
 from dataclasses import replace
@@ -35,6 +36,7 @@ from mana_agent.memory.capsules.policy import CapsuleAuthorizationPolicy
 from mana_agent.memory.capsules.repository import CapsuleRepository, RevisionConflict
 from mana_agent.memory.config import CapsuleConfig
 from mana_agent.memory.errors import MemoryConfigurationError, MemoryNotFoundError
+from mana_agent.memory.freshness import WorkspaceFreshness, age_days, score, terms
 from mana_agent.workspaces.paths import repository_dir, repository_id_for_path
 
 
@@ -249,8 +251,41 @@ class CapsuleService:
             raise ValueError("Capsule read request requires explicit allowed scopes; no fallback scope set was used.")
         scopes = request.allowed_scopes
         namespaces = request.namespaces
-        terms = set(request.query.lower().split())
-        candidates: list[tuple[float, Any]] = []
+        requested_terms = terms(request.query)
+        candidates: list[tuple[float, MemoryCapsule]] = []
+        snapshot = WorkspaceFreshness(self.root)
+        now = utc_now()
+
+        def consider(item: MemoryCapsule, *, provider_score: float = 0.0) -> None:
+            if item.scope not in scopes or (namespaces and item.namespace not in namespaces):
+                return
+            if (item.superseded_by or item.merge_state in {
+                MergeState.SUPERSEDED, MergeState.CONFLICT, MergeState.REJECTED,
+            } or (item.merge_state == MergeState.STAGED and not request.include_staged)):
+                return
+            bound = item.content.get("source_versions")
+            dependencies = item.content.get("dependency_versions")
+            revision = item.content.get("source_revision")
+            if item.content.get("revision_sensitive") and (not isinstance(bound, dict) or not bound):
+                return
+            for current in (bound, dependencies):
+                if current is not None and (not isinstance(current, dict) or not snapshot.matches(current)):
+                    return
+            if revision and revision != snapshot.revision:
+                return
+            overlap = len(requested_terms & terms(_content_text(item))) / max(1, len(requested_terms))
+            provider_similarity = min(1.0, provider_score) if isfinite(provider_score) else 0.0
+            similarity = max(overlap, provider_similarity) if requested_terms else 1.0
+            if similarity <= 0:
+                return
+            stable = item.trust_state is TrustState.USER_PROVIDED and item.origin_type == "user_preference"
+            verified = item.trust_state in {TrustState.TOOL_VERIFIED, TrustState.APPROVED, TrustState.REVIEWED}
+            # The token budget controls capsule size. Equivalent matches keep
+            # their recency order even if the newer capsule contains more text.
+            candidates.append((score(similarity=similarity,
+                                     scope_fit=1.0 if item.scope in {CapsuleScope.PRIVATE, CapsuleScope.PARENT_CHILD} else 0.7,
+                                     evidence_quality=1.0 if verified or stable else 0.35,
+                                     age_days=age_days(now, item.updated_at), verified_reuse=0, stable=stable), item))
         self.audit.emit("capsule.read_requested", principal=request.principal, correlation_id=correlation_id)
         if self.backend is not None:
             from mana_agent.memory.compatibility import run_sync
@@ -300,48 +335,16 @@ class CapsuleService:
                             correlation_id=correlation_id,
                         )
                         continue
-                    score = float(record.score if record.score is not None else 1.0)
-                    candidates.append((score, local_capsule))
+                    consider(local_capsule, provider_score=float(record.score or 0.0))
                 else:
-                    rec_task_id = str(record.metadata.get("task_id") or record.scope.task_id or "")
-                    rec_user_id = str(record.metadata.get("user_id") or record.scope.user_id or "")
-                    if rec_user_id and rec_user_id != request.principal.user_id:
-                        self.audit.emit(
-                            "capsule.access_anomaly",
-                            principal=request.principal,
-                            decision_code="user_mismatch",
-                            correlation_id=correlation_id,
-                        )
-                        continue
-                    if rec_task_id and request.principal.task_id and rec_task_id != request.principal.task_id:
-                        self.audit.emit(
-                            "capsule.access_anomaly",
-                            principal=request.principal,
-                            decision_code="task_relationship_mismatch",
-                            correlation_id=correlation_id,
-                        )
-                        continue
-                    text = record.content.text
-                    proj = CapsuleProjection(
-                        capsule_id=record.id,
-                        scope=CapsuleScope.PRIVATE,
-                        namespace=f"private:{request.principal.user_id}",
-                        title=str(record.metadata.get("title") or f"Task result {rec_task_id or record.id}"),
-                        summary=text,
-                        content={"text": text, **record.metadata},
-                        tags=tuple(record.metadata.get("tags") or ()),
-                        trust_state=TrustState.AGENT_GENERATED,
-                        origin_type="external_record",
-                        origin_id=record.id,
-                        source_capsule_ids=(),
-                        revision=1,
-                        content_hash="",
-                        provider=self.provider,
-                        created_at=record.created_at or utc_now(),
-                        expires_at=None,
+                    # Provider adapters may attach the requested scope to
+                    # search results. Only the canonical capsule proves access.
+                    self.audit.emit(
+                        "capsule.access_anomaly",
+                        principal=request.principal,
+                        decision_code="missing_canonical_capsule",
+                        correlation_id=correlation_id,
                     )
-                    score = float(record.score if record.score is not None else 1.0)
-                    candidates.append((score, proj))
         else:
             for capsule in self.repository.list():
                 if capsule.scope not in scopes or (namespaces and capsule.namespace not in namespaces):
@@ -373,32 +376,22 @@ class CapsuleService:
                 if not rechecked.allowed:
                     self.audit.emit("capsule.access_anomaly", principal=request.principal, capsule=capsule, decision_code=rechecked.reason_code)
                     continue
-                words = set(_content_text(capsule).split())
-                relevance = len(terms & words) / max(1, len(terms)) if terms else 1.0
-                if terms and relevance == 0:
-                    continue
-                candidates.append((relevance, capsule))
-        candidates.sort(
-            key=lambda item: (
-                -item[0],
-                -(
-                    item[1].updated_at.timestamp()
-                    if hasattr(item[1], "updated_at") and getattr(item[1], "updated_at", None)
-                    else 0
-                ),
-                getattr(item[1], "capsule_id", ""),
-            )
-        )
+                consider(capsule)
+        candidates.sort(key=lambda pair: (-pair[0], -pair[1].updated_at.timestamp(), pair[1].capsule_id))
         result: list[CapsuleProjection] = []
         used_tokens = 0
+        seen = set()
         for _, item in candidates:
-            projection = item if isinstance(item, CapsuleProjection) else self._projection(item)
+            projection = self._projection(item)
+            if projection.capsule_id in seen:
+                continue
             from mana_agent.context_cost.estimator import estimate_value_tokens
 
             estimated = estimate_value_tokens({"content": projection.content, "summary": projection.summary})
             if used_tokens + estimated > max_tokens:
                 continue
             result.append(projection)
+            seen.add(projection.capsule_id)
             used_tokens += estimated
             self.repository.record_access({
                 "capsule_id": projection.capsule_id,

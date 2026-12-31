@@ -29,8 +29,10 @@ def resolve_transport_name(provider: str, transport: str | CodexTransport | None
     except KeyError:
         return "" if configured == "auto" else configured
 
-def resolve_model_capability(provider: str, model: str, transport: str | CodexTransport | None = None, *, catalog_records=None) -> ModelProfile:
-    return resolve_profile(provider, model, transport=resolve_transport_name(provider, transport, model=model), catalog_records=catalog_records)
+def resolve_model_capability(provider: str, model: str, transport: str | CodexTransport | None = None, *,
+                             catalog_records=None, observed_only: bool = False) -> ModelProfile:
+    explicit_transport = resolve_transport_name(provider, transport, model=model) if transport else ""
+    return resolve_profile(provider, model, transport=explicit_transport, catalog_records=catalog_records, observed_only=observed_only)
 
 def clear_capability_cache() -> None:
     GLOBAL_CAPABILITY_REGISTRY.clear_cache()

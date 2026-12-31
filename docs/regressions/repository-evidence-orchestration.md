@@ -3,6 +3,159 @@
 Status: implementation on the feature branch with uncommitted follow-up changes.
 Verification status is recorded with each regression.
 
+## Investigation reuse treated an evidence update as a new assignment
+
+On 2026-12-29, `test_investigation_matches_multiline_code_citation` completed
+the first investigation, then failed the reuse dispatch with
+`PermissionError: The investigation assignment changed before dispatch`.
+The first run stored a coding assignment and later wrote evidence
+requirements, which incremented `row_version`. `assignment_for` returned the
+stored assignment with the admission `task_version`, and the pre-dispatch
+check required those versions to stay equal.
+
+Reuse now compares objective, scope, task kind, layout, and requirement
+identities. Evidence and progress updates may advance `row_version` without
+revoking the admitted assignment. A changed objective, scope, or stored
+assignment still fails closed before dispatch.
+
+**Do not reintroduce** a pre-dispatch fence that treats every `row_version`
+bump as an investigation assignment change.
+
+User-owned check:
+`venv/bin/python -m pytest -q tests/coding/test_investigation_engines.py -k 'investigation_matches_multiline or reuse_survives_evidence_version'`.
+
+
+## Empty batch reads returned success with zero files
+
+On 2026-12-27, DEBUG task `task_20261227_000016` against NetPeek repeatedly
+completed `batch_read_files` and `repo_batch_read` as `Read 0 file selections`.
+The retained native messages show the model sent `{"files": []}` and, for
+`batch_read_files`, `max_bytes: 60000`. The same turn filled
+`batch_search_files.patterns` because that array declared item objects.
+`batch_read_files.files` and `repo_batch_read.files` were untyped arrays, so
+the provider emitted an empty list. Schema validation accepted the empty
+array, execution returned `ok: true` with no rows, and Coding Activity counted
+zero successful file selections.
+
+The registered schemas now describe each file item as a path string or a
+range object, require `minItems: 1`, and use registration revision `2`.
+Empty selections fail validation and, if they still reach execution, return
+`EMPTY_FILE_SELECTION`. Do not register a batch-read `files` array without
+item shapes, and do not treat an empty batch read as a successful observation.
+
+User-owned check:
+`venv/bin/python -m pytest -q tests/coding/test_batch_read_files.py tests/test_coding_tool_system.py tests/test_batch_file_ops.py tests/test_repository_tools.py`.
+
+The agent did not run the tests or replay the live NetPeek task.
+
+## File evidence replaces coding-loop board writes
+
+Coding previously wrote every read and edit onto the SQLite Evidence Board.
+Repeated turns then treated missing or unknown board rows as a reason to
+investigate again. Coding evidence now lives in
+`~/.mana/repository/<repo-id>/evidence/`. A path is gathered only when its
+evidence file is missing or the source hash changed. Agent edits update that
+file immediately. Status is only `current` or `stale`. Unknown is never saved,
+because a missing observation would look like a fact and cause repeated
+discovery. Evidence Board writes are disabled. Leftover PLAN/DEBUG readers
+see only historical board rows.
+
+Do not reintroduce Evidence Board writes from `ingest_operation`,
+`record_observation`, `submit_findings`, or `invalidate_sources`. Do not write
+an evidence file with status `unknown`.
+
+User-owned check:
+`venv/bin/python -m pytest -q tests/coding/test_file_evidence.py tests/evidence/test_repository_evidence_board.py`.
+
+## Windows file-evidence index contention
+
+On Windows, a test with 16 concurrent evidence writes hit contention on
+`.locks/index.lock`.
+The failure came from the C runtime's bounded byte-lock retries on the
+shared index. The failing call path takes distinct record locks and then
+the common index lock. It contains no recursive index acquisition.
+The candidate coordinates Windows threads by canonical path and retains
+cross-process exclusion on byte zero via `LockFileEx`. Only the Windows
+lock-violation error is retryable. A monotonic deadline and the tool's
+cancellation signal govern the wait. Compatible nested access reuses the
+existing lock. Shared-to-exclusive upgrades and reverse acquisition fail.
+Independent record reads and writes still use separate paths.
+[Failed Windows CI job](https://github.com/manaplatform/mana-agent/actions/runs/52753942700/job/163277581387),
+[Microsoft `LockFileEx` documentation](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex).
+
+User-owned check on Windows with Python 3.12:
+`python -m pytest -q tests/coding/test_file_evidence.py`.
+The same file is part of the [full-runtime gate](realtime-broadcast-traceability.md#full-runtime-acceptance).
+The spawned-process and 16-producer fixtures also cover POSIX locking.
+Candidate platform results are pending.
+
+## File-evidence migration left DEBUG readers and duplicate accounting behind
+
+After board writes stopped, several leftover readers still assumed every
+observation had a `board_ref`. Refreshing a stale file observation called
+`row.pop("board_ref")` and raised `KeyError`. `query_evidence` opened the
+board only when a historical reference already existed, so the first query
+failed with `'NoneType' object has no attribute 'query'`. Native duplicate
+read detection hashed `file_evidence`, which is present on the first gather
+and empty on a cache hit, so identical reads looked novel. C symbol
+extraction required the function body to start on the next line. Historical
+`seed_record` helpers omitted `derived_from` relations and reuse receipts
+that leftover board queries still need. Investigation recovery linked
+current rows through `link()`, which had been turned into a no-op.
+
+DEBUG refresh now drops a missing board reference safely, `query_evidence`
+loads leftover board rows and current file records, fingerprints ignore
+`file_evidence`, one-line C functions are indexed, leftover task links can
+be attached without writing new board rows, and historical test seeds restore
+relations and reuse receipts.
+
+**Do not reintroduce** a required `board_ref` on file observations, a
+`query_evidence` path that assumes the board is already open, or duplicate
+read fingerprints that include `file_evidence`.
+
+User-owned check:
+`venv/bin/python -m pytest -q tests/coding/test_file_evidence.py tests/coding/test_investigation_engines.py tests/evidence/test_repository_evidence_board.py tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_evidence_driven_orchestration.py tests/test_internal_coding_engine_workflow.py`.
+
+## Investigation reuse and compact reads dropped current file evidence
+
+After board writes stopped, investigation reuse still needed a historical
+board row so `board.get(supporting)` could skip a second `validate_source`.
+The engine test seeded that row, then asserted `query()["records"] == []`.
+Compact adaptive results also removed `file_evidence`, so the first
+`read_file` no longer showed the gathered path for `evidence_read`. A resume
+fixture still required `investigate_repository` to disappear even though
+realtime Coding now offers every authorized tool.
+
+Investigation now reuses a current file-evidence record when the live hash
+matches, verifies the citation against a host source read, and writes no
+board rows. Compact model results keep the short `file_evidence` summary.
+Resume keeps `investigate_repository` in the offered set.
+
+**Do not reintroduce** investigation reuse that depends on new Evidence
+Board rows, compact results that strip `file_evidence`, or a resume path
+that hides `investigate_repository` after a known-file read.
+
+User-owned check:
+`venv/bin/python -m pytest -q tests/coding/test_investigation_engines.py tests/gateway/test_debug_plan_mode_contract.py -k 'investigation_uses_selected_engine or adaptive_coding_resumes_after_a_model_wait_failure or adaptive_coding_corrects_evidence_reference'`.
+
+## Investigation engine tests reused another checkout's file evidence
+
+The engine fixture stored file evidence under the session Mana home with
+repository id `repo`. The reuse case wrote `src/app.py` for one temporary
+checkout. Later cases used a new checkout with the same file bytes, so
+investigation treated the leftover record as current and skipped
+`validate_source`. Directory citations still issued a read, which is why
+only the later file-citation cases failed with `assert 0 == 1`.
+
+Each investigation engine test now points `MANA_HOME` at its own temporary
+directory before seeding or citing file evidence.
+
+**Do not reintroduce** a shared session Mana home for investigation engine
+fixtures that write file evidence under a constant repository id.
+
+User-owned check:
+`python -m pytest -q tests/coding/test_investigation_engines.py -k 'investigation_uses_selected_engine or investigation_matches_multiline'`.
+
 ## Symptoms and demonstrated mechanisms
 
 An editable install failed at CLI startup with `SyntaxError: keyword argument
@@ -293,8 +446,9 @@ implementation decisions. No repository-specific filenames are encoded.
 Observed, inferred, and hypothetical are separate classifications. Supported,
 contradicted, rejected, and pending validation are separate from freshness.
 Model confidence never promotes a claim into a verified observation. Only host
-ingestion records actual observations. Model findings need supporting evidence;
-unverified hypotheses cannot satisfy a required fact.
+ingestion records actual observations. Findings without current supporting
+evidence produce no board reference. Pending hypotheses cannot satisfy a
+required fact or enter model context.
 
 Queries filter by repository, task, paths, symbols, category, dependency, and
 one-hop relationships. They default to 20 records and a conservative 4,000-byte
@@ -308,8 +462,16 @@ share an identity while each producing task retains its publication receipt.
 
 File stamps come from the bytes read. Bounded immediate-directory manifests can
 support layout observations without recursive source scans. Searches and errors
-without a complete source version remain observations with unknown freshness;
-they cannot silently become reusable confirmed repository facts.
+without a source version remain available in tool results. The board skips
+unstamped observations and unknown labels. Coding queries, detail retrieval
+and retained context select current, supported records, including when the
+workspace contains older rows with unknown freshness.
+
+After a successful write, the host checks the mutation receipt's output digest
+against the affected file and records the current version without claiming
+line coverage. When an agent creates and switches to a branch at the same
+commit, matching file digests preserve prior reads. Checkout changes still
+require fresh verification.
 
 Known mutations invalidate affected findings in that source view and derived
 findings. Query/dispatch/completion also recheck sources to detect external

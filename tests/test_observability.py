@@ -47,6 +47,23 @@ def test_redaction_handles_values_and_secret_keys():
     assert text.count("[REDACTED]") == 2
 
 
+def test_coding_telemetry_retains_operation_counts_without_source_or_reason_text():
+    from mana_agent.observability.events import project_event
+
+    record = project_event("coding.evidence", {
+        "task_id": "task", "operation_id": "read",
+        "evidence_needed": False, "evidence_cache_hit": True,
+        "evidence_reason": "current", "evidence_files_reused": 1, "evidence_files_refreshed": 0,
+        "path": "private.py", "content": "source file contents",
+    })
+    assert record.coding == {"evidence_needed": False, "evidence_cache_hit": True, "evidence_reason": "current",
+                             "evidence_files_reused": 1, "evidence_files_refreshed": 0}
+    assert "private.py" not in record.model_dump_json()
+    edit = project_event("coding.first_edit", {"task_id": "task", "model_requests_before_first_edit": 2,
+                                              "time_to_first_edit_ms": 10})
+    assert edit.coding == {"model_requests_before_first_edit": 2, "time_to_first_edit_ms": 10}
+
+
 def test_otlp_failure_is_recorded_locally(tmp_path):
     config = ObservabilityConfig(otlp_endpoint="http://127.0.0.1:1")
     store = ObservabilityStore(tmp_path, config)

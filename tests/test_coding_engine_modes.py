@@ -270,6 +270,42 @@ def test_engine_cancellation_and_failure_recovery(tmp_path: Path) -> None:
     assert status.status == "cancelled"
 
 
+def test_facade_cancel_awaits_internal_engine_on_a_running_loop(tmp_path: Path) -> None:
+    """Ctrl+C cancel must await InternalCodingEngine.cancel even when a loop is live."""
+    import warnings
+
+    engine = InternalCodingEngine()
+    engine._cancellation_events["task-live"] = asyncio.Event()
+    facade = UnifiedCodingAgentFacade(
+        repo_root=tmp_path,
+        working_directory=tmp_path,
+        default_mode="internal",
+        internal_engine=engine,
+        codex_settings=CodexSettings(),
+    )
+    facade._active_task_id = "task-live"
+
+    async def exercise() -> None:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            assert facade.cancel("task-live") is True
+        assert engine._cancellation_events["task-live"].is_set()
+        assert (await engine.get_status("task-live")).status == "cancelled"
+        assert not [
+            warning for warning in caught
+            if issubclass(warning.category, RuntimeWarning) and "never awaited" in str(warning.message)
+        ]
+
+    try:
+        asyncio.run(exercise())
+        facade._active_task_id = "task-live"
+        engine._cancellation_events["task-live"] = asyncio.Event()
+        assert facade.cancel("task-live") is True
+        assert engine._cancellation_events["task-live"].is_set()
+    finally:
+        facade.close()
+
+
 def test_registry_supports_internal_and_external() -> None:
     """Registry resolves internal and external backends."""
     registry = CodingBackendRegistry()
@@ -307,6 +343,7 @@ def test_internal_engine_model_tool_calling_loop_and_events(tmp_path: Path) -> N
     from mana_agent.llm.messages import AssistantMessage
     from mana_agent.coding.live_events import coding_event_scope
     from mana_agent.coding.prompts import INTERNAL_CODING_SYSTEM_INSTRUCTION
+    from mana_agent.prompting.layers import MODEL_ACTION_AUTHORITY
 
     events: list[AgentEvent] = []
 
@@ -353,7 +390,7 @@ def test_internal_engine_model_tool_calling_loop_and_events(tmp_path: Path) -> N
     )
 
     assert "# Mana-Agent — Internal Coding Engine" in engine.system_instruction
-    assert "Choose each action from the tools offered for the current turn." in engine.system_instruction
+    assert MODEL_ACTION_AUTHORITY in engine.system_instruction
     assert "Follow repository instructions" in engine.system_instruction
 
     task = CodingTask(

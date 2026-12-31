@@ -57,6 +57,13 @@ def test_list_files_flat_and_recursive_globs_include_existing_files(tmp_path: Pa
     assert recursive_star == recursive_dir
 
 
+def test_repo_batch_read_rejects_empty_selection(tmp_path: Path) -> None:
+    result = repo_batch_read(tmp_path, files=[])
+    assert result["ok"] is False
+    assert result["error_code"] == "EMPTY_FILE_SELECTION"
+    assert result["files"] == []
+
+
 def test_repo_batch_read_returns_multiple_files_and_errors(tmp_path: Path) -> None:
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "a.py").write_text("alpha\n", encoding="utf-8")
@@ -286,3 +293,14 @@ def test_search_rejects_explicit_escape_and_listing_filters_protected_paths(tmp_
     })["ok"]
     (checkout / ".env.ts").write_text("StorageAreaUsage\n", encoding="utf-8")
     assert execute_repository_discovery(checkout, "list_files", {"paths": ["."]})["files"] == []
+
+
+def test_list_files_path_alias_normalizes_to_registered_paths():
+    from mana_agent.tools.repository import normalize_discovery_tool_arguments
+
+    assert normalize_discovery_tool_arguments("list_files", {"path": "."}) == {"paths": ["."]}
+    assert normalize_discovery_tool_arguments("list_files", {"paths": ["src"]}) == {"paths": ["src"]}
+    assert normalize_discovery_tool_arguments("read_file", {"path": "app.py"}) == {"path": "app.py"}
+    assert normalize_discovery_tool_arguments("read_symbol", {"path": "app.py", "query": "handler"}) == {
+        "path": "app.py", "query": "handler",
+    }

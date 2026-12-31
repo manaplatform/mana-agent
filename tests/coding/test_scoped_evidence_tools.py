@@ -6,8 +6,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from mana_agent.coding.evidence_tools import CodingEvidenceTools, INTEGRATE, INVESTIGATE
+from mana_agent.coding.adaptive import validate_adaptive_group
+from mana_agent.coding.evidence_tools import (
+    CodingEvidenceTools, EVIDENCE_CREATE, EVIDENCE_READ, EVIDENCE_UPDATE, INTEGRATE, INVESTIGATE,
+)
+from mana_agent.context_cost.artifact_store import ContextArtifactStore
 from mana_agent.integrations.codex.backend import CodexCodingBackend
+from mana_agent.repository_evidence.observations import read_source
 from mana_agent.services.activity_context import ActivityContext, activity_scope
 
 
@@ -22,7 +27,7 @@ def scoped_reader(tmp_path):
     def dispatch(name, args, *, call_id):
         calls.append((name, args, call_id))
         ref = {"evidence_id": f"read-{len(calls)}", "revision": 1}
-        refs[ref["evidence_id"]] = SimpleNamespace(freshness="current", validation="supported", sources=[
+        refs[ref["evidence_id"]] = SimpleNamespace(usable=True, sources=[
             SimpleNamespace(path=args.get("path"), excerpt="observed", start_line=1, end_line=1),
         ])
         return {"ok": True, "repository_evidence_refs": [ref]}
@@ -59,7 +64,7 @@ def test_batch_budget_is_atomic_and_cached_excerpt_survives_a_new_invocation(sco
     assert task.mode_workflow["coding_investigation"]["objective"] == "Confirm handler behavior"
     assert len(calls) == 1
 
-    refs["read-1"].freshness = "stale"
+    refs["read-1"].usable = False
     assert investigate(reopened, handler)["error_code"] == "BUDGET_EXCEEDED"
     assert len(calls) == 1
 
@@ -70,6 +75,112 @@ def test_invalid_target_rejects_whole_batch(scoped_reader, path):
     with pytest.raises((ValueError, PermissionError)):
         investigate(tools, {"tool": "read_file", "path": "src/handler.py"}, {"tool": "read_file", "path": path})
     assert remaining == [1] and calls == []
+
+
+def test_known_file_rejects_investigation(scoped_reader, tmp_path, monkeypatch):
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "mana-home"))
+    tools, task, calls, _, remaining = scoped_reader
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "handler.py").write_text("def handler():\n    return 1\n")
+    task.coding_assignment["allowed_scope"] = ["src"]
+    rejected = tools.invoke(INVESTIGATE, {"objective": "Confirm handler behavior", "paths": ["src/handler.py"],
+                                         "requests": [{"tool": "read_file", "path": "src/handler.py"}]},
+                            call_id="known")
+    assert rejected["error_code"] == "EVIDENCE_ALREADY_CURRENT"
+    nested = investigate(tools, {"tool": "read_file", "path": "src/handler.py"})
+    assert nested["error_code"] == "EVIDENCE_ALREADY_CURRENT"
+    assert calls == [] and remaining == [1]
+
+
+def test_investigation_reuses_current_tool_artifact_without_legacy_references(scoped_reader, tmp_path, monkeypatch):
+    tools, _, _, _, remaining = scoped_reader
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "mana-home"))
+    (tmp_path / "src").mkdir()
+    handler = tmp_path / "src/handler.py"
+    handler.write_text("def handler():\n    return 1\n")
+    calls = []
+    remaining[0] = 2
+
+    def dispatch(name, args, *, call_id):
+        calls.append(name)
+        if name == "repo_search":
+            return {"ok": True, "matches": []}
+        result = read_source(tmp_path, args["path"], start_line=args["start_line"])
+        reference = ContextArtifactStore().put(result, session_id="session", repository_id="repo",
+                                               workspace_id="checkout", content_type="execution/result")
+        return {**result, "artifact_ref": reference.artifact_id, "repository_evidence_refs": []}
+
+    def legacy_board(**kwargs):
+        pytest.fail("Current file evidence should not open the Evidence Board")
+
+    tools.dispatch = dispatch
+    tools.workspace_id = lambda: "checkout"
+    tools.taskboard.evidence_board = legacy_board
+    read = {"tool": "read_file", "path": "src/handler.py"}
+    assert investigate(tools, read, {"tool": "repo_search", "query": "handler", "paths": ["src"]})["ok"]
+    assert calls == ["read_file", "repo_search"]
+
+    reopened = CodingEvidenceTools(tools.taskboard, tools.task_id, tools.root, dispatch=dispatch,
+                                   remaining=tools.remaining, charge=tools.charge, workspace_id=tools.workspace_id)
+    reused = investigate(reopened, read, call_id="reused")
+    observation, = reused["observations"]
+    assert observation["reused"] and "return 1" in observation["result"]["content"]
+    assert calls == ["read_file", "repo_search"]
+    handler.write_text("def handler():\n    return 2\n")
+    assert investigate(reopened, read, call_id="drift")["error_code"] == "EVIDENCE_ALREADY_CURRENT"
+    assert calls == ["read_file", "repo_search"]
+
+
+def test_investigation_cannot_be_called_from_hosted_program():
+    validated, rejection, call_id = validate_adaptive_group(
+        [{"id": "compound", "name": INVESTIGATE, "args": {},
+          "caller": {"type": "program", "caller_id": "hosted"}}],
+        None, {INVESTIGATE},
+    )
+    assert not validated
+    assert rejection[0] == "INVALID_TOOL_CALLER"
+    assert call_id == "compound"
+
+
+def test_recovery_inspections_use_registered_arguments_and_keep_valid_siblings():
+    read = {"id": "read", "name": "read_file", "args": {"path": "dependency.py"}}
+    search = {"id": "search", "name": "repo_search", "args": {"query": "expected"}}
+    offered = {"read_file", "repo_search"}
+
+    validated, rejection, call_id = validate_adaptive_group(
+        [read, search], None, offered, allow_partial_inspection=True,
+    )
+    assert rejection is None and call_id is None
+    assert validated[0]["args"] == {"path": "dependency.py"}
+    assert "inspection_rejection" not in validated[0]
+    assert validated[1]["inspection_rejection"]["error_code"] == "SCOPED_EVIDENCE_REQUIRED"
+    assert validated[1]["inspection_rejection"]["executed"] == 0
+
+    validated, rejection, call_id = validate_adaptive_group(
+        [read, search], None, offered, unauthorized_names=frozenset({"read_file"}),
+        allow_partial_inspection=True,
+    )
+    assert not validated
+    assert rejection[0] == "TOOL_NOT_AUTHORIZED"
+    assert call_id == "read"
+
+
+def test_file_evidence_tools_round_trip_and_conflict(scoped_reader, tmp_path, monkeypatch):
+    monkeypatch.setenv("MANA_HOME", str(tmp_path / "mana-home"))
+    tools, task, _, _, _ = scoped_reader
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "handler.py").write_text("def handler():\n    return 1\n")
+    created = tools.invoke(EVIDENCE_CREATE, {"path": "src/handler.py", "data": {"summary": "handler"}},
+                           call_id="create")
+    assert created["ok"] and created["evidence"]["status"] == "current"
+    loaded = tools.invoke(EVIDENCE_READ, {"path": "src/handler.py"}, call_id="read")
+    assert loaded["evidence"]["summary"] == "handler"
+    conflict = tools.invoke(EVIDENCE_UPDATE, {"path": "src/handler.py", "data": {"summary": "changed"},
+                                             "expected_sha256": "0" * 64}, call_id="conflict")
+    assert conflict["error_code"] == "EVIDENCE_CONFLICT"
+    updated = tools.invoke(EVIDENCE_UPDATE, {"path": "src/handler.py", "data": {"summary": "changed"},
+                                            "expected_sha256": created["evidence"]["sha256"]}, call_id="update")
+    assert updated["ok"] and updated["evidence"]["summary"] == "changed"
 
 
 def test_integration_queries_require_current_task_or_assigned_paths(scoped_reader):

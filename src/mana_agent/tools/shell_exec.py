@@ -698,18 +698,10 @@ class ShellExecutor:
                         error=stderr or f"Command failed with exit code {exit_code}",
                         category="COMMAND",
                         context=f"CWD: {target_cwd}",
+                        project_id=str(self.workspace_root),
+                        execution_id=self.task_id,
                         metadata={"exit_code": exit_code},
                     )
-                elif outcome.type == "exit" and exit_code == 0:
-                    prior = self.global_memory.store.find_by_action_exact(cmd)
-                    for p in prior:
-                        if p.is_active() and p.status.value == "CANDIDATE":
-                            self.global_memory.record_correction(
-                                p.id,
-                                correction=cmd,
-                                evidence="Command succeeded with exit code 0",
-                            )
-                            self.global_memory.verify_learning(p.id, success=True, evidence="Exit code 0")
             except Exception as gm_exc:
                 logger.debug("ShellExecutor GlobalMemory observation failed safely: %s", gm_exc)
 

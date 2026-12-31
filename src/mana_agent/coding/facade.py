@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from mana_agent.coding.internal_engine import InternalCodingEngine
+from mana_agent.config.user_config import DEFAULT_CODING_BACKEND
 from mana_agent.batch.policy import TaskExecutionPolicy
 from mana_agent.coding.models import (
     CodingEngineMode,
@@ -39,7 +40,7 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
         *,
         repo_root: str | Path,
         working_directory: str | Path | None = None,
-        default_mode: CodingEngineMode = "external",
+        default_mode: CodingEngineMode = DEFAULT_CODING_BACKEND,
         codex_settings: CodexSettings | None = None,
         internal_engine: InternalCodingEngine | None = None,
         internal_engine_factory: Callable[[], InternalCodingEngine] | None = None,
@@ -130,6 +131,25 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
             self._active_mode = norm  # type: ignore[assignment]
             logger.info("Coding engine switched to: %s", self._active_mode)
 
+    @staticmethod
+    def _run_engine_coroutine(coro):
+        """Await an engine coroutine from sync cancel/close, including on a live loop."""
+        try:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None and loop.is_running():
+                import concurrent.futures
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    return pool.submit(asyncio.run, coro).result()
+            return asyncio.run(coro)
+        except Exception:
+            if asyncio.iscoroutine(coro) and coro.cr_frame is not None:
+                coro.close()
+            raise
+
     def cancel(self, task_id: str | None = None) -> bool:
         with self._execution_lock:
             workers = list(self._assignment_workers.values())
@@ -144,10 +164,10 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
             engine = self._running_internal_engine or self._internal_engine
             if engine is not None and active_id:
                 try:
-                    asyncio.run(engine.cancel(active_id))
+                    self._run_engine_coroutine(engine.cancel(active_id))
                     c_int = True
                 except Exception:
-                    pass
+                    logger.debug("Internal coding cancel failed for %s", active_id, exc_info=True)
             self._task_in_progress = False
             self._active_task_id = None
             return cancelled or c_ext or c_int
@@ -159,11 +179,12 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
             worker.close()
         super().close()
         engine = self._running_internal_engine or self._internal_engine
-        if engine is not None:
+        close = getattr(engine, "close", None) if engine is not None else None
+        if callable(close):
             try:
-                asyncio.run(engine.close())
+                self._run_engine_coroutine(close())
             except Exception:
-                pass
+                logger.debug("Internal coding close failed", exc_info=True)
         if self._assignment_parent is not None:
             with self._assignment_parent._execution_lock:
                 self._assignment_parent._assignment_workers.pop(id(self), None)
@@ -226,12 +247,20 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
                             if not target.is_relative_to(self.working_directory.resolve()):
                                 raise PermissionError("The coding result contains a change outside its assigned checkout")
                             paths.append(target.relative_to(self.working_directory.resolve()).as_posix())
-                        board.evidence_board(root=self.working_directory).invalidate_sources(paths,
-                            task_id=task_id, reason="Observed external coding result")
-                        scope = board.get_task(task_id).coding_assignment.get("allowed_scope", [])
+                        from mana_agent.coding.file_evidence import assignment_state, record_agent_edit, store_for
+                        from mana_agent.workspaces.paths import repository_id_for_path
+
+                        assigned = board.get_task(task_id)
+                        scope = assigned.coding_assignment.get("allowed_scope", [])
                         if scope and "." not in scope and any(not any(path == selected or path.startswith(selected + "/")
                                 for selected in scope) for path in paths):
                             raise PermissionError("The coding result changed files outside its assigned scope; reconcile the retained checkout")
+                        repository_id = assigned.primary_repository_id or repository_id_for_path(self.repo_root)
+                        store = store_for(self.working_directory, repository_id)
+                        assignment = assignment_state(repository_id, task_id)
+                        for path in paths:
+                            deleted = not (self.working_directory / path).exists()
+                            record_agent_edit(store, path, assignment=assignment, deleted=deleted)
                 return result
 
             # Internal Native Execution
@@ -245,6 +274,8 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
 
     def _execute_internal(self, task_id: str, request: str, kwargs: dict[str, Any]) -> dict[str, Any]:
         import copy
+
+        from mana_agent.coding.runtime_observations import ObservationUnavailable
         template = self.get_internal_engine()
         engine = copy.copy(template)
         engine.context_cost_governor = self.context_cost_governor
@@ -257,22 +288,37 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
         runtime = {**(kwargs.get("execution_runtime") or {}), **(kwargs.get("batch_runtime") or {})}
         engine.extra_tools.update(runtime.get("registered_tools", {}))
         for name in ("execution_registry", "tool_authorize", "execution_supervisor", "taskboard", "batch_manager", "batch_authorize",
-                     "batch_authority", "batch_autonomous_config", "model", "provider", "charge_model", "charge_tool",
-                     "save_native_continuation", "validate_adaptive_completion", "allowed_tools",
+                     "batch_authority", "batch_autonomous_config", "model", "provider", "model_configuration",
+                     "charge_model", "charge_tool", "coding_actor_id", "advisory_inbox", "team_profile", "native_tool_workers",
+                     "wait_for_sibling_source", "admission_observation", "admission_requirement",
+                     "admission_producer", "find_admission_observation",
+                     "selected_verification", "selected_verification_receipt",
+                     "save_native_continuation", "validate_adaptive_completion", "review_coding", "allowed_tools",
                      "adaptive_usage_estimates_only", "resume_coding_action"):
             if name in runtime:
                 setattr(engine, name, runtime[name])
+        if not getattr(engine, "execution_registry", None):
+            engine.coding_actor_id = ""
         engine.max_tool_calls = max(0, min(engine.max_tool_calls, int(runtime.get("remaining_tool_calls", engine.max_tool_calls))))
         engine.max_model_turns = int(runtime.get("remaining_model_turns", 120))
         if "max_no_progress_cycles" in runtime:
             engine.max_no_progress_cycles = runtime["max_no_progress_cycles"]
         from mana_agent.llm.engine import NativeLLMEngine
-        if isinstance(engine.llm_client, NativeLLMEngine) and (engine.llm_client.provider, engine.llm_client.model) != (engine.provider, engine.model):
+        routed_assignment = "model_configuration" in runtime
+        switched_provider = engine.provider != template.provider
+        if isinstance(engine.llm_client, NativeLLMEngine) and (
+            (engine.llm_client.provider, engine.llm_client.model) != (engine.provider, engine.model)
+            or engine.model_configuration != template.model_configuration
+        ):
             engine.llm_client = None
+        if switched_provider:
             engine.api_key = None
             engine.base_url = None
         evidence_tools = []
-        if runtime.get("taskboard") is not None:
+        realtime_write = (runtime.get("adaptive_usage_estimates_only")
+                          and kwargs.get("adaptive_mode") in {"auto", "debug"}
+                          and kwargs.get("execution_mode") not in {"plan", "read_only"})
+        if runtime.get("taskboard") is not None and not realtime_write:
             from mana_agent.repository_evidence.context_tools import context_tools
             evidence_tools = context_tools(runtime["taskboard"].evidence_board(root=self.working_directory))
         for tool in [*runtime.get("context_tools", []), *evidence_tools]:
@@ -306,6 +352,7 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
             context={"batch_resume": kwargs.get("batch_resume") or {},
                      "coding_resume_context": kwargs.get("coding_resume_context") or {},
                      "coding_research_context": kwargs.get("coding_research_context") or {},
+                     "coding_historical_context": kwargs.get("coding_historical_context"),
                      "mode_patch_proposal": bool(kwargs.get("coding_mode_proposal")),
                      "adaptive_mode": kwargs.get("adaptive_mode"),
                      "runtime_capability_change": bool(kwargs.get("runtime_capability_change")),
@@ -323,9 +370,9 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
 
         if not engine.model and self.codex_settings.model:
             engine.model = self.codex_settings.model
-        if not engine.api_key and getattr(self.codex_settings, "api_key", None):
+        if not routed_assignment and not engine.api_key and getattr(self.codex_settings, "api_key", None):
             engine.api_key = self.codex_settings.api_key
-        if not engine.base_url and getattr(self.codex_settings, "base_url", None):
+        if not routed_assignment and not engine.base_url and getattr(self.codex_settings, "base_url", None):
             engine.base_url = self.codex_settings.base_url
         if not engine.provider and getattr(self.codex_settings, "provider", None):
             engine.provider = self.codex_settings.provider
@@ -345,6 +392,8 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
                     ).result()
             else:
                 res: CodingTaskResult = asyncio.run(engine.execute(coding_task, workspace))
+        except ObservationUnavailable:
+            raise
         except Exception as exc:
             return {
                 "answer": f"Internal coding execution failed: {exc}",
@@ -380,6 +429,8 @@ class UnifiedCodingAgentFacade(CodexCodingAgentShim):
             "flow_id": self._active_flow_id,
             "workspace_path": str(workspace.worktree_path),
             "adaptive_result": res.adaptive_result,
+            **({"delegate_independent": engine._delegate_independent}
+               if getattr(engine, "_delegate_independent", None) else {}),
         }
 
 

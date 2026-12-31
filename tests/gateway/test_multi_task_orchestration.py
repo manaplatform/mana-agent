@@ -62,6 +62,16 @@ def _plan(*tasks: MultiTaskItem) -> MultiTaskPlan:
     )
 
 
+def _investigation(local_id: str, path: str) -> MultiTaskItem:
+    return MultiTaskItem(
+        local_id=local_id, title=f"Inspect {path}", request=f"Explain the implementation under {path}",
+        task_kind="investigation", reason="The user requested a source-backed explanation",
+        investigation_scope=[path], acceptance_criteria=["Cite current sources"],
+        evidence_requirements=[{"requirement_id": "source", "objective": "Cite the implementation",
+                                "paths": [path], "acceptance_criteria": ["Include source locations"]}],
+    )
+
+
 def _root(board: TaskBoard):
     root = board.create_task(
         title="Compound request",
@@ -190,11 +200,13 @@ def test_children_preserve_lineage_context_dependencies_and_serialization(tmp_pa
     assert first.workspace_id == root.workspace_id == "workspace-1"
     assert first.repository_ids == root.repository_ids == ["repository-1"]
     assert second.depends_on == [first.task_id]
+    assert board.get_task(root.task_id) is root
     assert root.decomposition_id_map == mapping
     assert root.child_task_ids == [first.task_id, second.task_id]
 
     reloaded = TaskBoard(tmp_path)
     assert reloaded.get_task(second.task_id).depends_on == [first.task_id]
+    assert reloaded.get_task(root.task_id).decomposition_id_map == mapping
     legacy = task_from_dict({
         "task_id": "legacy", "parent_task_id": None, "root_task_id": "legacy",
         "title": "Legacy", "user_request": "legacy", "normalized_goal": "legacy",
@@ -207,7 +219,8 @@ def test_children_preserve_lineage_context_dependencies_and_serialization(tmp_pa
 def test_independent_children_execute_concurrently_with_bounded_workers(tmp_path: Path, complete_supervised_task) -> None:
     board = TaskBoard(tmp_path)
     root = _root(board)
-    plan = _plan(_item("a"), _item("b"), _item("c"))
+    plan = _plan(_investigation("a", "src/a.py"), _investigation("b", "src/b.py"),
+                 _investigation("c", "src/c.py"))
     orchestrator = MultiTaskOrchestrator(llm=object(), taskboard=board, maximum_concurrency=2)
     active = 0
     peak = 0
@@ -229,6 +242,51 @@ def test_independent_children_execute_concurrently_with_bounded_workers(tmp_path
     assert peak == 2
     assert [item.status for item in results] == ["completed", "completed", "completed"]
     assert board.get_task(root.task_id).aggregate_progress == "3/3 completed"
+
+
+def test_equivalent_investigation_is_shared_across_dependencies_and_resume(tmp_path, complete_supervised_task):
+    board = TaskBoard(tmp_path)
+    root = _root(board)
+    plan = _plan(_item("report", depends_on=["copy"]), _investigation("copy", "src/config.py"),
+                 _investigation("original", "src/config.py"))
+    orchestrator = MultiTaskOrchestrator(llm=None, taskboard=board)
+    stored = orchestrator.create_children(root_task_id=root.task_id, plan=plan)
+    assert stored["copy"] == stored["original"]
+    assert board.get_task(stored["report"]).depends_on == [stored["copy"]]
+    calls = []
+
+    def execute(item, task_id):
+        calls.append(item.local_id)
+        complete_supervised_task(board, task_id)
+        return MultiTaskChildResult(item.local_id, task_id, item.title, "repository", "completed")
+
+    result = orchestrator.execute(root_task_id=root.task_id, plan=plan, execute_child=execute)
+    assert calls == ["copy", "report"]
+    assert len(result) == 2
+    assert MultiTaskOrchestrator(llm=None, taskboard=TaskBoard(tmp_path)).create_children(
+        root_task_id=root.task_id, plan=plan
+    ) == stored
+
+
+def test_overlapping_reads_and_unknown_effects_are_serialized(tmp_path, complete_supervised_task):
+    board = TaskBoard(tmp_path)
+    root = _root(board)
+    plan = _plan(_investigation("tree", "src"), _investigation("child", "src/config.py"), _item("write"))
+    orchestrator = MultiTaskOrchestrator(llm=None, taskboard=board, maximum_concurrency=3)
+    lock = threading.Lock()
+
+    def execute(item, task_id):
+        assert lock.acquire(blocking=False)
+        try:
+            time.sleep(0.02)
+            complete_supervised_task(board, task_id)
+            return MultiTaskChildResult(item.local_id, task_id, item.title, "repository", "completed")
+        finally:
+            lock.release()
+
+    assert [row.status for row in orchestrator.execute(root_task_id=root.task_id, plan=plan, execute_child=execute)] == [
+        "completed", "completed", "completed",
+    ]
 
 
 def test_dependencies_run_in_order_and_failed_prerequisite_blocks_child(tmp_path: Path, complete_supervised_task) -> None:
@@ -348,6 +406,41 @@ def test_resume_materialization_does_not_duplicate_persisted_children(tmp_path: 
 
     assert first == second
     assert len(board.get_task(root.task_id).child_task_ids) == 2
+
+
+def test_saved_plan_keeps_current_taskboard_dependencies_and_bound_evidence(tmp_path: Path) -> None:
+    board = TaskBoard(tmp_path)
+    root = _root(board)
+    plan = _plan(_investigation("inspect", "src/config.py"), _item("other"))
+    mapping = MultiTaskOrchestrator(llm=None, taskboard=board).create_children(root_task_id=root.task_id, plan=plan)
+    child = board.get_task(mapping["inspect"])
+    requirement = {**child.evidence_requirements[0], "evidence": [{"evidence_id": "observed", "revision": 1}]}
+    board.update_task(child.task_id, evidence_requirements=[requirement], depends_on=[mapping["other"]])
+
+    restored = TaskBoard(tmp_path)
+    saved_plan = MultiTaskPlan.model_validate(restored.get_task(root.task_id).routing_evidence["compound_plan"])
+    assert MultiTaskOrchestrator(llm=None, taskboard=restored).create_children(
+        root_task_id=root.task_id, plan=saved_plan,
+    ) == mapping
+    assert restored.get_task(child.task_id).depends_on == [mapping["other"]]
+    assert restored.get_task(child.task_id).evidence_requirements == [requirement]
+
+
+def test_conflicting_replan_cannot_replace_the_persisted_graph(tmp_path: Path) -> None:
+    board = TaskBoard(tmp_path)
+    root = _root(board)
+    plan = _plan(_item("a"), _item("b"))
+    orchestrator = MultiTaskOrchestrator(llm=None, taskboard=board)
+    mapping = orchestrator.create_children(root_task_id=root.task_id, plan=plan)
+    changed = _item("a").model_copy(update={"request": "An unrelated action"})
+    with pytest.raises(MultiTaskError, match="Saved child identity conflicts"):
+        orchestrator.create_children(root_task_id=root.task_id, plan=_plan(_item("new"), changed))
+
+    restored = TaskBoard(tmp_path)
+    current = restored.get_task(root.task_id)
+    assert current.routing_evidence["compound_plan"] == plan.model_dump(mode="json")
+    assert current.decomposition_id_map == mapping
+    assert {task.task_id for task in restored.list_tasks(parent_task_id=root.task_id)} == set(mapping.values())
 
 
 def test_taskboard_refresh_preserves_supervised_child_completion(

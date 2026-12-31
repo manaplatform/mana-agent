@@ -31,7 +31,7 @@ _SKIP_DIRS = frozenset({
     ".mypy_cache", ".pytest_cache", ".ruff_cache", "dist", "build", "target", ".tox",
 })
 _TEST_NAME = re.compile(
-    r"(^test_.*|.*_test|.*\.test|.*\.spec|.*Test|test.*)\.(py|js|jsx|ts|tsx|go|rs|java|php)$",
+    r"(.*_test|.*\.test|.*\.spec|.*Test|test.*)\.(?:py|[cm]?[jt]sx?|go|rs|java|php)$",
     re.I,
 )
 _SECURITY = re.compile(
@@ -242,7 +242,12 @@ def _is_test_path(path: str) -> bool:
 
 
 def _is_runnable_test_path(path: str) -> bool:
-    return _is_test_path(path) and PurePosixPath(path).name not in {"__init__.py", "conftest.py"}
+    file = PurePosixPath(path)
+    if file.name in {"__init__.py", "conftest.py"} or not _is_test_path(path):
+        return False
+    # Test directories also contain fixtures, support modules, and data.
+    # Cargo additionally discovers Rust integration targets directly in tests/.
+    return bool(_TEST_NAME.fullmatch(file.name) or file.suffix == ".rs" and file.parent.name == "tests")
 
 
 def classify_changes(
@@ -952,16 +957,63 @@ def recommend_verification(
     )
 
 
+def vitest_verification_requests(root: Path, missing: Sequence[str]) -> list[dict[str, Any]]:
+    """Describe whole-file checks using the nearest package, without running scripts."""
+    from mana_agent.coding.verification_evidence import is_vitest_file, test_report_selects_files
+
+    packages = defaultdict(list)
+    for name in missing:
+        path = PurePosixPath(name)
+        if not is_vitest_file(name) or path.is_absolute() or ".." in path.parts:
+            continue
+        for directory in path.parents:
+            manifest = root / directory / "package.json"
+            if manifest.is_file():
+                if manifest.resolve() == manifest:
+                    packages[directory].append(path)
+                break
+
+    requests = []
+    for directory, files in packages.items():
+        package = root / directory
+        try:
+            manifest = json.loads(_read_text(package / "package.json"))
+        except ValueError:
+            continue
+        if not isinstance(manifest, dict):
+            continue
+        scripts = manifest.get("scripts")
+        test_script = str(scripts.get("test", "")) if isinstance(scripts, dict) else ""
+        dependencies = (manifest.get("dependencies"), manifest.get("devDependencies"))
+        if not any(isinstance(deps, dict) and "vitest" in deps for deps in dependencies) and not re.search(
+                r"\bvitest\b", test_script):
+            continue
+        pnpm = any((root / parent / "pnpm-lock.yaml").is_file() for parent in (directory, *directory.parents))
+        runner = ["pnpm", "exec", "vitest", "run"] if pnpm else ["npx", "vitest", "run"]
+        # Only suggest a declared, literal prerequisite. Never forward shell text.
+        build = re.fullmatch(r"(pnpm|npm)\s+(?:run\s+)?build\s*&&\s*vitest\s+run", test_script.strip())
+        for start in range(0, len(files), _SELECTED_LIMIT):
+            group = files[start:start + _SELECTED_LIMIT]
+            argv = [*runner, *(path.relative_to(directory).as_posix() for path in group)]
+            cwd = directory.as_posix()
+            if test_report_selects_files(argv, cwd, "vitest", [str(path) for path in group]):
+                request = {"cwd": cwd, "argv": argv}
+                if build and scripts.get("build"):
+                    request["setup_argv"] = [[build[1], "build"] if build[1] == "pnpm" else ["npm", "run", "build"]]
+                requests.append(request)
+    return requests
+
+
 def _execution(receipt: Mapping[str, Any]) -> dict[str, Any]:
     """Summarize host-observed identities. Covered paths require bound inputs."""
-    from mana_agent.coding.verification_evidence import pytest_selects_files
+    from mana_agent.coding.verification_evidence import test_report_selects_files
 
     report = receipt.get("test_execution") or {}
     files = report.get("files") or {}
     ran = {"passed", "failed", "xpassed"}
     passed = sorted(path for path, counts in files.items() if counts.keys() == {"passed"})
     failed = sorted(path for path, counts in files.items() if counts.keys() & {"failed", "error", "xpassed"})
-    skipped = sorted(path for path, counts in files.items() if counts.keys() & {"skipped", "xfailed"})
+    skipped = sorted(path for path, counts in files.items() if counts.keys() & {"skipped", "xfailed", "todo"})
     bound = (receipt.get("input_versions") or {}) | (receipt.get("source_versions") or {})
     exit_code = receipt.get("exit_code")
     command_finished = ((exit_code == 0 and receipt.get("passed") is True
@@ -970,7 +1022,8 @@ def _execution(receipt: Mapping[str, Any]) -> dict[str, Any]:
                         and receipt.get("expected", "pass") == "pass")
     complete = report.get("complete_files") or ()
     verified = []
-    if command_finished and pytest_selects_files(receipt.get("argv") or (), receipt.get("cwd", "."), complete):
+    if command_finished and test_report_selects_files(
+            receipt.get("argv") or (), receipt.get("cwd", "."), report.get("framework") or "", complete):
         verified = sorted(path for path in set(passed) & set(complete)
                           if bound.get(path) not in {None, "missing", "unavailable"})
     return {"selected_tests": report.get("selected_tests") or [],
@@ -1002,7 +1055,7 @@ def verification_assessment(
     source_versions: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     from mana_agent.coding.models import ISOLATED_CHECK_TOOL
-    from mana_agent.coding.verification_evidence import check_identity, pytest_arguments, qualifies_for_completion
+    from mana_agent.coding.verification_evidence import check_identity, qualifies_for_completion, test_command_framework
 
     scope = recommendation.as_dict() if isinstance(recommendation, VerificationRecommendation) else recommendation or {}
     required = set(scope.get("mandatory_tests") or ())
@@ -1017,6 +1070,7 @@ def verification_assessment(
     covered = set()
     unresolved_failure = set()
     passing_checks: dict[tuple, bool] = {}
+    qualifying_bounds: set[str] = set()
     stale = unavailable = failed = False
     for row in receipts:
         if "tool" in row and row["tool"] != ISOLATED_CHECK_TOOL:
@@ -1041,16 +1095,20 @@ def verification_assessment(
             if relevant_sources <= bound_sources:
                 covered.add(path)
                 unresolved_failure.discard(path)
-        # Recognized pytest runs with missing per-test outcomes have unknown coverage.
+        # Recognized test runners with missing outcomes have unknown coverage.
         # Preserve project-specific acceptance commands for tasks without named tests.
-        reported = pytest_arguments(receipt["argv"]) is None or bool(execution["verified_scope"])
-        passing_checks[check_identity(receipt)] = (
-            reported and changed_sources <= bound_sources
-            and qualifies_for_completion(receipt, require_runtime=bool(scope.get("requires_runtime")))
+        reported = not test_command_framework(receipt["argv"]) or bool(execution["verified_scope"])
+        qualifies = (
+            reported and qualifies_for_completion(receipt, require_runtime=bool(scope.get("requires_runtime")))
         )
+        passing_checks[check_identity(receipt)] = qualifies and changed_sources <= bound_sources
+        if qualifies:
+            qualifying_bounds.update(bound_sources)
         unavailable |= receipt.get("verification_available") is False or receipt.get("exit_code") in {None, 126, 127}
         failed |= receipt.get("passed") is False
-    any_pass = any(passing_checks.values())
+    any_pass = any(passing_checks.values()) or (
+        bool(qualifying_bounds) and changed_sources <= qualifying_bounds
+    )
     missing = required - covered
     unresolved = bool(scope.get("unresolved_requirement"))
     sufficient = not unresolved and (not missing if required else any_pass)

@@ -5,6 +5,12 @@ from dataclasses import dataclass
 
 PROMPT_TEMPLATE_VERSION = "stable-ephemeral-v2"
 
+MODEL_ACTION_AUTHORITY = (
+    "You decide what to do, which available tool to use, and what to leave alone. "
+    "Base each choice on the user's goal, constraints, and observed results. "
+    "The runtime validates and executes authorized choices and reports their outcomes."
+)
+
 
 @dataclass(frozen=True, slots=True)
 class PromptLayer:

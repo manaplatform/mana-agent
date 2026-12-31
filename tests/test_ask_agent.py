@@ -17,7 +17,7 @@ from mana_agent.multi_agent.runtime.ask_agent import AskAgent
 from mana_agent.services.coding_memory_service import CodingMemoryService
 from mana_agent.search.config import SearchConfig
 from mana_agent.search.memory import SearchMemoryStore
-from mana_agent.search.models import SearchResult
+from mana_agent.search.models import SearchDecision, SearchQuery, SearchResult
 from mana_agent.workspaces.paths import repository_dir, repository_id_for_path
 from mana_agent.transactional_actions.runtime import approve_action
 
@@ -585,7 +585,10 @@ def test_ask_agent_reuses_external_search_memory_context(tmp_path: Path) -> None
     agent.search_config = SearchConfig(enable_ask_agent=True, enable_web=True, enable_github=True)
     agent.llm = _FakeLLM([_FakeAssistantMessage("Done", tool_calls=[])])
 
-    result = agent.run("latest docs", tmp_path / ".mana/index", 2, max_steps=2, timeout_seconds=2)
+    selection = SearchDecision(True, ["web"], "Use public documentation", 0.9,
+                               [SearchQuery("latest docs", "web")], mode="web")
+    result = agent.run("latest docs", tmp_path / ".mana/index", 2, max_steps=2, timeout_seconds=2,
+                       tool_policy={"external_search_decision": selection})
 
     assert result.answer == "Done"
     assert any(item.tool_name == "🔎 Search decision" for item in result.trace)

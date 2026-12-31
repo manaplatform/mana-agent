@@ -4,7 +4,623 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
+### Core and standalone TUI 1.0.0b1, Desktop 1.0.0-beta.1
+
+- 2026-12-31 — Desktop. Move activity without a matching chat message into the
+  collapsed Session activity section of the Execution inspector. Keep turn
+  activity with its originating message. Verification pending with
+  `npm --prefix apps/desktop run build` and
+  `MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- workspace.spec.ts`.
+
+- 2026-12-31 — Source reuse and beta verification. Reuse same-attempt source
+  receipts in Supervisor-only execution under the live ToolRunner authority.
+  Cover exact LF and CRLF reads, use committed search rows with their effective
+  options, grant the Gateway fixture its required source path, and validate
+  publication fixtures against the checkout's release channel.
+  Verification command:
+  `PYTHONHASHSEED=0 venv/bin/python -m pytest -q -n 8 --dist loadfile --tb=line -o faulthandler_timeout=120`.
+
+- 2026-12-31 — Release metadata. Bump Core, standalone TUI, and Desktop to
+  beta release `1.0.0b1` (PEP 440 for Core and TUI; `1.0.0-beta.1` in the
+  Desktop SemVer manifests). Verification commands: none (not run).
+
+- 2026-12-31 — Realtime Internal Coding. Encode Main review source ranges as
+  two-item integer arrays and surface safe provider rejection details. Send
+  verification ordering and success prerequisites to the scheduler and return
+  specific feedback for invalid command arguments. The source-range regression
+  checks the array constraints independently of descriptive schema metadata.
+  User verification is `venv/bin/python -m pytest -q tests/llm/test_providers.py tests/test_internal_coding_engine_workflow.py -k 'homogeneous_source_ranges or adaptive_verification'`.
+
+- 2026-12-31 — Realtime Broadcast matching. Complete file rows in successful
+  partial batches can satisfy their own dependencies. Typed search dependencies
+  bind normalized filters, regex and case modes, context and limits to the
+  selected query across scheduling, delivery and replay.
+  User verification is `python -m pytest -q tests/gateway/test_dynamic_broadcast_contract.py tests/gateway/test_multidimensional_broadcast.py tests/coding/test_tool_runner_execution.py tests/test_intent_driven_discovery.py`.
+  [Matching acceptance](docs/regressions/realtime-broadcast-traceability.md#batch-row-outcomes-and-exact-search-options-after-afcfaa26).
+
+- 2026-12-31 — Realtime Broadcast evidence. Validate batch fields against
+  the delivered row, combine compatible source intervals, and restore missing
+  ranges during native resume. Reuse exhaustive empty directory searches and
+  preserve verified byte offsets for partial reads.
+  User verification is `python -m pytest -q tests/gateway/test_dynamic_broadcast_contract.py tests/coding/test_tool_runner_execution.py tests/coding/test_source_coverage.py`.
+  [Evidence acceptance](docs/regressions/realtime-broadcast-traceability.md#evidence-completion-after-b69da8f3).
+
+- 2026-12-31 — Realtime Broadcast. Match typed sibling dependencies against
+  individual source rows and search subqueries. Restore focused source at
+  native Coding decision boundaries, share current physical reads across
+  equivalent tools, and reconcile mission closure and interrupted peer
+  advice from durable state.
+  User verification is `python -m pytest -q tests/gateway/test_dynamic_broadcast_contract.py tests/gateway/test_coding_loop_replay.py tests/coding/test_source_coverage.py tests/multi_agent/test_consultation.py`.
+  [Full runtime acceptance](docs/regressions/realtime-broadcast-traceability.md#full-runtime-acceptance).
+
+- 2026-12-30 — Realtime Coding regressions. Preserve single-assignment
+  checkpoints when no Coding pool is configured, retain observed edits and
+  checks from blocked pooled assignments, enforce sibling observation denials,
+  let Main review an active Coding attempt during checkpointing, and keep
+  background Main reviews out of the TUI foreground label.
+  User verification is `python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_multidimensional_broadcast.py tests/coding/test_tool_runner_execution.py tests/test_execution_trace.py`.
+
+- 2026-12-30 — Dynamic realtime Coding. Admit scoped follow-ups during a
+  mission and schedule eligible work from typed committed result dependencies.
+  Stage scoped receipt facts and final repository evidence for authorized
+  sibling delivery. Distinguish active observation joins from retained reuse
+  and reconcile admitted children before verified integration.
+  User verification is
+  `python -m pytest -q tests/gateway/test_dynamic_broadcast_contract.py tests/gateway/test_multidimensional_broadcast.py`.
+  [Full runtime acceptance and implementation limits](docs/regressions/realtime-broadcast-traceability.md#dynamic-runtime-implementation-after-8dd651a1).
+
+- 2026-12-30 — Realtime Broadcast. Wake eligible Coding assignments
+  from committed sibling results, leave independent scopes runnable,
+  and attach results at the recipient's first valid model boundary.
+  Use the existing journal to wake read followers outside the producing
+  worker pool. Retain incremental peer advice and expose slot activity
+  and pending assignment reasons through Gateway diagnostics.
+  [User-owned R01–R30 acceptance](docs/regressions/realtime-broadcast-traceability.md#full-runtime-acceptance).
+
+- 2026-12-30 — Windows file evidence. Coordinate same-path owners and
+  wait for the byte-range lock within a cancellation-aware deadline.
+  User verification on Windows is
+  `python -m pytest -q tests/coding/test_file_evidence.py`.
+  [Windows evidence index regression](docs/regressions/repository-evidence-orchestration.md#windows-file-evidence-index-contention).
+
+- 2026-12-30 — Coding benchmarks. Require eight independent reads to enter
+  execution before any completes, and report the sequential and parallel
+  timings through the same scheduler. User verification is
+  `venv/bin/python -m pytest -q -s tests/test_coding_benchmarks.py::test_benchmark_sequential_vs_parallel_tool_calls`.
+
+- 2026-12-30 — Semantic progress evaluation. Load the historical scorer's
+  adaptive contract from the pinned baseline commit so both receipt replays
+  can start after the live runtime removes legacy annotations.
+  User verification is
+  `venv/bin/python -m pytest -q tests/coding/test_adaptive_progress.py::test_semantic_progress_replay_uses_pinned_adaptive_import`
+  and the two [semantic progress replay commands](docs/evals/p0-e1.md#reproduce-the-comparison).
+  [Failed evaluation job](https://github.com/manaplatform/mana-agent/actions/runs/52636899923/job/162888802611?pr=207).
+
+- 2026-12-30 — Realtime Internal AUTO and DEBUG. Keep Main's advisory
+  reviews in the background and isolate sensitive decisions to their
+  protected tool nodes. Prioritize required inference on contended
+  routes and distinguish background review from provider and gate
+  waits. Wake a scoped Coding assignment from a committed sibling
+  result and page large or fragmented retained results through the
+  existing context tool. Use a durable producer for equivalent literal
+  reads and searches, release retired owners, and recheck access and
+  source versions at reuse. Fence consultation evidence on resume.
+  Admit eligible finalized Responses reads in provider order and report
+  actual role admissions. Keep an unmet verification prerequisite separate
+  from a malformed completion proposal so Coding can select a qualifying
+  check after correcting the proposal shape.
+  The exact user-owned command and outstanding evidence are in the
+  [full-runtime acceptance gate](docs/regressions/realtime-broadcast-traceability.md#full-runtime-acceptance).
+
+- 2026-12-30 — Runtime recovery. Preserve the active coding lease when an
+  approval response is replayed. Use the durable event timestamp when checking
+  whether a consultation reply arrived before its deadline. Let in-flight
+  SQLite operations release their connections safely during workspace shutdown.
+  User verification is
+  `venv/bin/python -m pytest -q tests/gateway/test_lane_coordinator.py tests/multi_agent/test_consultation.py tests/persistence/test_persistence_concurrency_and_performance.py`.
+
+- 2026-12-30 — TUI startup and activity journals. Use the shared reentrant
+  file fence for session writes and activity persistence. Log the startup
+  stage, exception type, and source location when first-turn setup fails.
+  User verification is
+  `venv/bin/python -m pytest -q tests/test_tui_startup.py tests/test_activity_stream.py tests/execution_supervisor/test_escrow_index.py`.
+  [Session initialization regression](docs/regressions/tui-startup-latency.md#chat-setup-failed-while-saving-the-session).
+
+- 2026-12-30 — Main coding review. Validate the review identity and action
+  before accepting the model's response so the existing correction can fix
+  a sensitive-action reply. Report the specific safe validation reason
+  while preserving the exact approval gate. User verification is
+  `venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'sensitive_action or fences_a_destructive'`.
+  [Sensitive-action validation regression](docs/regressions/debug-plan-execution-contract.md#sensitive-action-review-rejected-after-a-successful-model-response).
+
+- 2026-12-30 — Execution Supervisor. Reuse one reentrant OS file lock
+  across store instances opened by the same thread at the same path. This
+  removes the AUTO worktree test deadlock while keeping process exclusion.
+  Resolve the Broadcast workspace before taking the hub registry lock.
+  User verification is
+  `venv/bin/python -m pytest -q tests/execution_supervisor/test_escrow_index.py tests/multi_agent/test_broadcast.py tests/gateway/test_debug_plan_mode_contract.py -k 'nested_store_instances or hub_registration or auto_uses_the_required_worktree'`.
+  [Worktree execution store deadlock](docs/regressions/debug-plan-execution-contract.md#auto-worktree-execution-store-deadlock).
+
+- 2026-12-30 — Native AUTO/DEBUG verification. Record current whole-file
+  coverage from Vitest's default reporter when checks run through
+  `verify_coding_change`. Resolve nested package paths, bind runner inputs,
+  and explain how to obtain a qualifying receipt after shell-only checks.
+  User verification is
+  `venv/bin/python -m pytest -q tests/coding/test_verification_diagnostics.py tests/coding/test_verification_intelligence.py tests/gateway/test_debug_plan_mode_contract.py -k 'vitest or p1_e0_host'`.
+  [Aria Vitest completion regression](docs/regressions/unified-adaptive-coding.md#vitest-results-missing-from-the-native-completion-gate).
+
+- 2026-12-29 — Realtime Broadcast runtime. Record the full specification and
+  acceptance coverage before implementation. Persist native tool settlement
+  events with their receipts. Move Broadcast callbacks outside publication
+  transactions, use the same subscription checks for live delivery and
+  replay, and carry distinct peer consultation replies into the native
+  continuation checkpoint. Default to Internal and the 4 Coding, 8 Tools,
+  13 model call and 8 tool operation profile when settings are absent.
+  Preserve explicit opt-outs. Schedule native investigation and repository
+  read/search batch children on shared Gateway workers. Apply separate
+  admission at native provider requests. Record job readiness and claims
+  under the supervisor lease. Attach retained sibling observations at the
+  next model decision after checking the current assignment and source versions.
+  Recover completed native tool turns from scoped receipts and requeue
+  eligible unstarted reads. Resume individual approval branches and reuse
+  verified sibling outcomes. Track active job lease renewals, worker capacity,
+  provider queue reasons and dispatch time with available capacity.
+  Preserve accepted provider history when a late Main review arrives or
+  retained source is restored. Keep Broadcast mission and stall reviews off
+  the required action and completion paths. Separate team settings from
+  provider capabilities across tool turns. Share Git root lookup and avoid
+  auxiliary state probes on selected Coding reads. Project oversized
+  investigation results by child and preserve safe provider rejection fields.
+  Admit a finalized Responses read while streaming when the model and
+  transport support it. Prioritize a required Main review over a superseded
+  advisory request while retaining the shared model permit until release.
+  Honor explicit Coding dependencies and wake the exact approved branch
+  while sibling work is still running. Record observed model routes and
+  compare eight matched source reads through the three offline profiles.
+  Apply the Gateway's effective Broadcast and consultation settings to
+  native progress delivery and advisory tools. Resume callback delivery from
+  scoped, explicitly acknowledged cursors and reconcile missed notifications
+  from the durable event stream.
+  Record all 285 built-in registrations in the
+  [tool coverage inventory](docs/regressions/realtime-broadcast-tool-coverage.md).
+  User verification for the incident fixes is
+  `python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py::test_late_broadcast_review_preserves_accepted_tool_turn tests/coding/test_background_review.py tests/test_internal_coding_engine_workflow.py::test_reconcile_late_mission_review_preserves_provider_receipt tests/coding/test_git_approval_propagation.py::test_parallel_coding_git_reads_run_only_selected_commands tests/llm/test_engine.py::test_responses_rejection_retains_only_safe_protocol_fields_from_http_body tests/coding/test_source_coverage.py::test_investigation_projection_keeps_child_order_and_restores_current_ranges_only`.
+  User verification is
+  `python -m pytest -q tests/multi_agent/test_broadcast.py tests/multi_agent/test_consultation.py tests/test_parallel_tool_scheduler.py tests/test_native_model_admission.py tests/coding/test_tool_runner_execution.py tests/coding/test_source_coverage.py tests/gateway/test_multidimensional_broadcast.py tests/gateway/test_chat_gateway.py::test_gateway_initializes_effective_native_capacity`.
+  Run the paired offline comparison with
+  `python -m pytest -q -s tests/evals/test_broadcast_comparison.py -k measured_gateway`.
+  [Realtime Broadcast traceability](docs/regressions/realtime-broadcast-traceability.md).
+
+- 2026-12-29 — TUI CI. Wait for the operation row and its streamed output
+  before checking that the expanded row keeps its identity, command, and
+  working directory. User verification is
+  `python -m pytest -q tests/test_operation_rows.py`.
+  [Streaming operation row regression](docs/regressions/agent-activity-visibility.md#ubuntu-ci-streaming-operation-row-timing).
+
+- 2026-12-29 — Repository evidence. Reuse retained Windows source ranges
+  after ToolRunner projects CRLF to LF. Source digests and read budgets still
+  use checkout bytes, including when a resumed assignment needs to refresh
+  its snapshot. User verification is
+  `python -m pytest -q tests/coding/test_source_coverage.py tests/coding/test_repository_intelligence.py tests/coding/test_tool_runner_execution.py`.
+  [Windows source reuse regression](docs/regressions/cross-tool-source-reuse.md#windows-crlf-source-reuse).
+
+- 2026-12-29 — Coding review tests. Match the destructive patch's review
+  result by tool call ID when background mission guidance follows it. The
+  regression checks that Main's `REPLAN` leaves the patch unexecuted and the
+  Coder can report a blocker. User verification is
+  `python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py::test_main_coding_review_fences_a_destructive_action`.
+  [Debug and Plan contracts](docs/regressions/debug-plan-execution-contract.md#late-mission-guidance-broke-the-destructive-action-test).
+
+- 2026-12-29 — Provider configuration. Desktop shows and edits the selected
+  provider's API base URL, restores named-provider defaults on request, and
+  refreshes models with the existing key. Custom OpenAI-compatible
+  connections have independent URL and key storage, with preservation for
+  legacy custom settings. User verification is
+  `venv/bin/python -m pytest -q tests/runtime/test_desktop_settings_and_stream.py tests/runtime/test_provider_credentials.py tests/test_configuration_session.py`.
+  [Desktop regression and UI verification](docs/electron-desktop.md#provider-urls-and-legacy-custom-connections).
+
+- 2026-12-29 — Repository evidence. Define `SourceSnapshot` before the
+  retained-source context variable so Python 3.10 through 3.13 can import
+  the module during test collection and lazy runtime loading. Verify with
+  `python3.12 -m pytest -q tests/coding/test_source_coverage.py tests/runtime/test_desktop_protocol.py`.
+  [Source reuse regression](docs/regressions/cross-tool-source-reuse.md#python-310-through-313-imports).
+
+- 2026-12-29 — Configuration. Fix the false "Shared settings changed" error
+  when saving after switching inference providers, such as to xAI, in the
+  configuration TUI. The draft now keeps an independent snapshot of the
+  loaded settings, and real concurrent edits are still rejected. User
+  verification (not run by the agent) is
+  `venv/bin/python -m pytest -q tests/test_configuration_session.py tests/test_xai_provider.py::test_configuration_app_saves_switch_to_xai`.
+  [Provider switch conflict](docs/regressions/config-tui-provider-switch-false-conflict.md).
+
+- 2026-12-29 — Keep reused investigation assignments dispatchable after
+  evidence updates, and make checkout verification observe same-size source
+  repairs. Investigation reuse no longer treats a progress `row_version`
+  bump as a new assignment when objective, scope, kind, and requirement
+  identities are unchanged. Checkout checks compile against current source
+  through a dedicated bytecode prefix, so a same-second rewrite of equal
+  length cannot keep a failed check alive. ToolRunner also reads the live
+  activity context at bind time. User verification is
+  `venv/bin/python -m pytest -q tests/coding/test_investigation_engines.py tests/coding/test_checkout_verification_bytecode.py tests/gateway/test_coding_loop_replay.py`.
+  [Repository evidence](docs/regressions/repository-evidence-orchestration.md),
+  [adaptive coding](docs/regressions/unified-adaptive-coding.md).
+
+- 2026-12-29 — Finish the remaining Main-review and discovery regressions
+  from the AUTO/DEBUG loop. A stall review now starts as soon as the settled
+  reads stall, so Main guidance can reach the Coder before the next mutation.
+  Extra ranges of an already retained revision stay outside the stall source
+  key, a newly arrived target can request another stall review, and ordinary
+  progressing reads with the default no-progress window do not stall.
+  Discovery admission accepts the documented `list_files` `path` alias,
+  missing-evidence resume refreshes the admitted coding assignment, identical
+  reused reads keep their source stamps, and a failed Main mission review
+  stays fail-closed. User verification is
+  `venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_coding_loop_replay.py tests/gateway/test_coding_performance_regressions.py tests/coding/test_adaptive_progress.py tests/test_repository_tools.py::test_list_files_path_alias_normalizes_to_registered_paths`.
+  [Debug and Plan contracts](docs/regressions/debug-plan-execution-contract.md),
+  [intent-driven discovery](docs/regressions/intent-driven-repository-discovery.md),
+  [broadcast](docs/regressions/multidimensional-agent-broadcast.md).
+
+- 2026-12-28 — Finish remaining AUTO/DEBUG coding regressions after the
+  owner-resolution pass. Main and activity identities such as `main` resolve
+  and `gateway:multi_task` resolve to the live Coding owner, a settled stall
+  review is not immediately reissued while recovery continues, independent
+  assignment receipts can
+  jointly cover the merged change set, Codex lifecycle fixtures accept
+  ordinary `sandbox` turns, and the no-progress blocker fixture matches the
+  current `submit_coding_result` recovery instruction. User verification is
+  `python -m pytest -q tests/test_internal_coding_engine_workflow.py::test_adaptive_coding_reports_blocker_after_repeated_reads tests/gateway/test_codex_session_lifecycle.py::test_new_conversation_after_completed_codex_work_uses_thread_start tests/gateway/test_coding_loop_replay.py::test_feedback_responsive_coding_replay[recovery] tests/gateway/test_multi_task_orchestration.py::test_compound_debug_child_uses_the_parent_user_message_and_workflow tests/gateway/test_multidimensional_broadcast.py::test_four_independent_assignments_use_coding_slots tests/gateway/test_coding_performance_regressions.py::test_coding_owners_retain_distinct_identities tests/coding/test_verification_intelligence.py::test_independent_receipts_cover_combined_changes_together`.
+  [Debug and Plan contracts](docs/regressions/debug-plan-execution-contract.md),
+  [broadcast](docs/regressions/multidimensional-agent-broadcast.md).
+
+- 2026-12-28 — Restore coding-owner resolution, scoped-search settlement, and
+  localized discovery after the assigned-owner and source-reuse changes.
+  TaskBoard placeholders such as `coding_agent` and `lane:coding` resolve to
+  the live Coding owner, argv `rg`/`grep` exits still snapshot the checkout,
+  mission reviews stay fail-closed, coverage ingest no longer registers or
+  walks the worktree, and identical recovering reads keep both the engineering
+  notice and retained-source guidance. User verification is
+  `python -m pytest -q tests/coding/test_source_coverage.py tests/coding/test_tool_runner_execution.py tests/gateway/test_chat_gateway.py tests/gateway/test_codex_session_lifecycle.py tests/gateway/test_coding_loop_replay.py tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_entry_routing.py tests/gateway/test_multi_task_orchestration.py tests/gateway/test_multidimensional_broadcast.py tests/test_coding_tool_system.py tests/test_intent_driven_discovery.py tests/test_internal_coding_engine_workflow.py`.
+  [Debug and Plan contracts](docs/regressions/debug-plan-execution-contract.md),
+  [source reuse](docs/regressions/cross-tool-source-reuse.md),
+  [intent-driven discovery](docs/regressions/intent-driven-repository-discovery.md),
+  [broadcast](docs/regressions/multidimensional-agent-broadcast.md).
+
+- 2026-12-28 — Stop adaptive DEBUG gateway fixtures from hanging the suite.
+  The slot-model Coder now reads once, then calls `analyze_tool_output`, and
+  both realtime DEBUG fixtures bound their turns and mock checkout
+  verification. A stuck fixture now fails instead of repeating reads or
+  checks forever. User verification is
+  `python -m pytest -q tests/gateway/test_coding_performance_regressions.py`.
+  [Adaptive DEBUG fixture hang](docs/regressions/multidimensional-agent-broadcast.md).
+
+- 2026-12-28 — Keep a Main `sensitive_action` review from aborting the coding
+  task when the model returns a clarification with one choice. The question
+  schema now advertises an empty choice list or two or more choices, and every
+  Native Main review gets the same one bounded correction already used for
+  mission and stall reviews. A still-invalid decision remains fail-closed and
+  does not execute the sensitive action. User verification is
+  `venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'question_schema or single_choice_sensitive or decision_repair or fences_a_destructive'`.
+  [Main sensitive-action review](docs/regressions/debug-plan-execution-contract.md).
+
+- 2026-12-28 — Repair the remaining source-reuse, Main-review, and fixture
+  contracts exposed by the full suite. Identical current reads now report
+  `reused`, investigation observations populate shared coverage, `read_symbol`
+  accepts the registered `query` alias and reuses the retained snapshot after
+  the read operation ends, and argv Git inspections stay read-only. Gateway Main review now uses a non-null assigned model, including
+  the entry-router fallback, and recovery keeps the engineering
+  `progress_notice`. User verification is
+  `python -m pytest -q tests/coding/test_source_coverage.py tests/coding/test_tool_runner_execution.py tests/evals/test_broadcast_comparison.py tests/execution/test_autonomous_loop_taskboard.py tests/gateway/test_chat_gateway.py tests/gateway/test_codex_session_lifecycle.py tests/gateway/test_coding_loop_replay.py tests/gateway/test_coding_performance_regressions.py`.
+  [Cross-tool source reuse](docs/regressions/cross-tool-source-reuse.md),
+  [broadcast comparison](docs/regressions/multidimensional-agent-broadcast.md),
+  [Main review assignment](docs/regressions/debug-plan-execution-contract.md).
+
+- 2026-12-28 — Accept an empty `media_request` object on a non-media entry
+  route as an unused field. A coding decision no longer fails after correction
+  when the model sends `{}` instead of null. A populated media operation on
+  another route is still rejected. User verification is
+  `python -m pytest -q tests/gateway/test_entry_routing.py -k empty_media_request tests/llm/test_engine.py -k invalid_media_request`.
+  [Media request on a non-media route](docs/regressions/debug-plan-execution-contract.md).
+
+- 2026-12-28 — Collect `tests/evals/test_broadcast_comparison.py` without
+  requiring `tests/gateway` to already be on `sys.path`. The comparison module
+  now loads the gateway fixture modules from their actual directory. User
+  verification is
+  `python -m pytest -q tests/evals/test_broadcast_comparison.py --collect-only`.
+  [Broadcast comparison collection](docs/regressions/multidimensional-agent-broadcast.md).
+
+- 2026-12-28 — Reuse current authorized source across coding tools and agents.
+  Realtime reads now share revision-aware coverage, restore retained ranges
+  after context compaction, and avoid a second physical read of an unchanged
+  fully covered file. `read_symbol` reuses a current retained snapshot,
+  coverage lookup revalidates authorization, and compact coverage deltas
+  are ingested without broadcasting file content. Git root resolution is
+  cached, and read-only Git metadata is reused only inside the current
+  admitted operation. User
+  verification is
+  `python -m pytest -q tests/coding/test_source_coverage.py tests/coding/test_read_share.py tests/coding/test_tool_runner_execution.py -k 'reuse or coverage or overlap' tests/test_git_tools.py`.
+  [Cross-tool source reuse](docs/regressions/cross-tool-source-reuse.md).
+
+- 2026-12-28 — Tighten Main stall review, Coding prompts, slot ownership, and
+  recovery so realtime DEBUG cannot linger on repeated reads after source is
+  ready. Advisory reviews no longer terminate authorized coding, stale guidance
+  cannot override a newer mutation, and consult/Tools calls bind to the selected
+  slot model. User verification is
+  `python -m pytest -q tests/gateway/test_coding_performance_regressions.py tests/gateway/test_multidimensional_broadcast.py tests/gateway/test_debug_plan_mode_contract.py -k 'main_coding_review or stall or four_jobs or recorded_read' tests/evals/test_broadcast_comparison.py`.
+  [Broadcast runbook](docs/multidimensional-agent-broadcast.md).
+
+- 2026-12-28 — Keep Main mission review on the CodingReviewDecision schema.
+  Stall directives stay on stalled reviews only, mission reviews may use one
+  bounded repair, and invalid decisions report the failed schema fields.
+  User verification is
+  `python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_multidimensional_broadcast.py -k 'main_coding_review or mission_review_rejects_stall_fields'`.
+  [Adaptive coding runtime](docs/adaptive-coding-runtime.md#main-review).
+
+- 2026-12-28 — Adaptive coding overlaps mission review with coding, schedules
+  disjoint jobs by resource, routes advisory requests to their assigned models
+  and reports measured fixture outcomes. See docs/multidimensional-agent-broadcast.md
+  for the activation profile and user-owned verification commands.
+
+- 2026-12-28 — Run Main coding review in the background and deliver it through
+  the broadcast hub. Mission and stall reviews no longer block ordinary Coder
+  turns. Sensitive actions and completion still wait for their Main decision.
+  User verification is
+  `python -m pytest -q tests/coding/test_background_review.py tests/gateway/test_debug_plan_mode_contract.py -k 'background_review or main_coding_review'`.
+  [Adaptive coding runtime](docs/adaptive-coding-runtime.md#main-review).
+
+- 2026-12-28 — Use the configured Codex engine for fresh repository inspection
+  in staged AUTO and DEBUG. Verify Codex citations against the assigned checkout
+  and retain the existing patch approvals and verification. User verification is
+  `python -m pytest -q tests/gateway/test_codex_session_lifecycle.py tests/gateway/test_debug_plan_mode_contract.py -k 'codex or external_debug or auto_records_internal_plan or auto_uses_the_required_worktree'`.
+  [Incident and dispatch contract](docs/20-codex-integration.md#staged-auto-and-debug-inspection).
+
+- 2026-12-28 — Add opt-in multidimensional agent broadcast, a 1+4+8 slot
+  topology, and model-selectable peer consultation on the realtime Internal
+  AUTO and DEBUG path. Simple known edits keep one coding owner and pay no
+  extra consultation or Tools inference. Adaptive execution, consultation,
+  and broadcast stay independently reversible. User verification is
+  `python -m pytest -q tests/multi_agent/test_broadcast.py tests/multi_agent/test_consultation.py tests/gateway/test_multidimensional_broadcast.py tests/evals/test_broadcast_comparison.py tests/coding/test_read_share.py`.
+  [Operator runbook](docs/multidimensional-agent-broadcast.md).
+- 2026-12-28 — Give realtime Internal AUTO and DEBUG current exact source
+  coverage and track engineering outcomes separately from investigation.
+  Preserve recovery across repeated inspection and surface the relevant
+  receipts in the existing Coder and Main flow. User verification is
+  `python -m pytest -q tests/gateway/test_coding_loop_replay.py tests/coding/test_adaptive_progress.py`.
+  [Paired measurement and broader checks](docs/regressions/unified-adaptive-coding.md#offline-replay-of-implementation-readiness-and-recovery).
+- 2026-12-28 — Reconcile normal nonzero exits from validated direct Coding
+  searches when complete checkout observations show no mutation. Keep the
+  search failure and transactional receipt available and run the existing
+  completion checks. User-owned check is
+  `python -m pytest -q tests/coding/test_tool_runner_execution.py -k scoped_search_exit_reconciliation`.
+- 2026-12-28 — Add Main model review to realtime Internal AUTO and DEBUG.
+  Review the mission, stalled work, sensitive actions, and completion using
+  the task's current checkout and receipts. Preserve Coder tool selection
+  and the existing permission checks. Exclude CLI help from acceptance
+  evidence. User-owned check is
+  `python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/coding/test_verification_diagnostics.py -k 'main_coding_review or completion_and_regression_comparisons'`.
+- 2026-12-28 — Keep ToolsManager's file-change evidence wording, require a
+  checklist provider in the docs-path preview fixture, and align leftover
+  coding prompt and recovery assertions with current receipts. After a write,
+  historical `app.py` ranges no longer keep original source text. User-owned
+  check is
+  `python -m pytest -q tests/test_prompts_contract.py tests/test_coding_engine_modes.py tests/test_agent_work_queue.py tests/gateway/test_debug_plan_mode_contract.py -k 'toolsmanager_prompt or internal_engine_model_tool_calling_loop or bare_docs_filename or recovers_from_shell_inspection or realtime_recovery_keeps_working'`.
+- 2026-12-28 — Remove the `evidence_need` and `evidence_from` inspection
+  arguments and rejection gates. Keep settled results in existing task
+  memory. Remove the fixed `AgentFlow` prompt and deterministic queue
+  preview fallback. User-owned verification commands are documented in
+  [the unified coding regressions](docs/regressions/unified-adaptive-coding.md).
+- 2026-12-28 — Leave tool and action selection to the model in shared and
+  native coding prompts. Remove prescribed action sequences and report the
+  stated scope of a baseline check. User-owned check is
+  `python -m pytest -q tests/test_prompts_contract.py tests/test_prompting_builder.py tests/coding/test_repository_intelligence.py -k 'prompts or prompt_builder or baseline_coverage'`.
+- 2026-12-28 — Guide realtime Internal AUTO and DEBUG from settled results
+  to a small edit or focused diagnostic. During recovery, require inspection
+  to cite a current settled tool call with `evidence_from` and name the next
+  decision with `evidence_need`. Reuse scoped source ranges and retain current
+  acceptance checks. User-owned check is
+  `python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/coding/test_scoped_evidence_tools.py tests/coding/test_adaptive_progress.py tests/test_parallel_tool_scheduler.py -k 'realtime_recovery_keeps_working or recovery_evidence or destructive_patch_resumes_the_exact_action or p1_e0_host_completion'`.
+- 2026-12-28 — Isolate investigation file-evidence stores per checkout in
+  engine tests, and give the realtime recovery search the `recovery_probe`
+  required after a cached inspection replan. User-owned check is
+  `python -m pytest -q tests/coding/test_investigation_engines.py tests/gateway/test_debug_plan_mode_contract.py -k 'investigation_uses_selected_engine or investigation_matches_multiline or realtime_recovery_keeps_working'`.
+- 2026-12-28 — Require distinct confirm and rule-out actions for further
+  inspection after repeated realtime recovery with current exact source.
+  Reuse the same continuation policy after approval resumes, and give
+  models the nested batch search argument shape and context range.
+  User-owned check is
+  `python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/coding/test_scoped_evidence_tools.py tests/coding/test_adaptive_progress.py -k 'realtime_recovery_keeps_working or recovery_probe or keeps_valid_actions_after_evidence_rejection'`.
+- 2026-12-28 — Keep automatic coding checkpoint selection in the owning chat
+  and check session ownership before lease or retry state changes. User-owned
+  check is
+  `python -m pytest -q tests/gateway/test_lane_coordinator.py tests/gateway/test_followup_and_memory_integration.py -k 'coding_workflow_rejects_foreign_session or coding_turn_cannot_select_checkpoint or recovery_candidates_include_failed_task_from_another_session'`.
+- 2026-12-28 — Return missing focus and search scope as per-call corrections in
+  realtime Internal AUTO and DEBUG while dispatching independently validated
+  siblings. Preserve dependency outcomes, refresh model guidance during
+  continued inspection, and show the registered arguments after schema errors.
+  User-owned check is
+  `python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/coding/test_scoped_evidence_tools.py tests/test_parallel_tool_scheduler.py -k 'realtime_recovery_keeps_working or recovery_rejects_an_unfocused_inspection or keeps_valid_actions_after_evidence_rejection or rejected_inspection_preserves_ordering'`.
+- 2026-12-28 — Await internal coding cancel and close from the sync facade
+  even when the CLI or TUI event loop is already running. Ctrl+C no longer
+  leaves `InternalCodingEngine.cancel` unawaited. User-owned check is
+  `venv/bin/python -m pytest -q tests/test_coding_engine_modes.py -k 'facade_cancel_awaits_internal_engine or engine_cancellation'`.
+- 2026-12-28 — Keep realtime Internal AUTO and DEBUG recovery active after
+  additional repository findings or a passing baseline. Preserve both as
+  evidence for the model's next diagnostic or edit. User-owned check is
+  `python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k realtime_recovery_keeps_working`.
+- 2026-12-27 — Keep fresh source observations while replanning realtime
+  Internal AUTO and DEBUG write tasks that stall in unfocused inspection.
+  Recovery requires a specific evidence need for further scoped inspection
+  and uses settled findings, diagnostics, and edits to resume progress.
+  User-owned check is
+  `python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/coding/test_scoped_evidence_tools.py -k 'realtime_recovery_keeps_working or recovery_rejects_an_unfocused_inspection'`.
+- 2026-12-27 — Reuse current file evidence when an investigation citation
+  matches the live source hash, keep `file_evidence` on compact adaptive
+  read results, and leave `investigate_repository` offered after a coding
+  resume. Replace `datetime.utcnow()` with timezone-aware UTC timestamps.
+  User-owned checks are
+  `venv/bin/python -m pytest -q tests/coding/test_investigation_engines.py tests/gateway/test_debug_plan_mode_contract.py -k 'investigation_uses_selected_engine or adaptive_coding_resumes_after_a_model_wait_failure or adaptive_coding_corrects_evidence_reference'`.
+- 2026-12-27 — Credit novel goal-relevant Coding observations after source
+  becomes available for editing. Associate partial batch-search output with
+  its selected query, report one recovery notice per continuous stall, and
+  let the realtime model choose any authorized tool without a required search
+  sequence. User-owned checks are
+  `python -m pytest -q tests/coding/test_adaptive_progress.py tests/coding/test_scoped_evidence_tools.py tests/gateway/test_debug_plan_mode_contract.py -k 'progress or recovery or investigation or batch_search'`.
+- 2026-12-27 — Finish the file-evidence migration for leftover PLAN/DEBUG
+  readers and native duplicate-read accounting. C symbols include one-line
+  functions, stale file observations no longer require a board reference,
+  `query_evidence` searches current file records, historical task links can
+  still be attached, and repeated reads ignore `file_evidence` payload drift.
+  User-owned checks are
+  `venv/bin/python -m pytest -q tests/coding/test_file_evidence.py tests/coding/test_investigation_engines.py tests/evidence/test_repository_evidence_board.py tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_evidence_driven_orchestration.py tests/gateway/test_context_budget_retention.py tests/test_internal_coding_engine_workflow.py`.
+- 2026-12-27 — Keep authorized tools available through repeated recovery
+  cycles in realtime Internal AUTO and DEBUG. Credit scoped evidence that
+  tests a focused hypothesis and omit the default assignment deadline for
+  the realtime coordinator and its coding child. Explicit and inherited
+  deadlines still apply. User-owned checks are
+  `python -m pytest -q tests/coding/test_adaptive_progress.py tests/gateway/test_debug_plan_mode_contract.py -k 'realtime_recovery or realtime_coding_resumes or adaptive_coding_resumes or explicit_deadline or new_ranges'`
+  and
+  `python -m pytest -q tests/execution_supervisor/test_supervisor_core.py tests/gateway/test_lane_coordinator.py`.
+- 2026-12-27 — Reuse verified source snapshots for native Coding evidence,
+  skip all record and index writes for unchanged files, and refresh from
+  settled mutation receipts. AUTO and DEBUG keep targeted tools available
+  and enable broad investigation for unresolved scoped lookups. Current
+  source reuse follows ToolRunner artifacts and existing authorization.
+  User-owned checks are
+  `python -m pytest -q tests/coding/test_file_evidence.py tests/coding/test_scoped_evidence_tools.py tests/coding/test_tool_runner_execution.py tests/coding/test_adaptive_progress.py`
+  and
+  `python -m pytest -q tests/test_adaptive_coding_runtime.py tests/test_internal_coding_engine_workflow.py tests/test_programmatic_tool_calling.py tests/gateway/test_debug_plan_mode_contract.py tests/test_observability.py`.
+- 2026-12-27 — Describe `batch_read_files` and `repo_batch_read` file items
+  in the registered schema, require at least one selection, and reject empty
+  `files` arrays instead of returning a successful zero-file read. Coding
+  Activity now shows the selected `files` argument. User-owned checks are
+  `venv/bin/python -m pytest -q tests/coding/test_batch_read_files.py tests/test_coding_tool_system.py tests/test_batch_file_ops.py tests/test_repository_tools.py`.
+- 2026-12-27 — Replace coding-loop Evidence Board writes with file evidence
+  under `~/.mana/repository/<repo-id>/evidence/`. Gather a short summary only
+  when a path is missing or the source hash changed, update the file after an
+  agent edit, and keep `investigate_repository` for unknown locations. Evidence
+  Board writes are disabled. User-owned checks are
+  `venv/bin/python -m pytest -q tests/coding/test_file_evidence.py tests/coding/test_scoped_evidence_tools.py tests/evidence/test_repository_evidence_board.py tests/coding/test_tool_runner_execution.py`
+  and
+  `venv/bin/python -m pytest -q tests/coding/test_investigation_engines.py tests/gateway/test_evidence_driven_orchestration.py tests/gateway/test_debug_plan_mode_contract.py`.
+- 2026-12-27 — Show a complete nested coding decision in the entry router
+  prompt and its single correction. Cover misplaced `mode` and `objective`
+  in `record_decision` and repeated schema rejection. User-owned check is
+  `venv/bin/python -m pytest -q tests/llm/test_engine.py -k flat_mode_and_objective`.
+- 2026-12-27 — Resolve retained source by path using the selected task's
+  read receipt when the Evidence Board deduplicates a read across sessions.
+  Exact references retain their original scope checks. User-owned check is
+  `venv/bin/python -m pytest -q tests/evidence/test_repository_evidence_board.py tests/coding/test_repository_intelligence.py tests/coding/test_adaptive_progress.py tests/context_cost/test_context_cost_core.py -k 'artifact_scope or artifact_path_lookup or artifact_reuse'`.
+- 2026-12-27 — Skip unknown and unstamped repository observations, filter
+  coding context to current supported evidence, and record verified post-edit
+  digests. Preserve matching reads when the coding agent creates a branch at
+  the same commit. User-owned checks are
+  `venv/bin/python -m pytest -q tests/evidence/test_repository_evidence_board.py tests/coding/test_repository_intelligence.py tests/gateway/test_debug_plan_mode_contract.py -k 'unqualified_observations or legacy_unknown or applied_edit or unknown_structure or branch_creation or agent_edit or reconciles_workspace_drift'`
+  and
+  `venv/bin/python -m pytest -q tests/evidence/test_repository_evidence_board.py tests/coding/test_investigation_engines.py tests/coding/test_scoped_evidence_tools.py tests/coding/test_repository_intelligence.py tests/coding/test_adaptive_progress.py tests/gateway/test_debug_plan_mode_contract.py tests/gateway/test_evidence_driven_orchestration.py`.
+- 2026-12-27 — Guide coding recovery after an artifact scope denial and
+  allow path-based retrieval to find an eligible task-linked source range.
+  User-owned check is `venv/bin/python -m pytest -q tests/coding/test_repository_intelligence.py tests/coding/test_adaptive_progress.py tests/context_cost/test_context_cost_core.py -k 'artifact_scope or artifact_path_lookup or artifact_reuse'`.
+- 2026-12-27 — Keep isolated tests on current connection-bound capability
+  evidence so gateway and CLI startup can route without inventing production
+  model defaults. Align retry, history redaction, settings labels, Luna
+  catalog refresh, pinned price projection, and realtime tool-schema
+  assertions with the current routing and coding contracts. User-owned
+  checks are
+  `venv/bin/python -m pytest -q tests/gateway/test_chat_gateway.py tests/gateway/test_entry_routing.py tests/test_cli_smoke.py tests/gateway/test_routing_authority.py tests/test_model_routing.py tests/llm/test_selected_model_capabilities.py tests/llm/test_engine.py tests/test_configuration_session.py tests/gateway/test_debug_plan_mode_contract.py tests/test_ask_entry_router.py tests/test_mcp.py`.
+  Role routing without a gateway authority now uses the same Settings default
+  model identity when user config has not persisted a chat model. Adaptive
+  recovery now asks for `submit_coding_result` with the concrete blocker.
+  The internal coding engine prompt assertion now matches the current
+  action-selection wording. Adaptive context reconciliation also redacts
+  changed-file notices when no activity context is bound.
+- 2026-12-27 — Clarify the nested entry-routing decision shape and the
+  240-character coding workflow reason limit. Correct nullable-object
+  diagnostics to name the rejected field and report its length bound. The
+  gateway also omits rejected workflow text from unstructured adapter retries.
+  User-owned check is `venv/bin/python -m pytest -q tests/llm/test_engine.py tests/gateway/test_entry_routing.py -k 'qwen_token_plan_entry_route or entry_route_reason_correction or entry_route_workflow_reason_correction'`.
+- 2026-12-27 — Reuse bounded current source snapshots and linked evidence
+  for overlapping realtime Coding reads. Show retained coverage to the
+  model and allow one explicit correction when recovery accepts only
+  `submit_coding_result`. User-owned checks are
+  `venv/bin/python -m pytest -q tests/coding/test_tool_runner_execution.py tests/evidence/test_repository_evidence_board.py -k 'admitted_realtime_reads or repeated_read_reuses'`
+  and `venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k realtime_recovery_corrects`.
+- 2026-12-27 — Fix chat startup imports for configured-model evidence and
+  for the gateway's P3 execution observer. User-owned regression check is
+  `venv/bin/python -m pytest -q tests/test_model_routing.py tests/gateway/test_chat_gateway.py -k 'startup_routes_configured_candidate or gateway_constructs_minimally'`.
+- 2026-12-27 — Discover capabilities, token limits, supported API protocols and
+  available prices for model selections in the background. Replace the TUI
+  capability tab with inline diagnostics and integrate matching diagnostics into
+  Desktop Models & Providers. Reuse current endpoint-scoped evidence in routing
+  and token accounting. Start gateway routing without a provider-wide refresh
+  or repository inventory. User-owned verification is
+  `venv/bin/python -m pytest -q tests/llm/test_selected_model_capabilities.py tests/llm/test_discovery_and_probes.py tests/test_model_routing.py tests/gateway/test_routing_authority.py tests/test_tui_startup.py`
+  and `npm --prefix apps/desktop run build && npm --prefix apps/desktop run test:e2e -- tests/model-selector.spec.ts`.
+  See [automatic settings discovery](docs/native-llm-engine.md#configuration-workflow).
+- 2026-12-27 — Refactor supervised realtime Internal AUTO and DEBUG. Keep
+  repository investigation optional, reuse the validated model assignment
+  and stable tool definitions, and schedule model-selected groups by their
+  dependency and effect scopes. Ready independent reads can settle before
+  an exact action approval pauses the assignment. Resume with the settled
+  read receipts and wait for successful edits before dependent verification.
+- 2026-12-27 — Reuse current source ranges and exact-file searches under
+  ToolRunner admission. Read missing source coverage and invalidate reuse on
+  source drift. Show model wait, repository work and focused checks in Coding
+  Activity, with correlated startup, routing, preparation and execution
+  timing. Performance gains on matched workloads remain unmeasured.
+- 2026-12-27 — Synchronize Core and standalone TUI manifests, the current
+  release runbook and candidate evaluation version labels. User-owned checks
+  are `venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py tests/coding/test_tool_runner_execution.py tests/test_parallel_tool_scheduler.py tests/test_package_version.py`
+  and `venv/bin/python -m pytest -q tests/coding/test_hybrid_retrieval.py tests/context_cost/test_adaptive_selection.py tests/test_tui_live_tools_scroll.py`.
+  See [Demand-driven Internal Coding](docs/08-architecture.md#demand-driven-internal-coding).
+
+### P3 intelligent model routing
+
+- 2026-12-27 — Add private routing telemetry, versioned dataset export,
+  quality-gated rewards, offline LinUCB and contextual Thompson policies,
+  shadow recommendations, controlled canary and active routing, and durable
+  rollback. Learned routing defaults to disabled. P3 qualification remains
+  pending. Verify the offline contracts with
+  `python -m pytest -q tests/test_routing_learning.py tests/test_model_routing.py tests/test_spirit_routing.py tests/gateway/test_routing_authority.py`.
+  See the [P3 implementation and qualification notes](docs/evals/p3-routing.md).
+
+### P2 learning and runtime
+
+- 2026-12-27 — Preserve TaskBoard references when refreshing the same
+  persisted revision. Exercise canonical capsule recall through Mem0 and
+  Supermemory, including a capsule link in Supermemory's source document.
+  Verify with `python -m pytest -q tests/gateway/test_followup_and_memory_integration.py tests/gateway/test_multi_task_orchestration.py tests/gateway/test_evidence_driven_orchestration.py`.
+  See the [P2 CI stabilization notes](docs/evals/p2-runtime.md#stabilization).
+
+- 2026-12-26 — Adopt ready compound-task children during execution and after
+  the last worker settles. Preserve scoped concurrency and recover the admitted
+  plan with current TaskBoard dependencies. Restore newest-first ordering for
+  equivalent capsule matches within the token budget. Require canonical
+  capsule authority, preserve selected-query warnings, match verifier inputs
+  before learning, and repair empty or missing escrow indexes. Correct the
+  offline workflow command. Verify with
+  `python -m pytest -q tests/gateway/test_evidence_driven_orchestration.py tests/memory/test_scoped_capsules.py`.
+  See the [P2 stabilization notes and offline commands](docs/evals/p2-runtime.md#stabilization).
+
+- 2026-12-26 — Rank model-selected external search results and validate
+  queries before dispatch. Filter scoped memory by current sources and
+  dependencies. Learn from matched and independently verified repairs.
+  Reuse equivalent investigations, serialize conflicting work, and reduce
+  redundant supervisor recovery and result-index reads.
+  Keep P2-E0 offline acceptance separate from empirical qualification.
+  Use the [P2 reproduction commands](docs/evals/p2-runtime.md#offline-validation).
+
 ### Desktop
+
+- 2026-12-31 — Desktop chat keeps the reader's scroll position when new
+  records arrive after even a small scroll up. Returning to the bottom
+  resumes automatic following. After `npm --prefix apps/desktop run build`,
+  verify with `MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- workspace.spec.ts`.
+
+- 2026-12-29 — Accept the registered `settings.model_capabilities` method
+  in sidecar frames and delete idle chats through the session service without
+  starting model routing. The idle path still clears scoped memory and
+  durable Codex state. After `npm --prefix apps/desktop run build`, verify with
+  `npm --prefix apps/desktop run test:e2e -- integrations.spec.ts model-selector.spec.ts run-responsiveness.spec.ts`.
+  [Desktop smoke regressions](docs/electron-desktop.md#desktop-smoke-regressions).
 
 - 2026-12-25 — Retry transient Windows model-cache replacements and serialize
   cache updates. Check that a delayed OpenAI catalog reaches the cache while
@@ -15,6 +631,14 @@ All notable repository changes should be recorded here.
   See the [Windows catalog regression](docs/electron-desktop.md#late-provider-catalog-on-windows).
 
 ### Adaptive coding
+
+- 2026-12-26 — Prioritize revision-bound context within supervised realtime
+  Internal AUTO and DEBUG. Preserve accepted messages, exact approvals and
+  verification. Keep estimated context and cost advisory and enforce authorized
+  spending limits. Compare candidate and pinned-predecessor native requests in
+  the credential-free workflow. Verify with
+  `python -m pytest -q tests/context_cost/test_adaptive_selection.py` and the
+  [P1-E2 evaluation commands](docs/evals/p1-e2.md#reproduce).
 
 - 2026-12-25 — Stabilize P1-E1 approval recovery, verification, and local
   scheduling. Require a fresh claim after durable human waits and current
@@ -56,6 +680,15 @@ All notable repository changes should be recorded here.
   See [allowance recovery](docs/regressions/unified-adaptive-coding.md#allowance-corrections-hid-an-available-renewal).
 
 ### Entry routing
+
+- 2026-12-26 — P2-E0 adds advisory entry-routing calibration and uncertainty,
+  with exact response identity and uncalibrated handling for missing or stale
+  evidence. Record raw confidence separately, preserve the validated route
+  and explicit modes, and replay the P1-E2 predecessor offline. Verify with
+  `python -m pytest -q tests/gateway/test_entry_confidence.py tests/evals/test_entry_routing_confidence.py`
+  and `python scripts/benchmark_entry_routing_confidence.py --require-clean --output "$REPORT_DIR"`.
+  Provider qualification requires separately approved evidence across the
+  agreed scope. See the [P2-E0 evaluation runbook](docs/evals/p2-e0.md).
 
 - 2026-12-24 — Use the validated `record_decision` function for complex
   QwenCloud Token Plan Chat Completions decisions. Report the rejected schema

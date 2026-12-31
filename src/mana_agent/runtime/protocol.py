@@ -7,6 +7,7 @@ import struct
 from typing import Annotated, BinaryIO, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+from mana_agent.config.user_config import DEFAULT_CODING_BACKEND, DEFAULT_TEAM_RUNTIME
 from mana_agent.mcp.management import ImportFormat, ServerDefinition
 
 PROTOCOL_VERSION = 2
@@ -24,7 +25,7 @@ class Parameters(BaseModel):
 
 class Request(Parameters):
     id: Identifier
-    method: Annotated[str, Field(pattern=r"^[a-z]+(?:\.[a-z]+)+$")]
+    method: Annotated[str, Field(pattern=r"^[a-z]+(?:\.[a-z]+(?:_[a-z]+)*)+$")]
     params: dict
 
 
@@ -40,7 +41,12 @@ class RuntimePreferences(Parameters):
     fast_model: str = Field(max_length=250)
     adaptive_routing: bool
     lane_workers: int = Field(ge=1, le=50)
-    engine: Literal["internal", "external"]
+    adaptive_multi_agent: bool = DEFAULT_TEAM_RUNTIME["MANA_ADAPTIVE_MULTI_AGENT_ENABLED"]
+    consultation: bool = DEFAULT_TEAM_RUNTIME["MANA_AGENT_CONSULTATION_ENABLED"]
+    broadcast: bool = DEFAULT_TEAM_RUNTIME["MANA_AGENT_BROADCAST_ENABLED"]
+    coding_slots: int = Field(default=DEFAULT_TEAM_RUNTIME["MANA_CODING_SLOTS"], ge=1, le=4)
+    tools_slots: int = Field(default=DEFAULT_TEAM_RUNTIME["MANA_TOOLS_MODEL_SLOTS"], ge=0, le=8)
+    engine: Literal["internal", "external"] = DEFAULT_CODING_BACKEND
     tool_limit: int = Field(ge=1, le=200)
     approval: Literal["default", "auto_approve_safe", "full_access"]
     memory_timeout: int = Field(ge=1, le=300)
@@ -50,6 +56,12 @@ class RuntimePreferences(Parameters):
 class Credential(Parameters):
     provider: Identifier
     key: str = Field(min_length=1, max_length=4096, repr=False)
+
+
+class ProviderURL(Parameters):
+    provider: Identifier
+    base_url: str = Field(min_length=1, max_length=2048, repr=False)
+    previous_base_url: str = Field(max_length=2048, repr=False)
 
 
 Revision = Annotated[str, Field(pattern=r"^(?:[a-f0-9]{64})?$")]
@@ -102,6 +114,14 @@ class GitHubConnect(Parameters):
 
 class ModelCatalogRequest(Parameters):
     provider: Identifier
+
+
+class ModelCapabilitiesRequest(ModelCatalogRequest):
+    model: str = Field(default="", max_length=250)
+    coding_model: str = Field(default="", max_length=250)
+    fast_model: str = Field(default="", max_length=250)
+    engine: Literal["internal", "external"]
+    force: bool = False
 
 
 class OpenProject(Parameters):
@@ -280,7 +300,9 @@ METHODS = {
     "git.apply": GitApply,
     "settings.read": Parameters,
     "settings.models": ModelCatalogRequest,
+    "settings.model_capabilities": ModelCapabilitiesRequest,
     "settings.credential": Credential,
+    "settings.provider_url": ProviderURL,
     "settings.preferences": Parameters,
     "settings.configure": RuntimePreferences,
     "tools.catalog": Parameters,

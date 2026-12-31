@@ -29,6 +29,9 @@ class EvidenceContextTool:
 
 
 def context_tools(board):
+    def current_query(query):
+        return board.query(query.model_copy(update={"include_stale": False}))
+
     def detail(query):
         try:
             return board.detail(query)
@@ -40,5 +43,5 @@ def context_tools(board):
 
     return [
         EvidenceContextTool(item.name, item.description, item.schema, handler)
-        for item, handler in zip(evidence_context_registrations(), (board.query, detail), strict=True)
+        for item, handler in zip(evidence_context_registrations(), (current_query, detail), strict=True)
     ]

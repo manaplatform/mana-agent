@@ -265,6 +265,7 @@ def _source_projection(row: dict, focus: str = "") -> dict:
     return {key: item for key, item in row.items() if key not in {"content", "source_evidence"}} | {
         "source_evidence": {key: item for key, item in row.get("source_evidence", {}).items() if key != "excerpt"},
         "source_preview": ranges, "omitted_ranges": omitted, "context_truncated": True,
+        "coverage": "incomplete", "complete": False, "partial": True,
         "trimmed_lines": [start + index for index in sorted(selected) if len(lines[index]) > 500],
     }
 
@@ -274,6 +275,24 @@ def engineering_projection(value: dict, *, focus: str = "") -> dict:
     projected = dict(value)
     if isinstance(value.get("source_evidence"), dict):
         projected = _source_projection(projected, focus)
+    observations = value.get("observations")
+    if isinstance(observations, list) and observations and all(
+        isinstance(row, dict) and row.get("tool") in {"read_file", "repo_search"}
+        and isinstance(row.get("result"), dict) and "observations" not in row["result"] for row in observations
+    ):
+        children = []
+        for row in observations:
+            child = row["result"]
+            compact = engineering_projection(child, focus=focus)
+            execution = compact.get("execution")
+            if isinstance(execution, dict):
+                compact["execution"] = {key: execution[key] for key in (
+                    "operation_id", "tool_call_id", "status", "attempt_id", "attempt_generation", "trace_complete",
+                ) if key in execution}
+            children.append({**row, "result": compact})
+        if children != observations:
+            projected["observations"] = children
+            projected["context_truncated"] = True
     files = value.get("files")
     if isinstance(files, list) and any(isinstance(row, dict) and "source_evidence" in row for row in files):
         projected["files"] = [_source_projection(row, focus) if isinstance(row, dict) else row for row in files[:8]]

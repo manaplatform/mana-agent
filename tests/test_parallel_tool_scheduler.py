@@ -3,19 +3,62 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from threading import Barrier, Event
 from typing import Any
 
 import pytest
 
 from mana_agent.coding.scheduler import (
     DependencyGraph,
+    NativeToolWorkers,
     OperationKind,
     OperationReadCache,
     ParallelToolExecutor,
     classify_tool_operation,
     extract_target_paths,
 )
+
+
+def test_shared_worker_refills_while_sibling_is_pending() -> None:
+    workers = NativeToolWorkers(2)
+    slow_started, release_slow, fast_observed = Event(), Event(), Event()
+    results = []
+
+    def slow():
+        slow_started.set()
+        assert release_slow.wait(5)
+        return "slow"
+
+    def fast():
+        assert slow_started.wait(5)
+        return "fast"
+
+    def collect():
+        jobs = {workers.submit(operation): index for index, operation in enumerate((slow, fast))}
+        for job in as_completed(jobs):
+            result = (jobs[job], job.result())
+            results.append(result)
+            if result[1] == "fast":
+                fast_observed.set()
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as coordinators:
+            batch = coordinators.submit(collect)
+            try:
+                assert fast_observed.wait(5)
+                independent = coordinators.submit(workers.run, lambda: "independent")
+                assert independent.result(timeout=5) == "independent"
+                assert not batch.done()
+                assert workers.status()["peak"] == 2
+            finally:
+                release_slow.set()
+            batch.result(timeout=5)
+        assert results == [(1, "fast"), (0, "slow")]
+        assert workers.status()["queued"] == workers.status()["active"] == 0
+    finally:
+        workers.shutdown()
 
 
 class MockDispatcher:
@@ -34,6 +77,31 @@ class MockDispatcher:
         if tool_name in self.fail_tools:
             return {"ok": False, "error": f"Simulated failure in {tool_name}"}
         return {"ok": True, "result": f"Executed {tool_name}", "files_changed": [arguments.get("path")] if "path" in arguments else []}
+
+
+def test_rejected_inspection_preserves_ordering_and_requires_success() -> None:
+    graph = DependencyGraph.build([
+        {"id": "first", "name": "read_file", "args": {"path": "first.py"}},
+        {"id": "rejected", "name": "repo_search", "args": {"query": "missing", "after": ["first"]}},
+        {"id": "ordered", "name": "read_file", "args": {"path": "ordered.py", "after": ["rejected"]}},
+        {"id": "dependent", "name": "read_file", "args": {"path": "dependent.py", "depends_on": ["rejected"]}},
+    ])
+    graph.nodes["rejected"].status = "rejected"
+    graph.nodes["rejected"].result = {"ok": False, "executed": 0, "error_code": "SCOPED_EVIDENCE_REQUIRED"}
+    dispatcher = MockDispatcher()
+    events = []
+
+    def record(event, data):
+        if "call_id" in data:
+            events.append((event, data["call_id"]))
+
+    results = asyncio.run(ParallelToolExecutor(max_concurrency=2).execute_turn(graph, dispatcher, on_event=record))
+
+    assert [args["path"] for _, args in dispatcher.invocations] == ["first.py", "ordered.py"]
+    assert events.index(("tool.completed", "first")) < events.index(("tool.started", "ordered"))
+    assert ("tool.started", "rejected") not in events
+    assert json.loads(results["rejected"]["output"])["error_code"] == "SCOPED_EVIDENCE_REQUIRED"
+    assert json.loads(results["dependent"]["output"])["error_code"] == "DEPENDENCY_FAILED"
 
 
 def test_dependency_graph_independent_reads_have_no_dependencies() -> None:
@@ -85,8 +153,14 @@ def test_dependency_graph_execute_after_write() -> None:
 
 
 def test_parallel_executor_concurrent_execution() -> None:
-    # 4 independent reads with 0.05s delay each
-    dispatcher = MockDispatcher(execution_delays={"read_file": 0.05})
+    reads_started = Barrier(4, timeout=5)
+
+    class ConcurrentDispatcher(MockDispatcher):
+        def dispatch(self, tool_name, arguments, **kwargs):
+            reads_started.wait()
+            return super().dispatch(tool_name, arguments, **kwargs)
+
+    dispatcher = ConcurrentDispatcher()
     executor = ParallelToolExecutor(max_concurrency=4)
 
     tool_calls = [
@@ -101,19 +175,14 @@ def test_parallel_executor_concurrent_execution() -> None:
         if event_name == "tool.started" and "active_concurrency" in payload:
             observed_concurrency.append(payload["active_concurrency"])
 
-    t0 = time.perf_counter()
     results = asyncio.run(executor.execute_turn(graph, dispatcher, on_event=_event_handler))
-    elapsed = time.perf_counter() - t0
 
     assert len(results) == 4
     for res in results.values():
         assert res["status"] == "completed"
 
-    # Concurrency verification: verify multiple tasks were running concurrently
-    assert any(c > 1 for c in observed_concurrency)
-
-    # In parallel, total elapsed should not exceed serial time (with CI timing tolerance)
-    assert elapsed < 0.35
+    assert len(dispatcher.invocations) == 4
+    assert observed_concurrency == [1, 2, 3, 4]
 
 
 def test_parallel_executor_read_caching_and_write_invalidation() -> None:
@@ -426,6 +495,25 @@ def test_cache_identity_and_capacity_bounds() -> None:
     assert cache.get("read_file", {"path": "a.py"}) is None
     cache.bind(workspace_id="ws-b", task_id="task-a")
     assert cache.get("read_file", {"path": "c.py"}) is None
+
+
+def test_recovery_evidence_keeps_versioned_ranges_past_cache_ttl(monkeypatch) -> None:
+    now = 0
+    monkeypatch.setattr("mana_agent.coding.scheduler.time.time", lambda: now)
+    cache = OperationReadCache(ttl_seconds=1, workspace_id="ws-a", task_id="task-a")
+    path = {"path": "a.py"}
+    cache.put("read_file", path, {"ok": True}, {"a.py"})
+    cache.put("source_snapshot", path, {"ok": True}, {"a.py"})
+    cache.remember_source({"ok": True, "content": "value = 1\n",
+                           "source_evidence": {**path, "sha256": "0" * 64, "start_line": 1, "end_line": 1}})
+
+    now = 2
+    assert cache.get("read_file", path) is None
+    assert cache.get("source_snapshot", path)
+    assert cache.source_ranges("a.py")[0]["content"] == "value = 1\n"
+    cache.invalidate_paths({"a.py"})
+    assert cache.get("source_snapshot", path) is None
+    assert not cache.source_ranges("a.py")
 
 
 def test_critical_path_ready_policy_prefers_longer_chain() -> None:

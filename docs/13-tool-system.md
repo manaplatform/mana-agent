@@ -43,7 +43,7 @@ inspection, file patching, file writing, and verification steps.
 ## Evidence Flow
 
 1. Search for relevant code or text, using `repo_batch_search` for independent queries.
-2. Read the files that contain the evidence, using `repo_batch_read` for multiple files.
+2. Read the files that contain the evidence, using `repo_batch_read` for multiple files. Supply at least one repository-relative path in `files`.
 3. Use symbols or call graphs when structural detail is needed.
 4. Apply constrained edits with edit, patch, or `apply_patch_batch` tools.
    `apply_patch` recovers stale context deterministically: re-read → match unique
@@ -91,7 +91,7 @@ loading the surrounding file. Select focused verification against the
 current source and bind each exact approval to its check inputs.
 
 - Prefer `repo_batch_search` when searching more than one pattern.
-- Prefer `repo_batch_read` when reading more than one file.
+- Prefer `repo_batch_read` when reading more than one file. `files` must list at least one path.
 - Prefer `run_script_once` when several safe commands/checks are needed.
 - Prefer `apply_patch_batch` for multiple related patches.
 - Prefer search before reading broad files.

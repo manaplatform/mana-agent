@@ -53,7 +53,7 @@ class _RepoSearchInput(_DiscoveryInput):
     limit: int = 100
 
 class _RepoBatchReadInput(BaseModel):
-    files: list[str]
+    files: list[str] = Field(min_length=1, description="One or more repository-relative file paths")
 
 class _RepoBatchSearchInput(BaseModel):
     patterns: list[dict[str, Any]]

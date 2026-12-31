@@ -99,12 +99,18 @@ class ModeContract(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+CODING_WORKFLOW_REASON_LIMIT = 240
+
+
 class CodingWorkflowDecision(ModeContract):
     """The model's coding choice. Access is still checked at dispatch and at each write."""
 
     mode: Literal["auto", "debug"]
     objective: str = Field(pattern=r"\S", max_length=12000)
-    reason: str = Field(pattern=r"\S", max_length=240)
+    reason: str = Field(
+        pattern=r"\S", max_length=CODING_WORKFLOW_REASON_LIMIT,
+        description=f"One short sentence explaining the workflow choice, at most {CODING_WORKFLOW_REASON_LIMIT} characters.",
+    )
     investigation_scope: str = Field(pattern=r"\S", max_length=2000)
     expected_result: str = Field(pattern=r"\S", max_length=2000)
     risk_and_uncertainty: str = Field(pattern=r"\S", max_length=2000)

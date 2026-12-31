@@ -17,6 +17,14 @@ from mana_agent.tools.batch_file_ops import (
 )
 
 
+def test_batch_read_files_rejects_empty_selection(tmp_path: Path) -> None:
+    res = batch_read_files(tmp_path, files=[])
+    assert res["ok"] is False
+    assert res["error_code"] == "EMPTY_FILE_SELECTION"
+    assert res["files"] == []
+    assert res["total_files"] == 0
+
+
 def test_batch_read_files_success_and_slicing(tmp_path: Path) -> None:
     f1 = tmp_path / "file1.txt"
     f1.write_text("line1\nline2\nline3\nline4\nline5\n", encoding="utf-8")

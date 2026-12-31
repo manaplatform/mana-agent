@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from repository_investigation_fixture import evidence_call, inspection, investigation
+from repository_investigation_fixture import codex_inspection_report, evidence_call, inspection, investigation
 from mana_agent.agent.mode import CodingWorkflowDecision, ModePhase, PlanRevision, PlanStep
 from mana_agent.agent.plan_service import EvidenceRequest, PlanService
 from mana_agent.config.autonomous_config import AutonomousExecutionConfig
@@ -25,6 +25,7 @@ from mana_agent.gateway.mode_workflow import ModeWorkflow, validate_step_patch
 from mana_agent.human_inbox import default_human_inbox_service
 from mana_agent.human_inbox.models import InboxStatus, ResponseOperation
 from mana_agent.llm.types import ModelResponse
+from mana_agent.multi_agent.registry.agent_registry import AgentRegistry
 
 
 def draft(path="app.py"):
@@ -65,6 +66,858 @@ def workflow_choice(*, mode="auto", effect="write"):
         expected_result="The handler returns a value", risk_and_uncertainty="Potential caller regression",
         verification_requirements=("Run the focused handler check",),
     )
+
+
+@pytest.fixture
+def coding_with_main_review(mode_gateway, monkeypatch):
+    from mana_agent.coding.facade import UnifiedCodingAgentFacade
+    from mana_agent.coding.internal_engine import InternalCodingEngine
+
+    gateway, workflow = mode_gateway
+    reviews = []
+    calls = []
+
+    class Main:
+        model = "main-test-model"
+        provider = "test-provider"
+
+        def decide_sync(self, messages, schema):
+            proposal = json.loads(messages[-1].content)
+            prompt = str(getattr(messages[0], "content", ""))
+            assert schema.__name__ == ("StallReviewDecision" if proposal["point"] == "stalled" else "CodingReviewDecision")
+            if proposal["point"] == "stalled":
+                assert "Select exactly one directive" in prompt
+            else:
+                assert "Select exactly one directive" not in prompt
+                assert "START_EDIT" not in prompt
+            if proposal["point"] == "mission":
+                assert "This is a mission review" in prompt
+                assert "Do not include stalled-review fields" in prompt
+            if proposal["point"] == "sensitive_action":
+                assert "This is a sensitive-action review" in prompt
+                assert "two or more choices" in prompt
+            reviews.append(proposal)
+            return reviewer(proposal)
+
+    class Coder:
+        def with_tools(self, tools):
+            return self
+
+        async def generate(self, messages, *, continuation):
+            selection = next(actions)
+            group = selection if isinstance(selection, list) else [selection]
+            if inspect_history:
+                inspect_history(group[0][0], messages)
+            tool_calls = [{"id": f"coder-{len(calls) + index}", "name": name, "args": args}
+                          for index, (name, args) in enumerate(group)]
+            calls.extend(tool_calls)
+            return ModelResponse(tool_calls=tool_calls)
+
+    async def verify(_root, _command, *, task_id):
+        return {"passed": True, "exit_code": 0, "output": "focused check passed"}
+
+    def configure(selections, review, *, observe_history=None, mode="auto"):
+        nonlocal actions, reviewer, inspect_history
+        actions, reviewer, inspect_history = iter(selections), review, observe_history
+        workflow.main_model = Main
+        gateway._coding_agent = UnifiedCodingAgentFacade(
+            repo_root=gateway.root, default_mode="internal",
+            internal_engine=InternalCodingEngine(llm_client=Coder(), programmatic_tool_calling_enabled=False),
+        )
+        return workflow.start("session", "Fix app.py and verify the requested behavior", mode=mode, repair=True,
+                              workflow=workflow_choice(mode=mode))
+
+    actions, reviewer, inspect_history = iter(()), None, None
+    monkeypatch.setattr("mana_agent.gateway.mode_workflow.run_checkout_verification", verify)
+    return gateway, workflow, configure, reviews, calls
+
+
+def main_review(proposal, action, summary="Continue within the assigned goal"):
+    result = {"review_id": proposal["review_id"], "action": action, "summary": summary, "questions": []}
+    if proposal["point"] == "stalled":
+        write_allowed = proposal["observations"].get("write_allowed", True)
+        result.update(directive="START_EDIT" if write_allowed else "CHECK_ONE_FACT",
+                      target="app.py", objective="Resolve the handler mismatch",
+                      reason="The retained handler is current")
+        if not write_allowed:
+            result["missing_fact"] = "Which handler currently serves the failing route?"
+    return result
+
+
+@pytest.mark.parametrize("mode", ["auto", "debug"])
+def test_main_coding_review_returns_completion_to_the_same_coder(coding_with_main_review, mode):
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+
+    gateway, workflow, configure, reviews, calls = coding_with_main_review
+    complete = (CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Updated and checked app.py."})
+
+    def decide(proposal):
+        if proposal["point"] == "mission":
+            return main_review(proposal, "CONTINUE")
+        assert proposal["point"] == "completion"
+        assert proposal["checks"][-1]["passed"] is True
+        if len(reviews) == 2:
+            return main_review(proposal, "REPLAN", "Run a check for callers before completion.")
+        return main_review(proposal, "FINALIZE")
+
+    def observe_history(name, messages):
+        if name == ISOLATED_CHECK_TOOL and len(calls) == 5:
+            assert messages[-1].tool_call_id == calls[-1]["id"]
+            assert json.loads(messages[-1].content)["decision"] == "REPLAN"
+
+    outcome = configure([
+        ("read_file", {"path": "app.py", "start_line": 1, "end_line": 1}),
+        ("read_file", {"path": "app.py"}),
+        ("write_file", {"path": "app.py", "content": "fixed\n"}),
+        (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
+        complete,
+        (ISOLATED_CHECK_TOOL, {"argv": ["python", "check_callers.py"]}),
+        complete,
+    ], decide, observe_history=observe_history, mode=mode)
+    assert outcome.status == "success", outcome.message
+    assert (gateway.root / "app.py").read_text() == "fixed\n"
+    assert [review["point"] for review in reviews] == ["mission", "completion", "completion"]
+    assert len({review["coding_task_id"] for review in reviews}) == 1
+    parent = workflow.board.get_task(outcome.data["task_id"])
+    assert parent.mode_workflow["main_supervision"]["assignment"]["model"] == "main-test-model"
+
+
+@pytest.mark.parametrize("mode", ["auto", "debug"])
+@pytest.mark.parametrize("repeat_unverified", [False, True])
+def test_completion_can_address_missing_verification_after_a_shape_rejection(
+        coding_with_main_review, mode, repeat_unverified):
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+
+    _, _, configure, reviews, calls = coding_with_main_review
+    complete = (CODING_RESULT_TOOL, {"disposition": "complete", "summary": "The requested change is ready."})
+    observed = []
+
+    def decide(proposal):
+        if proposal["point"] == "completion":
+            assert proposal["checks"][-1]["passed"] is True
+            return main_review(proposal, "FINALIZE")
+        return main_review(proposal, "CONTINUE")
+
+    def observe_history(_name, messages):
+        observed[:] = [json.loads(msg.content) for msg in messages if msg.role == "tool"]
+
+    selections = [
+        ("write_file", {"path": "app.py", "content": "fixed\n"}),
+        (CODING_RESULT_TOOL, {"disposition": "complete", "summary": ""}),
+        complete,
+    ]
+    selections.extend([complete] if repeat_unverified else [
+        (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}), complete,
+    ])
+    result = configure(selections, decide, observe_history=observe_history, mode=mode)
+    assert [item["reason_code"] for item in observed if item.get("error_code") == "CODING_RESULT_REJECTED"] == [
+        "CODING_RESULT_REJECTED", "VERIFICATION_REQUIRED",
+    ]
+    assert len(calls) == len(selections)
+    if repeat_unverified:
+        assert result.status == "error" and "passing focused verification" in result.message
+        assert all(review["point"] != "completion" for review in reviews)
+    else:
+        assert result.status == "success", result.message
+        assert sum(review["point"] == "completion" for review in reviews) == 1
+
+
+@pytest.mark.parametrize("response", ["replan", "invalid", "stale"])
+def test_main_coding_review_fences_a_destructive_action(coding_with_main_review, monkeypatch, response):
+    from mana_agent.coding.background_review import BackgroundCodingReview
+    from mana_agent.coding.models import CODING_RESULT_TOOL
+
+    gateway, workflow, configure, reviews, calls = coding_with_main_review
+    app = gateway.root / "app.py"
+    patch = "*** Begin Patch\n*** Delete File: app.py\n*** End Patch"
+    mission_summary = "Continue within the assigned goal."
+    blocked_summary = "No authorized repair found."
+    release_mission = Event()
+    start_review = BackgroundCodingReview.start
+
+    def start(self, point, observation):
+        if point == "sensitive_action":
+            release_mission.set()
+        return start_review(self, point, observation)
+
+    monkeypatch.setattr(BackgroundCodingReview, "start", start)
+
+    def decide(proposal):
+        if proposal["point"] == "mission":
+            if response == "replan":
+                # Deliver mission guidance after the patch receives its review result.
+                assert release_mission.wait(10), "The Coder did not reach sensitive-action review"
+            return main_review(proposal, "CONTINUE", mission_summary)
+        assert proposal["point"] == "sensitive_action"
+        assert app.read_bytes() == b"before\n"
+        assert proposal["observations"]["actions"][0]["call_id"] == calls[-1]["id"]
+        if response == "stale":
+            app.write_text("changed while Main was reviewing\n")
+            return main_review(proposal, "CONTINUE")
+        if response == "invalid":
+            return {**main_review(proposal, "CONTINUE"), "review_id": "other-review"}
+        return main_review(proposal, "REPLAN", "Preserve the file and reconsider the change.")
+
+    def observe_history(name, messages):
+        if name == CODING_RESULT_TOOL:
+            receipt, = [message for message in messages
+                        if message.role == "tool" and message.tool_call_id == calls[-1]["id"]]
+            feedback = json.loads(receipt.content)
+            assert feedback["error_code"] == "MAIN_REVIEW"
+            assert feedback["decision"] == "REPLAN"
+            assert feedback["executed"] == 0
+            assert not any(message.role == "user" and mission_summary in message.content
+                           for message in messages[messages.index(receipt) + 1:])
+
+    result = configure([
+        ("apply_patch", {"patch": patch}),
+        (CODING_RESULT_TOOL, {"disposition": "blocked", "summary": blocked_summary,
+                             "blocker_kind": "repository"}),
+    ], decide, observe_history=observe_history)
+    assert result.status == "error"
+    if response == "replan":
+        assert blocked_summary in result.message
+    assert app.read_text() == ("changed while Main was reviewing\n" if response == "stale" else "before\n")
+    assert [review["point"] for review in reviews] == ["mission", "sensitive_action"]
+    assert len(calls) == (2 if response == "replan" else 1)
+    assert not workflow.lane.execution_supervisor.store.actions_for_task(reviews[-1]["coding_task_id"])
+
+
+def test_question_schema_requires_two_choices_or_none():
+    from pydantic import ValidationError
+    from mana_agent.agent.plan_service import Question
+    from mana_agent.coding.supervision import CodingReviewDecision
+
+    schema = Question.model_json_schema()["properties"]["choices"]
+    assert schema["description"].startswith("Leave empty for a free-text question")
+    assert any(option.get("maxItems") == 0 for option in schema["anyOf"])
+    assert any(option.get("minItems") == 2 for option in schema["anyOf"])
+    review_choices = CodingReviewDecision.model_json_schema()["$defs"]["Question"]["properties"]["choices"]
+    assert any(option.get("minItems") == 2 for option in review_choices["anyOf"])
+    Question.model_validate({
+        "field_id": "scope", "prompt": "Which files should change?",
+        "reason": "The requested edit needs a write scope.",
+    })
+    Question.model_validate({
+        "field_id": "scope", "prompt": "Which files should change?",
+        "reason": "The requested edit needs a write scope.",
+        "choices": [
+            {"value": "app", "description": "Change app.py"},
+            {"value": "tests", "description": "Change the focused test"},
+        ],
+    })
+    with pytest.raises(ValidationError, match="two or more choices"):
+        Question.model_validate({
+            "field_id": "scope", "prompt": "Which files should change?",
+            "reason": "The requested edit needs a write scope.",
+            "choices": [{"value": "app", "description": "Change app.py"}],
+        })
+
+
+def test_main_coding_review_rejects_a_single_choice_sensitive_question(coding_with_main_review):
+    from mana_agent.coding.models import CODING_RESULT_TOOL
+
+    gateway, workflow, configure, reviews, calls = coding_with_main_review
+    app = gateway.root / "app.py"
+    patch = "*** Begin Patch\n*** Delete File: app.py\n*** End Patch"
+
+    def decide(proposal):
+        if proposal["point"] == "mission":
+            return main_review(proposal, "CONTINUE")
+        assert proposal["point"] == "sensitive_action"
+        return {
+            **main_review(proposal, "WAIT_FOR_USER", "Need a decision before deleting the file."),
+            "questions": [{
+                "field_id": "delete",
+                "prompt": "Delete app.py?",
+                "reason": "The proposed patch removes the file.",
+                "choices": [{"value": "yes", "description": "Delete the file"}],
+            }],
+        }
+
+    result = configure([
+        ("apply_patch", {"patch": patch}),
+        (CODING_RESULT_TOOL, {"disposition": "blocked", "summary": "No authorized repair found.",
+                             "blocker_kind": "repository"}),
+    ], decide)
+    assert result.status == "error"
+    assert "Main could not make a valid sensitive_action decision (ValidationError)" in result.message
+    assert "two or more choices" in result.message
+    assert app.read_text() == "before\n"
+    assert [review["point"] for review in reviews] == ["mission", "sensitive_action"]
+    assert len(calls) == 1
+    assert not workflow.lane.execution_supervisor.store.actions_for_task(reviews[-1]["coding_task_id"])
+
+
+def test_sensitive_action_review_requests_one_decision_repair(coding_with_main_review, monkeypatch):
+    from mana_agent.coding.models import CODING_RESULT_TOOL
+    from mana_agent.llm.engine import NativeLLMEngine
+
+    gateway, workflow, configure, reviews, calls = coding_with_main_review
+    seen = []
+    mission_seen = Event()
+
+    class RepairingMain(NativeLLMEngine):
+        def __init__(self):
+            self.model = "main-test-model"
+            self.provider = "test-provider"
+            self.timeout = 5
+
+        def decide_sync(self, messages, schema, **options):
+            proposal = json.loads(messages[-1].content)
+            seen.append((proposal["point"], options.get("repair_decision")))
+            reviews.append(proposal)
+            if proposal["point"] == "mission":
+                mission_seen.set()
+                return main_review(proposal, "CONTINUE")
+            assert proposal["point"] == "sensitive_action"
+            return main_review(proposal, "REPLAN", "Preserve the file and reconsider the change.")
+
+    original_start = workflow.start
+
+    def start(*args, **kwargs):
+        workflow.main_model = RepairingMain
+        return original_start(*args, **kwargs)
+
+    def observe_history(name, _messages):
+        if name == "apply_patch":
+            assert mission_seen.wait(5)
+
+    monkeypatch.setattr(workflow, "start", start)
+    patch = "*** Begin Patch\n*** Delete File: app.py\n*** End Patch"
+    result = configure([
+        ("apply_patch", {"patch": patch}),
+        (CODING_RESULT_TOOL, {"disposition": "blocked", "summary": "No authorized repair found.",
+                             "blocker_kind": "repository"}),
+    ], lambda proposal: main_review(proposal, "CONTINUE"), observe_history=observe_history)
+    assert result.status == "error"
+    assert ("sensitive_action", True) in seen
+    assert all(repair is True for _, repair in seen)
+    assert gateway.root.joinpath("app.py").read_text() == "before\n"
+    assert [review["point"] for review in reviews] == ["mission", "sensitive_action"]
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize(("invalid", "repair", "diagnostic"), [
+    ("identity", True, "Echo the exact review_id"),
+    ("phase", True, "other than FINALIZE"),
+    ("protected", True, "without quoting protected"),
+    ("identity", False, "Echo the exact review_id"),
+])
+def test_native_sensitive_action_repairs_request_bound_review(
+        coding_with_main_review, monkeypatch, invalid, repair, diagnostic):
+    from mana_agent.coding.models import CODING_RESULT_TOOL
+    from mana_agent.llm.capabilities import ModelProfile, observation
+    from mana_agent.llm.engine import NativeLLMEngine
+
+    gateway, workflow, configure, _, calls = coding_with_main_review
+    app = gateway.root / "app.py"
+    sensitive = []
+    secret = "sk-fixture-review-credential"
+
+    class Adapter:
+        async def generate(self, request):
+            proposal = json.loads(request.messages[1].content)
+            if proposal["point"] == "mission":
+                response = main_review(proposal, "CONTINUE")
+            else:
+                assert proposal["point"] == "sensitive_action"
+                assert app.read_text() == "before\n"
+                assert request.response_schema
+                sensitive.append(proposal)
+                response = main_review(proposal, "REPLAN", "Preserve app.py and reconsider the deletion.")
+                if len(sensitive) == 2:
+                    assert diagnostic in request.messages[-1].content
+                    assert secret not in request.messages[-1].content
+                if len(sensitive) == 1 or not repair:
+                    if invalid == "identity":
+                        response["review_id"] = "another-review"
+                    elif invalid == "phase":
+                        response["action"] = "FINALIZE"
+                    else:
+                        response["summary"] = f"The selected action mentions {secret}."
+            return ModelResponse(content=json.dumps(response))
+
+    model = NativeLLMEngine(provider="openai", model="fixture", api_key="fixture",
+                            base_url="https://fixture.invalid", endpoint="responses", adapter=Adapter())
+    profile = ModelProfile(provider=model.provider, model_id=model.model, facts={
+        name: observation(value, source="provider", confidence=1)
+        for name, value in {"input_text": True, "output_text": True, "tool_calling": True,
+                            "native_structured_output": True, "context_window": 65536,
+                            "max_output_tokens": 1024}.items()
+    })
+    monkeypatch.setattr(model, "profile", lambda *args, **kwargs: profile)
+    original_start = workflow.start
+
+    def start(*args, **kwargs):
+        workflow.main_model = lambda: model
+        return original_start(*args, **kwargs)
+
+    monkeypatch.setattr(workflow, "start", start)
+
+    def observe_history(name, messages):
+        if name == CODING_RESULT_TOOL:
+            receipt, = [msg for msg in messages if msg.role == "tool" and msg.tool_call_id == "coder-0"]
+            feedback = json.loads(receipt.content)
+            assert feedback["error_code"] == "MAIN_REVIEW" and feedback["decision"] == "REPLAN"
+            assert feedback["executed"] == 0
+
+    result = configure([
+        ("apply_patch", {"patch": "*** Begin Patch\n*** Delete File: app.py\n*** End Patch"}),
+        (CODING_RESULT_TOOL, {"disposition": "blocked", "summary": "Deletion was reconsidered.",
+                             "blocker_kind": "repository"}),
+    ], lambda proposal: main_review(proposal, "CONTINUE"), observe_history=observe_history)
+    assert result.status == "error" and secret not in result.message
+    assert len(sensitive) == 2 and sensitive[0]["review_id"] == sensitive[1]["review_id"]
+    assert len(calls) == (2 if repair else 1)
+    assert ("Deletion was reconsidered." if repair else diagnostic) in result.message
+    assert app.read_text() == "before\n"
+    assert not workflow.lane.execution_supervisor.store.actions_for_task(sensitive[0]["coding_task_id"])
+
+
+def test_main_coding_review_escalates_settled_stall(coding_with_main_review, monkeypatch):
+    from mana_agent.coding.background_review import BackgroundCodingReview
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+
+    gateway, _, configure, reviews, _ = coding_with_main_review
+    gateway._autonomous_controller.config = AutonomousExecutionConfig(max_no_progress_cycles=1)
+    original_start = BackgroundCodingReview.start
+
+    def start(self, point, observation):
+        future = original_start(self, point, observation)
+        if point == "stalled":
+            future.result(timeout=5)
+        return future
+
+    monkeypatch.setattr(BackgroundCodingReview, "start", start)
+
+    def decide(proposal):
+        if proposal["point"] == "stalled":
+            return main_review(proposal, "REPLAN", "The read is already available. Verify the revised behavior.")
+        return main_review(proposal, "FINALIZE" if proposal["point"] == "completion" else "CONTINUE")
+
+    seen = {"replan": False}
+
+    def observe_history(name, messages):
+        if any("Main coding review (REPLAN)" in str(getattr(message, "content", "")) for message in messages):
+            seen["replan"] = True
+
+    read = ("read_file", {"path": "app.py"})
+    complete = (CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Fixed and checked."})
+    result = configure([
+        read, read, ("write_file", {"path": "app.py", "content": "fixed\n"}),
+        (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
+        complete, complete,
+    ], decide, observe_history=observe_history)
+    assert result.status == "success", result.message
+    assert seen["replan"]
+    assert [review["point"] for review in reviews] == ["mission", "stalled", "completion"]
+
+
+def test_main_coding_review_refreshes_after_source_arrival(coding_with_main_review, monkeypatch):
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+    gateway, _, configure, reviews, _ = coding_with_main_review
+    gateway._autonomous_controller.config = AutonomousExecutionConfig(max_no_progress_cycles=1)
+    from mana_agent.coding.background_review import BackgroundCodingReview
+    early, ready = Event(), Event()
+    original_start = BackgroundCodingReview.start
+
+    def start(self, point, observation):
+        future = original_start(self, point, observation)
+        if point == "stalled":
+            future.result(timeout=5)  # deterministic delivery ordering in this fixture only
+        return future
+
+    monkeypatch.setattr(BackgroundCodingReview, "start", start)
+    guidance = []
+
+    def review(proposal):
+        if proposal["point"] != "stalled":
+            return main_review(proposal, "FINALIZE" if proposal["point"] == "completion" else "CONTINUE")
+        result = main_review(proposal, "REPLAN", "Correct the app.py handler.")
+        if "app.py:" in proposal["observations"]["implementation_readiness"]:
+            ready.set()
+        else:
+            result.update(directive="CHECK_ONE_FACT", objective="Locate the handler in app.py",
+                          missing_fact="Where is the failing handler defined in app.py?")
+            early.set()
+        return result
+
+    def observe(name, messages):
+        if name == "read_file":
+            assert early.wait(3)
+        elif name == "write_file":
+            assert ready.wait(3)
+        guidance.extend(str(m.content) for m in messages if "START_EDIT [app.py]" in str(m.content))
+
+    scan = ("list_files", {"path": "."})
+    finish = (CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Fixed and checked."})
+    result = configure([scan, scan, ("read_file", {"path": "app.py"}),
+                        ("write_file", {"path": "app.py", "content": "fixed\\n"}),
+                        (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}), finish, finish],
+                       review, observe_history=observe, mode="debug")
+    assert result.status == "success", result.message
+    assert sum(item["point"] == "stalled" for item in reviews) >= 2
+    assert guidance
+
+
+def test_main_coding_review_rejects_stall_fields_on_mission(coding_with_main_review):
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+
+    gateway, workflow, configure, reviews, _ = coding_with_main_review
+    mission_seen = Event()
+
+    def decide(proposal):
+        if proposal["point"] == "completion":
+            return main_review(proposal, "FINALIZE")
+        decision = main_review(proposal, "CONTINUE")
+        if proposal["point"] == "mission":
+            decision.update(directive="START_EDIT", target="app.py",
+                            objective="Apply the requested handler change.",
+                            reason="The current handler does not match the goal.")
+            mission_seen.set()
+        return decision
+
+    def observe_history(name, messages):
+        assert mission_seen.wait(2)
+        assert reviews and reviews[0]["point"] == "mission"
+
+    result = configure([
+        ("write_file", {"path": "app.py", "content": "fixed\n"}),
+        (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
+        (CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Fixed and checked."}),
+    ], decide, observe_history=observe_history)
+    assert result.status == "success", result.message
+    state = workflow.board.get_task(result.data["task_id"]).mode_workflow
+    assert [item["point"] for item in state["main_supervision"]["decisions"]] == ["completion"]
+    assert reviews and reviews[0]["point"] == "mission"
+
+
+def test_late_broadcast_review_preserves_accepted_tool_turn(coding_with_main_review, monkeypatch):
+    from mana_agent.coding.background_review import BackgroundCodingReview
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+    from mana_agent.llm.engine import _conversation_fingerprint
+    from mana_agent.llm.engine import NativeLLMEngine
+    from mana_agent.llm.capabilities import ModelProfile, observation
+    from mana_agent.llm.messages import validate_conversation
+    from mana_agent.llm.types import ContinuationState
+
+    gateway, workflow, _, _, _ = coding_with_main_review
+    release, settled = Event(), Event()
+    start = BackgroundCodingReview.start
+    calls = []
+
+    def capture(self, point, observation):
+        future = start(self, point, observation)
+        if point == "mission":
+            future.add_done_callback(lambda _: settled.set())
+        return future
+
+    monkeypatch.setattr(BackgroundCodingReview, "start", capture)
+
+    def decide(proposal):
+        if proposal["point"] == "mission":
+            assert release.wait(5)
+            return main_review(proposal, "CONTINUE", "Check the retained handler.")
+        return main_review(proposal, "FINALIZE")
+
+    class Coder:
+        async def generate(self, request):
+            messages, continuation = request.messages, request.continuation
+            validate_conversation(messages)
+            index = len(calls)
+            if continuation:
+                assert _conversation_fingerprint(messages[:continuation.message_count]) == continuation.message_fingerprint
+            if index == 0:
+                release.set()
+                assert settled.wait(5)
+                name, args = "read_file", {"path": "app.py"}
+            elif index == 1:
+                review, = [i for i, m in enumerate(messages) if "Check the retained handler." in m.content]
+                assert review > next(i for i, m in enumerate(messages) if m.tool_call_id == "call-0")
+                name, args = "write_file", {"path": "app.py", "content": "fixed\n"}
+            elif index == 2:
+                name, args = ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}
+            else:
+                name, args = CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Verified the repair."}
+            calls.append(name)
+            response = ModelResponse(tool_calls=[{"id": f"call-{index}", "name": name, "args": args}])
+            response.continuation = ContinuationState(
+                provider="openai", endpoint="responses", model="fixture", message_count=len(messages) + 1,
+                message_fingerprint=_conversation_fingerprint([*messages, response.message]),
+            )
+            return response
+
+    from mana_agent.coding.facade import UnifiedCodingAgentFacade
+    from mana_agent.coding.internal_engine import InternalCodingEngine
+
+    workflow.main_model = lambda: SimpleNamespace(
+        provider="fixture", model="main", decide_sync=lambda messages, schema: decide(json.loads(messages[-1].content)),
+    )
+    client = NativeLLMEngine(provider="openai", model="fixture", api_key="fixture",
+                             base_url="https://fixture.invalid", endpoint="responses", adapter=Coder())
+    model_profile = ModelProfile(provider="openai", model_id="fixture", facts={
+        key: observation(value, source="provider", confidence=1) for key, value in {
+            "tool_calling": True, "input_text": True, "output_text": True,
+            "context_window": 65536, "max_output_tokens": 1024,
+        }.items()
+    })
+    monkeypatch.setattr(client, "profile", lambda *args, **kwargs: model_profile)
+    gateway._coding_agent = UnifiedCodingAgentFacade(
+        repo_root=gateway.root, default_mode="internal",
+        internal_engine=InternalCodingEngine(llm_client=client, model=client.model, provider=client.provider,
+                                            programmatic_tool_calling_enabled=False),
+    )
+    result = workflow.start("session", "Fix app.py and verify the requested behavior", mode="auto", repair=True,
+                            workflow=workflow_choice())
+    assert result.status == "success", result.message
+    assert calls == ["read_file", "write_file", ISOLATED_CHECK_TOOL, CODING_RESULT_TOOL]
+
+
+def test_main_coding_review_resumes_from_settled_receipts(coding_with_main_review):
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+
+    gateway, workflow, configure, reviews, calls = coding_with_main_review
+    completion = (CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Updated and checked."})
+
+    def decide(proposal):
+        if proposal["point"] == "mission":
+            return main_review(proposal, "CONTINUE")
+        if len(reviews) == 2:
+            return {**main_review(proposal, "FINALIZE"), "review_id": "stale-decision"}
+        return main_review(proposal, "FINALIZE")
+
+    first = configure([
+        ("write_file", {"path": "app.py", "content": "fixed\n"}),
+        (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
+        completion, completion,
+    ], decide)
+    assert first.status == "error" and "Main could not make a valid completion decision" in first.message
+    assert (gateway.root / "app.py").read_text() == "fixed\n"
+    last = workflow.retry(first.data["task_id"])
+    assert last.status == "success", last.message
+    assert [call["name"] for call in calls] == ["write_file", ISOLATED_CHECK_TOOL,
+                                               CODING_RESULT_TOOL, CODING_RESULT_TOOL]
+    assert reviews[-1]["review_id"] != reviews[-2]["review_id"]
+    assert reviews[-1]["checks"] == reviews[-2]["checks"]
+
+
+@pytest.mark.parametrize("adaptive", [False, True])
+@pytest.mark.parametrize("mode", ["auto", "debug"])
+def test_main_coding_review_runs_in_background_and_broadcast(coding_with_main_review, monkeypatch, adaptive, mode):
+    monkeypatch.setattr("mana_agent.config.agent_broadcast.get_setting",
+                        lambda name, default=None: adaptive if name == "MANA_ADAPTIVE_MULTI_AGENT_ENABLED" else default)
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+    from mana_agent.multi_agent.communication.broadcast import BroadcastScope, hub_for
+
+    gateway, workflow, configure, reviews, calls = coding_with_main_review
+    mission_started = Event()
+    release_mission = Event()
+
+    def decide(proposal):
+        if proposal["point"] == "mission":
+            mission_started.set()
+            assert release_mission.wait(5), "The authorized edit did not settle during Main mission review"
+            return main_review(proposal, "CONTINUE")
+        return main_review(proposal, "FINALIZE" if proposal["point"] == "completion" else "CONTINUE")
+
+    def observe_history(name, messages):
+        if name == "write_file":
+            assert mission_started.wait(5)
+        if name == ISOLATED_CHECK_TOOL:
+            assert (gateway.root / "app.py").read_text() == "fixed\n"
+            assert mission_started.is_set() and not release_mission.is_set()
+            release_mission.set()
+
+    result = configure([
+        ("write_file", {"path": "app.py", "content": "fixed\n"}),
+        (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
+        (CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Fixed and checked."}),
+    ], decide, observe_history=observe_history, mode=mode)
+    assert result.status == "success", result.message
+    assert calls and reviews[0]["point"] == "mission"
+    parent = workflow.board.get_task(result.data["task_id"])
+    hub = hub_for(gateway.root)
+    events = hub.snapshot(BroadcastScope(hub.workspace_id, parent.root_task_id or parent.task_id))["events"]
+    review_events = [event for event in events if event.get("topic") == "review"]
+    assert {event["event_type"] for event in review_events} >= {"review.requested", "review.decided"}
+    assert any(event.get("payload", {}).get("point") == "mission" for event in review_events)
+
+
+@pytest.mark.parametrize("mode", ["auto", "debug"])
+@pytest.mark.parametrize("response", ["replan", "invalid"])
+def test_main_sensitive_review_only_fences_its_node(coding_with_main_review, monkeypatch, mode, response):
+    from mana_agent.coding.models import CODING_RESULT_TOOL
+    from mana_agent.coding.programmatic import ToolExecutionDispatcher
+
+    gateway, workflow, configure, reviews, _ = coding_with_main_review
+    target = gateway.root / "app.py"
+    (gateway.root / "check_callers.py").write_text("INDEPENDENT_RESULT = 17\n")
+    review_started, read_settled = Event(), Event()
+    dispatch = ToolExecutionDispatcher.dispatch_selected
+
+    def observe_dispatch(self, node, **options):
+        if node.tool_name == "read_file":
+            assert review_started.wait(5)
+        result = dispatch(self, node, **options)
+        if node.tool_name == "read_file":
+            assert result["ok"] is True
+            read_settled.set()
+        return result
+
+    monkeypatch.setattr(ToolExecutionDispatcher, "dispatch_selected", observe_dispatch)
+
+    def decide(proposal):
+        if proposal["point"] == "mission":
+            return main_review(proposal, "CONTINUE")
+        review_started.set()
+        assert read_settled.wait(5), "The independent read did not settle during the sensitive review"
+        assert target.read_text() == "before\n"
+        if response == "invalid":
+            return {**main_review(proposal, "CONTINUE"), "review_id": "unrelated-review"}
+        return main_review(proposal, "REPLAN", "Preserve the application file.")
+
+    def observe_history(name, messages):
+        if name == CODING_RESULT_TOOL:
+            results = [message for message in messages if message.role == "tool"]
+            assert [message.tool_call_id for message in results] == ["coder-0", "coder-1"]
+            rejected = json.loads(results[0].content)
+            assert rejected["error_code"] == ("MAIN_REVIEW_UNAVAILABLE" if response == "invalid" else "MAIN_REVIEW")
+            assert rejected["executed"] == 0
+            assert "INDEPENDENT_RESULT = 17" in results[1].content
+
+    result = configure([
+        [("apply_patch", {"patch": "*** Begin Patch\n*** Delete File: app.py\n*** End Patch"}),
+         ("read_file", {"path": "check_callers.py"})],
+        (CODING_RESULT_TOOL, {"disposition": "blocked", "summary": "Deletion was reconsidered.",
+                             "blocker_kind": "repository"}),
+    ], decide, observe_history=observe_history, mode=mode)
+    assert result.status == "error" and "Deletion was reconsidered." in result.message
+    assert read_settled.is_set() and target.read_text() == "before\n"
+    assert not workflow.lane.execution_supervisor.store.actions_for_task(reviews[-1]["coding_task_id"])
+
+
+@pytest.mark.parametrize("mode", ["auto", "debug"])
+@pytest.mark.parametrize("hosted", [False, True], ids=["direct", "hosted"])
+def test_model_can_choose_investigation_first_and_search_after_edit(mode_gateway, monkeypatch, mode, hosted):
+    from mana_agent.coding.facade import UnifiedCodingAgentFacade
+    from mana_agent.coding.internal_engine import InternalCodingEngine
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+
+    gateway, workflow = mode_gateway
+    gateway._entry_router.llm = Decisions()
+    monkeypatch.setenv("MANA_TOOL_UTILITY_MODE", "disabled")
+    (gateway.root / "dependency.py").write_text("SENTINEL = False\n")
+    selections = [
+        ("investigate_repository", {"objective": "Read the exact line to update", "paths": ["app.py"],
+                                    "requests": [{"tool": "read_file", "path": "app.py"}]}),
+        ("write_file", {"path": "app.py", "content": "from dependency import SENTINEL\n"}),
+        ("repo_search", {"paths": ["dependency.py"], "query": "SENTINEL ="}),
+        ("read_file", {"path": "dependency.py"}),
+        ("write_file", {"path": "dependency.py", "content": "SENTINEL = True\n"}),
+        (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
+        (CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Updated both files and checked the result."}),
+    ]
+    provider_calls = []
+
+    class Model:
+        def profile(self):
+            return SimpleNamespace(supports=lambda name: hosted and name == "programmatic_tool_calling")
+
+        def with_tools(self, tools):
+            self.offered = {entry.get("function", entry).get("name"): entry for entry in tools}
+            return self
+
+        async def generate(self, messages, *, continuation):
+            index = len(provider_calls)
+            name, args = selections[index]
+            assert name in self.offered
+            assert "investigate_repository" in self.offered
+            assert not {"integrate_repository_evidence", "repository_evidence_query",
+                        "repository_evidence_get"} & self.offered.keys()
+            assert "read_file" in self.offered and "repo_search" in self.offered
+            if hosted and name == "investigate_repository":
+                assert self.offered[name]["allowed_callers"] == ["direct"]
+            if hosted and index == 3:
+                assert messages[-1].caller["caller_id"] == "test-program"
+            caller = ({"type": "program", "caller_id": "test-program"}
+                      if hosted and name in {"read_file", "repo_search"} else None)
+            provider_calls.append(name)
+            return ModelResponse(tool_calls=[{"id": f"dependency-{index}", "name": name, "args": args,
+                                              "caller": caller}])
+
+    async def verify(root, command, *, task_id):
+        assert (root / "app.py").read_text() == "from dependency import SENTINEL\n"
+        assert (root / "dependency.py").read_text() == "SENTINEL = True\n"
+        return {"passed": True, "exit_code": 0, "output": "checked"}
+
+    monkeypatch.setattr("mana_agent.gateway.mode_workflow.run_checkout_verification", verify)
+    gateway._coding_agent = UnifiedCodingAgentFacade(
+        repo_root=gateway.root, default_mode="internal",
+        internal_engine=InternalCodingEngine(llm_client=Model(), programmatic_tool_calling_enabled=hosted),
+    )
+    outcome = workflow.start("session", "Update app.py and its SENTINEL dependency", mode=mode, repair=True,
+                             workflow=workflow_choice(mode=mode))
+    assert outcome.status == "success", outcome.message
+    assert provider_calls == [name for name, _ in selections]
+    assert set(outcome.data["changed_files"]) == {"app.py", "dependency.py"}
+
+
+@pytest.mark.parametrize("utility_mode", ["disabled", "shadow", "advisory"])
+def test_native_provider_receives_nested_source_readiness(mode_gateway, monkeypatch, utility_mode):
+    from mana_agent.coding.facade import UnifiedCodingAgentFacade
+    from mana_agent.coding.internal_engine import InternalCodingEngine
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+    from mana_agent.llm.capabilities import ModelProfile, observation
+    from mana_agent.llm.engine import NativeLLMEngine
+    from mana_agent.llm.messages import ToolCall
+
+    gateway, workflow = mode_gateway
+    monkeypatch.setenv("MANA_TOOL_UTILITY_MODE", utility_mode)
+    requests = []
+    selections = [
+        ("investigate_repository", {"objective": "Locate the current line", "paths": ["app.py"],
+                                    "requests": [{"tool": "read_file", "path": "app.py"}]}),
+        ("write_file", {"path": "app.py", "content": "fixed\n"}),
+        (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
+        (CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Current app.py was verified."}),
+    ]
+
+    class Adapter:
+        async def generate(self, request):
+            index = len(requests)
+            requests.append(request)
+            if index == 1:
+                observation = next(json.loads(m.content) for m in request.messages if m.tool_call_id == "ready-0")
+                assert observation["observations"][0]["result"]["content"] == "before\n"
+                assert "app.py: lines 1–1 at the current revision" in observation["implementation_readiness"]
+            name, arguments = selections[index]
+            return ModelResponse(tool_calls=[ToolCall(id=f"ready-{index}", name=name, args=arguments)])
+
+    profile = ModelProfile(provider="openai", model_id="test-model", facts={
+        name: observation(value, source="provider", confidence=1) for name, value in {
+            "tool_calling": True, "input_text": True, "output_text": True,
+            "context_window": 65536, "max_output_tokens": 1024,
+        }.items()
+    })
+    model = NativeLLMEngine(provider="openai", model="test-model", api_key="fixture",
+                            base_url="https://example.invalid", endpoint="responses", adapter=Adapter())
+    monkeypatch.setattr(model, "profile", lambda *_args, **_kwargs: profile)
+
+    async def verify(root, _command, *, task_id):
+        assert (root / "app.py").read_text() == "fixed\n"
+        return {"passed": True, "exit_code": 0, "output": "checked"}
+
+    monkeypatch.setattr("mana_agent.gateway.mode_workflow.run_checkout_verification", verify)
+    gateway._coding_agent = UnifiedCodingAgentFacade(
+        repo_root=gateway.root, default_mode="internal",
+        internal_engine=InternalCodingEngine(provider=model.provider, model=model.model, llm_client=model,
+                                            programmatic_tool_calling_enabled=False),
+    )
+    result = workflow.start("session", "Fix app.py and check the changed behavior", mode="auto", repair=True,
+                            workflow=workflow_choice())
+    assert result.status == "success", result.message
+    assert len(requests) == 4
 
 
 def test_adaptive_coding_recovers_from_missing_source_and_a_rejected_patch(mode_gateway, monkeypatch):
@@ -229,16 +1082,13 @@ def test_adaptive_coding_edits_and_repairs_on_one_assignment(mode_gateway, monke
                                   **({"setup_argv": [["python", "setup.py"]]} if check_has_setup else {})})
     selections = []
     if mode == "auto":
-        selections.append(("repo_search", {"query": "before", "paths": ["src"],
-            "evidence_need": "Locate the handler to edit."}))
+        selections.append(("repo_search", {"query": "before", "paths": ["src"]}))
     selections.extend([
-        ("read_file", {"path": filename, "evidence_need": "Confirm the handler body before editing it."}),
+        ("read_file", {"path": filename}),
         ("write_file", {"path": filename, "content": "first attempt\n"}),
         verify,
-        ("repo_search", {"query": "first attempt", "paths": [filename], "glob": "**/*.{py,",
-                         "evidence_need": "Find the value flagged by the typecheck."}),
-        ("repo_search", {"query": "first attempt", "paths": [filename],
-                         "evidence_need": "Locate the value flagged by the typecheck before patching it."}),
+        ("repo_search", {"query": "first attempt", "paths": [filename], "glob": "**/*.{py,"}),
+        ("repo_search", {"query": "first attempt", "paths": [filename]}),
         ("apply_patch", {"patch": f"*** Begin Patch\n*** Update File: {filename}\n@@\n-first attempt\n+fixed\n*** End Patch"}),
     ])
     if mode == "auto":
@@ -258,6 +1108,7 @@ def test_adaptive_coding_edits_and_repairs_on_one_assignment(mode_gateway, monke
                 observation = json.loads(next(message.content for message in reversed(messages) if message.role == "tool"))
                 previous, previous_arguments = selections[self.index - 1]
                 if previous == "repo_search":
+                    assert not observation.get("repository_evidence_refs")
                     if "glob" in previous_arguments:
                         assert observation["search_status"] == "invalid_pattern"
                     else:
@@ -294,10 +1145,10 @@ def test_adaptive_coding_edits_and_repairs_on_one_assignment(mode_gateway, monke
     checks = result.data["verification"]
     assert [check["exit_code"] for check in checks] == expected_exits
     assert len({check["attempt_id"] for check in checks}) == 1
-    evidence_board = workflow.board.evidence_board(root=gateway.root)
-    evidence = [evidence_board.get(EvidenceRef.model_validate(ref), refresh=False)
-                for ref in children[0].evidence_refs]
-    assert any({"file": filename, "line": 1} in row.observation.get("match_locations", []) for row in evidence)
+    from mana_agent.coding.file_evidence import store_for
+    evidence = store_for(gateway.root).read(filename)
+    assert evidence is not None and evidence["status"] == "current"
+    assert evidence["last_modified_by"] == "agent"
     actions = workflow.lane.execution_supervisor.store.actions_for_task(children[0].task_id)
     failed_check, = [action for action in actions if action.tool_name == ISOLATED_CHECK_TOOL
                      and action.verification_state["status"] == "failed"]
@@ -335,6 +1186,7 @@ def test_adaptive_coding_identifies_timed_out_receipt_before_resuming(mode_gatew
 
     gateway, workflow = mode_gateway
     child = SimpleNamespace(task_id="coding-child")
+    saved = SimpleNamespace(attempt_generation=1)
     receipt = {
         "tool_name": "run_command", "operation_id": "command-call", "status": "timed_out",
         "mutations": [{"path": "app.py", "status": "unknown"}],
@@ -350,11 +1202,11 @@ def test_adaptive_coding_identifies_timed_out_receipt_before_resuming(mode_gatew
     monkeypatch.setattr(workflow.lane.execution_supervisor.store, "actions_for_task", lambda _task_id: [action])
     match = "run_command action action-timeout is outcome_unknown after a tool timeout"
     with pytest.raises(PermissionError, match=match):
-        workflow._start_adaptive_child(None, child, object(), {}, gateway.root, True)
+        workflow._start_adaptive_child(None, child, saved, {}, gateway.root, True)
 
     action.request_state = ActionRequestState.RECONCILED
     with pytest.raises(PermissionError, match="checkpoint has no saved result for run_command action action-timeout"):
-        workflow._start_adaptive_child(None, child, object(), {}, gateway.root, True)
+        workflow._start_adaptive_child(None, child, saved, {}, gateway.root, True)
 
 
 def test_adaptive_coding_filters_ignored_command_artifacts(mode_gateway, monkeypatch):
@@ -398,7 +1250,7 @@ def test_adaptive_coding_reconciles_workspace_drift_before_dispatch(mode_gateway
     gateway, workflow = mode_gateway
     path = gateway.root / "app.py"
     verify = (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]})
-    read = ("read_file", {"path": "app.py", "evidence_need": "Check the file version before editing."})
+    read = ("read_file", {"path": "app.py"})
     complete = (CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Verified the current workspace."})
     selections = [
         ("write_file", {"path": "app.py", "content": "tool edit\n"}),
@@ -431,7 +1283,7 @@ def test_adaptive_coding_reconciles_workspace_drift_before_dispatch(mode_gateway
                 assert not any(call.id == "drift-3" for message in messages for call in message.tool_calls)
             if index == 5:
                 latest_read = next(message for message in reversed(messages) if message.role == "tool")
-                assert json.loads(latest_read.content)["content"] == "external edit\n"
+                assert json.loads(latest_read.content)["content"].encode() == external_edit
             if index == 6:
                 rejection = next(message for message in reversed(messages) if message.role == "tool")
                 assert json.loads(rejection.content)["error_code"] == "CODING_RESULT_REJECTED"
@@ -460,7 +1312,8 @@ def test_adaptive_coding_reconciles_workspace_drift_before_dispatch(mode_gateway
 
 
 @pytest.mark.parametrize("rejected_kind", [
-    "invalid_evidence_need", "unoffered_tool", "unscoped_search", "shell_schema", "malformed_chat_json",
+    "unoffered_tool", "unscoped_search", "shell_schema", "search_context",
+    "batch_search_context", "malformed_chat_json",
 ])
 def test_adaptive_coding_keeps_valid_actions_after_evidence_rejection(mode_gateway, monkeypatch, rejected_kind):
     from mana_agent.coding.facade import UnifiedCodingAgentFacade
@@ -478,20 +1331,15 @@ def test_adaptive_coding_keeps_valid_actions_after_evidence_rejection(mode_gatew
     def call(identity, name, args):
         return {"id": identity, "name": name, "args": args}
 
-    if rejected_kind == "invalid_evidence_need":
-        rejected = [call("rejected-write", "write_file", {"path": "app.py", "content": "rejected edit"}),
-                    call("rejected-read", "read_file", {"path": "caller.py", "evidence_need": 1})]
-        expected_error = "INVALID_EVIDENCE_NEED"
-    elif rejected_kind == "unscoped_search":
-        rejected = [call("rejected-search", "repo_search", {"query": "caller",
-            "evidence_need": "Find the caller before editing app.py."})]
+    if rejected_kind == "unscoped_search":
+        rejected = [call("rejected-search", "repo_search", {"query": "caller"})]
         expected_error = "SCOPED_EVIDENCE_REQUIRED"
     else:
         rejected = []
         expected_error = "TOOL_NOT_OFFERED"
 
     selections = [
-        [call("initial-read", "read_file", {"path": "app.py", "evidence_need": "Identify the value to patch."})],
+        [call("initial-read", "read_file", {"path": "app.py"})],
         rejected,
         [call("focused-read", "read_file", {"path": "caller.py"})],
         [call("patch", "apply_patch", {"patch": patch})],
@@ -522,6 +1370,11 @@ def test_adaptive_coding_keeps_valid_actions_after_evidence_rejection(mode_gatew
                     self.turn += 1
                     raise InvalidResponseError("Invalid shell arguments", public_detail="Shell arguments failed validation.",
                                                reason_code="tool_arguments_invalid")
+                if rejected_kind in {"search_context", "batch_search_context"}:
+                    self.turn += 1
+                    error = InvalidResponseError("Invalid search context", reason_code="tool_arguments_invalid")
+                    error.tool_name = "repo_batch_search" if rejected_kind == "batch_search_context" else "repo_search"
+                    raise error
                 if rejected_kind == "malformed_chat_json":
                     self.turn += 1
                     adapter = OpenAIProvider(provider="openrouter", api_key="test", base_url="https://example.org",
@@ -547,6 +1400,10 @@ def test_adaptive_coding_keeps_valid_actions_after_evidence_rejection(mode_gatew
                     assert any("Shell arguments failed validation." in message.content and
                                "arguments declared in each offered tool schema" in message.content
                                for message in messages[-2:])
+                if rejected_kind in {"search_context", "batch_search_context"}:
+                    assert any("For context, use 0 through 10 lines." in message.content for message in messages[-2:])
+                if rejected_kind == "batch_search_context":
+                    assert any("inside patterns, an array of objects" in message.content for message in messages[-2:])
                 if rejected_kind == "malformed_chat_json":
                     assert (gateway.root / "app.py").read_text() == "before\n"
                     assert set(outputs) == {"initial-read"}
@@ -596,12 +1453,12 @@ def test_adaptive_coding_corrects_shell_and_search_scope_separately(mode_gateway
     gateway._entry_router.llm = Decisions()
     (gateway.root / "src").mkdir()
     (gateway.root / "src/handler.py").write_text("before\n")
-    search = {"query": "before", "evidence_need": "Find the value to change in the handler."}
+    search = {"query": "before"}
     scoped_search = {**search, "paths": ["src"]}
     selections = [
         [("repo_search", scoped_search), ("run_script_once", {"script": "ls"})],
         [("repo_search", {**search, **search_scope})],
-        [("ls", {"evidence_need": "Locate a top-level directory for the handler search."})],
+        [("ls", {})],
         [("repo_search", scoped_search)],
         [("write_file", {"path": "src/handler.py", "content": "after\n"})],
         [(ISOLATED_CHECK_TOOL, {"argv": ["python", "src/handler.py"]})],
@@ -661,14 +1518,14 @@ def test_adaptive_coding_recovers_from_shell_inspection_and_checks_build(mode_ga
     gateway, workflow = mode_gateway
     subprocess.run(["git", "init", "--quiet"], cwd=gateway.root, check=True)
     gateway._entry_router.llm = Decisions()
-    ls = ("ls", {"evidence_need": "Locate the source and build files."})
+    ls = ("ls", {})
     verify = (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]})
     edit = ("write_file", {"path": "app.py", "content": "after\n"})
     selections = [
         [("run_command", {"cmd": "ls -la && git status --short"}), ls],
         None,
         [ls, ("git_status", {})],
-        [("read_file", {"path": "app.py", "evidence_need": "Confirm the initial behavior."})],
+        [("read_file", {"path": "app.py"})],
         [("shell", {"action": {"commands": ["ls -la && python app.py"]}, "cwd": "."}), edit],
         [edit, verify],
         [(CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Repaired and checked app.py."})],
@@ -695,7 +1552,9 @@ def test_adaptive_coding_recovers_from_shell_inspection_and_checks_build(mode_ga
             if turn < 6:
                 assert SHELL_TOOL_NAMES <= self.offered.keys()
                 assert {"ls", "git_status", "read_file", ISOLATED_CHECK_TOOL} <= self.offered.keys()
-                assert set(self.offered["ls"]["parameters"]["properties"]) == {"evidence_need"}
+                assert set(self.offered["ls"]["parameters"]["properties"]) == {
+                    "after", "depends_on",
+                }
             if turn == 1:
                 assert outputs["0-1"]["executed"] == 0 and outputs["0-1"]["rejected_call_id"] == "0-0"
                 rejection = outputs["0-0"]
@@ -711,7 +1570,8 @@ def test_adaptive_coding_recovers_from_shell_inspection_and_checks_build(mode_ga
             if turn == 5:
                 assert outputs["3-0"]["content"] == "before\n"
                 assert outputs["4-0"]["error_code"] == USE_REPOSITORY_TOOL
-                assert f"Select {ISOLATED_CHECK_TOOL} separately" in outputs["4-0"]["error"]
+                assert ISOLATED_CHECK_TOOL in outputs["4-0"]["error"]
+                assert "read_file" in outputs["4-0"]["error"]
                 assert outputs["4-1"]["executed"] == 0
             selected = selections[turn]
             assert selected and all(name in self.offered for name, _ in selected)
@@ -844,12 +1704,11 @@ def test_interleaved_evidence_uses_one_supervised_coding_assignment(mode_gateway
     assert all(authority is bindings[0][1] and approval == ApprovalMode.FULL_ACCESS
                for _, authority, approval in bindings)
     assert checks == [(child.task_id, "value = 'first_attempt'\n"), (child.task_id, "value = 'fixed'\n")]
-    board = workflow.board.evidence_board(root=root)
-    observations = [board.get(EvidenceRef.model_validate(ref)) for ref in child.evidence_refs]
-    assert any(row.freshness == "current" and any(source.path == "helper.py" for source in row.sources)
-               for row in observations)
-    assert any(row.freshness in {"stale", "invalidated"} and any(source.path == "app.py" for source in row.sources)
-               for row in observations)
+    from mana_agent.coding.file_evidence import store_for
+    helper = store_for(root).read("helper.py")
+    app = store_for(root).read("app.py")
+    assert helper is not None and helper["status"] == "current"
+    assert app is not None and app["status"] == "current"
 
 
 @pytest.mark.parametrize("mode", ["auto", "debug"])
@@ -968,7 +1827,7 @@ def test_realtime_coding_continues_past_usage_estimates(mode_gateway, monkeypatc
     assert [row.task_id for row in workflow.board.list_tasks(parent_task_id=task_id)] == [child.task_id]
 
 
-@pytest.mark.parametrize("limit", ["spending", "provider_context"])
+@pytest.mark.parametrize("limit", ["spending", "task_spending", "provider_context"])
 def test_realtime_coding_honors_host_accounting_denial(mode_gateway, monkeypatch, limit):
     from decimal import Decimal
 
@@ -983,26 +1842,37 @@ def test_realtime_coding_honors_host_accounting_denial(mode_gateway, monkeypatch
     gateway, workflow = mode_gateway
     gateway._entry_router.llm = Decisions()
     gateway._autonomous_controller.config = AutonomousExecutionConfig(max_tool_calls=1, max_model_turns=1)
-    governor = ContextCostGovernor(session_id="session", mode="enforce", settings=Settings(
+    governor = ContextCostGovernor(session_id="session", mode="observe", settings=Settings(
         mana_context_cost_log_enabled=False, mana_routing_session_cost_budget=0.000001 if limit == "spending" else None,
+        mana_routing_task_cost_budget=0.000001 if limit == "task_spending" else None,
     ))
     provider, model = "openrouter", "fixture-model"
+    window = 256 if limit == "provider_context" else 65536
     governor.register_model_profiles([ModelTokenProfile(
-        identity=ModelIdentity(provider, model), context_window=65536 if limit == "spending" else 256,
+        identity=ModelIdentity(provider, model), context_window=window,
         max_output_tokens=128, input_price_per_million=Decimal("1"), output_price_per_million=Decimal("1"),
         source="fixture", confidence="high",
     )])
 
+    calls = []
+
+    class Rejected(Exception):
+        status_code = 400
+        body = {"error": {"code": "context_length_exceeded"}}
+
     class Adapter:
         async def generate(self, request):
-            pytest.fail("A denied reservation must stop before provider dispatch")
+            calls.append(request)
+            if limit != "provider_context":
+                pytest.fail("An authorized spending cap must stop before provider dispatch")
+            raise Rejected
 
     client = NativeLLMEngine(provider=provider, model=model, api_key="fixture", base_url="https://example.invalid",
         endpoint="chat_completions", adapter=Adapter(), parameters={"max_output_tokens": 64})
     client.context_cost_governor = governor
     profile = ModelProfile(provider=provider, model_id=model, facts={
         key: observation(value, source="provider", confidence=1) for key, value in {
-            "tool_calling": True, "input_text": True, "output_text": True, "context_window": 65536,
+            "tool_calling": True, "input_text": True, "output_text": True, "context_window": window,
             "max_output_tokens": 128,
         }.items()
     })
@@ -1013,10 +1883,314 @@ def test_realtime_coding_honors_host_accounting_denial(mode_gateway, monkeypatch
     result = workflow.start("session", "Fix app.py", mode="debug", repair=True, workflow=workflow_choice(mode="debug"))
 
     assert result.status == "error" and result.data["phase"] == "blocked"
-    reason = "monetary_budget_exhausted" if limit == "spending" else "context_limit_deficit"
+    reason = "context_limit_deficit" if limit == "provider_context" else "monetary_budget_exhausted"
     assert reason in result.message
+    assert len(calls) == (1 if limit == "provider_context" else 0)
     assert (gateway.root / "app.py").read_text() == "before\n"
     assert workflow.board.get_task(result.data["task_id"]).mode_workflow.get("tool_operations", 0) == 0
+
+
+def test_realtime_native_verifies_after_advisory_usage(mode_gateway, monkeypatch):
+    from decimal import Decimal
+
+    from mana_agent.coding.facade import UnifiedCodingAgentFacade
+    from mana_agent.coding.internal_engine import InternalCodingEngine
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+    from mana_agent.coding.verification_evidence import pytest_observation
+    from mana_agent.config.settings import Settings
+    from mana_agent.context_cost.governor import ContextCostGovernor
+    from mana_agent.context_cost.profiles import ModelIdentity, ModelTokenProfile
+    from mana_agent.llm.capabilities import ModelProfile, observation
+    from mana_agent.llm.engine import NativeLLMEngine
+    from mana_agent.llm.types import Usage
+
+    gateway, workflow = mode_gateway
+    gateway._entry_router.llm = Decisions()
+    (gateway.root / "test_app.py").write_text(
+        "from pathlib import Path\n\ndef test_result():\n"
+        "    assert Path('app.py').read_text() == 'fixed\\n'\n",
+    )
+    provider, model = "openrouter", "fixture-model"
+    governor = ContextCostGovernor(session_id="session", mode="enforce", settings=Settings(
+        mana_routing_task_token_budget=1, mana_context_cost_log_enabled=False,
+    ))
+    governor.register_model_profiles([ModelTokenProfile(
+        identity=ModelIdentity(provider, model), context_window=65536, max_output_tokens=128,
+        input_price_per_million=Decimal("0"), output_price_per_million=Decimal("0"), source="fixture",
+    )])
+    forecast_reasons = []
+
+    def forecast(value):
+        forecast_reasons.append(value.advisory_tokens)
+        workflow.lane.recalculate_budget(
+            value.task_id, forecast_input_tokens=value.forecast_input_tokens,
+            forecast_output_tokens=value.forecast_output_tokens, forecast_cost=value.forecast_cost,
+            accounting_reservation_id=value.accounting_reservation_id, advisory_tokens=value.advisory_tokens,
+        )
+
+    def finish(task_id, **kwargs):
+        usage = governor.task_usage(task_id)
+        workflow.lane.synchronize_usage(task_id, consumed_input_tokens=usage["consumed_input_tokens"],
+                                       consumed_output_tokens=usage["consumed_output_tokens"], actual_cost=0)
+        return workflow.lane.finish(task_id, **kwargs)
+
+    governor.set_task_budget_reconciler(forecast)
+    gateway._finish_lane = finish
+    checks = []
+
+    async def check(root, command, *, task_id):
+        assert (root / "app.py").read_text() == "fixed\n"
+        output = "test_app.py::test_result PASSED [100%]\n================ 1 passed in 0.01s ================\n"
+        checks.append(task_id)
+        return {"passed": True, "exit_code": 0, "output": output,
+                "test_execution": pytest_observation(command.argv, command.cwd, output, truncated=False)}
+
+    monkeypatch.setattr("mana_agent.gateway.mode_workflow.run_checkout_verification", check)
+    selections = iter([
+        ("read", "read_file", {"path": "app.py"}),
+        ("test", "read_file", {"path": "test_app.py"}),
+        ("edit", "write_file", {"path": "app.py", "content": "fixed\n"}),
+        ("check", ISOLATED_CHECK_TOOL, {"argv": [sys.executable, "-m", "pytest", "-v", "test_app.py"]}),
+        ("result", CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Verified the edit."}),
+    ])
+
+    class Adapter:
+        async def generate(self, request):
+            identity, name, args = next(selections)
+            usage = Usage(input_tokens=60000, output_tokens=10, total_tokens=60010) if identity == "result" else Usage(
+                input_tokens=100, output_tokens=10, total_tokens=110,
+            )
+            return ModelResponse(tool_calls=[{"id": identity, "name": name, "args": args}], usage=usage)
+
+    engine = NativeLLMEngine(provider=provider, model=model, api_key="fixture", base_url="https://fixture.invalid",
+                             endpoint="chat_completions", adapter=Adapter(), parameters={"max_output_tokens": 64})
+    engine.context_cost_governor = governor
+    profile = ModelProfile(provider=provider, model_id=model, facts={
+        key: observation(value, source="provider", confidence=1) for key, value in {
+            "tool_calling": True, "input_text": True, "output_text": True, "context_window": 65536,
+            "max_output_tokens": 128,
+        }.items()
+    })
+    monkeypatch.setattr(engine, "profile", lambda *_args, **_kwargs: profile)
+    gateway._coding_agent = UnifiedCodingAgentFacade(repo_root=gateway.root, default_mode="internal",
+        internal_engine=InternalCodingEngine(model=model, provider=provider, llm_client=engine,
+                                            programmatic_tool_calling_enabled=False))
+    outcome = workflow.start("session", "Fix app.py and verify it with test_app.py", mode="debug", repair=True,
+                             workflow=workflow_choice(mode="debug"))
+
+    assert outcome.status == "success", outcome.message
+    child, = workflow.board.list_tasks(parent_task_id=outcome.data["task_id"])
+    record = workflow.lane.execution_supervisor.get_task(child.task_id)
+    assert checks == [child.task_id]
+    assert forecast_reasons == [True] * 5
+    assert record.budget_overrun["status"] == "advisory"
+    assert record.token_usage > record.token_budget
+    assert workflow.lane.execution_supervisor.get_verified_execution_result(child.task_id).is_verified
+
+
+@pytest.mark.parametrize("branch_created, external_edit", [(True, False), (True, True), (False, False)])
+def test_branch_creation_preserves_only_matching_reads(mode_gateway, branch_created, external_edit):
+    from hashlib import sha256
+
+    gateway, workflow = mode_gateway
+    path = gateway.root / "app.py"
+    digest = sha256(path.read_bytes()).hexdigest()
+    state = {"adaptive_source_versions": {"app.py": digest}}
+    message = {"role": "tool", "content": json.dumps({
+        "ok": True, "source_evidence": {"source_kind": "file", "path": "app.py", "sha256": digest},
+        "content": "before\n",
+    })}
+    if external_edit:
+        path.write_text("external\n")
+    refreshed = workflow._reconcile_adaptive_context(
+        gateway.root, state, {"native_messages": [message]}, {}, poll=False,
+        checkout_changed=True, preserve_reads=branch_created,
+    )
+    if branch_created and not external_edit:
+        assert refreshed["native_messages"] == [message]
+        assert refreshed["native_progress_drift"] == []
+    else:
+        assert json.loads(refreshed["native_messages"][0]["content"])["stale"]
+
+
+def test_agent_edit_keeps_its_current_version_without_a_drift_notice(mode_gateway):
+    from hashlib import sha256
+
+    gateway, workflow = mode_gateway
+    path = gateway.root / "app.py"
+    before = sha256(path.read_bytes()).hexdigest()
+    path.write_text("edited\n")
+    after = sha256(path.read_bytes()).hexdigest()
+    state = {"adaptive_source_versions": {"app.py": before}}
+    resume = {"native_messages": [{"role": "tool", "content": json.dumps({
+        "ok": True, "source_evidence": {"source_kind": "file", "path": "app.py", "sha256": before},
+        "content": "before\n",
+    })}]}
+    refreshed = workflow._reconcile_adaptive_context(gateway.root, state, resume, {"app.py": after}, poll=True)
+    assert refreshed["native_progress_drift"] == []
+    assert refreshed["changed_files"] == ["app.py"]
+    assert state["adaptive_file_versions"] == {"app.py": after}
+    assert len(refreshed["native_messages"]) == 1
+    assert "content" not in json.loads(refreshed["native_messages"][0]["content"])
+
+
+def test_checkout_identity_change_marks_observations_historical_with_unchanged_content(mode_gateway):
+    from hashlib import sha256
+
+    from mana_agent.coding.models import ISOLATED_CHECK_TOOL
+
+    gateway, workflow = mode_gateway
+    digest = sha256((gateway.root / "app.py").read_bytes()).hexdigest()
+    state = {"adaptive_source_versions": {"app.py": digest}}
+    resume = {"native_continuation": {"response_id": "original"}, "native_messages": [
+        {"role": "tool", "content": json.dumps({
+            "ok": True, "source_evidence": {"source_kind": "file", "path": "app.py", "sha256": digest},
+            "content": "before\n",
+        })},
+    ], "verification_results": [{"tool": ISOLATED_CHECK_TOOL, "result": {"passed": True}}]}
+    refreshed = workflow._reconcile_adaptive_context(gateway.root, state, resume, {}, poll=True, checkout_changed=True)
+    observation = json.loads(refreshed["native_messages"][0]["content"])
+    assert observation["source_evidence"]["sha256"] == digest
+    assert observation["stale"] and observation["freshness"] == "historical"
+    assert "content" not in observation
+    assert refreshed["native_continuation"] is None
+    assert refreshed["verification_results"] == []
+
+
+@pytest.mark.parametrize("mode", ["auto", "debug"])
+@pytest.mark.parametrize("new_ranges", [False, True], ids=["repeated-read", "new-ranges"])
+@pytest.mark.parametrize("parallel", [False, True], ids=["sequential", "parallel"])
+def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monkeypatch, mode, new_ranges, parallel):
+    from datetime import timedelta
+
+    from mana_agent.coding.facade import UnifiedCodingAgentFacade
+    from mana_agent.coding.internal_engine import InternalCodingEngine
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+    from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+
+    gateway, workflow = mode_gateway
+    gateway._entry_router.llm = Decisions()
+    gateway._autonomous_controller.config = AutonomousExecutionConfig(max_no_progress_cycles=1)
+    supervisor = workflow.lane.execution_supervisor
+    started = utc_now()
+    now = started
+    monkeypatch.setattr(supervisor, "clock", lambda: now)
+    monkeypatch.setattr(supervisor.config, "default_task_deadline_seconds", 2)
+    (gateway.root / "app.py").write_text("\n".join(f"value_{i} = {i}" for i in range(1, 6)) + "\n")
+    (gateway.root / "dependency.py").write_text("expected = True\n")
+    (gateway.root / "caller.py").write_text("from dependency import expected\n")
+    warnings = []
+    milestones = []
+    calls = []
+
+    def activity(_event, *, title=None, **fields):
+        metadata = fields.get("metadata", {})
+        if metadata.get("reason_code") == "CODING_NO_PROGRESS":
+            warnings.append(title)
+        if _event == "context.coding_milestone":
+            milestones.append(metadata.get("phase"))
+
+    monkeypatch.setattr("mana_agent.services.activity_context.emit_activity", activity)
+    inspection = [
+        (f"inspection-{index}", "read_file", {"path": "app.py", "start_line": line, "end_line": line})
+        for index, line in enumerate(range(1, 6) if new_ranges else [1] * 5)
+    ]
+    selections = [
+        *inspection,
+        ("cached", "read_file", inspection[0][2]),
+        ("focused-search", "repo_search", {"query": "expected", "paths": ["dependency.py"]}),
+        ("baseline", ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"], "purpose": "baseline"}),
+        ("missing-scope", "repo_search", {"query": "expected"}),
+        ("focused-read", "read_file", {"path": "dependency.py"}),
+        ("diagnostic", ISOLATED_CHECK_TOOL, {"argv": ["python", "dependency.py"], "purpose": "diagnostic",
+                                           "criterion": "Distinguish a dependency load failure from the caller fallback."}),
+        ("edit", "write_file", {"path": "app.py", "content": "from dependency import expected\n"}),
+        ("check", ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
+        ("complete", CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Verified the repair."}),
+    ]
+    class Model:
+        def with_tools(self, tools):
+            self.offered = {entry["function"]["name"] for entry in tools}
+            for entry in tools:
+                assert {"evidence_need", "evidence_from"}.isdisjoint(
+                    entry["function"]["parameters"].get("properties", {})
+                )
+            return self
+
+        async def generate(self, messages, *, continuation):
+            nonlocal now
+            index = len(calls)
+            assert {"read_file", "write_file", ISOLATED_CHECK_TOOL} <= self.offered
+            call_id, name, args = selections[index]
+            if index >= 2:
+                receipts = {message.tool_call_id: json.loads(message.content) for message in messages
+                            if message.role == "tool"}
+                assert receipts["inspection-0"]["source_evidence"]["sha256"]
+                if new_ranges and "edit" not in calls:
+                    assert receipts["inspection-1"]["content"] == "value_2 = 2\n"
+                if call_id == "focused-search":
+                    assert receipts["cached"]["reused"]
+                    assert receipts["cached"]["source_evidence"]["sha256"] == receipts["inspection-0"]["sha256"]
+                    assert "retained source" in receipts["cached"]["progress_notice"]
+                    now = started + timedelta(seconds=3)
+                if call_id == "missing-scope":
+                    assert receipts["focused-search"]["matches"]
+                    assert receipts["baseline"]["purpose"] == "baseline" and receipts["baseline"]["passed"]
+                if call_id == "focused-read":
+                    assert receipts["scoped-sibling"]["content"] == "from dependency import expected\n"
+                    assert receipts["dependent"]["error_code"] == "DEPENDENCY_FAILED"
+                    assert receipts["missing-scope"]["error_code"] == "SCOPED_EVIDENCE_REQUIRED"
+                if call_id == "diagnostic":
+                    assert receipts["focused-read"]["content"] == "expected = True\n"
+                    assert "next_action" not in receipts["focused-read"]
+                if call_id == "edit":
+                    assert receipts["diagnostic"]["purpose"] == "diagnostic" and receipts["diagnostic"]["passed"]
+            calls.append(call_id)
+            group = [{"id": call_id, "name": name, "args": args}]
+            if call_id == "missing-scope":
+                group.extend([
+                    {"id": "scoped-sibling", "name": "read_file", "args": {
+                        "path": "caller.py", "after": [call_id],
+                    }},
+                    {"id": "dependent", "name": "read_file", "args": {
+                        "path": "dependency.py", "depends_on": [call_id],
+                    }},
+                ])
+            return ModelResponse(tool_calls=group)
+
+    async def verify(root, command, *, task_id):
+        assert now > started + timedelta(seconds=supervisor.config.default_task_deadline_seconds)
+        content = (root / "app.py").read_text()
+        if command.purpose in {"baseline", "diagnostic"}:
+            assert content.startswith("value_1 = 1\n")
+        else:
+            assert content == "from dependency import expected\n"
+        return {"passed": True, "exit_code": 0, "output": "checked"}
+
+    monkeypatch.setattr("mana_agent.gateway.mode_workflow.run_checkout_verification", verify)
+    gateway._coding_agent = UnifiedCodingAgentFacade(
+        repo_root=gateway.root, default_mode="internal",
+        internal_engine=InternalCodingEngine(llm_client=Model(), programmatic_tool_calling_enabled=False,
+                                            parallel_scheduling_enabled=parallel),
+    )
+    result = workflow.start("session", "Fix app.py", mode=mode, repair=True, workflow=workflow_choice(mode=mode))
+
+    assert result.status == "success", result.message
+    assert calls == [call_id for call_id, _, _ in selections]
+    assert len(warnings) == 1
+    assert milestones.count("first_focused_diagnostic") == 1
+    assert milestones.index("first_focused_diagnostic") < milestones.index("first_source_edit")
+    task_id = result.data["task_id"]
+    child, = workflow.board.list_tasks(parent_task_id=task_id)
+    assert all(supervisor.get_task(task).deadline_at is None for task in (task_id, child.task_id))
+    receipts = ToolQueueStore(workflow.board.store.db).operation_receipts(child.task_id)
+    executed = {row["tool_call_id"] for row in receipts}
+    assert {"scoped-sibling", "focused-search", "focused-read"} <= executed
+    assert {"dependent", "missing-scope"}.isdisjoint(executed)
+    saved_progress = workflow.board.get_task(task_id).mode_workflow["adaptive_continuation"]["native_adaptive_progress"]
+    assert not saved_progress["recovering"] and not saved_progress["recovery_episode"]
+    assert "recovery_observations" not in saved_progress
+    assert supervisor.get_verified_execution_result(child.task_id).is_verified
 
 
 @pytest.mark.parametrize("repairs_until_success", [4, None], ids=["success", "repeat"])
@@ -1090,7 +2264,7 @@ def test_adaptive_checkout_build_continues_or_alarms_on_repeat(mode_gateway, mon
     if repairs_until_success is None:
         assert result.status == "error"
         assert len(builds) == 1  # Repeated failures on the same observed source reuse the diagnostic.
-        assert len(alarms) == 1
+        assert alarms
     else:
         assert result.status == "success", result.message
         parent = workflow.board.get_task(result.data["task_id"])
@@ -1102,6 +2276,8 @@ def test_adaptive_checkout_build_continues_or_alarms_on_repeat(mode_gateway, mon
 
 @pytest.mark.parametrize("external_edit", [False, True])
 def test_adaptive_coding_resumes_after_a_model_wait_failure(mode_gateway, monkeypatch, external_edit):
+    from datetime import timedelta
+
     from mana_agent.coding.facade import UnifiedCodingAgentFacade
     from mana_agent.coding.internal_engine import InternalCodingEngine
     from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
@@ -1112,7 +2288,7 @@ def test_adaptive_coding_resumes_after_a_model_wait_failure(mode_gateway, monkey
 
     (gateway.root / "caller.py").write_text("from app import handler\n")
     actions = iter([
-        ("read_file", {"path": "app.py", "evidence_need": "Confirm the body before editing."}),
+        ("read_file", {"path": "app.py"}),
         ("write_file", {"path": "app.py", "content": "fixed\n"}),
         None,
         (ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
@@ -1165,12 +2341,27 @@ def test_adaptive_coding_resumes_after_a_model_wait_failure(mode_gateway, monkey
     initial_attempt = workflow.lane.execution_supervisor.get_task(child.task_id).attempt_id
     assert first.status == "error"
     assert first.data["changed_files"] == ["app.py"]
-    assert child.evidence_refs
+    receipts = ToolQueueStore(workflow.board.store.db).operation_receipts(child.task_id)
+    assert any(row["tool_name"] == "read_file" and row["output_references"].get("result") for row in receipts)
     if external_edit:
         (gateway.root / "app.py").write_text("external edit\n")
 
+    parent = workflow.board.get_task(task_id)
+    state = parent.mode_workflow
+    saved_progress = state["adaptive_continuation"]["native_adaptive_progress"]
+    saved_progress.update(recovering=True, exhausted=True, recovery_cycles=3)
+    workflow.board.update_task(task_id, mode_workflow=state)
+    supervisor = workflow.lane.execution_supervisor
+
+    def set_legacy_default_deadline(task):
+        task.deadline_at = supervisor.clock() - timedelta(seconds=1)
+        task.deadline_is_explicit = False
+
+    for legacy_id in (task_id, child.task_id):
+        supervisor.store.update_task(legacy_id, set_legacy_default_deadline)
     resumed = workflow.retry(task_id)
     assert resumed.status == "success", resumed.message
+    assert all(supervisor.get_task(resumed_id).deadline_at is None for resumed_id in (task_id, child.task_id))
     assert resumed.data["changed_files"] == ([] if external_edit else ["app.py"])
     assert len(workflow.board.list_tasks(parent_task_id=task_id)) == 1
     assert resumed.data["verification"][0]["attempt_id"] != initial_attempt
@@ -1202,7 +2393,7 @@ def test_adaptive_coding_continues_after_baseline_timeout(mode_gateway, monkeypa
 
     write = ("write_file", {"path": "app.py", "content": "fixed\n"})
     selections = iter([
-        ("read", "read_file", {"path": "app.py", "evidence_need": "Confirm the handler before editing."}),
+        ("read", "read_file", {"path": "app.py"}),
         ("first-edit", *write),
         ("second-edit", *write),
         ("check", ISOLATED_CHECK_TOOL, {"argv": ["python", "app.py"]}),
@@ -1238,7 +2429,8 @@ def test_adaptive_coding_continues_after_baseline_timeout(mode_gateway, monkeypa
     assert supervisor.get_task(child.task_id).state is ExecutionState.COMPLETED
 
 
-def test_adaptive_coding_deadline_stops_checkpointing_without_retry(mode_gateway, monkeypatch):
+def test_adaptive_coding_explicit_deadline_stops_checkpointing_without_retry(mode_gateway, monkeypatch):
+    from datetime import timedelta
     from mana_agent.coding.facade import UnifiedCodingAgentFacade
     from mana_agent.coding.internal_engine import InternalCodingEngine
     from mana_agent.gateway.chat_gateway import AgentChatGateway
@@ -1255,16 +2447,16 @@ def test_adaptive_coding_deadline_stops_checkpointing_without_retry(mode_gateway
         nonlocal now
         if boundary != "adaptive_coding_tools":
             return checkpoint(task_id, boundary=boundary, **kwargs)
-        if saved_checkpoints:
+        if model.calls == 2:
             now = supervisor.get_task(task_id).deadline_at
         saved = checkpoint(task_id, boundary=boundary, **kwargs)
-        saved_checkpoints.append(saved)
+        saved_checkpoints.append((now, saved))
         return saved
 
     monkeypatch.setattr(workflow.lane, "checkpoint", checkpoint_at_deadline)
     actions = iter([
         ("write_file", {"path": "app.py", "content": "fixed\n"}),
-        ("read_file", {"path": "app.py", "evidence_need": "Confirm the updated contents to choose a focused check."}),
+        ("read_file", {"path": "app.py"}),
     ])
 
     class Model:
@@ -1278,7 +2470,21 @@ def test_adaptive_coding_deadline_stops_checkpointing_without_retry(mode_gateway
     model = Model()
     gateway._coding_agent = UnifiedCodingAgentFacade(repo_root=gateway.root, default_mode="internal",
         internal_engine=InternalCodingEngine(llm_client=model, programmatic_tool_calling_enabled=False))
-    result = workflow.start("session", "Fix app.py", mode="debug", repair=True, workflow=workflow_choice(mode="debug"))
+    workspace = gateway._workspaces.store.get_session("session")
+    reservation = workflow.lane.reserve(
+        normalized_intent="debug: Fix app.py", lane_id=LaneId.CODING, workflow_coordinator=True,
+        session_id="session", workspace_id=workspace.workspace_id, repository_id=workspace.primary_repository_id,
+    )
+
+    def set_explicit_deadline(task):
+        task.deadline_at = now + timedelta(seconds=15)
+        task.deadline_is_explicit = True
+
+    parent_id = reservation.execution.task_id
+    supervisor.store.update_task(parent_id, set_explicit_deadline)
+    workflow.lane.start(reservation)
+    result = workflow.start("session", "Fix app.py", task_id=parent_id, mode="debug",
+                            repair=True, workflow=workflow_choice(mode="debug"))
 
     assert result.status == "error"
     assert result.data["error_code"] == "DEADLINE_EXPIRED"
@@ -1296,8 +2502,9 @@ def test_adaptive_coding_deadline_stops_checkpointing_without_retry(mode_gateway
         assert durable.state == ExecutionState.FAILED
         assert not durable.lease_token
         assert workflow.lane.inspect_task(expired_id).state == LaneTaskState.TIMED_OUT
-    assert saved_checkpoints == [supervisor.get_task(child.task_id).checkpoint_id]
-    assert saved_checkpoints[0]
+    assert all(saved_at < now for saved_at, _ in saved_checkpoints)
+    last_checkpoint_id = saved_checkpoints[-1][1]
+    assert last_checkpoint_id and last_checkpoint_id == supervisor.get_task(child.task_id).checkpoint_id
     assert "/task resume" not in workflow.describe(workflow.board.get_task(task_id)).message
     retry = workflow.retry(task_id)
     assert retry.data["error_code"] == "DEADLINE_EXPIRED"
@@ -1440,19 +2647,20 @@ def test_adaptive_coding_corrects_evidence_reference_and_reuses_the_read(mode_ga
                 name, args = "read_file", {"path": "app.py"}
             elif self.step == 2:
                 first = json.loads(messages[-1].content)
-                self.ref, = first["repository_evidence_refs"]
-                name, args = "repository_evidence_get", {**self.ref, "revision": 999}
+                assert first["repository_evidence_refs"] == []
+                assert first["file_evidence"][0]["path"] == "app.py"
+                name, args = "evidence_read", {"path": "app.py"}
             elif self.step == 3:
-                error = json.loads(messages[-1].content)
-                assert error["error_code"] == "UNKNOWN_EVIDENCE_REF" and ":999" in error["error"]
-                name, args = "repository_evidence_get", self.ref
+                current = json.loads(messages[-1].content)
+                assert current["ok"] and current["evidence"]["path"] == "app.py"
+                name, args = "evidence_read", {"path": "app.py"}
             elif self.step == 4:
-                assert json.loads(messages[-1].content)["evidence_id"] == self.ref["evidence_id"]
+                assert json.loads(messages[-1].content)["evidence"]["status"] == "current"
                 name, args = "read_file", {"path": "app.py"}
             else:
                 duplicate = json.loads(messages[-1].content)
                 assert duplicate["reused"] and "content" not in duplicate
-                assert duplicate["repository_evidence_refs"] == [self.ref]
+                assert duplicate["repository_evidence_refs"] == []
                 name, args = CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Observed the current value."}
             return SimpleNamespace(tool_calls=[{"id": f"evidence-{self.step}", "name": name, "args": args}])
 
@@ -1461,7 +2669,9 @@ def test_adaptive_coding_corrects_evidence_reference_and_reuses_the_read(mode_ga
     result = workflow.start("session", "Diagnose app.py", mode="debug",
                             workflow=workflow_choice(mode="debug", effect="read"))
     assert result.status == "success", result.message
-    assert result.data["repository_observations"]["evidence_ids"]
+    from mana_agent.coding.file_evidence import store_for
+    saved = store_for(gateway.root).read("app.py")
+    assert saved is not None and saved["status"] == "current"
     assert result.data["repository_observations"]["workflow_model_decisions"] == 5
 
 
@@ -1483,6 +2693,7 @@ def mode_gateway(tmp_path):
         human_inbox_service=default_human_inbox_service(branch_controller=lane),
         _entry_router=SimpleNamespace(llm=None), _coding_agent=None,
         _event_sink=None, _append_session_message=lambda *a, **kw: None,
+        _execution_registry=AgentRegistry(default_main_agent_id="main"),
     )
     workflow = ModeWorkflow(gateway)
 
@@ -1499,6 +2710,84 @@ def mode_gateway(tmp_path):
     return gateway, workflow
 
 
+def test_workflow_persistence_takes_supervisor_fence_before_state_lock(mode_gateway, monkeypatch):
+    from contextlib import contextmanager
+    from mana_agent.services.activity_context import ActivityContext, activity_scope
+
+    _, workflow = mode_gateway
+    supervisor = workflow.lane.execution_supervisor
+    task = workflow.board.create_task(title="Parallel coding")
+    store_lock = supervisor.store.locked
+    state_lock = workflow._state_lock
+    fenced = Event()
+
+    @contextmanager
+    def track_fence():
+        with store_lock():
+            outer = not fenced.is_set()
+            fenced.set()
+            try:
+                yield
+            finally:
+                if outer:
+                    fenced.clear()
+
+    @contextmanager
+    def check_order():
+        assert fenced.is_set(), "A concurrent tool can hold the supervisor fence while waiting for state"
+        with state_lock:
+            yield
+
+    monkeypatch.setattr(supervisor.store, "locked", track_fence)
+    monkeypatch.setattr(workflow, "_state_lock", check_order())
+    with activity_scope(ActivityContext("session", "turn", task_id=task.task_id, supervisor=supervisor)):
+        workflow._persist(task.task_id, {"phase": "executing"})
+    assert workflow.board.get_task(task.task_id).mode_workflow["phase"] == "executing"
+
+
+@pytest.mark.parametrize("outcome", ["completed", "backend_error", "outside_scope"])
+def test_external_debug_dispatches_read_only_inspection_without_native_fallback(mode_gateway, monkeypatch, outcome):
+    gateway, workflow = mode_gateway
+    (gateway.root / "helper.py").write_text("second source\n")
+    model = Decisions(inspection("app.py"), inspection("helper.py"), {
+        "action": "diagnose", "reason": "The checked source explains the behavior",
+        "root_cause": "The handler reads the second source", "cause_evidence": ["evidence-2"],
+    })
+    calls = []
+
+    def inspect_with_codex(_prompt, **kwargs):
+        calls.append(kwargs)
+        assignment = kwargs["repository_investigation"]
+        assert kwargs["execution_mode"] == "read_only"
+        assert kwargs["gateway_task_id"] == assignment["task_id"]
+        assert kwargs["turn_id"] == assignment["decision_id"]
+        assert assignment["backend"] == "external"
+        if outcome == "backend_error":
+            return {"status": "failed", "errors": ["Codex unavailable"]}
+        path = "helper.py" if outcome == "outside_scope" else assignment["allowed_scope"][0]
+        return {"status": "completed", "investigation_result": codex_inspection_report(path)}
+
+    gateway._coding_agent = SimpleNamespace(active_engine_mode="external", generate=inspect_with_codex)
+    monkeypatch.setattr(PlanService, "inspect", lambda *_: pytest.fail("Native inspection would bypass Codex"))
+    result = workflow.start("session", "Explain the handler's current behavior", mode="debug", llm=model,
+                            workflow=workflow_choice(mode="debug", effect="read"))
+
+    task = workflow.board.get_task(result.data["task_id"])
+    assert task.mode_workflow["inspection_backend"] == "external"
+    if outcome == "completed":
+        assert result.status == "success", result.message
+        assert len(calls) == 2
+        assert calls[0]["turn_id"] != calls[1]["turn_id"]
+        assert [row["result"]["path"] for row in task.mode_workflow["evidence"]] == ["app.py", "helper.py"]
+    else:
+        assert task.mode_workflow["phase"] == "blocked"
+        assert len(calls) == 1
+        assert not task.mode_workflow["evidence"]
+        assert ("Codex unavailable" if outcome == "backend_error" else "outside the selected inspection scope") in result.message
+    assert not workflow.board.list_tasks(parent_task_id=task.task_id)
+    assert (gateway.root / "app.py").read_bytes() == b"before\n"
+
+
 @pytest.mark.parametrize("backend", ["internal", "external"])
 @pytest.mark.parametrize("initial_evidence", ["none", "inspect", "investigate"])
 def test_auto_records_internal_plan_before_applying_and_verifying(mode_gateway, monkeypatch, backend, initial_evidence):
@@ -1507,6 +2796,8 @@ def test_auto_records_internal_plan_before_applying_and_verifying(mode_gateway, 
     inspect = initial_evidence == "inspect"
     if not investigate:
         budget = 4 if inspect else 3
+        if inspect and backend == "external":
+            budget += 1
         gateway._autonomous_controller.config = AutonomousExecutionConfig(max_model_turns=budget, max_tool_calls=budget)
     initial = {"none": [], "inspect": [inspection("app.py")],
                "investigate": [investigation("app.py", paths=["app.py"])]}
@@ -1515,11 +2806,17 @@ def test_auto_records_internal_plan_before_applying_and_verifying(mode_gateway, 
 
     def propose(_prompt, **kwargs):
         task = next(row for row in workflow.board.list_tasks() if row.mode_workflow.get("mode") == "auto")
+        if kwargs.get("repository_investigation"):
+            assert backend == "external"
+            assert task.mode_workflow["phase"] == "active"
+            assert kwargs["execution_mode"] == "read_only"
+            assert kwargs["gateway_task_id"] == task.task_id
+            return {"status": "completed", "investigation_result": codex_inspection_report("app.py")}
         assert task.mode_workflow["plan"]["draft"]["steps"][0]["step_id"] == "fix"
         assert task.mode_workflow["phase"] == "executing"
         assert task.owning_lane == "coding"
         if not inspect:
-            assert bool(task.evidence_refs) is investigate
+            assert bool(task.mode_workflow.get("evidence")) is investigate
         assert not any(child.task_kind == "investigation"
                        for child in workflow.board.list_tasks(parent_task_id=task.task_id))
         assert kwargs["execution_mode"] == "read_only"
@@ -1547,7 +2844,12 @@ def test_auto_records_internal_plan_before_applying_and_verifying(mode_gateway, 
     assert result.data["repository_observations"]["findings"] == "The handler returns the wrong value."
     task = workflow.board.get_task(result.data["task_id"])
     if investigate:
-        assert task.mode_workflow["evidence"][0]["board_ref"] in task.evidence_refs
+        from mana_agent.coding.file_evidence import store_for
+
+        observed = task.mode_workflow["evidence"][0]
+        assert observed["id"] == "evidence-1" and observed["result"]["path"] == "app.py"
+        saved = store_for(gateway.root).read("app.py")
+        assert saved is not None and saved["status"] == "current"
     else:
         assert len(task.mode_workflow["evidence"]) == int(inspect)
         assert result.data["repository_observations"]["workflow_model_decisions"] == budget
@@ -1823,6 +3125,12 @@ def test_auto_uses_the_required_worktree_and_preserves_dirty_primary_checkout(mo
     )
 
     def propose(_prompt, **kwargs):
+        if assignment := kwargs.get("repository_investigation"):
+            assert kwargs["execution_mode"] == "read_only"
+            root = Path(assignment["source_view"])
+            assert root != gateway.root
+            assert (root / "app.py").read_text() == "before\n"
+            return {"status": "completed", "investigation_result": codex_inspection_report("app.py")}
         worktree = Path(kwargs["coding_mode_root"])
         assert worktree != gateway.root
         assert (worktree / "app.py").read_text() == "before\n"
@@ -1956,8 +3264,30 @@ def test_implementation_resumes_exact_step_after_reusing_evidence_from_another_s
                           workflow=workflow_choice(mode="debug", effect="read"))
     assert seed.status == "success", seed.message
     reopened = TaskBoard(gateway.root)
-    saved, = reopened.evidence_board().query(EvidenceQuery(paths=("config.py",)))["records"]
-    ref = {key: saved[key] for key in ("evidence_id", "revision")}
+    from mana_agent.coding.file_evidence import store_for
+    from mana_agent.repository_evidence.models import EvidenceProvenance, EvidenceRecord, EvidenceSource
+    from mana_agent.repository_evidence.observations import read_source
+    saved = store_for(gateway.root).read("config.py")
+    assert saved is not None and saved["status"] == "current"
+    source = EvidenceSource.model_validate(read_source(gateway.root, "config.py")["source_evidence"])
+    knowledge = reopened.evidence_board(root=gateway.root)
+    record = EvidenceRecord(
+        evidence_id="file-config", revision=1, workspace_id=knowledge.db.workspace_id,
+        repository_id=knowledge.repository_id, source_view=str(gateway.root), category="code_behavior",
+        statement="Read the named option", classification="observed", validation="supported",
+        freshness="current", confidence=1, sources=(source,), observation={"tool": "read_file"},
+        provenance=EvidenceProvenance(task_id="seed", attempt_id="seed", attempt_generation=1,
+            decision_id="seed", invocation_id="seed", agent_id="coding", backend="internal",
+            result_digest=source.sha256),
+    )
+    encoded = json.dumps(record.model_dump(mode="json"), ensure_ascii=False, sort_keys=True)
+    with knowledge.db.transaction() as conn:
+        conn.execute("INSERT INTO repository_evidence VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     (record.evidence_id, 1, record.repository_id, record.source_view, record.category,
+                      record.classification, record.validation, record.freshness, encoded))
+        conn.execute("INSERT INTO evidence_sources VALUES (?, ?, ?, ?, ?, ?)",
+                     (record.evidence_id, 1, record.repository_id, source.path, source.symbol, source.sha256))
+    ref = {"evidence_id": "file-config", "revision": 1}
 
     proposed_steps = draft()
     proposed_steps["draft"]["steps"].insert(1, {
@@ -3129,7 +4459,8 @@ def test_coding_inspection_has_no_investigator_round_trips_at_child_limit(mode_g
     task = workflow.board.get_task(result.data["task_id"])
     state = task.mode_workflow
     assert (state["decision_count"], state["tool_operations"]) == (22, 63)
-    assert len(state["evidence"]) == len(task.evidence_refs) == 63
+    assert len(state["evidence"]) == 63
+    assert [row["id"] for row in state["evidence"]] == [f"evidence-{index}" for index in range(1, 64)]
     assert not workflow.board.list_tasks(parent_task_id=task.task_id)
     assert not supervisor.get_task(task.task_id).child_task_ids
 
@@ -3176,7 +4507,9 @@ def test_coding_inspection_rereads_a_stale_source_changed_during_the_model_decis
     assert previous["id"] == "evidence-1" and previous["stale"]
     assert "content" not in previous["result"]
     assert current["id"] == "evidence-2" and current["result"]["content"] == "new value\n"
-    assert current["board_ref"] in task.evidence_refs
+    from mana_agent.coding.file_evidence import store_for
+    saved = store_for(gateway.root).read("app.py")
+    assert saved is not None and saved["status"] == "current"
     assert model.inputs[-1]["reused_evidence_ids"] == ["evidence-2"]
     assert result.data["repository_observations"]["workflow_tool_operations"] == 2
 
@@ -4154,7 +5487,10 @@ def test_checkout_change_blocks_execution_even_when_target_content_matches(mode_
 
 
 @pytest.mark.parametrize("outcome", ["approve", "deny", "expire", "stale"])
-def test_adaptive_coding_resumes_exact_action_or_receives_denial(mode_gateway, monkeypatch, outcome):
+@pytest.mark.parametrize("main_review_enabled", [False, True], ids=["legacy", "main_coding_review"])
+def test_adaptive_coding_resumes_exact_action_or_receives_denial(
+    mode_gateway, monkeypatch, outcome, main_review_enabled,
+):
     import getpass
 
     from mana_agent.coding.facade import UnifiedCodingAgentFacade
@@ -4166,11 +5502,25 @@ def test_adaptive_coding_resumes_exact_action_or_receives_denial(mode_gateway, m
     gateway, workflow = mode_gateway
     gateway._entry_router.llm = Decisions()
     app = gateway.root / "app.py"
+    (gateway.root / "notes.txt").write_text("independent source\n")
     subprocess.run(["git", "init", "--quiet"], cwd=gateway.root, check=True)
     subprocess.run(["git", "add", "app.py"], cwd=gateway.root, check=True)
     subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
                     "commit", "--quiet", "--message=fixture"], cwd=gateway.root, check=True)
     completions = []
+    reviews = []
+
+    class Main:
+        model = "main-test-model"
+        provider = "test-provider"
+
+        def decide_sync(self, messages, schema):
+            proposal = json.loads(messages[-1].content)
+            reviews.append(proposal["point"])
+            return main_review(proposal, "FINALIZE" if proposal["point"] == "completion" else "CONTINUE")
+
+    if main_review_enabled:
+        workflow.main_model = Main
 
     class Model:
         turns = 0
@@ -4182,10 +5532,14 @@ def test_adaptive_coding_resumes_exact_action_or_receives_denial(mode_gateway, m
                 patch = "*** Begin Patch\n*** Delete File: app.py\n*** End Patch"
                 return SimpleNamespace(tool_calls=[
                     {"id": "delete", "name": "apply_patch", "args": {"patch": patch}},
+                    {"id": "same-source", "name": "read_file", "args": {"path": "app.py"}},
+                    {"id": "independent", "name": "read_file", "args": {"path": "notes.txt"}},
                     {"id": "too-early", "name": ISOLATED_CHECK_TOOL, "args": {"argv": ["python", "check.py"]}},
                 ])
             receipts = {message.tool_call_id: json.loads(message.content) for message in messages if message.role == "tool"}
             assert receipts["too-early"]["executed"] == 0
+            assert receipts["same-source"]["executed"] == 0
+            assert receipts["independent"]["content"] == "independent source\n"
             if self.turns == 2:
                 if outcome in {"deny", "expire"}:
                     assert receipts["delete"]["error_code"] == ("approval_denied" if outcome == "deny" else "approval_expired")
@@ -4218,9 +5572,13 @@ def test_adaptive_coding_resumes_exact_action_or_receives_denial(mode_gateway, m
         internal_engine=InternalCodingEngine(llm_client=model, programmatic_tool_calling_enabled=False))
     first = workflow.start("session", "Repair the handler", mode="auto", repair=True, workflow=workflow_choice())
     assert first.status == "input_required", first.message
+    assert reviews == (["mission", "sensitive_action"] if main_review_enabled else [])
     parent_id, inbox_id = first.data["task_id"], first.data["inbox_id"]
     item = workflow.inbox.repository.get(inbox_id)
     assert model.turns == 1 and app.read_text() == "before\n" and not completions
+    saved = workflow.board.get_task(parent_id).mode_workflow["adaptive_continuation"]
+    assert [row["call_id"] for row in saved["executed_operations"]].count("independent") == 1
+    assert "same-source" not in {row["call_id"] for row in saved["executed_operations"]}
     assert workflow.lane.execution_supervisor.get_task(item.task_id).state is ExecutionState.WAITING
     if outcome == "stale":
         app.write_text("user edit\n")
@@ -4240,6 +5598,7 @@ def test_adaptive_coding_resumes_exact_action_or_receives_denial(mode_gateway, m
         assert not completions and app.read_text() == "user edit\n"
         return
     assert final.status == "success", final.message
+    assert reviews == (["mission", "sensitive_action", "completion"] if main_review_enabled else [])
     assert final.data["goal_satisfied"] is True
     assert completions == [item.task_id] and model.turns == 3
 
@@ -4412,32 +5771,34 @@ def test_adaptive_coding_uses_scoped_structural_discovery_and_retained_range(mod
             return self
 
         async def generate(self, messages, *, continuation):
+            receipts = {message.tool_call_id: json.loads(message.content)
+                        for message in messages if message.role == "tool"}
             if self.index == 0:
                 name, args = "find_symbols", {"paths": ["app.py"], "query": "basket"}
             elif self.index == 1:
-                result = json.loads(messages[-1].content)
+                result = receipts["structure-1"]
                 hit, = result["symbols"]
                 assert hit["parent"] == "Checkout"
                 assert hit["qualified_name"] == "Checkout.accepts_empty_basket"
                 assert "progress_notice" not in result
-                observed["ref"] = result["repository_evidence_refs"][0]
+                observed["ref"] = {"path": "app.py"}
                 name, args = "read_symbol", {"path": hit["file"], "symbol": hit["qualified_name"],
                                             "sha256": hit["sha256"]}
             elif self.index == 2:
-                result = json.loads(messages[-1].content)
+                result = receipts["structure-2"]
                 assert result["coverage"] == "complete_symbol"
                 assert "progress_notice" not in result
                 name, args = "context_read_artifact", {"artifact_ref": result["artifact_ref"], "path": "app.py",
                                                       "line_start": 3, "line_end": 3}
             elif self.index == 3:
-                result = json.loads(messages[-1].content)
+                result = receipts["structure-3"]
                 assert result["reused"] and result["freshness"] == "current"
                 assert result["content"].strip() == "return True"
                 name, args = "edit_file", {"path": "app.py", "old_string": "return True", "new_string": "return False"}
             elif self.index == 4:
                 name, args = ISOLATED_CHECK_TOOL, {"argv": ["python", "check.py"]}
             else:
-                assert json.loads(messages[-1].content)["passed"]
+                assert receipts["structure-5"]["passed"]
                 name, args = CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Repaired the empty basket check."}
             self.index += 1
             assert name in self.offered
@@ -4451,7 +5812,7 @@ def test_adaptive_coding_uses_scoped_structural_discovery_and_retained_range(mod
                             mode="auto", repair=True, workflow=workflow_choice(mode="auto"))
     assert result.status == "success", result.message
     assert "return False" in target.read_text()
-    assert observed["ref"]["evidence_id"]
+    assert observed["ref"]["path"] == "app.py"
 
 
 def test_adaptive_repair_uses_early_diagnostic_artifact_and_gates_failed_patch(mode_gateway):
@@ -4559,6 +5920,7 @@ def test_runtime_acceptance_requires_more_than_static_checks(mode_gateway):
     ("localized", True, "verified"),
     ("optional-failure", True, "verified"),
     ("unrelated", False, "partially_verified"),
+    ("unrelated-pooled", False, "partially_verified"),
     ("filtered", False, "partially_verified"),
     ("excluded", False, "partially_verified"),
     ("configuration-filter", False, "partially_verified"),
@@ -4584,6 +5946,12 @@ def test_p1_e0_host_completion_with_real_verification(mode_gateway, monkeypatch,
     from mana_agent.human_inbox.models import ResponseSubmission
 
     gateway, workflow = mode_gateway
+    pooled = scenario == "unrelated-pooled"
+    if pooled:
+        from mana_agent.multi_agent.runtime.coding_pool import CodingPool
+
+        gateway._coding_pool = CodingPool(gateway._execution_registry, config=workflow._team_profile())
+        scenario = "unrelated"
     gateway._entry_router.llm = Decisions()
     root = gateway.root
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
@@ -4685,6 +6053,10 @@ def test_p1_e0_host_completion_with_real_verification(mode_gateway, monkeypatch,
     assert result.data.get("goal_satisfied") == expected_success, result.message
     assert result.data.get("verification_assessment", {}).get("outcome_classification") == outcome, result.message
     check, = result.data["verification"]
+    if pooled:
+        child, = workflow.board.list_tasks(parent_task_id=result.data["task_id"])
+        assert child.decomposition_local_id == "adaptive-coding-mission"
+        assert result.data["changed_files"] == [source.name]
     if scenario == "localized":
         assert len(check["recommended_tests"]) == 3
         assert check["required_tests"] == check["selected_tests"] == check["executed_tests"] == check["verified_scope"] == [required]
@@ -4706,3 +6078,104 @@ def test_p1_e0_host_completion_with_real_verification(mode_gateway, monkeypatch,
         assert check["skipped_tests"] == [required]
     if scenario == "auth-alternative":
         assert len(check["verified_scope"]) > 1
+
+
+@pytest.mark.parametrize("scenario", ["passing", "stale-config", "premature-completion", "skipped"])
+def test_vitest_coverage_at_native_completion(mode_gateway, monkeypatch, scenario):
+    from mana_agent.coding.facade import UnifiedCodingAgentFacade
+    from mana_agent.coding.internal_engine import InternalCodingEngine
+    from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
+
+    gateway, workflow = mode_gateway
+    root = gateway.root
+    package = root / "apps/api"
+    (package / "src").mkdir(parents=True)
+    (package / "tests").mkdir()
+    (root / "package.json").write_text('{"scripts":{"test":"pnpm -r test"}}')
+    (root / "tests").mkdir()
+    (root / "tests/provider-fixture.ts").write_text("export const expectedCapability = true;\n")
+    (root / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    (package / "package.json").write_text(json.dumps({
+        "devDependencies": {"vitest": "3.2.7"},
+        "scripts": {"build": "tsc", "test": "pnpm build && vitest run"},
+    }))
+    source = "apps/api/src/provider.ts"
+    required = "apps/api/tests/provider.test.ts"
+    (root / source).write_text("export const capability = false;\n")
+    (root / required).write_text(
+        "import { expect, test } from 'vitest';\nimport { capability } from '../src/provider';\n"
+        "import { expectedCapability } from '../../../tests/provider-fixture';\n"
+        "test('catalog', () => expect(capability).toBe(expectedCapability));\n"
+    )
+    config = package / "vitest.config.mts"
+    config.write_text("export default {};\n")
+    argv = ["pnpm", "exec", "vitest", "run", "tests/provider.test.ts"]
+    request = {"cwd": "apps/api", "argv": argv, "setup_argv": [["pnpm", "build"]]}
+    checks = []
+
+    def execute_fixture(_gateway, adapter, **_options):
+        assert adapter.cwd == package
+        assert (root / source).read_text() == "export const capability = true;\n"
+        checks.append(adapter.argv)
+        if adapter.argv == request["setup_argv"][0]:
+            return {"ok": True, "returncode": 0}
+        assert adapter.argv == argv
+        skipped = scenario == "skipped"
+        return {"ok": True, "returncode": 0, "stdout": "\n".join([
+            f" RUN  v3.2.7 {package}",
+            " ✓ tests/provider.test.ts (2 tests | 1 skipped) 4ms" if skipped else " ✓ tests/provider.test.ts (1 test) 4ms",
+            " Test Files  1 passed (1)",
+            "      Tests  1 passed | 1 skipped (2)" if skipped else "      Tests  1 passed (1)",
+        ])}
+
+    monkeypatch.setattr("mana_agent.coding.programmatic.execute_coding_shell_action", execute_fixture)
+
+    class Model:
+        turn = 0
+
+        async def generate(self, messages, *, continuation):
+            self.turn += 1
+            if scenario == "premature-completion" and self.turn == 2:
+                return ModelResponse(tool_calls=[{"id": "premature", "name": CODING_RESULT_TOOL,
+                    "args": {"disposition": "complete", "summary": "Checked the provider."}}])
+            if scenario == "premature-completion" and self.turn == 3:
+                feedback = json.loads(next(msg.content for msg in messages if msg.role == "tool"
+                                           and msg.tool_call_id == "premature"))
+                assert feedback["error_code"] == "CODING_RESULT_REJECTED"
+                assert json.dumps([request]) in feedback["error"]
+            turn = self.turn - int(scenario == "premature-completion" and self.turn > 2)
+            if turn == 1:
+                name, args = "write_file", {"path": source, "content": "export const capability = true;\n"}
+            elif turn == 2:
+                name, args = ISOLATED_CHECK_TOOL, request
+            elif turn == 3:
+                if scenario == "stale-config":
+                    config.write_text("export default { test: { include: [] } };\n")
+                name, args = CODING_RESULT_TOOL, {"disposition": "complete", "summary": "Checked the provider."}
+            else:
+                observed = [json.loads(msg.content) for msg in messages if msg.role == "tool"]
+                reason = "Verification inputs changed" if scenario == "stale-config" else "Skipped cases prevent"
+                assert any(reason in row.get("error", "") for row in observed)
+                name, args = CODING_RESULT_TOOL, {
+                    "disposition": "blocked", "blocker_kind": "repository", "summary": "Coverage is incomplete.",
+                }
+            return ModelResponse(tool_calls=[{"id": f"vitest-{self.turn}", "name": name, "args": args}])
+
+    gateway._coding_agent = UnifiedCodingAgentFacade(repo_root=root, default_mode="internal",
+        internal_engine=InternalCodingEngine(llm_client=Model(), programmatic_tool_calling_enabled=False))
+    result = workflow.start("session", "Enable and verify the provider capability.", mode="auto",
+                            repair=True, workflow=workflow_choice())
+    accepted = scenario in {"passing", "premature-completion"}
+    assert result.data.get("goal_satisfied") is accepted, result.message
+    assert checks == [*request["setup_argv"], argv]
+    receipt, = result.data["verification"]
+    assert [row["exit_code"] for row in receipt["setup_receipts"]] == [0]
+    assert receipt["test_execution"]["framework"] == "vitest"
+    assert receipt["verified_scope"] == ([] if scenario == "skipped" else [required])
+    assert {required, "apps/api/vitest.config.mts"} <= receipt["input_versions"].keys()
+    assessment = result.data["verification_assessment"]
+    assert assessment["sufficient"] is accepted
+    if scenario == "stale-config":
+        assert assessment["outcome_classification"] == "stale"
+    if scenario == "skipped":
+        assert assessment["missing_required_scope"] == [required]

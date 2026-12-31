@@ -283,6 +283,9 @@ class ExecutionSupervisor:
         self.verifier = verifier or ArtifactVerifier()
         self.retry_policy = RetryPolicy(self.config)
         self.event_sink = event_sink
+        self.routing_observer: Callable[
+            [TaskRecord, EscrowResult, str | None, VerificationReport | None, AttemptRecord | None], None
+        ] | None = None
         self.clock = clock
         self.recovery_review_publisher = recovery_review_publisher or DefaultRecoveryReviewPublisher()
         if hasattr(self.recovery_review_publisher, "_supervisor"):
@@ -444,6 +447,7 @@ class ExecutionSupervisor:
         estimate_source: str = "",
         monetary_budget: float | None = None,
         deadline_at: datetime | None = None,
+        apply_default_deadline: bool = True,
         wait_policy: WaitPolicy = WaitPolicy.WAIT_ALL,
         minimum_success_count: int | None = None,
         execution_fingerprint: str = "",
@@ -608,9 +612,9 @@ class ExecutionSupervisor:
             lease_loss=self.config.default_retry_budget,
             replan=self.config.max_replans,
         )
-        selected_deadline = deadline_at or (
-            self.clock() + timedelta(seconds=self.config.default_task_deadline_seconds)
-        )
+        selected_deadline = deadline_at
+        if selected_deadline is None and apply_default_deadline:
+            selected_deadline = self.clock() + timedelta(seconds=self.config.default_task_deadline_seconds)
         if parent is not None and parent.wall_clock_deadline_exceeded(self.clock()):
             raise BudgetExceededError(
                 "parent task wall-clock deadline exceeded; create a new root task "
@@ -621,7 +625,7 @@ class ExecutionSupervisor:
             and parent.state is not ExecutionState.COMPLETED
             and parent.deadline_at is not None
         ):
-            selected_deadline = min(selected_deadline, parent.deadline_at)
+            selected_deadline = min(selected_deadline, parent.deadline_at) if selected_deadline else parent.deadline_at
         task = TaskRecord(
             task_id=identifier,
             parent_task_id=parent_task_id,
@@ -878,6 +882,8 @@ class ExecutionSupervisor:
                 if target in {ExecutionState.FAILED, ExecutionState.RECOVERY_REVIEW_REQUIRED}:
                     attempt.failure_reason = reason
                 self.store.save_attempt(attempt)
+            if self.routing_observer is not None and task.routing_decision_id and task.result_id:
+                self._observe_routing_result(task)
         self._emit(event_name, task, previous_state=prior.value if prior else "", reason=reason or recovery_reason)
         if target in {ExecutionState.FAILED, ExecutionState.BUDGET_EXHAUSTED} and self.global_memory is not None:
             try:
@@ -943,6 +949,8 @@ class ExecutionSupervisor:
                     curr.result_id = existing_result.result_id
                     curr.updated_at = self.clock()
                 self._apply_escrow_update(task, link_existing)
+            if state in TERMINAL_STATES and existing_result.verified_at is None:
+                self._observe_routing_result(task, existing_result)
             return existing_result
 
         result_kind = (
@@ -1030,7 +1038,27 @@ class ExecutionSupervisor:
 
             self._apply_escrow_update(task, link_res)
         self._emit("result_stored", task, result_id=result.result_id, status=status.value)
+        if state in TERMINAL_STATES:
+            self._observe_routing_result(task, result)
         return result
+
+    def _observe_routing_result(
+        self, task: TaskRecord, result: EscrowResult | None = None, verification_id: str | None = None,
+        report: VerificationReport | None = None,
+    ) -> None:
+        if self.routing_observer is None or not task.routing_decision_id:
+            return
+        try:
+            current = self.store.get_task(task.task_id)
+            if result is None:
+                result = self.store.get_result(current.result_id)
+                if result is None or result.verified_at is not None:
+                    return
+            attempt = self.store.get_attempt(result.attempt_id) if result.attempt_id else None
+            self.routing_observer(current, result, verification_id, report, attempt)
+        except Exception:
+            # Telemetry cannot change a settled task or repeat an operation.
+            logger.warning("Routing outcome telemetry could not be recorded")
 
     def persist_provider_metadata(
         self,
@@ -1086,6 +1114,39 @@ class ExecutionSupervisor:
 
     def get_task(self, task_id: str) -> TaskRecord:
         return self.store.get_task(task_id)
+
+    def clear_realtime_coding_default_deadline(
+        self, task_id: str, *, workflow_task_id: str, attempt_id: str = "", lease_token: str = "",
+    ) -> TaskRecord:
+        """Apply the routed realtime policy to an existing coordinator or its coding child."""
+        def update(task: TaskRecord) -> bool:
+            workflow = task if workflow_task_id == task_id else self.store.get_task(workflow_task_id)
+            if (not workflow.workflow_coordinator or workflow.assigned_agent != "lane:coding"
+                    or workflow.execution_policy.required or task.assigned_agent != "lane:coding"
+                    or task_id != workflow_task_id and task.parent_task_id != workflow_task_id):
+                raise PermissionError("Realtime deadline policy requires the selected coding workflow")
+            if task.deadline_is_explicit or task.deadline_at is None or task.cancellation_status is not None:
+                return False
+            if task.parent_task_id:
+                parent = self.store.get_task(task.parent_task_id)
+                if parent.state is not ExecutionState.COMPLETED and parent.deadline_at is not None:
+                    return False
+            if attempt_id or lease_token:
+                self._validate_lease(task, attempt_id=attempt_id, lease_token=lease_token)
+            elif task.state not in {ExecutionState.WAITING, ExecutionState.FAILED,
+                                     ExecutionState.QUEUED, ExecutionState.RETRY_SCHEDULED}:
+                raise StaleLeaseError("Changing an active coding deadline requires the current lease")
+            if task.waiting_inbox_item_id:
+                return False
+            task.deadline_at = None
+            task.field_provenance["deadline"] = "realtime_internal_coding"
+            task.updated_at = self.clock()
+            return True
+
+        task, changed = self.store.update_task(task_id, update)
+        if changed:
+            self._emit("task.deadline_policy_changed", task, reason="realtime_internal_coding")
+        return task
 
     def _remaining_child_tasks(self, parent: TaskRecord) -> int:
         return max(0, self.config.max_children_per_task - len(parent.child_task_ids))
@@ -2053,26 +2114,22 @@ class ExecutionSupervisor:
             ancestors.append(ancestor)
             parent_id = ancestor.parent_task_id
         overrun_scopes: list[dict[str, Any]] = []
+        advisory_overruns = []
         if current.token_budget is not None and projected_tokens > current.token_budget:
-            overrun_scopes.append({"scope": "task", "task_id": current.task_id, "kind": "tokens", "limit": current.token_budget, "actual": projected_tokens})
+            target = advisory_overruns if current.advisory_token_forecast else overrun_scopes
+            target.append({"scope": "task", "task_id": current.task_id, "kind": "tokens", "limit": current.token_budget, "actual": projected_tokens})
         if current.monetary_budget is not None and projected_cost > current.monetary_budget:
             overrun_scopes.append({"scope": "task", "task_id": current.task_id, "kind": "cost", "limit": current.monetary_budget, "actual": projected_cost})
         for ancestor in ancestors:
             ancestor_tokens = ancestor.token_usage + max(0, token_usage)
             ancestor_cost = ancestor.actual_cost + max(0.0, float(actual_cost or 0.0))
-            if (
-                ancestor.token_budget is not None
-                and ancestor_tokens > ancestor.token_budget
-            ) or (
-                ancestor.monetary_budget is not None
-                and ancestor_cost > ancestor.monetary_budget
-            ):
-                overrun_scopes.append({
-                    "scope": "ancestor", "task_id": ancestor.task_id,
-                    "kind": "tokens" if ancestor.token_budget is not None and ancestor_tokens > ancestor.token_budget else "cost",
-                    "limit": ancestor.token_budget if ancestor.token_budget is not None and ancestor_tokens > ancestor.token_budget else ancestor.monetary_budget,
-                    "actual": ancestor_tokens if ancestor.token_budget is not None and ancestor_tokens > ancestor.token_budget else ancestor_cost,
-                })
+            if ancestor.token_budget is not None and ancestor_tokens > ancestor.token_budget:
+                target = advisory_overruns if ancestor.advisory_token_forecast else overrun_scopes
+                target.append({"scope": "ancestor", "task_id": ancestor.task_id, "kind": "tokens",
+                               "limit": ancestor.token_budget, "actual": ancestor_tokens})
+            if ancestor.monetary_budget is not None and ancestor_cost > ancestor.monetary_budget:
+                overrun_scopes.append({"scope": "ancestor", "task_id": ancestor.task_id, "kind": "cost",
+                                       "limit": ancestor.monetary_budget, "actual": ancestor_cost})
 
         def escrow(task: TaskRecord) -> EscrowResult:
             self._validate_lease(task, attempt_id=attempt_id, lease_token=lease_token)
@@ -2137,6 +2194,8 @@ class ExecutionSupervisor:
                     ).hexdigest(),
                     "status": "pending_model_decision",
                 }
+            elif advisory_overruns:
+                task.budget_overrun = {"status": "advisory", "overruns": advisory_overruns}
             task.state = target_state
             task.updated_at = self.clock()
             return result
@@ -2196,6 +2255,7 @@ class ExecutionSupervisor:
         estimated_cost: float | None,
         reason: str,
         evidence: dict[str, Any],
+        advisory_token_forecast: bool = False,
     ) -> TaskRecord:
         """Persist a policy-validated reservation revision before more work runs."""
         requested = max(0, int(token_budget))
@@ -2206,7 +2266,7 @@ class ExecutionSupervisor:
                 ExecutionState.WAITING, ExecutionState.RETRY_SCHEDULED, ExecutionState.REPLANNING,
             }:
                 raise BudgetExceededError("task cannot revise its budget from the current state")
-            if requested < task.token_usage:
+            if requested < task.token_usage and not advisory_token_forecast:
                 raise BudgetExceededError("revised token budget is below recorded usage")
             next_cost = max(task.estimated_cost, float(estimated_cost or 0.0))
             if task.monetary_budget is not None and (
@@ -2215,6 +2275,8 @@ class ExecutionSupervisor:
                 raise BudgetExceededError("revised estimated cost exceeds the immutable monetary budget")
             previous = task.token_budget
             previous_cost = task.estimated_cost
+            if advisory_token_forecast:
+                task.advisory_token_forecast = True
             if previous is not None and requested <= previous and next_cost <= previous_cost:
                 return
             task.token_budget = max(previous or 0, requested) or None
@@ -2429,10 +2491,12 @@ class ExecutionSupervisor:
             {
                 "task_id": task_id,
                 "attempt_id": result.attempt_id,
+                "verification_id": verification_id,
                 "artefacts": [item.model_dump(mode="json") for item in report.artifacts],
                 "verification": report.model_dump(mode="json"),
             },
         )
+        self._observe_routing_result(task, result, verification_id, report)
         if report.status == VerificationStatus.PASSED and task.state is ExecutionState.COMPLETED:
             record_check("verification_passed")
             for artifact in report.artifacts:
@@ -4059,7 +4123,7 @@ class ExecutionSupervisor:
         except ConcurrentUpdateError:
             return None
 
-    def recover(self) -> RecoverySummary:
+    def recover(self, *, task_ids: set[str] | None = None) -> RecoverySummary:
         """Recover expired work deterministically; safe to invoke repeatedly."""
         started = time.perf_counter()
         summary = RecoverySummary()
@@ -4076,12 +4140,15 @@ class ExecutionSupervisor:
             pass
         if hasattr(self.store, "ensure_result_index"):
             self.store.ensure_result_index()
-        incomplete_tasks = self.store.list_tasks(incomplete_only=True)
-        review_required_tasks = [
-            task
-            for task in self.store.list_tasks()
-            if task.state is ExecutionState.RECOVERY_REVIEW_REQUIRED
-        ]
+        tasks = (self.store.list_tasks() if task_ids is None
+                 else [task for identity in sorted(task_ids) if (task := self.store.get_task_or_none(identity))])
+        incomplete_tasks = [task for task in tasks if task.state not in TERMINAL_STATES]
+        review_required_tasks = [task for task in tasks if task.state is ExecutionState.RECOVERY_REVIEW_REQUIRED]
+        make_checkpoint_snapshot = getattr(self.store, "recovery_checkpoints", None)
+        recent_checkpoint = (
+            make_checkpoint_snapshot({task.task_id for task in incomplete_tasks})
+            if incomplete_tasks and callable(make_checkpoint_snapshot) else None
+        )
         for initial in [*incomplete_tasks, *review_required_tasks]:
             summary.scanned += 1
             task = self.store.get_task(initial.task_id)
@@ -4093,15 +4160,24 @@ class ExecutionSupervisor:
                 if intervention is not None and intervention not in summary.intervention_records:
                     summary.intervention_records.append(intervention)
                 continue
-            checkpoints = self.store.checkpoints_for_task(task.task_id)
-            if checkpoints:
-                latest = checkpoints[-1]
+            if task.state in TERMINAL_STATES:
+                continue
+            if recent_checkpoint is not None:
+                latest, checkpoint_count = recent_checkpoint(task.task_id)
+            else:
+                checkpoints = self.store.checkpoints_for_task(task.task_id)
+                latest, checkpoint_count = (checkpoints[-1] if checkpoints else None), len(checkpoints)
+            if latest is not None:
                 if latest.attempt_id == task.attempt_id and latest.checkpoint_id != task.checkpoint_id:
                     def relink_checkpoint(current: TaskRecord) -> None:
                         current.checkpoint_id = latest.checkpoint_id
-                        current.checkpoint_count = max(current.checkpoint_count, len(checkpoints))
+                        current.checkpoint_count = max(current.checkpoint_count, checkpoint_count)
                         current.updated_at = now
-                    task, _ = self.store.update_task(task.task_id, relink_checkpoint)
+                    repaired = self._apply_escrow_update(task, relink_checkpoint)
+                    if repaired is None:
+                        summary.unchanged.append(task.task_id)
+                        continue
+                    task = repaired
                     self._emit(
                         "checkpoint_recovered",
                         task,
@@ -4503,11 +4579,10 @@ class ExecutionSupervisor:
                     summary.intervention_records.append(intervention)
                 continue
         summary.duration_seconds = time.perf_counter() - started
-        remaining = [
-            task.task_id
-            for task in self.store.list_tasks(incomplete_only=True)
-        ]
-        summary.unresolved = remaining
+        remaining = (self.store.list_tasks(incomplete_only=True) if task_ids is None
+                     else [task for identity in sorted(task_ids)
+                           if (task := self.store.get_task_or_none(identity)) and task.state not in TERMINAL_STATES])
+        summary.unresolved = [task.task_id for task in remaining]
         try:
             from mana_agent.observability.events import emit
             coverage = ""

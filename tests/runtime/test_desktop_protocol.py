@@ -78,8 +78,12 @@ def test_sidecar_handshake_validation_and_project_access(tmp_path, monkeypatch):
             assert call("runtime.hello", protocol=9)["error"]["code"] == "protocol_mismatch"
             assert call("runtime.hello", protocol=1)["error"]["code"] == "protocol_mismatch"
             assert call("runtime.hello", protocol=PROTOCOL_VERSION)["result"]["protocol"] == PROTOCOL_VERSION
+            catalog = call("tools.catalog")
+            assert "result" in catalog, catalog
+            assert any(tool["name"] == "read_file" for tool in catalog["result"])
             assert call("settings.models", provider="openai", base_url="https://example.test")["error"]["code"] == "invalid_parameters"
             assert call("settings.models", provider="openai")["error"]["code"] == "request_failed"
+            assert call("settings.model_capabilities", provider="openai")["error"]["code"] == "invalid_parameters"
             assert call("project.open", directory=str(project), shell=True)["error"]["code"] == "invalid_parameters"
             assert call("terminal.execute")["error"]["code"] == "unknown_method"
             assert call("session.list", project="unselected")["error"]["code"] == "request_failed"
@@ -181,11 +185,17 @@ def test_desktop_routes_two_chats_before_checkout_admission(tmp_path, monkeypatc
 
 
 def test_desktop_delete_rejects_wrong_project_and_fences_late_writes(tmp_path, monkeypatch):
+    from mana_agent.integrations.codex.runtime_environment import get_codex_session_home
+    from mana_agent.integrations.codex.session_store import load_codex_session_thread, save_codex_session_thread
     from mana_agent.runtime import protocol as p
     from mana_agent.runtime.desktop import DesktopRuntime
     from mana_agent.runtime.ownership import WorkspaceBusyError, session_writer
 
+    def reject_gateway_startup(*_args, **_kwargs):
+        pytest.fail("Deleting an idle session must not open a model gateway")
+
     monkeypatch.setenv("MANA_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr("mana_agent.runtime.desktop.AgentChatGateway", reject_gateway_startup)
     runtime = DesktopRuntime()
     roots = [tmp_path / name for name in ("first", "second")]
     for root in roots:
@@ -194,7 +204,10 @@ def test_desktop_delete_rejects_wrong_project_and_fences_late_writes(tmp_path, m
     session = runtime.session_create(p.Workspace(project=first))["session_id"]
     record = runtime.projects.get_session(session)
     args = p.Session(project=first, session=session)
+    codex_home = get_codex_session_home(first, session)
+    save_codex_session_thread(first, session, "test-thread")
     try:
+        assert load_codex_session_thread(first, session) == "test-thread"
         with pytest.raises(ValueError, match="does not belong"):
             runtime.session_delete(p.Session(project=second, session=session))
         with ThreadPoolExecutor(max_workers=1) as executor, session_writer(session):
@@ -202,6 +215,7 @@ def test_desktop_delete_rejects_wrong_project_and_fences_late_writes(tmp_path, m
                 executor.submit(runtime.session_delete, args).result(timeout=5)
         assert runtime.session_delete(args) == {"deleted": True}
         assert runtime.session_list(p.Workspace(project=first)) == []
+        assert not codex_home.exists()
         with pytest.raises(FileNotFoundError):
             runtime.projects.save_session(record)
         with pytest.raises(FileNotFoundError):

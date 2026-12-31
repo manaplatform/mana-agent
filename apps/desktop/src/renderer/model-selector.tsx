@@ -26,14 +26,14 @@ export function useModelCatalog(provider: string) {
   }
 }
 
-export function ModelSelect({ label, value, select, models, placeholder, savedValue, disabled, id, describedBy }: {
+export function ModelSelect({ label, value, select, models, placeholder, savedValue, disabled, id, describedBy, showCapabilities = true }: {
   label: string; value: string; select: (value: string) => void; models: CatalogModel[];
-  placeholder: string; savedValue?: string; disabled?: boolean; id?: string; describedBy?: string
+  placeholder: string; savedValue?: string; disabled?: boolean; id?: string; describedBy?: string; showCapabilities?: boolean
 }) {
   return <select id={id} aria-label={label} aria-describedby={describedBy} value={value} disabled={disabled} onChange={(event) => select(event.target.value)}>
     <option value="">{placeholder}</option>
     {models.map((model) => <option key={model.id} value={model.id}>
-      {model.id}{model.capabilities.length > 0 && ` · ${model.capabilities.join(', ').replaceAll('_', ' ')}`}
+      {model.id}{showCapabilities && model.capabilities.length > 0 && ` · ${model.capabilities.join(', ').replaceAll('_', ' ')}`}
     </option>)}
     {savedValue && !models.some((item) => item.id === savedValue) &&
       <option value={savedValue}>{savedValue} · saved</option>}
