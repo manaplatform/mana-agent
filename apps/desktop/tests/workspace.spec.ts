@@ -66,6 +66,8 @@ hub.publish({**scope, "type": "tool.completed", "backend": "internal", "tool_nam
     "metadata": {"provenance": "native_tool_runner", "public_summary": read_label,
         "prompt": "fixture private reading prompt", "arguments": {"private": "fixture private argument"}}})
 hub.emit("warning", title="Workspace diagnostic", **scope)
+hub.emit("coding.progress", title="Detached coding activity", execution_id="unmatched-run",
+    status="cancelled", **scope)
 canvas = CanvasService(config=CanvasConfig(enabled=True), repository_id=record.primary_repository_id)
 canvas.create_surface(session_id=session, conversation_id=session, surface_id="portable",
     owner=OwnerRef(agent_id="test"), correlation_id="test")
@@ -147,8 +149,21 @@ LocalExecutionStore(mana_home() / "execution").create_task(TaskRecord(
     await expect(general).toHaveCount(2)
     await expect(coding.getByText('Read smoke.txt, line 1', { exact: true })).toBeVisible()
     await expect(coding).not.toContainText(/Evidence gathered|fixture private/)
-    const sessionActivity = timeline.getByRole('region', { name: 'Session activity', exact: true })
-    await expect(sessionActivity.getByText('Workspace diagnostic', { exact: true })).toBeVisible()
+    const inspector = page.getByRole('complementary', { name: 'Execution inspector' })
+    const sessionActivity = inspector.getByText('Session activity', { exact: true })
+    const diagnostic = inspector.getByText('Workspace diagnostic', { exact: true })
+    const detachedCoding = inspector.getByText('Detached coding activity', { exact: true })
+    await expect(sessionActivity).toBeVisible()
+    await expect(diagnostic).toBeHidden()
+    await expect(detachedCoding).toBeHidden()
+    await sessionActivity.click()
+    await expect(diagnostic).toBeVisible()
+    await expect(inspector.getByRole('region', { name: 'Coding activity', exact: true })
+      .getByText('Detached coding activity', { exact: true })).toBeVisible()
+    await expect(timeline.getByText(/Session activity|Workspace diagnostic|Detached coding activity/)).toHaveCount(0)
+    await sessionActivity.click()
+    await expect(diagnostic).toBeHidden()
+    await expect(detachedCoding).toBeHidden()
     await firstActivity.getByText('First routing', { exact: true }).click()
 
     runPython(`

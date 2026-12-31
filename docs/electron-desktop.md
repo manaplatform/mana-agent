@@ -494,10 +494,9 @@ each event's turn identity.
 Desktop matches loaded events to the chat turn and places the panels directly
 after its user message, ahead of the reply. Live updates and events from earlier
 turns use the same placement as saved events. When the prompt is outside the
-loaded transcript, matching activity appears above the saved reply. Events with
-no matching message appear in session activity. The smoke test checks replay of
-interleaved events, a late update to an earlier turn, and preservation of an
-expanded activity row.
+loaded transcript, matching activity appears above the saved reply. The smoke
+test checks replay of interleaved events, a late update to an earlier turn, and
+preservation of an expanded activity row.
 
 A follow-up CI run failed on Linux, macOS, and Windows when the test counted
 every activity row in the timeline. The separate Live Canvas fixture writes
@@ -506,9 +505,17 @@ the two valid session rows changed the transcript assertion's count. The test
 now checks exact message and turn-activity order and asserts the session
 diagnostic independently. [Desktop CI run](https://github.com/manaplatform/mana-agent/actions/runs/46690564412)
 
-**Do not reintroduce** conversation-wide panels for events with a matching turn.
-Keep those panels anchored by turn identity as transcript and activity reads
-arrive independently. Scope the turn-order test to messages and their panels.
+Events with no matching message used to fall back to panels at the end of chat.
+This put background events such as cancellation and heartbeat records next to
+the composer. Open **Execution inspector → Session activity** to see these
+records. The section starts collapsed, uses the recent activity already loaded
+for the selected session, and keeps its existing activity controls. The smoke
+test covers a session diagnostic and a cancelled coding event with no matching
+message, including opening and closing the section.
+
+**Do not reintroduce** a session-wide activity panel in the chat timeline. Keep
+turn activity anchored by identity as transcript and activity reads arrive
+independently, and keep the session fallback in the inspector.
 Verify with `npm --prefix apps/desktop run build` and
 `MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- workspace.spec.ts`.
 

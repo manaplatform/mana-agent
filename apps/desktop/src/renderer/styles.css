@@ -106,7 +106,7 @@ svg { flex-shrink: 0; vertical-align: middle; }
 .resize-grip.right { right: 0; }
 .inspector-status { display: flex; align-items: center; gap: 8px; margin: 8px 4px; }
 .inspector-status:not([data-tone]) { color: var(--muted); }
-.execution-summary { margin: 0 4px 10px; overflow-wrap: anywhere; }
+.execution-summary, .session-activity { margin: 0 4px 10px; overflow-wrap: anywhere; }
 .execution-summary details, .execution-summary ul { margin: 8px 0; }
 .execution-summary ul { padding-left: 20px; }
 .execution-summary p { margin: 4px 0; }

@@ -148,20 +148,16 @@ function ActivityPanel({ title, events, approve }: {
   </section>
 }
 
-function TranscriptActivity({ events, approve, sessionLevel = false }: {
-  events: Activity[]; approve: (event: Activity, approved: boolean) => void; sessionLevel?: boolean
+function ActivityPanels({ events, approve }: {
+  events: Activity[]; approve: (event: Activity, approved: boolean) => void
 }) {
   return <>
-    <ActivityPanel title={sessionLevel ? 'Session activity' : 'Activity'}
-      events={events.filter((event) => event.category !== 'coding')} approve={approve} />
-    <ActivityPanel title={sessionLevel ? 'Session coding activity' : 'Coding activity'}
-      events={events.filter((event) => event.category === 'coding')} approve={approve} />
+    <ActivityPanel title="Activity" events={events.filter((event) => event.category !== 'coding')} approve={approve} />
+    <ActivityPanel title="Coding activity" events={events.filter((event) => event.category === 'coding')} approve={approve} />
   </>
 }
 
-function ChatTranscript({ messages, events, approve }: {
-  messages: Message[]; events: Activity[]; approve: (event: Activity, approved: boolean) => void
-}) {
+function groupActivity(messages: Message[], events: Activity[]) {
   const anchors = new Map<string, Message>()
   for (const message of messages) {
     const anchor = anchors.get(message.turn_id)
@@ -182,12 +178,17 @@ function ChatTranscript({ messages, events, approve }: {
     if (group) group.push(event)
     else eventsByMessage.set(anchor, [event])
   }
+  return { eventsByMessage, sessionEvents }
+}
 
+function ChatTranscript({ messages, eventsByMessage, approve }: {
+  messages: Message[]; eventsByMessage: Map<Message, Activity[]>; approve: (event: Activity, approved: boolean) => void
+}) {
   return <>
     {messages.length === 0 && <div className="chat-start"><MessageSquare size={28} /><h2>What are we working on?</h2></div>}
     {messages.map((message) => {
       const group = eventsByMessage.get(message)
-      const activity = group && <TranscriptActivity events={group} approve={approve} />
+      const activity = group && <ActivityPanels events={group} approve={approve} />
       return <Fragment key={message.message_id}>
         {message.role !== 'user' && activity}
         <article className={'message ' + message.role}>
@@ -198,7 +199,6 @@ function ChatTranscript({ messages, events, approve }: {
         {message.role === 'user' && activity}
       </Fragment>
     })}
-    {sessionEvents.length > 0 && <TranscriptActivity events={sessionEvents} approve={approve} sessionLevel />}
   </>
 }
 
@@ -993,6 +993,7 @@ function App() {
   const executionByTask = new Map(executions.map((execution) => [execution.id, execution]))
   const localMessages = running && activeRun ? [...chat.replies, activeRun.message] : chat.replies
   const transcript = localMessages.length ? mergeTurnMessages(messages, localMessages) : messages
+  const { eventsByMessage, sessionEvents } = groupActivity(transcript, events)
   const hasReply = running && messages.some((message) => message.role === 'assistant' && message.turn_id === running)
   return <div className="app">
     {hasActiveRuns && <div className="run-list" aria-label="Active runs">
@@ -1072,7 +1073,7 @@ function App() {
               // Allow for rounding between fractional scrollTop and integer layout heights.
               timelineAtBottom.current = node.scrollHeight - node.clientHeight - node.scrollTop <= 1
             }}>
-              <ChatTranscript messages={transcript} events={events} approve={approve} />
+              <ChatTranscript messages={transcript} eventsByMessage={eventsByMessage} approve={approve} />
               {running && preview?.turn === running && preview.text && !hasReply &&
                 <article className="message assistant"><strong>Mana-Agent</strong><div>{preview.text}</div></article>}
               {prompt && <PlanPrompt key={prompt.inbox_id} prompt={prompt} respond={(op, args) => void respond(op, args)} />}
@@ -1145,11 +1146,15 @@ function App() {
           {page === 'inbox' && scope && <InboxPage key={scope.session} scope={scope} />}
           {page === 'project' && <ProjectData project={project} />}
         </main>
-        {prefs.right && <aside className="inspector" style={{ width: prefs.inspectorWidth }}>
+        {prefs.right && <aside className="inspector" aria-label="Execution inspector" style={{ width: prefs.inspectorWidth }}>
           <div className="resize-grip left" onPointerDown={(event) => resize('inspectorWidth', prefs.inspectorWidth, event.clientX)} />
           <div className="sidebar-section"><h2>Execution inspector</h2><Button className="icon" label="Close execution inspector"
             onClick={() => prefs.set({ right: false })}><X size={16} /></Button></div>
           <p className="inspector-status" data-tone={running ? 'progress' : undefined}><ActivityIcon size={15} />{running ? 'Running' : 'Ready'}</p>
+          {sessionEvents.length > 0 && <details key={key} className="session-activity">
+            <summary>Session activity</summary>
+            <ActivityPanels events={sessionEvents} approve={approve} />
+          </details>}
           <ExecutionSummary executions={executions} events={events} tasks={tasks}
             onActivity={() => setPage('chat')} onInbox={() => setPage('inbox')} />
           <TaskList tasks={tasks.slice(0, 12)} executions={executionByTask} compact />

@@ -6,6 +6,12 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 1.0.0b1, Desktop 1.0.0-beta.1
 
+- 2026-12-31 — Desktop. Move activity without a matching chat message into the
+  collapsed Session activity section of the Execution inspector. Keep turn
+  activity with its originating message. Verification pending with
+  `npm --prefix apps/desktop run build` and
+  `MANA_DESKTOP_PYTHON="$PWD/venv/bin/python" npm --prefix apps/desktop run test:e2e -- workspace.spec.ts`.
+
 - 2026-12-31 — Source reuse and beta verification. Reuse same-attempt source
   receipts in Supervisor-only execution under the live ToolRunner authority.
   Cover exact LF and CRLF reads, use committed search rows with their effective
