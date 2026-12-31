@@ -928,7 +928,7 @@ def test_adaptive_coding_recovers_from_missing_source_and_a_rejected_patch(mode_
     gateway, workflow = mode_gateway
     gateway._entry_router.llm = Decisions()
     app = gateway.root / "app.py"
-    app.write_text("setting = 1\n")
+    app.write_bytes(b"setting = 1\n")
     patch = "*** Begin Patch\n*** Update File: app.py\n@@\n-{}\n+setting = 2\n*** End Patch"
     actions = [
         ("read_file", {"path": "missing.py"}),
@@ -1325,7 +1325,7 @@ def test_adaptive_coding_keeps_valid_actions_after_evidence_rejection(mode_gatew
 
     gateway, workflow = mode_gateway
     gateway._entry_router.llm = Decisions()
-    (gateway.root / "caller.py").write_text("from app import handler\n")
+    (gateway.root / "caller.py").write_bytes(b"from app import handler\n")
     patch = "*** Begin Patch\n*** Update File: app.py\n@@\n-before\n+after\n*** End Patch"
 
     def call(identity, name, args):
@@ -1722,7 +1722,7 @@ def test_realtime_coding_continues_past_usage_estimates(mode_gateway, monkeypatc
     gateway, workflow = mode_gateway
     gateway._entry_router.llm = Decisions()
     gateway._autonomous_controller.config = AutonomousExecutionConfig(max_tool_calls=2, max_model_turns=2)
-    (gateway.root / "caller.py").write_text("from app import handler\n")
+    (gateway.root / "caller.py").write_bytes(b"from app import handler\n")
     test_path = "test_app.py"
     (gateway.root / test_path).write_text(
         "from pathlib import Path\n\ndef test_result():\n"
@@ -2076,9 +2076,9 @@ def test_realtime_recovery_keeps_working_past_the_old_cutoffs(mode_gateway, monk
     now = started
     monkeypatch.setattr(supervisor, "clock", lambda: now)
     monkeypatch.setattr(supervisor.config, "default_task_deadline_seconds", 2)
-    (gateway.root / "app.py").write_text("\n".join(f"value_{i} = {i}" for i in range(1, 6)) + "\n")
-    (gateway.root / "dependency.py").write_text("expected = True\n")
-    (gateway.root / "caller.py").write_text("from dependency import expected\n")
+    (gateway.root / "app.py").write_text("\n".join(f"value_{i} = {i}" for i in range(1, 6)) + "\n", newline="\n")
+    (gateway.root / "dependency.py").write_bytes(b"expected = True\n")
+    (gateway.root / "caller.py").write_bytes(b"from dependency import expected\n")
     warnings = []
     milestones = []
     calls = []
@@ -2286,7 +2286,7 @@ def test_adaptive_coding_resumes_after_a_model_wait_failure(mode_gateway, monkey
     gateway._entry_router.llm = Decisions()
     from mana_agent.repository_evidence.tool_queue import ToolQueueStore
 
-    (gateway.root / "caller.py").write_text("from app import handler\n")
+    (gateway.root / "caller.py").write_bytes(b"from app import handler\n")
     actions = iter([
         ("read_file", {"path": "app.py"}),
         ("write_file", {"path": "app.py", "content": "fixed\n"}),
@@ -3815,7 +3815,7 @@ def test_debug_reads_a_known_file_after_a_repository_audit(mode_gateway, tool, a
 @pytest.mark.parametrize("mode", ["plan", "debug"])
 def test_repository_read_batch_saves_observations_for_the_next_decision(mode_gateway, mode):
     gateway, workflow = mode_gateway
-    (gateway.root / "test_app.py").write_text("assert handler()\n")
+    (gateway.root / "test_app.py").write_bytes(b"assert handler()\n")
     final = draft() if mode == "plan" else {
         "action": "diagnose", "reason": "Both files explain the issue", "root_cause": "Old handler value",
         "cause_evidence": ["evidence-1", "evidence-2"],
@@ -4491,7 +4491,7 @@ def test_coding_inspection_rereads_a_stale_source_changed_during_the_model_decis
         def decide_sync(self, messages, schema):
             payload = super().decide_sync(messages, schema)
             if len(self.inputs) == 2:
-                (gateway.root / "app.py").write_text("new value\n")
+                (gateway.root / "app.py").write_bytes(b"new value\n")
             return payload
 
     model = SourceChanges(
@@ -4517,7 +4517,7 @@ def test_coding_inspection_rereads_a_stale_source_changed_during_the_model_decis
 def test_coding_inspection_reads_only_the_selected_follow_up_range(mode_gateway):
     gateway, workflow = mode_gateway
     content = [f"line {i}\n" for i in range(1, 132)]
-    (gateway.root / "app.py").write_text("".join(content))
+    (gateway.root / "app.py").write_text("".join(content), newline="\n")
     model = Decisions(
         inspection("app.py"),
         inspection(None, evidence_call("tail", paths=["app.py"], start_line=121, end_line=129)),
@@ -5502,7 +5502,7 @@ def test_adaptive_coding_resumes_exact_action_or_receives_denial(
     gateway, workflow = mode_gateway
     gateway._entry_router.llm = Decisions()
     app = gateway.root / "app.py"
-    (gateway.root / "notes.txt").write_text("independent source\n")
+    (gateway.root / "notes.txt").write_bytes(b"independent source\n")
     subprocess.run(["git", "init", "--quiet"], cwd=gateway.root, check=True)
     subprocess.run(["git", "add", "app.py"], cwd=gateway.root, check=True)
     subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",

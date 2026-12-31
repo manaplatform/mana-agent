@@ -76,13 +76,22 @@ jobs:
           python -m pip install --upgrade pip packaging
           python -m pip install ".[dev]" build twine
 
+      - name: Install Windows test runner
+        if: runner.os == 'Windows'
+        run: python -m pip install "pytest-xdist>=3.6,<4"
+
       - name: Native dependency audit
         run: |
           python -m pip check
           python scripts/audit_native_dependencies.py --extras dev
 
       - name: Test
+        if: runner.os != 'Windows'
         run: python -m pytest -q
+
+      - name: Test (Windows)
+        if: runner.os == 'Windows'
+        run: python -m pytest -v -n 4 --dist worksteal --tb=short --durations=20
 
       - name: Test optional repository intelligence
         run: |

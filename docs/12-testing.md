@@ -51,6 +51,29 @@ in-place write workflow); do not rely on a nonexistent `mana_agent.coding.worksp
 module or omit the repository path. This preserves the workspace isolation
 contract while keeping fixtures aligned with the production model.
 
+## Windows source receipt fixtures and CI timeout
+
+In [Windows CI run 52963379004, attempt 1](https://github.com/manaplatform/mana-agent/actions/runs/52963379004/job/163981446586),
+the serial pytest step reached 32% before GitHub cancelled the job at its
+90-minute limit. The completed progress lines showed failures but the job ended
+before pytest printed the failure summary. Matching the failure positions to
+test collection identified source reuse, ToolRunner replay, and Gateway
+fixtures that expected LF receipts from `Path.write_text()` files. On Windows
+that call writes CRLF by default. Source receipts preserve those bytes so
+retained ranges can be validated and reused.
+
+The affected fixtures write LF explicitly and keep their exact text assertions.
+The [source coverage cases](../tests/coding/test_source_coverage.py) still
+exercise both LF and CRLF, including overlapping reads and byte counts. Windows
+CI runs the full suite with four pytest-xdist workers and reports test names
+and results as tests finish. The job retains its 90-minute limit. The cancelled
+log cannot establish the causes of every failure or show full-suite coverage.
+
+**Do not reintroduce** implicit platform newlines in fixtures that assert exact
+receipt text or byte offsets, or normalize receipt bytes to satisfy an LF
+fixture. On Windows Python 3.12, install `pytest-xdist>=3.6,<4` and run
+`python -m pytest -v -n 4 --dist worksteal --tb=short --durations=20`.
+
 ## Async tests and dispatcher path handling
 
 The approval/TUI regression tests keep async coverage independent of an optional

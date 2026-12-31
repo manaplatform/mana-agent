@@ -43,7 +43,7 @@ def test_full_read_then_contained_range_reuses_without_progress_credit(supervise
     from mana_agent.repository_evidence import observations
 
     root, _, _, child = supervised_tools
-    (root / "app.py").write_text("".join(f"line {n}\n" for n in range(1, 12)))
+    (root / "app.py").write_text("".join(f"line {n}\n" for n in range(1, 12)), newline="\n")
     loads = []
     original = observations._source_bytes
 
@@ -93,7 +93,7 @@ def test_partial_overlap_reads_only_missing_lines(supervised_tools, monkeypatch,
 
 def test_adjacent_ranges_merge_into_contiguous_coverage(supervised_tools):
     root, _, _, child = supervised_tools
-    (root / "app.py").write_text("a\nb\nc\nd\n")
+    (root / "app.py").write_bytes(b"a\nb\nc\nd\n")
     with activity_scope(child):
         dispatcher = _dispatcher(root, child)
         dispatcher.dispatch("read_file", {"path": "app.py", "start_line": 1, "end_line": 2}, call_id="left")
@@ -122,7 +122,7 @@ def test_read_file_then_read_symbol_reuses_body(supervised_tools, monkeypatch):
 
 def test_read_symbol_then_read_file_reuses_source(supervised_tools):
     root, _, _, child = supervised_tools
-    (root / "app.py").write_text("def existing_function():\n    return 1\n")
+    (root / "app.py").write_bytes(b"def existing_function():\n    return 1\n")
     with activity_scope(child):
         dispatcher = _dispatcher(root, child)
         symbol = dispatcher.dispatch("read_symbol", {"path": "app.py", "query": "existing_function"}, call_id="symbol")
@@ -134,7 +134,7 @@ def test_read_symbol_then_read_file_reuses_source(supervised_tools):
 
 def test_single_read_satisfies_batch_read(supervised_tools):
     root, _, _, child = supervised_tools
-    (root / "app.py").write_text("value = 1\n")
+    (root / "app.py").write_bytes(b"value = 1\n")
     with activity_scope(child):
         dispatcher = _dispatcher(root, child)
         dispatcher.dispatch("read_file", {"path": "app.py"}, call_id="one")
@@ -145,7 +145,7 @@ def test_single_read_satisfies_batch_read(supervised_tools):
 
 def test_investigation_then_direct_read_reuses_coverage(supervised_tools):
     root, _, _, child = supervised_tools
-    (root / "app.py").write_text("ready = True\n")
+    (root / "app.py").write_bytes(b"ready = True\n")
     child = replace(child, repository_id="repo")
     with activity_scope(child):
         dispatcher = _dispatcher(root, child)
@@ -184,7 +184,7 @@ def test_investigation_then_direct_read_reuses_coverage(supervised_tools):
 
 def test_cached_source_does_not_require_artifact_recovery(supervised_tools):
     root, _, _, child = supervised_tools
-    (root / "app.py").write_text("alpha\nbeta\ngamma\n")
+    (root / "app.py").write_bytes(b"alpha\nbeta\ngamma\n")
     child = replace(child, repository_id="repo")
     with activity_scope(child):
         dispatcher = _dispatcher(root, child)
@@ -258,7 +258,7 @@ def test_four_agents_coalesce_identical_source_reads(supervised_tools, monkeypat
     from mana_agent.repository_evidence import observations
 
     root, supervisor, parent, child = supervised_tools
-    (root / "app.py").write_text("shared = 1\n")
+    (root / "app.py").write_bytes(b"shared = 1\n")
     loads = []
     original = observations._source_bytes
     barrier = threading.Barrier(4)
@@ -364,11 +364,11 @@ def test_equivalent_inflight_read_is_not_replayed_after_invalidation(tmp_path, m
 def test_external_modification_invalidates_reuse(supervised_tools):
     root, _, _, child = supervised_tools
     source = root / "app.py"
-    source.write_text("before\n")
+    source.write_bytes(b"before\n")
     with activity_scope(child):
         dispatcher = _dispatcher(root, child)
         first = dispatcher.dispatch("read_file", {"path": "app.py"}, call_id="before")
-        source.write_text("after\n")
+        source.write_bytes(b"after\n")
         second = dispatcher.dispatch("read_file", {"path": "app.py"}, call_id="after")
     assert first["content"] == "before\n"
     assert second["content"] == "after\n" and not second.get("reused")
@@ -559,10 +559,10 @@ def test_git_history_and_diff_do_not_satisfy_working_tree_reads(supervised_tools
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True, capture_output=True)
     source = root / "app.py"
-    source.write_text("committed\n")
+    source.write_bytes(b"committed\n")
     subprocess.run(["git", "add", "app.py"], cwd=root, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=root, check=True, capture_output=True)
-    source.write_text("working\n")
+    source.write_bytes(b"working\n")
     history = git_tools.show(repo_path=root, revision="HEAD:app.py")
     diff = git_tools.diff(repo_path=root, path="app.py")
     with activity_scope(child):
@@ -584,7 +584,7 @@ def test_git_history_and_diff_do_not_satisfy_working_tree_reads(supervised_tools
 
 def test_broadcast_coverage_delta_is_discoverable_without_file_content(supervised_tools):
     root, _, parent, child = supervised_tools
-    (root / "app.py").write_text("shared = 1\n")
+    (root / "app.py").write_bytes(b"shared = 1\n")
     with activity_scope(child):
         dispatcher = _dispatcher(root, child)
         first = dispatcher.dispatch("read_file", {"path": "app.py"}, call_id="producer")

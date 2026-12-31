@@ -143,7 +143,7 @@ def supervised_tools(tmp_path, monkeypatch):
     monkeypatch.setenv("MANA_HOME", str(tmp_path / "mana"))
     root = tmp_path / "repo"
     root.mkdir()
-    (root / "app.py").write_text("original\n", encoding="utf-8")
+    (root / "app.py").write_bytes(b"original\n")
     registry = AgentRegistry()
     owner = registry.find_by_role(AgentRole.CODING)
     supervisor = ExecutionSupervisor(ExecutionSupervisorConfig(
@@ -383,7 +383,7 @@ def test_native_restart_restores_settled_read_and_requeues_unstarted_read(
     owner = old.execution_registry.find_by_role(AgentRole.CODING)
     board.create_task(task_id=parent.task_id, title="Mission", owner_agent_id=owner.agent_id)
     board.create_child_task(parent.task_id, task_id=old.task_id, title="Read sources", owner_agent_id=owner.agent_id)
-    (root / "pending.py").write_text("pending source\n")
+    (root / "pending.py").write_bytes(b"pending source\n")
     hub = hub_for(root, db=board.store.db)
     old = replace(old, taskboard=board, repository_id=board.store.repository_id, broadcast_hub=hub)
     calls = [
@@ -487,7 +487,7 @@ def test_finalize_streamed_read_executes_once_before_provider_turn_settles(super
         with activity_scope(child):
             dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=root, task_id=child.task_id)
             dispatcher.native_tool_workers = workers
-            (root / "other.py").write_text("other\n")
+            (root / "other.py").write_bytes(b"other\n")
             read = NativeStreamRead(dispatcher, {"read_file", "edit_file"}, threading.Event(), limit=3)
             read.admit(ToolCall(id="first", name="read_file", args={"path": "app.py"}))
             read.admit(ToolCall(id="second", name="read_file", args={"path": "other.py"}))
@@ -517,7 +517,7 @@ def test_admitted_realtime_reads_reuse_current_overlap_and_reject_changed_source
 
     root, _, _, child = supervised_tools
     source = root / "app.py"
-    source.write_text("one\ntwo\nthree\nfour\n")
+    source.write_bytes(b"one\ntwo\nthree\nfour\n")
     loads = []
     read_bytes = observations._source_bytes
 
@@ -532,7 +532,7 @@ def test_admitted_realtime_reads_reuse_current_overlap_and_reject_changed_source
         first = dispatcher.dispatch("read_file", {"path": "app.py", "start_line": 1, "end_line": 2}, call_id="first")
         second = dispatcher.dispatch("read_file", {"path": "app.py", "start_line": 2, "end_line": 3}, call_id="overlap")
         cached = dispatcher.dispatch("read_file", {"path": "app.py", "start_line": 2, "end_line": 2}, call_id="covered")
-        source.write_text("one\nTWO\nthree\nfour\n")
+        source.write_bytes(b"one\nTWO\nthree\nfour\n")
         current = dispatcher.dispatch("read_file", {"path": "app.py", "start_line": 2, "end_line": 3}, call_id="changed")
     assert first["content"] == "one\ntwo\n"
     assert second["content"] == "two\nthree\n" and second["reused_source_lines"] == second["new_source_lines"] == 1
@@ -1120,7 +1120,7 @@ def test_evidence_activity_uses_returned_ranges_and_omits_private_text(tmp_path,
 def test_codex_hosted_reads_keep_their_activity_contract(tmp_path, monkeypatch):
     import mana_agent.coding.live_events as live
 
-    (tmp_path / "app.py").write_text("value = 1\n")
+    (tmp_path / "app.py").write_bytes(b"value = 1\n")
     events = []
     monkeypatch.setattr(live, "publish_coding_event", events.append)
     dispatcher = ToolExecutionDispatcher.for_coding_task(repo_root=tmp_path, task_id="codex-read")

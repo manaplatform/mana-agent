@@ -6,6 +6,13 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 1.0.0b1, Desktop 0.5.1-beta.1
 
+- 2026-12-31 — Windows Python CI. Write explicit LF in fixtures that assert
+  exact source receipt text and keep the separate LF and CRLF byte-range cases.
+  Run the full Windows suite across four workers and log each test result as it
+  completes. Verify with
+  `python -m pytest -v -n 4 --dist worksteal --tb=short --durations=20`.
+  [Windows regression](docs/12-testing.md#windows-source-receipt-fixtures-and-ci-timeout).
+
 - 2026-12-31 — Release. Report the product versions and GitHub prerelease
   flag when release channels disagree. Document how to recover a beta published
   as stable. Verification pending with
