@@ -19,7 +19,7 @@ Desktop has its own version number and uses it for upgrade selection. Prepare
 manifest versions and the changelog in a PR that passes CI.
 
 The unreleased manifests specify Core and standalone TUI `1.0.0b1`, and
-Desktop `1.0.0-beta.1`. Desktop and the standalone TUI bundle the same Core
+Desktop `0.5.1-beta.1`. Desktop and the standalone TUI bundle the same Core
 wheel.
 Review the candidate's CI, native package results, and representative P0-E0
 evidence before publication. SWE-bench remains optional.
@@ -125,6 +125,21 @@ GitHub Actions keeps release artifacts for up to 30 days, subject to
 repository retention settings. If an original artifact has expired or been
 deleted after the inventory was frozen, recover the original bytes before
 continuing. A new build cannot stand in for previously published bytes.
+
+### A beta was published as a stable GitHub Release
+
+The [v2026.12.31 run](https://github.com/manaplatform/mana-agent/actions/runs/52962794519)
+stopped in Resolve before any artifacts were built. Core and TUI were `1.0.0b1`
+and Desktop was `0.5.1-beta.1`, while the publish event carried
+`prerelease=false`. Resolve now reports the manifest versions, the flag, and
+the setting to use when publishing.
+
+Publish a new GitHub Release on a fresh date tag for the intended beta commit
+with **This is a pre-release** selected. Editing the existing release leaves
+the original publish event in place for reruns. The release-channel regression
+case in `tests/test_publish_pypi_workflow.py` covers a stable event with beta
+manifests and a matching prerelease event. **Do not reintroduce** allowing
+manifest channels to disagree with each other or the publish event.
 
 ### A Desktop update conflicted with an existing PyPI release
 

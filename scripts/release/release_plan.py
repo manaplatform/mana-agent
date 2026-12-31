@@ -74,8 +74,18 @@ def validate_versions(plan: dict) -> None:
         raise ValueError("Use canonical X.Y.Z or X.Y.ZbN for Core and X.Y.Z or X.Y.Z-beta.N for Desktop")
     if plan["tui_version"] != plan["core_version"]:
         raise ValueError("TUI and Core versions disagree")
-    if any((match[4] is not None) != plan["prerelease"] for match in (core_match, desktop_match)):
-        raise ValueError("Both product version channels must match the GitHub prerelease flag")
+    core_beta = core_match[4] is not None
+    desktop_beta = desktop_match[4] is not None
+    versions = f"Core/TUI {plan['core_version']} and Desktop {plan['desktop_version']}"
+    if core_beta != desktop_beta:
+        raise ValueError(f"{versions} use different release channels. Use either all beta or all stable versions.")
+    if core_beta != plan["prerelease"]:
+        setting = "Select" if core_beta else "Clear"
+        raise ValueError(
+            f"{versions} do not match the GitHub prerelease flag (prerelease={str(plan['prerelease']).lower()}). "
+            f"{setting} 'This is a pre-release' when publishing a new GitHub Release for this source. "
+            "Rerunning this workflow keeps the original release event."
+        )
 
 
 def resolve(identity: dict, root: Path = ROOT) -> dict:

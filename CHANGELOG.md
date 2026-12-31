@@ -4,7 +4,12 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
-### Core and standalone TUI 1.0.0b1, Desktop 1.0.0-beta.1
+### Core and standalone TUI 1.0.0b1, Desktop 0.5.1-beta.1
+
+- 2026-12-31 — Release. Report the product versions and GitHub prerelease
+  flag when release channels disagree. Document how to recover a beta published
+  as stable. Verification pending with
+  `python -m pytest -q tests/test_publish_pypi_workflow.py -k release_channel`.
 
 - 2026-12-31 — Desktop. Move activity without a matching chat message into the
   collapsed Session activity section of the Execution inspector. Keep turn

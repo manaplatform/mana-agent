@@ -348,7 +348,7 @@ def test_version_authority_uses_manifests_and_enforces_the_release_channel(tmp_p
         "version": "3.12.16", "release": "20261110", "sha256": dict.fromkeys(plan.TARGETS.values(), "c" * 64),
     })
     identity = release_identity(prerelease=True)
-    with pytest.raises(ValueError, match="prerelease flag"):
+    with pytest.raises(ValueError, match="Core/TUI 1.2.3b4 and Desktop 2.0.1 use different release channels"):
         plan.resolve(identity, tmp_path)
     version = "2.0.1-beta.3"
     plan.write_json(tmp_path / "apps/desktop/package.json", {"version": version})
@@ -357,7 +357,7 @@ def test_version_authority_uses_manifests_and_enforces_the_release_channel(tmp_p
     assert result["tag"] == identity["tag"]
     assert result["core_version"] == result["tui_version"] == "1.2.3b4"
     assert result["desktop_version"] == version
-    with pytest.raises(ValueError, match="prerelease flag"):
+    with pytest.raises(ValueError, match=r"prerelease=false.*Select 'This is a pre-release'"):
         plan.resolve(release_identity(), tmp_path)
     plan.write_json(lock, {"version": version, "packages": {"": {"version": "0.0.1"}}})
     with pytest.raises(ValueError, match="lockfile"):
