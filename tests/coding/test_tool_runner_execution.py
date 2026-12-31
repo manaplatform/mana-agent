@@ -1094,7 +1094,7 @@ def test_evidence_activity_uses_returned_ranges_and_omits_private_text(tmp_path,
     for call_id in ("read", "cached"):
         read = dispatcher.dispatch("read_file", selection, call_id=call_id)
         assert read["ok"], read
-        assert read["content"] == "first\n"
+        assert read["content"].encode() == first_line
         assert read["bytes_read"] == len(first_line) and read["truncated"]
 
     for call_id, query, regex in (("protected", "fixtureSecretToken", False),

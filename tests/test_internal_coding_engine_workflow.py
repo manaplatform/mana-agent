@@ -20,7 +20,6 @@ def test_native_reads_whole_files_and_returns_exact_bounded_ranges(tmp_path, new
     from mana_agent.coding.programmatic import ToolExecutionDispatcher
 
     small = "".join(f"setting_{line:04d} = 'default value for the module'\n" for line in range(400))
-    large = small * 20
     source_bytes = small.replace("\n", newline).encode("utf-8")
     (tmp_path / "settings.py").write_bytes(source_bytes)
     (tmp_path / "big.py").write_bytes(source_bytes * 20)
@@ -33,13 +32,13 @@ def test_native_reads_whole_files_and_returns_exact_bounded_ranges(tmp_path, new
     complete = read("settings.py")
     assert complete["complete"] and not complete["truncated"]
     assert (complete["start_line"], complete["end_line"], complete["total_lines"]) == (1, 400, 400)
-    assert complete["content"] == small
+    assert complete["content"].encode() == source_bytes
     assert complete["source_evidence"]["sha256"] == sha256(source_bytes).hexdigest()
 
     scoped = read("big.py", start_line=7900, end_line=7910)
     assert scoped["partial"] and not scoped["truncated"]
     assert (scoped["start_line"], scoped["end_line"], scoped["total_lines"]) == (7900, 7910, 8000)
-    assert scoped["content"] == "".join(large.splitlines(keepends=True)[7899:7910])
+    assert scoped["content"].encode() == b"".join((source_bytes * 20).splitlines(keepends=True)[7899:7910])
     chunk = read("big.py")
     assert chunk["truncated"] and chunk["partial"] and not chunk["complete"]
     assert len(chunk["content"].splitlines()) == chunk["end_line"]

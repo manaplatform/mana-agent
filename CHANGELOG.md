@@ -6,6 +6,14 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 1.0.0b1, Desktop 1.0.0-beta.1
 
+- 2026-12-31 — Source reuse and beta verification. Reuse same-attempt source
+  receipts in Supervisor-only execution under the live ToolRunner authority.
+  Cover exact LF and CRLF reads, use committed search rows with their effective
+  options, grant the Gateway fixture its required source path, and validate
+  publication fixtures against the checkout's release channel.
+  Verification command:
+  `PYTHONHASHSEED=0 venv/bin/python -m pytest -q -n 8 --dist loadfile --tb=line -o faulthandler_timeout=120`.
+
 - 2026-12-31 — Release metadata. Bump Core, standalone TUI, and Desktop to
   beta release `1.0.0b1` (PEP 440 for Core and TUI; `1.0.0-beta.1` in the
   Desktop SemVer manifests). Verification commands: none (not run).

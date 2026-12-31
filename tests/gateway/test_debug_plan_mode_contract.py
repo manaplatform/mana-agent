@@ -1283,7 +1283,7 @@ def test_adaptive_coding_reconciles_workspace_drift_before_dispatch(mode_gateway
                 assert not any(call.id == "drift-3" for message in messages for call in message.tool_calls)
             if index == 5:
                 latest_read = next(message for message in reversed(messages) if message.role == "tool")
-                assert json.loads(latest_read.content)["content"] == "external edit\n"
+                assert json.loads(latest_read.content)["content"].encode() == external_edit
             if index == 6:
                 rejection = next(message for message in reversed(messages) if message.role == "tool")
                 assert json.loads(rejection.content)["error_code"] == "CODING_RESULT_REJECTED"

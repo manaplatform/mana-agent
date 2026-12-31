@@ -773,7 +773,8 @@ def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(
             decision = main_review(proposal, "FINALIZE" if point == "completion" else "CONTINUE")
             if point == "mission":
                 decision["independent_assignments"] = [
-                    {"local_id": letter, "goal": f"Independently update {letter}.py", "files": [f"{letter}.py"],
+                    {"local_id": letter, "goal": f"Independently update {letter}.py",
+                     "files": [f"{letter}.py"] + (["fast.py"] if letter == "b" and not extension else []),
                      **({"after_observation_from": "a"} if automatic and letter == "b" else {})}
                     for letter in "abc"
                 ]

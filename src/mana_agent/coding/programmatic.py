@@ -828,6 +828,26 @@ class ToolExecutionDispatcher:
         if (registration is None or request.get("tool_identity") != registration.identity
                 or request.get("registration_revision") != registration.revision):
             return False
+        if authority.taskboard is None:
+            # An execution with only a Supervisor can reuse its own receipt
+            # within the same live operation authority.
+            from mana_agent.execution_supervisor.errors import StaleLeaseError
+            from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
+
+            operation = current_operation()
+            actor = authority.registry.agents.get(authority.actor_id)
+            if (not own or operation is None or operation.authority is not authority
+                    or request.get("requested_by_agent_id") != authority.actor_id
+                    or request.get("attempt_id") != activity.attempt_id
+                    or request.get("attempt_generation") != activity.attempt_generation
+                    or not self.is_tool_allowed(name)
+                    or actor is None or actor.allowed_tools and name not in actor.allowed_tools):
+                return False
+            try:
+                operation.validate_live()
+            except (StaleLeaseError, KeyError, ValueError, PermissionError, InterruptedError, TimeoutError):
+                return False
+            return True
         task = authority.taskboard.store.repository.get_task_or_none(request["task_id"])
         if task is None or not path_authorized(path, (task.coding_assignment or {}).get("allowed_scope")
                                               or task.investigation_scope):

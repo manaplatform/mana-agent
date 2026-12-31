@@ -81,8 +81,8 @@ def test_partial_overlap_reads_only_missing_lines(supervised_tools, monkeypatch,
         dispatcher = _dispatcher(root, child)
         first = dispatcher.dispatch("read_file", {"path": "app.py", "start_line": 1, "end_line": 3}, call_id="head")
         overlap = dispatcher.dispatch("read_file", {"path": "app.py", "start_line": 2, "end_line": 5}, call_id="tail")
-    assert first["content"] == "a\nb\nc\n"
-    assert overlap["content"] == "b\nc\nd\ne\n"
+    assert first["content"].encode() == line_ending.join((b"a", b"b", b"c", b""))
+    assert overlap["content"].encode() == raw[len(b"a" + line_ending):]
     assert overlap["reused_source_lines"] == 2
     assert overlap["new_source_lines"] == 2
     assert overlap["bytes_read"] == len(raw) - len(b"a" + line_ending)
@@ -481,7 +481,7 @@ def test_resume_restores_retained_ranges(supervised_tools, line_ending):
         resumed = _dispatcher(root, child)
         resumed.read_cache.remember_source(first)
         again = resumed.dispatch("read_file", {"path": "app.py", "start_line": 2, "end_line": 2}, call_id="resume")
-    assert again["content"] == "this\n" and again.get("reused")
+    assert again["content"].encode() == b"this" + line_ending and again.get("reused")
     assert again["bytes_read"] == len(b"this" + line_ending)
     assert again["file_size_bytes"] == len(raw)
     assert again["sha256"] == first["sha256"]

@@ -155,6 +155,19 @@ Do not treat a projected range as raw source when its byte count differs from
 the read receipt. Check coverage against the current revision and use the
 checkout bytes for source digests and budgets.
 
+## Supervisor-only source reuse
+
+A supervised Coding execution without a TaskBoard could read a file but hit
+an attribute error when restoring the same content through an artifact or a
+read-only shell inspection. Validate the retained receipt's actor, tool
+registration and attempt against the live ToolRunner operation. The TaskBoard
+continues to authorize reuse across assignments. The cached artifact and
+repeated shell tests in `tests/coding/test_source_coverage.py` cover the
+Supervisor-only path.
+
+**Do not reintroduce** a TaskBoard dependency for reuse within one live
+attempt. A sibling receipt still requires its TaskBoard grant.
+
 ## Verification
 
 User-owned:

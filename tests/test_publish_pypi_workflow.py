@@ -371,9 +371,18 @@ def test_release_tag_validation_rejects_invalid_calendar_or_collisions(modules, 
         plan.validate_identity(release_identity(tag=tag))
 
 
-def test_native_runtime_identity_rejects_a_different_wheel(modules):
+@pytest.fixture
+def checkout_release_identity(modules):
     plan, *_ = modules
-    release = plan.resolve(release_identity())
+    core_version = plan.project(ROOT)["version"]
+    channel = plan.CORE_VERSION.fullmatch(core_version)
+    assert channel, core_version
+    return release_identity(prerelease=channel[4] is not None)
+
+
+def test_native_runtime_identity_rejects_a_different_wheel(modules, checkout_release_identity):
+    plan, *_ = modules
+    release = plan.resolve(checkout_release_identity)
     runtime = {
         "source_commit": release["source_commit"], "core_version": release["core_version"],
         "release_id": release["release_id"], "tag": release["tag"],
@@ -446,9 +455,9 @@ def test_appimage_launcher_preserves_arguments_and_sandbox_policy(tmp_path):
 
 
 @pytest.fixture
-def transaction(tmp_path, modules):
+def transaction(tmp_path, modules, checkout_release_identity):
     plan, inventory, *_ = modules
-    manifest = plan.resolve(release_identity())
+    manifest = plan.resolve(checkout_release_identity)
     folder = tmp_path / "verified"
     dist = folder / "dist"
     dist.mkdir(parents=True)
@@ -549,12 +558,12 @@ def test_notes_update_preserves_maintainer_text_and_frozen_digest(modules):
         publisher.notes(failed + publisher.END, "failed", None, "See Actions")
 
 
-def test_inventory_rejects_missing_target_and_wrong_release(transaction, modules, monkeypatch):
+def test_inventory_rejects_missing_target_and_wrong_release(transaction, modules, monkeypatch, checkout_release_identity):
     manifest, folder = transaction
     _, inventory, publisher, _ = modules
     monkeypatch.setattr(publisher, "attest", lambda *args: pytest.fail("Wrong identity reached proof verification"))
     with pytest.raises(ValueError, match="different release"):
-        publisher.verified_inventory(release_identity(release_id=99), "123", folder, folder / inventory.BUNDLE)
+        publisher.verified_inventory({**checkout_release_identity, "release_id": 99}, "123", folder, folder / inventory.BUNDLE)
     manifest["files"].pop("desktop-update-linux-arm64.json")
     with pytest.raises(ValueError, match="expected release inventory"):
         inventory.validate_manifest(manifest)

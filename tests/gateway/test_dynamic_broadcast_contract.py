@@ -11,6 +11,7 @@ from mana_agent.coding.runtime_observations import result_artifact_ranges
 from mana_agent.config.agent_broadcast import AgentBroadcastConfig
 from mana_agent.multi_agent.registry.agent_registry import AgentRegistry
 from mana_agent.multi_agent.runtime.coding_pool import CodingPool
+from mana_agent.tools.repository_search import effective_text_search_options
 
 
 def test_new_assignment_joins_a_running_pool():
@@ -78,10 +79,11 @@ def test_preselected_snapshot_can_start_while_the_scoped_writer_is_active():
     [
         ({}, True),
         ({"query": "different"}, False),
-        ({"paths": ["src/config.py"]}, False),
+        ({"path": "src/config.py"}, False),
         ({"outcome": "no_matches"}, False),
         ({"partial": True}, False),
         ({"fields": ["exit_code"]}, False),
+        ({"search_options": effective_text_search_options("repo_search", {"case_sensitive": False})}, False),
     ],
 )
 def test_precise_search_dependency_requires_the_committed_result(changes, matches):
@@ -90,13 +92,15 @@ def test_precise_search_dependency_requires_the_committed_result(changes, matche
         "path": "src/auth.py", "query": "validate_session", "outcome": "matches",
         "required_fields": ["matches"],
     })
-    selector = {
-        "kind": "source", "paths": ["src/auth.py"], "query": "validate_session",
+    row = {
+        "path": "src/auth.py", "scope": ["src/auth.py"], "query": "validate_session",
         "outcome": "matches", "fields": ["matches"], "partial": False,
+        "search_options": effective_text_search_options("repo_search", {}),
     }
+    selector = {"kind": "source", "rows": [row | changes]}
     request = {"tool_name": "repo_search"}
     result = {"operation_id": "search-auth", "status": "success"}
-    assert requirement.matches({"job_id": "search"}, request, result, {"selector": selector | changes}) is matches
+    assert requirement.matches({"job_id": "search"}, request, result, {"selector": selector}) is matches
     assert not requirement.matches({"job_id": "list"}, {"tool_name": "list_files"}, result, {"selector": selector})
 
 
