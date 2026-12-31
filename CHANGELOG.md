@@ -6,6 +6,13 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-31 — Realtime Broadcast evidence. Validate batch fields against
+  the delivered row, combine compatible source intervals, and restore missing
+  ranges during native resume. Reuse exhaustive empty directory searches and
+  preserve verified byte offsets for partial reads.
+  User verification is `python -m pytest -q tests/gateway/test_dynamic_broadcast_contract.py tests/coding/test_tool_runner_execution.py tests/coding/test_source_coverage.py`.
+  [Evidence acceptance](docs/regressions/realtime-broadcast-traceability.md#evidence-completion-after-b69da8f3).
+
 - 2026-12-31 — Realtime Broadcast. Match typed sibling dependencies against
   individual source rows and search subqueries. Restore focused source at
   native Coding decision boundaries, share current physical reads across

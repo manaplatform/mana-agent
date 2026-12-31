@@ -164,11 +164,21 @@ def assert_tool_runner(tool_name: str = "") -> None:
 
 
 def _public_value(value: Any, protected: tuple[str, ...]) -> Any:
-    from mana_agent.utils.redaction import redact_secrets
+    from mana_agent.utils.redaction import REDACTED, _is_sensitive_key
     if isinstance(value, dict):
-        return {str(k): _public_value(v, protected) for k, v in redact_secrets(value).items()
-                if str(k).lower() not in {"environment", "env", "lease_token", "protected_context", "prompt", "messages"}}
-    if isinstance(value, (list, tuple)):
+        public = {str(k): _public_value(REDACTED if _is_sensitive_key(k) and v not in (None, "") else v, protected)
+                  for k, v in value.items()
+                  if str(k).lower() not in {"environment", "env", "lease_token", "protected_context", "prompt", "messages"}}
+        if isinstance(value.get("source_evidence"), dict) and isinstance(content := value.get("content"), str):
+            # Only restore CRLF when it is the sole difference after redaction.
+            # Escaped CRLF is safe in the serialized result artifact.
+            if content.replace("\r\n", "\n") == public.get("content"):
+                public["content"] = content
+            elif content != public.get("content"):
+                public.pop("bytes_read", None)
+                public.pop("byte_range", None)
+        return public
+    if isinstance(value, (list, tuple, set, frozenset)):
         return [_public_value(item, protected) for item in value]
     return safe_text(value, None, protected=protected) if isinstance(value, str) else value
 
@@ -256,6 +266,7 @@ class RunningOperation:
         self.offsets: dict[str, int] = {}
         self.references: dict[str, list[dict[str, Any]]] = {}
         self.source_snapshots = {}
+        self.revalidated_source_ranges = {}
         self.retained_bytes = 0
         self.omitted_bytes = 0
         self.trace_complete = True
@@ -852,6 +863,7 @@ class ToolRunnerAgent:
         fragments, spans, complete = result_artifact_ranges(result)
         registration = self.authority.registrations[request.tool_name]
         if (not sharing.get("source_versions") or result["status"] != "success" or not complete
+                or sharing.get("selector", {}).get("partial")
                 or origin["workspace_root"] != request.workspace_root
                 or origin["tool_identity"] != request.tool_identity
                 or origin["registration_revision"] != request.registration_revision
@@ -869,7 +881,9 @@ class ToolRunnerAgent:
             raw = json.loads(body) if body is not None else None
             if not self.producer_observation_is_current(origin):
                 return unavailable
-            if (not isinstance(raw, dict) or not raw.get("ok") or raw.get("truncated")
+            if (not isinstance(raw, dict) or not raw.get("ok") or raw.get("truncated") or raw.get("model_context_truncated")
+                    or (registration.name == "repo_search" and raw.get("search_status") == "no_matches"
+                        and "@scope" in sharing["source_versions"] and raw.get("exhaustive") is not True)
                     or not versions_are_current(Path(request.workspace_root),
                                                 self.authority.registrations[request.tool_name], sharing,
                                                 repository_root=self.authority.workspace.repository_path)):
@@ -877,6 +891,13 @@ class ToolRunnerAgent:
             self.validate_observation_recipient({**origin, "tool_name": request.tool_name}, request.arguments)
         except (OSError, ValueError):
             return None
+        from mana_agent.repository_evidence.observations import exact_source_rows
+
+        operation = current_operation()
+        if operation is not None and operation.request == request:
+            for row in exact_source_rows(request.tool_name, raw):
+                stamp = row["source_evidence"]
+                operation.revalidated_source_ranges[stamp["path"]] = (tuple(row["source_revision"]), stamp["sha256"])
         retained = store.is_retained_read_join(request)
         return {**raw, "reused": True, "cache_hit": True, "joined_inflight": not retained,
                 "retained_read_reuse": retained, "executed": 0}
@@ -1360,7 +1381,11 @@ class ToolRunnerAgent:
             with context.publication() if context else nullcontext():
                 published = queue_store.finish_operation(operation_key, result, broadcast_hub=broadcast_hub, sharing=sharing)
             if published is not None and published.event_type == "tool.settled":
+                from mana_agent.repository_evidence.observations import remember_settled_snapshots
                 from mana_agent.services.activity_context import emit_activity
+
+                if status == "success" and sharing and sharing.get("source_versions"):
+                    remember_settled_snapshots(operation)
 
                 emit_activity("tool.receipt_committed", title="Repository observation committed",
                               operation_id=request.operation_id, status=status,
@@ -1392,7 +1417,8 @@ class ToolRunnerAgent:
                             operation.source_snapshots[mutation.path] = SourceSnapshot(
                                 root, mutation.path, version.revision, version.content, version.sha256,
                             )
-                    ingest_operation(self.authority, result, snapshots=operation.source_snapshots)
+                    ingest_operation(self.authority, result, snapshots=operation.source_snapshots,
+                                     revalidated_ranges=operation.revalidated_source_ranges)
                 except (EvidenceConflict, FileEvidenceConflict, StaleEvidenceSource, OSError, ValueError, sqlite3.Error) as exc:
                     if isinstance(exc, StaleEvidenceSource) and request.tool_name == "retrieve_repository_evidence":
                         from mana_agent.tools.hybrid_retrieval import mark_stale

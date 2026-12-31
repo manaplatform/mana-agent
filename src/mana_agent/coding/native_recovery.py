@@ -8,7 +8,8 @@ from typing import Any
 
 from mana_agent.coding.programmatic import operation_fingerprint
 from mana_agent.coding.runtime_observations import (
-    read_result_fragments, result_artifact_ranges, source_receipt_reference, versions_are_current,
+    _compacted_source, observation_registration, read_result_fragments, result_artifact_ranges, source_gap_recovery,
+    source_receipt_reference, versions_are_current,
 )
 from mana_agent.execution_supervisor.models import ActionRequestState
 from mana_agent.llm.messages import ToolResultMessage
@@ -153,6 +154,7 @@ def restore_pending_tools(dispatcher, saved: dict, history: list) -> tuple[list,
     actions = {action.verification_state.get("operation_attempt_id"): action
                for action in activity.supervisor.store.actions_for_task(activity.task_id)}
     prepared = []
+    unavailable = {}
     with activity.publication():
         for provider_call in assistant.tool_calls:
             call_id = provider_call.id
@@ -164,14 +166,31 @@ def restore_pending_tools(dispatcher, saved: dict, history: list) -> tuple[list,
                     and args == provider_call.args and not provider_call.caller and len(pending) == 1):
                 prepared.append((provider_call, call, None, None))
                 continue
-            if (name != tool_key(provider_call.name) or not dispatcher.is_tool_allowed(name)):
-                raise PermissionError("The current assignment cannot recover the selected tool")
-            bound = runner.request(name, args, call_id=call_id, decision_id=call_id, invocation_mode=call["mode"])
-            policy = runner._validate_request(bound)
-            if (bound.tool_identity != call.get("tool_identity", "")
-                    or bound.registration_revision != call.get("registration_revision", "")):
-                raise PermissionError("The tool registration changed since the interrupted selection")
+            if name != tool_key(provider_call.name):
+                raise PermissionError("The checkpoint tool differs from the provider selection")
             row = _matching_operation(store, manifest, call_id, activity.attempt_generation)
+            try:
+                if not dispatcher.is_tool_allowed(name):
+                    raise PermissionError("The current assignment cannot recover the selected tool")
+                bound = runner.request(name, args, call_id=call_id, decision_id=call_id, invocation_mode=call["mode"])
+                policy = runner._validate_request(bound)
+                if (bound.tool_identity != call.get("tool_identity", "")
+                        or bound.registration_revision != call.get("registration_revision", "")):
+                    raise PermissionError("The tool registration changed since the interrupted selection")
+            except (PermissionError, ValueError):
+                # A settled read whose grant changed still needs a correlated
+                # provider reply, without exposing the retired result.
+                if name not in {"read_file", "read_symbol"} or row is None or row["status"] not in _TERMINAL_RESULTS:
+                    raise
+                binding = observation_registration(name, row["request"])
+                if (binding is None or binding.effect != "read_only" or binding.identity != call["tool_identity"]
+                        or call_id in actions):
+                    raise
+                unavailable[call_id] = {
+                    "code": "OBSERVATION_RESTORE_NOT_AUTHORIZED", "path": args.get("path"),
+                }
+                prepared.append((provider_call, call, None, row))
+                continue
             action = actions.get(call_id)
             if action is not None and not action_has_recoverable_result(
                 store, saved, action, task_id=activity.task_id, attempt_generation=activity.attempt_generation - 1,
@@ -199,7 +218,10 @@ def restore_pending_tools(dispatcher, saved: dict, history: list) -> tuple[list,
     replies, operations = [], []
     for provider_call, call, policy, row in prepared:
         call_id, name, args = provider_call.id, call["name"], call["arguments"]
-        if name == WAIT_FOR_SOURCE:
+        if call_id in unavailable:
+            result = {"ok": False, "executed": 0, "result_available": False,
+                      "error_code": unavailable[call_id]["code"], "unavailable": unavailable[call_id]}
+        elif name == WAIT_FOR_SOURCE:
             inbox = dispatcher.native_observation_inbox
             result = inbox.recover_wait(**args) if inbox is not None else None
             if result is None:
@@ -208,7 +230,7 @@ def restore_pending_tools(dispatcher, saved: dict, history: list) -> tuple[list,
         elif row and row["status"] in _TERMINAL_RESULTS:
             result = _restore_result(row, activity, runner.workspace_id, dispatcher.repo_root, policy.effect,
                                      registration=authority.registrations.get(name), repository_root=authority.workspace.repository_path,
-                                     selected_arguments=args)
+                                     selected_arguments=args, dispatcher=dispatcher)
         elif row and (row["status"] == "running" or row["status"] == "expired" and row.get("started_at")):
             result = {"ok": False, "error_code": "INTERRUPTED_READ",
                       "error": "The retired attempt started this read but left no settled result."}
@@ -231,7 +253,7 @@ def restore_pending_tools(dispatcher, saved: dict, history: list) -> tuple[list,
 
 
 def _restore_result(row: dict, activity, workspace_id: str, root: Path, effect: str, *,
-                    registration=None, repository_root=None, selected_arguments=None) -> dict[str, Any]:
+                    registration=None, repository_root=None, selected_arguments=None, dispatcher=None) -> dict[str, Any]:
     receipt = row["result"]
     fragments, spans, complete = result_artifact_ranges(receipt)
     result = None
@@ -248,29 +270,77 @@ def _restore_result(row: dict, activity, workspace_id: str, root: Path, effect: 
     unavailable = None
     if effect == "read_only":
         observation = row.get("observation") or {}
-        if registration is None or not versions_are_current(root, registration, observation, repository_root=repository_root):
+        request = row["request"]
+
+        def current():
+            if registration is None:
+                return False
+            if dispatcher is not None:
+                runner = dispatcher.runner
+                attempt = activity.supervisor.store.get_attempt(request["attempt_id"])
+                task = activity.supervisor.get_task(activity.task_id)
+                if (attempt is None or attempt.task_id != task.task_id or attempt.attempt_id not in task.attempt_ids
+                        or attempt.generation != request["attempt_generation"] or task.cancellation_status
+                        or request["requested_by_agent_id"] != runner.authority.actor_id
+                        or request["root_task_id"] != activity.root_task_id):
+                    return False
+                try:
+                    runner.validate_observation_recipient(request, selected_arguments or {}, source_content=False)
+                    runner.validate_source_projection_scope(request, observation)
+                except (OSError, ValueError):
+                    return False
+            return versions_are_current(root, registration, observation, repository_root=repository_root)
+
+        if not current():
+            unavailable = {"code": "OBSERVATION_RECEIPT_NOT_CURRENT"}
             result = None
         elif receipt["status"] == "success" and registration.observation_policy == "source":
+            if dispatcher is not None:
+                from mana_agent.multi_agent.agents.tool_runner_agent import _protected_text, _public_value
+
+                protected = _protected_text(dispatcher.runner.authority)
+                if isinstance(result, dict):
+                    result = _public_value(result, protected)
             if not isinstance(result, dict) and registration.name in {"read_file", "read_symbol"}:
-                from mana_agent.coding.runtime_observations import _compacted_source
+                from time import monotonic
 
                 selected = selected_arguments or {}
+                scope = {"session_id": activity.conversation_id, "repository_id": activity.repository_id,
+                         "workspace_id": workspace_id}
+                recover = (source_gap_recovery(dispatcher, request, receipt, scope,
+                                               deadline=monotonic() + 5, current=current)
+                           if dispatcher is not None and request["invocation_mode"] == "direct" else None)
+                unavailable = {"code": "OBSERVATION_SOURCE_PROOF_UNAVAILABLE", "path": selected.get("path")}
                 for source in observation.get("selector", {}).get("rows", ()):
                     if source.get("path") != selected.get("path") or not source.get("line_offsets"):
                         continue
                     first, last = source["range"]
-                    requested = (selected.get("start_line") or first, selected.get("end_line") or last)
+                    requested = (selected.get("start_line") or first, min(selected.get("end_line") or last, last))
                     if not first <= requested[0] <= requested[1] <= last:
                         continue
-                    result, unavailable = _compacted_source(source, requested, receipt, {
-                        "session_id": activity.conversation_id, "repository_id": activity.repository_id,
-                        "workspace_id": workspace_id,
-                    })
-                    if result is not None:
+                    result, reason = _compacted_source(source, requested, receipt, scope, recover)
+                    if result is None:
+                        unavailable = {**reason, "path": source["path"], "sha256": source["revision"]}
+                        continue
+                    if not current():
+                        result = None
+                        unavailable = {"code": "OBSERVATION_RECEIPT_NOT_CURRENT", "path": source["path"]}
                         break
-            if isinstance(result, dict):
+                    if dispatcher is not None:
+                        result = _public_value(result, protected)
+                        if len(result["content"].splitlines()) != requested[1] - requested[0] + 1:
+                            result = None
+                            unavailable = {"code": "OBSERVATION_SOURCE_PROOF_UNAVAILABLE", "path": source["path"],
+                                           "missing_line_ranges": [requested]}
+                            break
+                        dispatcher._remember_shared_source(
+                            result, tool_name=registration.name, publish=False,
+                            observation={"operation_id": receipt["operation_id"]}, producer_request=request,
+                        )
+                    break
+            if isinstance(result, dict) and (versions := observation.get("source_versions")):
                 result["consultation_evidence_ref"] = source_receipt_reference(
-                    row["request"]["attempt_generation"], receipt["operation_id"], observation["source_versions"],
+                    row["request"]["attempt_generation"], receipt["operation_id"], versions,
                 )
     if not isinstance(result, dict):
         result = {"ok": effect != "read_only" and receipt["status"] == "success",

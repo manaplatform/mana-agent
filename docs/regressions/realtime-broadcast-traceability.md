@@ -91,7 +91,7 @@ from the candidate source. Fixture descriptions indicate coverage to execute.
 macOS and Linux checks, matched timings, and the remaining R01–R30 evidence
 are pending. The CI observations above apply to the reviewed checkouts.
 
-## Baseline implementation notes
+## Baseline implementation notes at `b69da8f3`
 
 The current branch adds shared native tool workers and model permits,
 incremental batch child settlement, Broadcast commit-before-delivery,
@@ -169,6 +169,38 @@ consumer, ready to start and first edit in both native AUTO and DEBUG. Count
 pre-edit provider calls by role, physical reads, joins, retained hits and
 restored intervals. Record queue wait, model admission and provider response
 latency separately. Runtime and performance qualification remain open.
+
+## Evidence completion after `b69da8f3`
+
+The earlier sections describe historical checkouts. The changes below extend
+the existing ToolRunner, Broadcast inbox and native recovery paths. All focused
+commands and new acceptance scenarios are maintainer-owned and unexecuted.
+
+| Requirement | Production implementation | Remaining limit and required observation |
+| --- | --- | --- |
+| P0.1 Batch required fields | `ObservationRequirement.matching_rows`, `_source_selector_rows` and `_source_representation` bind fields to a delivered row or its envelope. Readiness uses the same selection as waits, admission and replay. | Legacy receipts require a usable retained body or source index. Check one wake for `a.py` content, no wake for unrelated `b.py` content, and rejection of a mismatched symbol. |
+| P0.2 Native resume | `native_recovery._restore_result` and the native inbox share `source_gap_recovery`. An indexed terminal receipt retains the provider call ID. Missing read operations use deterministic identities and check retired receipts before dispatch. | Recovery is bounded to eight missing intervals and an inline source budget. A previously started recovery with an unknown outcome stays unavailable. Interrupt a read of 1–200 with only 81–100 missing. Repeat after a second restart and after revoking access. |
+| P1.3 Combined intervals | `ObservationRequirement.matching_rows` groups compatible rows of a committed operation. `_compacted_source` checks overlaps and emits the contributing intervals. Retained reads also check for conflicts before reconstructing current text. | A typed dependency still binds its selected receipt. Verify 1–80 plus 81–160 supplies 50–120 without a source read, then vary the gap, overlapping text, symbols and revisions. |
+| P1.4 Negative directory search | `search_repository` records bounded lexical exhaustion. `scoped_namespace_versions` fingerprints the namespace. ToolQueue reuse rechecks the registration, arguments, exhaustion and current namespace. | Namespace versioning is bounded to 512 entries. Check identical empty reuse, then create, rename, edit or remove a matching file and change a search option or ignore file. |
+| P1.5 Byte boundaries | `_content_offsets`, `_compacted_source`, `source_byte_boundaries` and `_read_retained_gaps` retain separate character and byte positions. Current full snapshots and qualifying retained slices have their own reuse paths. | Altered encoded text or missing boundaries may require a bounded snapshot read. Verify UTF-8 and CRLF, actual I/O for restored 1–371 followed by 350–420, and zero I/O with a current full snapshot. |
+
+Run the focused checks from the repository root. These checks cover parts of
+the changed paths. Extend the offline fixtures for any scenario without a
+current assertion.
+
+```bash
+python -m pytest -q tests/gateway/test_dynamic_broadcast_contract.py
+python -m pytest -q tests/coding/test_tool_runner_execution.py -k 'native_restart_restores or exact_file_search_reuse or admitted_realtime_reads'
+python -m pytest -q tests/coding/test_source_coverage.py tests/coding/test_read_share.py
+python -m pytest -q -s tests/gateway/test_multidimensional_broadcast.py::test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle tests/evals/test_broadcast_comparison.py::test_measured_gateway
+```
+
+In both AUTO and DEBUG, hold a slow search, a Main advisory review and an
+unrelated provider response. Confirm the authorized consumer receives the fast
+result and an independent ready job starts before releasing any barrier.
+Record causal event IDs, physical reads and joins, missing intervals, provider
+calls before the first edit, result-to-consumer latency and time to first edit.
+Runtime and performance qualification remain open.
 
 ## Full runtime acceptance
 

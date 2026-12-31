@@ -19,6 +19,10 @@ from mana_agent.multi_agent.communication.broadcast import BroadcastScope, Subsc
 BATCH_SEARCH_TOOLS = frozenset({"repo_batch_search", "batch_search_files"})
 WAIT_FOR_SOURCE = "wait_for_sibling_source"
 INLINE_SOURCE_BYTES = 64_000
+_RESTORED_SOURCE_FIELDS = frozenset({
+    "ok", "path", "symbol", "source_view", "sha256", "content", "start_line", "end_line",
+    "source_evidence", "source_revision", "total_lines",
+})
 SOURCE_OBSERVATION_TOOLS = frozenset({
     "read_file", "repo_search", "read_symbol", "find_symbols", "navigate_symbol", "call_graph",
 })
@@ -86,22 +90,26 @@ def observation_input_versions(root: Path, registration, arguments: dict, *, rep
             if versions:
                 return versions
         if name in BATCH_SEARCH_TOOLS:
-            # Batch search is versionable only if all delegated queries have
-            # bounded literal file inputs. The individual child receipts can
-            # still represent independently admitted directory searches.
+            # A batch must bind every delegated query to explicit bounded inputs.
             patterns = arguments.get("patterns") or ()
             paths = [path for pattern in patterns for path in (pattern.get("paths") or ())]
             if not patterns or any(not pattern.get("paths") or pattern.get("repository_reason")
                                    for pattern in patterns):
                 return None
-            return selected_file_versions(root, list(dict.fromkeys(paths))) if len(paths) <= 64 else None
+            paths = list(dict.fromkeys(paths))
+            if not paths or len(paths) > 64 or "." in _normalized_paths(paths):
+                return None
+            return (selected_file_versions(root, paths) or scoped_namespace_versions(
+                root, paths, shallow=False, repository_root=repository_root,
+            ))
         paths = arguments.get("files") or arguments.get("paths")
         if isinstance(paths, list) and name in {"repo_batch_read", "batch_read_files"}:
             paths = [item.get("path") or item.get("file_path") if isinstance(item, dict) else item for item in paths]
         if policy == "evidence" and arguments.get("mode") == "exact_path" and not paths:
             paths = [arguments.get("query")]
         versions = selected_file_versions(root, paths) if isinstance(paths, list) and 0 < len(paths) <= 32 else None
-        if versions or not paths or name in {"read_file", "read_symbol", "repo_batch_read", "batch_read_files"}:
+        if (versions or not paths or name == "repo_search" and "." in _normalized_paths(paths)
+                or name in {"read_file", "read_symbol", "repo_batch_read", "batch_read_files"}):
             return versions
         return scoped_namespace_versions(root, paths, shallow=False, repository_root=repository_root)
     if policy == "git":
@@ -182,7 +190,7 @@ def scoped_namespace_versions(root: Path, paths, *, shallow, directories_only=Fa
             if target.resolve() != target or len(versions) >= 512:
                 return None
             stat = target.stat()
-            versions[path] = (stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+            versions[path] = (stat.st_dev, stat.st_ino, stat.st_mode, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
             if target.is_dir() and (not shallow or path == "."):
                 for entry in target.iterdir():
                     if len(pending) + len(versions) >= 512:
@@ -266,11 +274,14 @@ def _source_selector_rows(registration, body, sharing, *, serialized, raw_body):
             position = serialized.find(encoded) if serialized is not None else -1
             fields = {"query": selection.get("query"), "scope": scope, "source_view": "working_tree",
                       "outcome": "partial" if partial else status, "partial": partial,
-                      "subquery_index": index,
+                      "subquery_index": index, "fields": sorted(set(row) | {"query", "scope", "subquery_index"}),
                       "result_span": [position, position + len(encoded)] if position >= 0 else None}
-            if status == "no_matches" and not partial and all(path in versions for path in scope):
-                for path in scope:
-                    yield {**fields, "path": path, "revision": versions[path]}
+            if status == "no_matches" and not partial:
+                namespace = versions.get("@scope") if row.get("exhaustive") is True else None
+                if all(path in versions for path in scope) or namespace:
+                    for path in scope:
+                        yield {**fields, "path": path, "revision": versions.get(path) or namespace,
+                               **({"namespace_scope": scope} if namespace else {})}
             elif status == "matches":
                 hits = {}
                 for match in row.get("matches", ())[:128]:
@@ -311,6 +322,8 @@ def _source_selector_rows(registration, body, sharing, *, serialized, raw_body):
                 witness["range"] = [first, last]
                 if id(row) in exact and stamp is row["source_evidence"]:
                     original = originals.get((row.get("path"), first, last, stamp["sha256"]))
+                    witness["partial"] = False
+                    witness["fields"] = sorted(set(row) | _RESTORED_SOURCE_FIELDS)
                     witness.update(_content_offsets(row, serialized, original=original, limit=remaining_offsets))
                     remaining_offsets -= len(witness.get("line_offsets", ()))
             yield witness
@@ -335,15 +348,14 @@ def _content_offsets(row, serialized, *, original, limit):
     for line in lines[:min(4096, limit - 1)]:
         offsets.append(offsets[-1] + len(json.dumps(line, ensure_ascii=False)) - 2)
     indexed = {"line_offsets": offsets, "source_revision": row["source_revision"],
-               "total_lines": row.get("total_lines")}
-    byte_range = original.get("byte_range") if original else None
-    if isinstance(byte_range, (tuple, list)) and len(byte_range) == 2:
-        original_lines = original["content"].splitlines(keepends=True)
-        byte_offsets = [byte_range[0]]
-        for line in original_lines:
-            byte_offsets.append(byte_offsets[-1] + len(line.encode("utf-8")))
-        if len(byte_offsets) == len(lines) + 1 and byte_offsets[-1] == byte_range[-1]:
-            indexed["byte_offsets"] = byte_offsets[:len(offsets)]
+               "total_lines": row.get("total_lines"), "row_span": [row_start, row_start + len(serialized_row)]}
+    if original and original["content"] == content and original.get("source_revision") == row["source_revision"]:
+        from mana_agent.repository_evidence.observations import source_byte_boundaries
+
+        boundaries = source_byte_boundaries(original)
+        if boundaries:
+            first = original["start_line"]
+            indexed["byte_offsets"] = [boundaries[number] for number in range(first, first + len(offsets))]
     return indexed
 
 
@@ -369,13 +381,21 @@ def result_selector(registration, result, body, sharing, *, serialized=None, raw
     partial = bool(body.get("truncated") or body.get("model_context_truncated")
                    or body.get("retrieval_status") == "partial" or visible.get("complete_changes") is False)
     outcome = body.get("search_status") or body.get("retrieval_status") or result.status
-    if outcome == "no_matches" and kind == "source" and not rows:
-        partial = True
+    namespace = "@scope" in (sharing.get("source_versions") or {})
+    no_absence_proof = outcome == "no_matches" and (not rows or namespace and body.get("exhaustive") is not True)
+    if registration.name in BATCH_SEARCH_TOOLS:
+        no_absence_proof = namespace and any(
+            row.get("search_status") == "no_matches" and row.get("exhaustive") is not True
+            for row in body.get("results", ())
+        )
+        partial |= any(row.get("truncated") or row.get("model_context_truncated") for row in body.get("results", ()))
+    partial |= no_absence_proof
     return {
         "kind": kind, "outcome": "partial" if partial else outcome,
         "fields": sorted(fields), "paths": paths, "rows": rows,
         "scope": body.get("scope") or arguments.get("paths") or paths,
         "query": arguments.get("query"), "partial": partial,
+        **({"absence_unavailable": "no_exhaustive_versioned_scope"} if no_absence_proof else {}),
         "reused": bool(body.get("reused") or body.get("cache_hit")),
         "source_view": visible.get("git_view", "working_tree" if registration.repository else ""),
         "criteria": [visible[key] for key in ("criterion", "command_identity") if visible.get(key)],
@@ -530,7 +550,10 @@ def settlement_sharing(root, registration, result, body, arguments, source_befor
         return sharing
     outcome = body.get("retrieval_status") or body.get("search_status")
     if outcome:
-        return {"selector": {"outcome": "invalidated" if outcome == "stale" else outcome}}
+        selector = {"outcome": "invalidated" if outcome == "stale" else outcome}
+        if outcome == "no_matches" and registration.name == "repo_search":
+            selector.update(partial=True, absence_unavailable="no_current_bounded_namespace")
+        return {"selector": selector}
     return None
 
 
@@ -891,34 +914,106 @@ def selected_search_result(row, receipt, scope):
             "subquery_index": row["subquery_index"]}
 
 
+def _source_representation(requirement, row, receipt, scope, *, recover=None, previous=None):
+    """Apply the field predicate to one deliverable row or the authorized envelope."""
+    fields = set(requirement.required_fields)
+
+    def eligible(body):
+        return isinstance(body, dict) and fields <= body.keys()
+
+    if "subquery_index" in row:
+        body = selected_search_result(row, receipt, scope)
+        if eligible(body):
+            return body, None
+        if body is not None:
+            envelope = read_observation_result(receipt, scope)
+            if eligible(envelope):
+                return envelope, None
+        return None, {"code": "OBSERVATION_FIELDS_UNAVAILABLE", "required_fields": sorted(fields)}
+
+    needed = requirement.line_range or (tuple(row["range"]) if row.get("line_offsets") else None)
+    reason = None
+    if needed is not None and eligible(previous) and (
+        previous.get("path") == row["path"] and previous.get("sha256") == row["revision"]
+        and previous.get("symbol") == row.get("symbol")
+        and previous.get("source_view") == row["source_view"]
+        and (previous.get("start_line"), previous.get("end_line")) == needed
+        and isinstance(previous.get("content"), str)
+        and len(previous["content"].splitlines()) == needed[1] - needed[0] + 1
+    ):
+        return previous, None
+
+    if needed is not None and (row.get("line_offsets") or row.get("interval_rows")):
+        body, reason = _compacted_source(row, needed, receipt, scope,
+                                         recover if fields <= _RESTORED_SOURCE_FIELDS else None)
+        if eligible(body):
+            return body, None
+        if reason is not None:
+            return None, reason
+
+    if row.get("row_span") and not row.get("interval_rows") and needed == tuple(row.get("range", ())):
+        selected = read_observation_result(receipt, scope, row["row_span"])
+        if eligible(selected):
+            return selected, None
+
+    envelope = read_observation_result(receipt, scope)
+    if envelope is not None and "files" in envelope:
+        # Older receipts may have a source stamp without a line index. Prove
+        # the selected row from the retained public batch, including its range.
+        from mana_agent.repository_evidence.observations import exact_source_rows
+
+        for candidate in exact_source_rows(requirement.tool, envelope):
+            stamp = candidate["source_evidence"]
+            if (stamp.get("path") != row["path"] or stamp.get("symbol") != row.get("symbol")
+                    or stamp.get("sha256") != row["revision"]):
+                continue
+            first, last = stamp.get("start_line"), stamp.get("end_line")
+            if needed and (first is None or last is None or not first <= needed[0] <= needed[1] <= last):
+                continue
+            if eligible(candidate):
+                if not needed or (first, last) == needed:
+                    return candidate, None
+                from mana_agent.repository_evidence.observations import source_byte_boundaries
+
+                start, end = needed
+                text = "".join(candidate["content"].splitlines(keepends=True)[start - first:end - first + 1])
+                offsets = source_byte_boundaries(candidate)
+                bounded = {key: candidate[key] for key in _RESTORED_SOURCE_FIELDS if key in candidate}
+                if offsets:
+                    bounded.update(byte_range=[offsets[start], offsets[end + 1]],
+                                   bytes_read=offsets[end + 1] - offsets[start])
+                bounded.update(content=text, start_line=start, end_line=end,
+                               source_evidence={**stamp, "start_line": start, "end_line": end, "excerpt": text[:12000]})
+                if eligible(bounded):
+                    return bounded, None
+            if eligible(envelope):
+                return envelope, None
+        return None, {"code": "OBSERVATION_FIELDS_UNAVAILABLE", "required_fields": sorted(fields)}
+    if eligible(envelope) and (
+        not needed or "content" not in fields or (
+            envelope.get("path") == row["path"] and envelope.get("sha256") == row["revision"]
+            and (envelope.get("start_line"), envelope.get("end_line")) == needed
+        )
+    ):
+        return envelope, None
+    return None, {"code": "OBSERVATION_FIELDS_UNAVAILABLE", "required_fields": sorted(fields)}
+
+
 def source_delivery_possible(requirement, sharing, receipt, scope, *, can_read):
-    """Predict usable content without starting a tool or turning an artifact pointer into evidence."""
-    selected = sharing.get("selector", {})
+    """Predict usable content without dispatching source recovery."""
     if requirement.kind not in {"source", "evidence"}:
         return read_observation_result(receipt, scope) is not None
-    for row in requirement.matching_rows(receipt, selected):
-        if "subquery_index" in row:
-            body = selected_search_result(row, receipt, scope)
-            if body is not None and set(requirement.required_fields) <= body.keys():
-                return True
-            continue
-        needed = requirement.line_range or (tuple(row["range"]) if row.get("line_offsets") else None)
-        if needed is None:
-            body = read_observation_result(receipt, scope)
-            if body is not None and set(requirement.required_fields) <= body.keys():
-                return True
-            continue
-        body, reason = _compacted_source(row, needed, receipt, scope)
-        fields = {"ok", "path", "symbol", "source_view", "sha256", "content", "start_line", "end_line",
-                  "source_evidence", "source_revision", "total_lines"}
-        if (set(requirement.required_fields) <= fields
-                and (body is not None or reason["code"] == "OBSERVATION_RANGE_UNAVAILABLE"
-                     and can_read(row["path"]))):
+    for row in requirement.matching_rows(receipt, sharing.get("selector", {})):
+        body, reason = _source_representation(requirement, row, receipt, scope)
+        if body is not None or (
+            reason["code"] == "OBSERVATION_RANGE_UNAVAILABLE" and can_read(row["path"])
+            and set(requirement.required_fields) <= _RESTORED_SOURCE_FIELDS
+        ):
             return True
     return False
 
 
-def read_observation_source(row, needed, fragments, *, artifact_scope):
+def read_observation_source(row, needed, fragments, *, artifact_scope, deadline=None):
     """Recover complete retained lines and describe the exact uncovered intervals."""
     from mana_agent.coding.read_share import missing_intervals
 
@@ -927,7 +1022,7 @@ def read_observation_source(row, needed, fragments, *, artifact_scope):
     offsets = row.get("line_offsets", ())
     retained = {}
     available = []
-    deadline = monotonic() + 2
+    deadline = deadline if deadline is not None else monotonic() + 2
     fragment_spans = []
     for start, end, _, _ in fragments:
         if fragment_spans and fragment_spans[-1][1] == start:
@@ -955,25 +1050,187 @@ def read_observation_source(row, needed, fragments, *, artifact_scope):
 
 def _compacted_source(row, needed, receipt, artifact_scope, recover=None):
     fragments, _, _ = result_artifact_ranges(receipt)
-    lines, missing = read_observation_source(row, needed, fragments, artifact_scope=artifact_scope)
-    first, last = needed
-    if last - first >= 4096 or len(missing) > 8:
-        return None, {"code": "OBSERVATION_RESTORE_BUDGET", "missing_line_ranges": missing}
-    if missing and recover is not None:
-        room = INLINE_SOURCE_BYTES - sum(len(line.encode("utf-8")) for line in lines.values())
-        lines.update(recover(row, missing, room, lines))
     from mana_agent.coding.read_share import missing_intervals
 
-    if uncovered := missing_intervals(needed, [(number, number) for number in sorted(lines)]):
-        return None, {"code": "OBSERVATION_RANGE_UNAVAILABLE", "missing_line_ranges": uncovered}
-    source = "".join(lines[number] for number in range(first, last + 1))
-    if len(source.encode("utf-8")) > INLINE_SOURCE_BYTES:
+    first, last = needed
+    if last - first >= 4096:
         return None, {"code": "OBSERVATION_RESTORE_BUDGET", "missing_line_ranges": [needed]}
+    lines, byte_boundaries = {}, {}
+    witnesses = row.get("interval_rows") or (row,)
+    deadline = monotonic() + 2
+    for witness in witnesses:
+        if monotonic() >= deadline:
+            return None, {"code": "OBSERVATION_RESTORE_BUDGET", "missing_line_ranges": [needed]}
+        retained, _ = read_observation_source(witness, needed, fragments, artifact_scope=artifact_scope,
+                                              deadline=deadline)
+        for number, line in retained.items():
+            if number in lines and lines[number] != line:
+                return None, {"code": "OBSERVATION_CONFLICTING_SOURCE", "line": number}
+            lines[number] = line
+        for index, offset in enumerate(witness.get("byte_offsets", ())):
+            number = witness["range"][0] + index
+            if not first <= number <= last + 1:
+                continue
+            if number in byte_boundaries and byte_boundaries[number] != offset:
+                return None, {"code": "OBSERVATION_CONFLICTING_SOURCE", "line": number}
+            byte_boundaries[number] = offset
+    missing = missing_intervals(needed, [(number, number) for number in sorted(lines)])
+    if len(missing) > 8:
+        return None, {"code": "OBSERVATION_RESTORE_BUDGET", "missing_line_ranges": missing}
+    reason = "OBSERVATION_RANGE_UNAVAILABLE"
+    if missing and recover is not None:
+        room = INLINE_SOURCE_BYTES - sum(len(line.encode("utf-8")) for line in lines.values())
+        recovered, reason = recover(row, missing, room, lines, byte_boundaries)
+        lines.update(recovered)
+    if uncovered := missing_intervals(needed, [(number, number) for number in sorted(lines)]):
+        return None, {"code": reason, "missing_line_ranges": uncovered}
+    source = "".join(lines[number] for number in range(first, last + 1))
+    size = len(source.encode("utf-8"))
+    if size > INLINE_SOURCE_BYTES:
+        return None, {"code": "OBSERVATION_RESTORE_BUDGET", "missing_line_ranges": [needed]}
+    seekable = all(number in byte_boundaries and number + 1 in byte_boundaries
+                   and byte_boundaries[number + 1] - byte_boundaries[number] == len(lines[number].encode("utf-8"))
+                   for number in range(first, last + 1))
+    boundaries = ({"byte_range": [byte_boundaries[first], byte_boundaries[last + 1]], "bytes_read": size}
+                  if seekable else {})
+    provenance = ({"source_intervals": [witness["range"] for witness in witnesses]}
+                  if len(witnesses) > 1 else {})
     return {"ok": True, "path": row["path"], "symbol": row.get("symbol"), "source_view": row["source_view"],
             "source_revision": row.get("source_revision"), "total_lines": row.get("total_lines"),
             "sha256": row["revision"], "content": source, "start_line": first, "end_line": last,
             "source_evidence": {"path": row["path"], "sha256": row["revision"],
-                                "start_line": first, "end_line": last}}, None
+                                "start_line": first, "end_line": last}, **boundaries, **provenance}, None
+
+
+def source_gap_recovery(dispatcher, parent_request, parent_result, artifact_scope, *, deadline, current):
+    """Recover proven holes via normal ToolRunner admission and correlated receipts."""
+    from mana_agent.coding.programmatic import operation_fingerprint
+    from mana_agent.coding.read_share import merge_intervals
+    from mana_agent.coding.scheduler import dispatch_cancellation
+    from mana_agent.human_inbox.models import canonical_digest
+    from mana_agent.repository_evidence.observations import exact_source_rows, source_byte_boundaries
+    from mana_agent.repository_evidence.tool_queue import ToolQueueStore
+    from mana_agent.multi_agent.agents.tool_runner_agent import _protected_text, _public_value
+    from mana_agent.tool_runtime.providers import builtin_tools
+
+    runner = dispatcher.runner
+    authority = runner.authority
+    activity = authority.activity
+
+    def recover(row, intervals, room, retained, boundaries):
+        lines = {}
+        cancel = dispatch_cancellation()
+        if not dispatcher.is_tool_allowed("read_file") or not current():
+            return lines, "OBSERVATION_RESTORE_NOT_AUTHORIZED"
+        registration = authority.registrations.get("read_file")
+        if (registration is None or registration is not builtin_tools().resolve("read_file")
+                or not registration.repository
+                or registration.effect != "read_only"):
+            return lines, "OBSERVATION_RESTORE_NOT_AUTHORIZED"
+        path, digest = row["path"], row["revision"]
+        operation_id = parent_result["operation_id"]
+        protected = _protected_text(authority)
+        store = ToolQueueStore(authority.taskboard.store.db)
+        for first, last in merge_intervals([(number, number) for number in retained]):
+            content = "".join(retained[number] for number in range(first, last + 1))
+            left, right = boundaries.get(first), boundaries.get(last + 1)
+            size = len(content.encode("utf-8"))
+            offsets = ({"byte_range": [left, right], "bytes_read": size}
+                       if left is not None and right is not None and right - left == size else {})
+            fragment = _public_value({
+                "content": content, "source_revision": row["source_revision"], "total_lines": row["total_lines"],
+                "source_evidence": {"path": path, "sha256": digest, "start_line": first, "end_line": last},
+                **offsets,
+            }, protected)
+            dispatcher._remember_shared_source(fragment, tool_name="read_file", publish=False,
+                                               observation={"operation_id": operation_id},
+                                               producer_request=parent_request)
+
+        for first, last in intervals:
+            remaining = deadline - monotonic()
+            if authority.cancel() or cancel is not None and cancel.is_set():
+                return lines, "OBSERVATION_RESTORE_CANCELLED"
+            left, right = boundaries.get(first), boundaries.get(last + 1)
+            if remaining <= 0 or room <= 0 or left is not None and right is not None and right - left > room:
+                return lines, "OBSERVATION_RESTORE_BUDGET"
+            if not current():
+                return lines, "OBSERVATION_RESTORE_NOT_AUTHORIZED"
+            arguments = {"path": path, "start_line": first, "end_line": last}
+            call_id = "restore:" + canonical_digest([parent_request["task_id"], operation_id, digest, arguments])
+            bound = runner.request("read_file", arguments, call_id=call_id, decision_id=call_id,
+                                   timeout_seconds=remaining, invocation_mode="direct")
+            try:
+                runner._validate_request(bound)
+            except (OSError, ValueError):
+                return lines, "OBSERVATION_RESTORE_NOT_AUTHORIZED"
+
+            prior = store.recovery_operation(
+                activity.task_id, call_id, first_generation=1, current_generation=activity.attempt_generation + 1,
+            )
+            if prior:
+                origin = prior["request"]
+                sharing = prior.get("observation") or {}
+                attempt = activity.supervisor.store.get_attempt(origin["attempt_id"])
+                if (prior.get("operation_fingerprint") != operation_fingerprint("read_file", arguments)
+                        or origin["workspace_root"] != bound.workspace_root
+                        or origin["tool_identity"] != bound.tool_identity
+                        or origin["registration_revision"] != bound.registration_revision
+                        or origin["requested_by_agent_id"] != authority.actor_id
+                        or origin["root_task_id"] != activity.root_task_id
+                        or attempt is None or attempt.task_id != activity.task_id
+                        or attempt.generation != origin["attempt_generation"]):
+                    return lines, "OBSERVATION_RESTORE_NOT_AUTHORIZED"
+                if prior["status"] in {"ready", "claimed", "expired"} and not prior.get("started_at") and (
+                    origin["attempt_generation"] < activity.attempt_generation
+                ):
+                    if prior["status"] != "expired":
+                        with activity.publication():
+                            store.expire_unstarted_operation(prior, current_generation=activity.attempt_generation,
+                                                             broadcast_hub=activity.broadcast_hub)
+                    prior = None
+            if prior:
+                if prior["status"] != "success" or not versions_are_current(
+                    dispatcher.repo_root, registration, sharing, repository_root=authority.workspace.repository_path,
+                ):
+                    return lines, "OBSERVATION_RESTORE_RECEIPT_UNAVAILABLE"
+                restored = read_observation_result(prior["result"], artifact_scope)
+                if restored is None:
+                    for witness in sharing.get("selector", {}).get("rows", ()):
+                        if (witness.get("path") == path and witness.get("revision") == digest
+                                and witness.get("range") == [first, last] and witness.get("line_offsets")):
+                            restored, _ = _compacted_source(witness, (first, last), prior["result"], artifact_scope)
+                            break
+            else:
+                from mana_agent.services.activity_context import emit_activity
+
+                emit_activity("coding.observation_gap_recovery", title="Restoring retained source interval",
+                              operation_id=call_id, status="running",
+                              metadata={"parent_operation_id": operation_id, "line_range": [first, last]})
+                restored = dispatcher.dispatch("read_file", arguments, call_id=call_id, _timeout=remaining)
+            if not current():
+                return lines, "OBSERVATION_RESTORE_NOT_AUTHORIZED"
+            public = _public_value(restored or {}, protected)
+            source = next(iter(exact_source_rows("read_file", public)), None)
+            if (source is None or source["sha256"] != digest
+                    or tuple(source["source_revision"]) != tuple(row["source_revision"])
+                    or (source["start_line"], source["end_line"]) != (first, last)):
+                return lines, "OBSERVATION_RESTORE_RECEIPT_UNAVAILABLE"
+            content = source["content"]
+            room -= len(content.encode("utf-8"))
+            if room < 0:
+                return lines, "OBSERVATION_RESTORE_BUDGET"
+            offsets = source_byte_boundaries(source)
+            if any(number in boundaries and boundaries[number] != offset for number, offset in offsets.items()):
+                return lines, "OBSERVATION_CONFLICTING_SOURCE"
+            if not offsets:
+                # Redacted or normalized gap content has no seek proof.
+                for number in range(first, last + 2):
+                    boundaries.pop(number, None)
+            boundaries.update(offsets)
+            lines.update(zip(range(first, last + 1), content.splitlines(keepends=True)))
+        return lines, "OBSERVATION_RANGE_UNAVAILABLE"
+
+    return recover
 
 
 class NativeObservationInbox:
@@ -1348,8 +1605,7 @@ class NativeObservationInbox:
                                               allow_restore=allow_restore, replay=replay):
                 return {**base, **_public_value(exact, self.protected),
                         "observation_requirement": requirement.model_dump(mode="json")}
-            if (requirement.line_range or request["tool_name"] in BATCH_SEARCH_TOOLS | {"repo_search"}):
-                return None
+            return None
         if not spans:
             return self._status(event, request, result, validated=True, reason="missing_result_reference")
         if page is None and (not complete or total_bytes > INLINE_SOURCE_BYTES):
@@ -1414,64 +1670,39 @@ class NativeObservationInbox:
                           "workspace_id": self.runner.workspace_id}
         deadline = monotonic() + 5
 
-        def recover(row, intervals, room, retained):
-            from mana_agent.repository_evidence.observations import exact_source_rows
+        def current():
+            return self._source_delivery_current(event, request, sharing, registration)
 
-            lines = {}
-            if not self.dispatcher.is_tool_allowed("read_file"):
-                return lines
-            self._remember_restored_lines(row, retained, result["operation_id"], producer_request=request)
-            for first, last in intervals:
-                remaining = deadline - monotonic()
-                if remaining <= 0 or room <= 0:
-                    break
-                arguments = {"path": row["path"], "start_line": first, "end_line": last}
-                restored = self.dispatcher.dispatch(
-                    "read_file", arguments,
-                    call_id=f"restore:{event['event_id']}:{row['path']}:{first}:{last}", _timeout=remaining,
-                )
-                restored = next(iter(exact_source_rows("read_file", restored)), None)
-                if (restored is None or restored["sha256"] != row["revision"]
-                        or (restored["start_line"], restored["end_line"]) != (first, last)):
-                    break
-                content = restored["content"]
-                room -= len(content.encode("utf-8"))
-                if room < 0:
-                    break
-                lines.update(zip(range(first, last + 1), content.splitlines(keepends=True)))
-            return lines
+        recover = source_gap_recovery(self.dispatcher, request, result, artifact_scope,
+                                      deadline=deadline, current=current) if allow_restore else None
 
         for row in rows:
             if monotonic() >= deadline:
                 break
-            if "subquery_index" in row:
-                selected = selected_search_result(row, result, artifact_scope)
-                if (selected is not None and set(requirement.required_fields) <= selected.keys()
-                        and self._source_delivery_current(event, request, sharing, registration)):
-                    return {"result": selected, "status": result["status"]}
-                continue
-            needed = requirement.line_range or (tuple(row["range"]) if row.get("line_offsets") else None)
-            if needed is None:
-                continue
             previous = replay.get("result") if replay else None
-            if (isinstance(previous, dict) and previous.get("path") == row["path"]
-                    and previous.get("sha256") == row["revision"]
-                    and previous.get("source_view") == row["source_view"]
-                    and (previous.get("start_line"), previous.get("end_line")) == needed
-                    and isinstance(previous.get("content"), str)
-                    and len(previous["content"].splitlines()) == needed[1] - needed[0] + 1):
-                # Continuation history already contains the redacted content
-                # delivered under this exact revision. Revalidate, then keep its position.
-                body, reason = previous, None
-            else:
-                body, reason = _compacted_source(row, needed, result, artifact_scope, recover if allow_restore else None)
+            body, reason = _source_representation(requirement, row, result, artifact_scope,
+                                                   recover=recover, previous=previous)
             if reason is not None:
                 self.last_unavailable = {**reason, "path": row["path"], "source_view": row["source_view"],
                                          "sha256": row["revision"]}
                 continue
-            if not set(requirement.required_fields) <= body.keys():
+            if "content" not in body or not isinstance(body.get("source_evidence"), dict):
+                if current():
+                    return {"result": body, "status": result["status"]}
+                return None
+            from mana_agent.multi_agent.agents.tool_runner_agent import _public_value
+
+            needed = (body.get("start_line"), body.get("end_line"))
+            body = _public_value(body, self.protected)
+            if (not set(requirement.required_fields) <= body.keys()
+                    or requirement.line_range and (
+                        needed != requirement.line_range or not isinstance(body.get("content"), str)
+                        or len(body["content"].splitlines()) != needed[1] - needed[0] + 1
+                    )):
+                self.last_unavailable = {"code": "OBSERVATION_FIELDS_UNAVAILABLE", "path": row["path"],
+                                         "required_fields": list(requirement.required_fields)}
                 continue
-            if not self._source_delivery_current(event, request, sharing, registration):
+            if not current():
                 return None
             if body.get("source_revision") is None:
                 from mana_agent.repository_evidence.observations import source_revision
@@ -1504,26 +1735,6 @@ class NativeObservationInbox:
                 and self.runner.producer_observation_is_current(request)
                 and versions_are_current(self.dispatcher.repo_root, registration, sharing,
                                          repository_root=self.runner.authority.workspace.repository_path))
-
-    def _remember_restored_lines(self, row, lines, operation_id, *, producer_request):
-        from mana_agent.coding.read_share import merge_intervals
-
-        origin = row["range"][0]
-        offsets = row.get("byte_offsets")
-        if not offsets or not row.get("source_revision"):
-            return
-        for first, last in merge_intervals([(number, number) for number in lines]):
-            content = "".join(lines[number] for number in range(first, last + 1))
-            start, end = offsets[first - origin], offsets[last - origin + 1]
-            if len(content.encode("utf-8")) != end - start:
-                continue
-            self.dispatcher._remember_shared_source({
-                "content": content, "source_revision": row["source_revision"],
-                "total_lines": row["total_lines"], "byte_range": [start, end],
-                "source_evidence": {"path": row["path"], "sha256": row["revision"],
-                                    "start_line": first, "end_line": last},
-            }, tool_name="read_file", observation={"operation_id": operation_id}, publish=False,
-                producer_request=producer_request)
 
     def _status(self, event, request, result, *, validated=False, reason="historical_status_only"):
         """Expose a historical status only. A mission grant never exposes another actor's raw output."""

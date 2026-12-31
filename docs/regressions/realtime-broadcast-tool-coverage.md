@@ -18,7 +18,7 @@ is outside the built-in count.
 | Versioned source | Native built-in, with a sanitized literal-file scope and versions recorded alongside the receipt. | An authorized sibling Coding decision may receive a bounded result through `NativeObservationInbox`. A supervised split assignment can wait for a selected literal result without taking a worker. Exact range edges first restore bounded source at the decision boundary. `context_read_artifact` still exposes manual pages by observation ID. | Replay and paging recheck producer, recipient, registration, workspace and selected file versions. Fragmented and truncated bodies have regression fixtures. Directory-wide and unversioned bodies need additional delivery coverage. |
 | Registered projection | A read-only binding declares eligible output properties. ToolRunner settles the bounded, sanitized projection with the operation receipt. | Eligible siblings can receive listings and registered extension values. The idle-recipient Gateway fixture uses an extension value as an edit input. | Binding, grants, attempt and workspace are rechecked. A directory listing represents the observed directory result. |
 | Command, Git and mutation receipt | ToolRunner projects bounded diagnostics, scoped change facts or a Git operation exit status. Where available, a verification reference carries a supervisor action and versions bound to the check. | Eligible siblings can inspect the observed outcome. Verification references carry an input digest and are advisory to the recipient's own completion. | The supervisor action, bound inputs and observed mutation revisions are rechecked where available. Raw Git and command output requires owner access. |
-| Native batch | Parent receipt and individual child receipts. Shared workers publish each settled child before the aggregate. | Selecting Coding receives the provider-ordered aggregate. Eligible siblings can use versioned source children. | Each child is authorized separately. The child result follows its own publication and replay path. |
+| Native batch | Parent receipt and individual child receipts. Shared workers publish each settled child before the aggregate. | Selecting Coding receives the provider-ordered aggregate. Eligible siblings can use versioned children and exact rows of the batch receipt. | Each child is authorized separately. A batch dependency validates required fields against a qualifying row or its envelope. |
 | Gateway binding | The runtime installs an exact scoped implementation through `ModeWorkflow`; ToolRunner still applies. | Coding receives the correlated result; consultation also produces mission-scoped, attributed replies; Tools inference receives the selected receipt for interpretation. | Advisory revision, consultation current grant checks and lease ownership still apply. |
 | Evidence binding | CodingEvidenceTools binds validation and coordinator behavior. Child evidence work uses the native tool route when admitted. | Selecting Coding sees the aggregate; qualifying child observations can reach a sibling before it. | Recheck child input revision and grants, and keep the original provider call/result correlation. |
 | Host binding required | Catalog metadata is present. Execution requires a scoped implementation or applicable provider adapter. | A catalog entry alone supplies no model consumer. | No per-tool cross-agent proof is recorded. |
@@ -46,9 +46,18 @@ Source coverage joins use the working-tree revision and authorization scope.
 Direct and child batch reads keep their own tool receipts. Supported literal
 `cat` requests may reuse a complete current text result. Historical Git
 content, arbitrary commands and mutations require their own execution paths.
-Namespace-wide negative reuse requires reliable coverage. The automatic
-negative lexical path uses fully examined literal files and rechecks their
-versions before reuse.
+At baseline `b69da8f3`, negative lexical reuse was limited to fully examined
+literal files. The updated bounded-directory path requires an exhaustive
+lexical result and a current namespace fingerprint. Batch search keeps the
+scope and completion outcome of each subquery. Unbounded and incomplete
+searches have no reusable namespace absence proof.
+
+The live inbox and direct-read resume share bounded artifact restoration.
+Compatible rows from the same receipt supply exact line unions, with source
+intervals carried alongside the receipt ID. Restored slices retain verified
+byte boundaries. ToolRunner can serve a current authorized snapshot or seek to
+missing lines and report the actual interval and bytes read. The completion
+matrix records the remaining runtime coverage gaps.
 
 ## Registry snapshot
 

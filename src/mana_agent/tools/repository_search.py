@@ -357,6 +357,9 @@ def search_repository(
         summary = fields.get("error") or f"{len(rows)} {'files' if listing else 'matching lines'}" + (
             " (truncated)" if fields.get("truncated") else "")
         if status == "no_matches" and not listing:
+            fields["exhaustive"] = bool(scope and "." not in scope and not fields.get("truncated"))
+            if not fields["exhaustive"]:
+                fields["absence_unavailable"] = "search_has_no_bounded_complete_scope"
             fields["guidance"] = "Try a related identifier, relax a file filter within the selected scope, or read a likely file."
         return {key: [], **({"total_matches": 0, "count_complete": False} if count_all else {}),
                 "limit": limit, "truncated": False, "search_status": status,
@@ -483,8 +486,9 @@ def search_repository(
         context_rows = []
         remaining_chars = _CAPTURE_BYTES
         total_matches = 0
-        count_complete = not (completed and getattr(completed, "capture_truncated", False))
-        truncated = bool(completed and getattr(completed, "capture_truncated", False))
+        truncated = bool(completed and (getattr(completed, "capture_truncated", False)
+                                       or getattr(completed, "stopped_at_capture_limit", False)))
+        count_complete = not truncated
         last_name = None
         relative = None
         for name, number, line, is_context in records:

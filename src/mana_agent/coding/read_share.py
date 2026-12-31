@@ -236,7 +236,7 @@ class SourceCoverageIndex:
     def __init__(self) -> None:
         self._lock = RLock()
         self._files: dict[SourceIdentity, list[SourceObservation]] = {}
-        self._snapshots: dict[SourceIdentity, Any] = {}
+        self._snapshots: dict[SourceIdentity, tuple[Any, dict | None]] = {}
         self._discovered: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._generation = 0
         self._inflight: dict[tuple, Event] = {}
@@ -271,18 +271,22 @@ class SourceCoverageIndex:
                 self._files.pop(stale)
                 self._snapshots.pop(stale, None)
 
-    def remember_snapshot(self, identity: SourceIdentity, snapshot: Any) -> None:
+    def remember_snapshot(self, identity: SourceIdentity, snapshot: Any, *, producer_request=None) -> None:
         if snapshot is None or identity.source_view not in SOURCE_VIEWS:
             return
         with self._lock:
-            self._snapshots[identity] = snapshot
+            self._snapshots[identity] = (snapshot, producer_request)
             while len(self._snapshots) > _MAX_FILES:
                 self._snapshots.pop(next(iter(self._snapshots)))
 
-    def current_snapshot(self, identity: SourceIdentity, revision: tuple[int, ...] = ()) -> Any:
+    def current_snapshot(self, identity: SourceIdentity, revision: tuple[int, ...] = (), *, validate_origin=None) -> Any:
         with self._lock:
-            snapshot = self._snapshots.get(identity)
-        if snapshot is None:
+            entry = self._snapshots.get(identity)
+        if entry is None:
+            return None
+        snapshot, producer = entry
+        if (producer is not None and (validate_origin is None or not validate_origin(producer))
+                or producer is None and validate_origin is not None):
             return None
         if revision and getattr(snapshot, "revision", ()) != revision:
             return None
@@ -376,19 +380,43 @@ class SourceCoverageIndex:
             if empty is None:
                 return None
             return self._hit(empty, "", 1, 0, reused=0)
+        if end < start:
+            return None
+        from mana_agent.repository_evidence.observations import source_byte_boundaries
+
         lines: dict[int, str] = {}
+        boundaries: dict[int, int] = {}
         chosen = rows[0]
         for row in rows:
+            if (row.digest, row.revision, row.total_lines) != (chosen.digest, chosen.revision, chosen.total_lines):
+                continue
             retained = row.content.splitlines(keepends=True)
+            offsets = source_byte_boundaries({
+                "start_line": row.start_line, "end_line": row.end_line, "content": row.content,
+                "source_revision": row.revision, "byte_range": row.byte_range,
+            })
+            for number, offset in offsets.items():
+                if number in boundaries and boundaries[number] != offset:
+                    return None
+                boundaries[number] = offset
             for number in range(max(start, row.start_line), min(end, row.end_line) + 1):
                 offset = number - row.start_line
                 if 0 <= offset < len(retained):
-                    lines[number] = retained[offset]
+                    line = retained[offset]
+                    if number in lines and lines[number] != line:
+                        return None
+                    lines[number] = line
                     chosen = row
         if any(number not in lines for number in range(start, end + 1)):
             return None
         content = "".join(lines[number] for number in range(start, end + 1))
-        return self._hit(chosen, content, start, end, reused=end - start + 1)
+        hit = self._hit(chosen, content, start, end, reused=end - start + 1)
+        if all(number in boundaries and number + 1 in boundaries
+               and boundaries[number + 1] - boundaries[number] == len(lines[number].encode("utf-8"))
+               for number in range(start, end + 1)):
+            hit.update(byte_range=[boundaries[start], boundaries[end + 1]],
+                       bytes_read=boundaries[end + 1] - boundaries[start])
+        return hit
 
     def _hit(self, row: SourceObservation, content: str, start: int, end: int, *, reused: int) -> dict[str, Any]:
         with self._lock:
@@ -521,6 +549,9 @@ class SourceCoverageIndex:
                 if not paths or identity.path in paths:
                     del self._files[identity]
                     self._snapshots.pop(identity, None)
+            for identity in list(self._snapshots):
+                if identity.worktree == worktree and (not paths or identity.path in paths):
+                    del self._snapshots[identity]
             for key in list(self._discovered):
                 if key[0] == worktree and (not paths or key[1] in paths):
                     del self._discovered[key]

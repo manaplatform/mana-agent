@@ -320,24 +320,34 @@ ask a mission review for stall directives or other StallReviewDecision fields.
 
 ## Exact observations and mission resume
 
-A typed sibling dependency matches one result row. A row binds its source
-view, path, revision and any symbol and line range. Search dependencies may
-also bind a subquery index. Legacy producer-only dependencies can still use
-the existing result paging path. Older receipts without associations cannot
-prove a precise dependency.
+A typed sibling dependency binds the producer, tool, source view, path,
+revision, and any symbol, line range or search subquery. Required fields are
+checked against the selected delivered row or its authorized envelope. Each
+field set must fit one representation. Adjacent or overlapping exact
+intervals in a compatible result can supply a single requested slice.
+Conflicting overlaps make that source proof unavailable. Legacy producer-only
+dependencies can still use result paging.
 
-Before a native Coding decision, the runtime restores focused source from
-the authorized settled receipt. Artifact pages use JSON character offsets.
-Source restoration uses line spans and current source byte boundaries when
-available. If the scope permits, the host can recover a missing interval
-through `read_file`. Oversized or unavailable scopes surface a typed reason
-and manual pages remain available. The runtime checkpoints delivery with
-the continuation and preserves the provider's tool-call ordering.
+Before a native Coding decision, the runtime restores focused source from the
+authorized settled receipt. The live inbox and direct-read resume use the
+same bounded restoration path. The host admits only the missing intervals
+through the existing `read_file` binding and reuses eligible settled
+restoration receipts after another restart. A resumed provider turn retains
+its original tool-call order and correlation. Oversized, stale or unavailable
+source surfaces a typed reason. Manual pages remain available.
 
-Equivalent reads share a scoped working-tree snapshot while each tool
-retains its own result format. The scheduler can run overlapping read-only
-assignments subject to existing lane and provider capacity. Write scopes and
-required review and verification gates still govern effects.
+Artifact positions count JSON characters. Source byte boundaries are carried
+only for validated UTF-8 slices, including CRLF, when redaction preserves the
+source bytes. A current authorized snapshot can serve multiple reads. Otherwise
+a proven boundary lets ToolRunner seek to uncovered lines. If a seek cannot be
+proven, the reader records its fallback reason and uses the bounded current
+snapshot path. Structural evidence refresh can wait for a later full snapshot.
+
+An exhaustive empty lexical search can be reused within its versioned literal
+file or bounded directory scope. The reuse key includes the tool binding and
+all search options. Directory fingerprints cover entry and file changes and
+local ignore metadata. The scheduler keeps independent assignments runnable
+under the existing lane and provider limits.
 
 The mission coordinator subscribes before reconciliation. Its closing
 checkpoint records distinct TaskBoard row versions, supervisor attempt

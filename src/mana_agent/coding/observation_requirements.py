@@ -91,7 +91,8 @@ class ObservationRequirement(StrictModel):
             return self._matches_outcome(result, selected)
         if (selected.get("kind") != self.kind
                 or self.criterion and self.criterion not in selected.get("criteria", ())
-                or not set(self.required_fields) <= set(selected.get("fields", ()))):
+                or (self.kind not in {"source", "evidence"}
+                    and not set(self.required_fields) <= set(selected.get("fields", ())))):
             return False
         if self.effect and [self.path, self.effect] not in selected.get("effects", ()):
             return False
@@ -104,11 +105,19 @@ class ObservationRequirement(StrictModel):
                 and (not self.source_view or self.source_view == selected.get("source_view")))
 
     def matching_rows(self, result, selected):
-        """A witness must bind all requested attributes to one target and result."""
+        """Select compatible witnesses within a single authorized receipt."""
+        from mana_agent.coding.read_share import coverage_complete
+
         if self.kind not in {"source", "evidence"}:
             return []
+        fields = set(self.required_fields)
+        envelope_fields = set(selected.get("fields", ()))
         rows = []
+        groups = {}
         for row in selected.get("rows", ()):
+            if (row.get("fields") is not None
+                    and not (fields <= set(row["fields"]) or fields <= envelope_fields)):
+                continue
             if (not self._matches_outcome(result, selected | row)
                     or self.path and self.path != row.get("path")
                     or self.query and self.query != row.get("query")
@@ -116,12 +125,28 @@ class ObservationRequirement(StrictModel):
                     or self.subquery_index is not None and self.subquery_index != row.get("subquery_index")
                     or self.symbol and self.symbol != row.get("symbol")
                     or self.source_view and self.source_view != row.get("source_view")
-                    or self.revision and self.revision != row.get("revision")
-                    or self.line_range and (not row.get("range")
-                                            or not row["range"][0] <= self.line_range[0]
-                                            <= self.line_range[1] <= row["range"][1])):
+                    or self.revision and self.revision != row.get("revision")):
                 continue
-            rows.append(row)
+            if not self.line_range:
+                rows.append(row)
+                continue
+            if not row.get("range"):
+                continue
+            start, end = row["range"]
+            if end < self.line_range[0] or start > self.line_range[1]:
+                continue
+            if row.get("line_offsets") and row.get("source_revision"):
+                key = (row["path"], row["revision"], tuple(row["source_revision"]), row["source_view"],
+                       row.get("symbol"), row.get("query"), tuple(row.get("scope") or ()),
+                       row.get("total_lines"), row.get("outcome"), row.get("subquery_index"))
+                groups.setdefault(key, []).append(row)
+            elif start <= self.line_range[0] <= self.line_range[1] <= end:
+                rows.append(row)
+        for group in groups.values():
+            if coverage_complete(self.line_range, [tuple(row["range"]) for row in group]):
+                rows.append(group[0] if len(group) == 1 else {
+                    **group[0], "range": list(self.line_range), "interval_rows": group,
+                })
         return rows
 
     def _matches_outcome(self, result, selected):

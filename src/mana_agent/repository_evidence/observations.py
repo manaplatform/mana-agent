@@ -162,13 +162,77 @@ def _source_bytes(root: Path, path: str) -> bytes:
     return checkout_source_bytes(root, path)
 
 
-def source_snapshot(root: Path, path: str) -> SourceSnapshot:
-    from mana_agent.coding.read_share import SourceIdentity, authorization_identity, coverage_for, path_authorized
-    from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
+def _managed_source_identity(operation, checkout, path):
+    from mana_agent.coding.read_share import SourceIdentity, authorization_identity, path_authorized
     from mana_agent.multi_agent.core.types import AgentRole
+
+    if operation is None or operation.authority.actor_role != AgentRole.CODING:
+        return None
+    authority = operation.authority
+    request = operation.request
+    registration = authority.registrations.get(request.tool_name)
+    scope = authority.coding_assignment.get("allowed_scope") or ()
+    context = authority.activity
+    if (context is None or context.supervisor is None or authority.taskboard is None
+            or registration is None or not registration.repository or registration.effect != "read_only"
+            or str(checkout) != request.workspace_root or not path_authorized(path, scope)):
+        return None
+    return SourceIdentity(
+        workspace=operation.runner.workspace_id, repository=context.repository_id,
+        worktree=str(checkout), path=path, source_view="working_tree", conversation_id=context.conversation_id,
+        authorization=authorization_identity(worktree=str(checkout), sandbox=authority.workspace.sandbox,
+                                             scope=scope, conversation_id=context.conversation_id,
+                                             root_task_id=request.root_task_id),
+    )
+
+
+def remember_settled_snapshots(operation) -> None:
+    from mana_agent.coding.read_share import coverage_for
+
+    request = operation.request.model_dump(mode="json", exclude={"arguments"})
+    for path, snapshot in operation.source_snapshots.items():
+        identity = _managed_source_identity(operation, snapshot.checkout, path)
+        if identity is not None and len(snapshot.data) <= SOURCE_OUTPUT_BYTES:
+            coverage_for(identity.worktree, identity.conversation_id).remember_snapshot(
+                identity, snapshot, producer_request=request,
+            )
+
+
+def _managed_snapshot(operation, checkout, path, revision):
+    from mana_agent.coding.read_share import coverage_for, path_authorized
+    from mana_agent.coding.runtime_observations import observation_registration
+
+    identity = _managed_source_identity(operation, checkout, path)
+    if identity is None:
+        return None
+
+    def current(origin):
+        binding = observation_registration(origin["tool_name"], origin)
+        if (binding is None or binding.identity != origin["tool_identity"]
+                or binding.revision != origin["registration_revision"]
+                or not operation.runner.producer_observation_is_current(origin)):
+            return False
+        task = operation.authority.taskboard.get_task(origin["task_id"])
+        return path_authorized(path, (task.coding_assignment or {}).get("allowed_scope") or task.investigation_scope)
+
+    snapshot = coverage_for(identity.worktree, identity.conversation_id).current_snapshot(
+        identity, revision, validate_origin=current,
+    )
+    if snapshot is not None:
+        operation.validate_live()
+    return snapshot
+
+
+def source_snapshot(root: Path, path: str) -> SourceSnapshot:
+    from mana_agent.coding.read_share import coverage_for
+    from mana_agent.multi_agent.agents.tool_runner_agent import current_operation
 
     checkout = Path(root).resolve()
     revision = source_revision(checkout, path)
+    operation = current_operation()
+    snapshot = _managed_snapshot(operation, checkout, path, revision)
+    if snapshot is not None:
+        return snapshot
 
     def read():
         data = _source_bytes(checkout, path)
@@ -176,25 +240,10 @@ def source_snapshot(root: Path, path: str) -> SourceSnapshot:
             raise ValueError("Source changed during the read")
         return SourceSnapshot(checkout, path, revision, data, sha256(data).hexdigest())
 
-    operation = current_operation()
-    if operation is None or operation.authority.actor_role != AgentRole.CODING:
+    identity = _managed_source_identity(operation, checkout, path)
+    if identity is None:
         return read()
-    authority = operation.authority
-    registration = authority.registrations.get(operation.request.tool_name)
-    scope = authority.coding_assignment.get("allowed_scope") or ()
-    context = authority.activity
-    if (context is None or context.supervisor is None or authority.taskboard is None
-            or registration is None or not registration.repository or registration.effect != "read_only"
-            or str(checkout) != operation.request.workspace_root or not path_authorized(path, scope)):
-        return read()
-    identity = SourceIdentity(
-        workspace=operation.runner.workspace_id, repository=context.repository_id,
-        worktree=str(checkout), path=path, source_view="working_tree", conversation_id=context.conversation_id,
-        authorization=authorization_identity(worktree=str(checkout), sandbox=authority.workspace.sandbox,
-                                             scope=scope, conversation_id=context.conversation_id,
-                                             root_task_id=operation.request.root_task_id),
-    )
-    return coverage_for(str(checkout), context.conversation_id).read_snapshot(
+    return coverage_for(identity.worktree, identity.conversation_id).read_snapshot(
         identity, revision, operation, read, current_revision=lambda: source_revision(checkout, path),
     )
 
@@ -217,6 +266,32 @@ def _retained_for(path: str, retained: tuple[dict, ...]) -> tuple[dict, ...]:
 def matches_retained_source(retained: str, current: str) -> bool:
     """Allow the CRLF-to-LF projection used in ToolRunner receipts."""
     return retained == current or retained == current.replace("\r\n", "\n")
+
+
+def source_byte_boundaries(row: dict) -> dict[int, int]:
+    """Derive byte offsets only from a complete, round-trippable source slice."""
+    bounds = row.get("byte_range")
+    revision = row.get("source_revision")
+    content = row.get("content")
+    first, last = row.get("start_line"), row.get("end_line")
+    if (not isinstance(bounds, (list, tuple)) or len(bounds) != 2
+            or not all(type(offset) is int for offset in bounds)
+            or not isinstance(revision, (list, tuple)) or len(revision) != 5 or type(revision[2]) is not int
+            or not 0 <= bounds[0] < bounds[1] <= revision[2]
+            or not isinstance(content, str) or "\ufffd" in content or "\0" in content
+            or type(first) is not int or type(last) is not int or not 1 <= first <= last
+            or row.get("truncated") or row.get("model_context_truncated")):
+        return {}
+    lines = content.splitlines(keepends=True)
+    ends_at_eof = bounds[1] == revision[2]
+    if len(lines) != last - first + 1 or any(
+        not line.endswith("\n") for line in (lines[:-1] if ends_at_eof else lines)
+    ):
+        return {}
+    offsets = {first: bounds[0]}
+    for number, line in enumerate(lines, first):
+        offsets[number + 1] = offsets[number] + len(line.encode("utf-8"))
+    return offsets if offsets[last + 1] == bounds[1] else {}
 
 
 def _reconstruct_from_retained(path: str, retained: tuple[dict, ...], *, start_line, end_line,
@@ -268,9 +343,10 @@ def _reconstruct_from_retained(path: str, retained: tuple[dict, ...], *, start_l
         return {"ok": False, "path": path, "total_lines": total, "error_code": "SOURCE_RANGE_NOT_FOUND",
                 "error": f"Requested start line {start} is beyond the end of this file."}
     covered: dict[int, str] = {}
+    boundaries: dict[int, int] = {}
     retained_refs = []
     for row in matching:
-        if row.get("sha256") != digest:
+        if row.get("sha256") != digest or row.get("total_lines", total) != total:
             continue
         first, last = max(start, row["start_line"]), min(end, row["end_line"])
         if first > last:
@@ -279,7 +355,14 @@ def _reconstruct_from_retained(path: str, retained: tuple[dict, ...], *, start_l
         if len(retained_lines) != row["end_line"] - row["start_line"] + 1:
             continue
         for number in range(first, last + 1):
-            covered[number] = retained_lines[number - row["start_line"]]
+            line = retained_lines[number - row["start_line"]]
+            if number in covered and covered[number] != line:
+                return None
+            covered[number] = line
+        for number, offset in source_byte_boundaries(row).items():
+            if number in boundaries and boundaries[number] != offset:
+                return None
+            boundaries[number] = offset
         for ref in row.get("repository_evidence_refs") or ():
             if ref not in retained_refs:
                 retained_refs.append(ref)
@@ -311,6 +394,12 @@ def _reconstruct_from_retained(path: str, retained: tuple[dict, ...], *, start_l
               "reused": True, "cache_hit": True, "reused_source_lines": len(selected_lines),
               "new_source_lines": 0, "source_revalidated": True,
               "source_evidence": source.model_dump(mode="json")}
+    if actual_end >= start and all(
+        number in boundaries and number + 1 in boundaries
+        and boundaries[number + 1] - boundaries[number] == len(covered[number].encode("utf-8"))
+        for number in range(start, actual_end + 1)
+    ):
+        result["byte_range"] = [boundaries[start], boundaries[actual_end + 1]]
     if retained_refs:
         result["reused_source_refs"] = retained_refs
     if truncated:
@@ -318,7 +407,7 @@ def _reconstruct_from_retained(path: str, retained: tuple[dict, ...], *, start_l
     return result
 
 
-def _read_retained_gaps(root, path, retained, revision, *, start_line, end_line, max_chars):
+def _read_retained_gaps(root, path, retained, revision, *, start_line, end_line, max_chars, check_active=None):
     """Seek to missing lines when current retained text supplies byte offsets."""
     import os
 
@@ -342,38 +431,50 @@ def _read_retained_gaps(root, path, retained, revision, *, start_line, end_line,
         if row.get("sha256") != digest or row["total_lines"] != total:
             continue
         first, last = row["start_line"], row["end_line"]
-        left, right = row["byte_range"]
-        data = row["content"].encode("utf-8")
-        if (type(left) is not int or type(right) is not int or not 0 <= left < right <= revision[2]
-                or not 1 <= first <= last <= total or len(data) != right - left
-                or len(row["content"].splitlines()) != last - first + 1):
+        boundaries = source_byte_boundaries(row)
+        if not boundaries or not 1 <= first <= last <= total:
             continue
-        if offsets.get(first, left) != left or offsets.get(last + 1, right) != right:
+        if any(offsets.get(number, offset) != offset for number, offset in boundaries.items()):
             return None
-        offsets[first], offsets[last + 1] = left, right
+        offsets.update(boundaries)
         coverage.append((first, last))
         usable.append(row)
     missing = missing_intervals((start, end), coverage)
     if not coverage or not missing or any(first not in offsets for first, _ in missing):
         return None
     added = []
+    room = min(revision[2] + 1, max_chars if max_chars is not None else SOURCE_OUTPUT_BYTES)
     target = _source_target(root, path)
     try:
-        with target.open("rb") as stream:
+        # Buffered readline can read beyond the requested interval. Use a
+        # single bounded byte read when both ends are proven.
+        with target.open("rb", buffering=0) as stream:
             if stat_revision(os.fstat(stream.fileno())) != revision:
                 return None
             for first, last in missing:
+                if check_active is not None:
+                    check_active()
                 stream.seek(offsets[first])
-                chunks = []
-                remaining = min(revision[2] + 1, max_chars or SOURCE_OUTPUT_BYTES)
-                for _ in range(first, last + 1):
-                    if remaining <= 0:
+                if last + 1 in offsets:
+                    length = offsets[last + 1] - offsets[first]
+                    if not 0 < length <= room:
                         return None
-                    line = stream.readline(remaining + 1)
-                    if not line or len(line) > remaining:
+                    chunks = [stream.read(length)]
+                    if len(chunks[0]) != length:
                         return None
-                    chunks.append(line)
-                    remaining -= len(line)
+                    room -= length
+                else:
+                    chunks = []
+                    for _ in range(first, last + 1):
+                        if room <= 0:
+                            return None
+                        if check_active is not None:
+                            check_active()
+                        line = stream.readline(room + 1)
+                        if not line or len(line) > room:
+                            return None
+                        chunks.append(line)
+                        room -= len(line)
                 data = b"".join(chunks)
                 right = stream.tell()
                 if (last + 1 in offsets and right != offsets[last + 1]
@@ -389,6 +490,8 @@ def _read_retained_gaps(root, path, retained, revision, *, start_line, end_line,
                 })
             if stat_revision(os.fstat(stream.fileno())) != revision or source_revision(root, path) != revision:
                 return None
+    except (InterruptedError, TimeoutError):
+        raise
     except (OSError, ValueError):
         return None
 
@@ -399,9 +502,8 @@ def _read_retained_gaps(root, path, retained, revision, *, start_line, end_line,
         return None
     new = sum(max(0, min(last, result["end_line"]) - first + 1) for first, last in missing)
     result.update(new_source_lines=new, reused_source_lines=result["end_line"] - start + 1 - new)
-    result.update(reused=False, cache_hit=False)
-    if start in offsets:
-        result["byte_range"] = [offsets[start], offsets[start] + result["bytes_read"]]
+    result.update(reused=False, cache_hit=False, physical_line_ranges=missing,
+                  physical_bytes_read=sum(row["bytes_read"] for row in added))
     return result
 
 
@@ -426,6 +528,8 @@ def read_source(root: Path, path: str, *, start_line=None, end_line=None, max_ch
         if snapshot is None and capture:
             snapshot = operation.source_snapshots.get(path)
     current_revision = source_revision(root, path)
+    if snapshot is None:
+        snapshot = _managed_snapshot(operation, root, path, current_revision)
     snapshot_hit = snapshot is not None and snapshot.matches(root, path, current_revision)
     def report(kind, **fields):
         if operation is not None:
@@ -440,13 +544,19 @@ def read_source(root: Path, path: str, *, start_line=None, end_line=None, max_ch
             revision=current_revision,
         )
         if reconstructed is not None:
+            if capture and reconstructed.get("ok"):
+                operation.revalidated_source_ranges[path] = (current_revision, reconstructed["sha256"])
             report("retained_hit", lines=reconstructed.get("reused_source_lines", 0))
             return reconstructed
         gap_result = _read_retained_gaps(root, path, retained, current_revision, start_line=start_line,
-                                         end_line=end_line, max_chars=max_chars)
+                                         end_line=end_line, max_chars=max_chars,
+                                         check_active=operation.check_active if operation is not None else None)
         if gap_result is not None:
+            if capture:
+                operation.revalidated_source_ranges[path] = (current_revision, gap_result["sha256"])
             report("missing_intervals", lines=gap_result.get("new_source_lines", 0),
-                   retained_lines=gap_result.get("reused_source_lines", 0))
+                   retained_lines=gap_result.get("reused_source_lines", 0),
+                   intervals=gap_result.get("physical_line_ranges"), bytes_read=gap_result.get("physical_bytes_read"))
             return gap_result
         if retained:
             report("fallback", source_read_reason="no_current_seekable_boundary")
@@ -612,7 +722,7 @@ def source_stamps(row: dict):
             yield stamp
 
 
-def ingest_operation(authority, result, *, snapshots=None) -> None:
+def ingest_operation(authority, result, *, snapshots=None, revalidated_ranges=None) -> None:
     """Maintain evidence once from the admitted read or settled mutation."""
     from mana_agent.coding.file_evidence import (
         EvidenceConflict, assignment_state, ensure_evidence, record_agent_edit, store_for,
@@ -670,7 +780,7 @@ def ingest_operation(authority, result, *, snapshots=None) -> None:
                 record = ensure_evidence(
                     store, path, assignment=assignment, snapshot=snapshots.get(path),
                     expected_digest=row.get("sha256") or (row.get("source_evidence") or {}).get("sha256"),
-                    metrics=observed,
+                    observed_range=(revalidated_ranges or {}).get(path), metrics=observed,
                 )
             except (OSError, ValueError, EvidenceConflict):
                 result.result["repository_evidence_warning"] = "Evidence could not be refreshed from the source receipt."

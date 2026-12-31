@@ -614,6 +614,7 @@ def ensure_evidence(
     snapshot: SourceSnapshot | None = None,
     modified_by: ModifiedBy = None,
     expected_digest: str | None = None,
+    observed_range: tuple[tuple[int, ...], str] | None = None,
     metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Reuse a current record or publish evidence from one verified source snapshot."""
@@ -625,6 +626,11 @@ def ensure_evidence(
         digest = snapshot.digest if snapshot is not None else (
             assignment.digest(store.root, relative, revision) if assignment is not None else None
         )
+        if observed_range is not None:
+            observed_revision, observed_digest = observed_range
+            if observed_revision != revision or digest is not None and digest != observed_digest:
+                raise EvidenceConflict("Source changed after the retained range was read")
+            digest = observed_digest
         if digest is None:
             snapshot = source_snapshot(store.root, relative)
             revision, digest = snapshot.revision, snapshot.digest
@@ -658,6 +664,11 @@ def ensure_evidence(
         if metrics is not None:
             metrics["evidence_cache_hit"] = True
         return existing
+
+    if snapshot is None and observed_range is not None:
+        if metrics is not None:
+            metrics["evidence_reason"] = "refresh_deferred_for_partial_source"
+        return None
 
     target = store._record_path(relative)
     with _file_lock(store._path_lock(relative)):
