@@ -12,6 +12,31 @@ from mana_agent.llm.errors import InvalidResponseError, StructuredOutputError
 def request(**values):
     return InferenceRequest(provider="openai", model="test-model", messages=[UserMessage("hello")], request_id="request-1", **values)
 
+
+@pytest.mark.parametrize("review_type", ["coding", "stall"])
+def test_main_review_responses_schema_uses_homogeneous_source_ranges(review_type):
+    from mana_agent.coding.observation_requirements import ObservationRequirement
+    from mana_agent.coding.supervision import CodingReviewDecision, StallReviewDecision
+
+    decision = CodingReviewDecision if review_type == "coding" else StallReviewDecision
+    adapter = OpenAIProvider(
+        provider="openai", api_key="test", base_url="https://example.org", endpoint="responses",
+    )
+    body = adapter.encode(request(response_schema=decision.model_json_schema()))
+    schema = body["text"]["format"]["schema"]
+    assert '"prefixItems"' not in json.dumps(schema)
+    line_range = schema["$defs"]["ObservationRequirement"]["properties"]["line_range"]
+    range_array = next(option for option in line_range["anyOf"] if option.get("type") == "array")
+    assert range_array["items"]["type"] == "integer"
+    assert range_array["minItems"] == range_array["maxItems"] == 2
+
+    requirement = {"producer": "reader", "kind": "source", "tool": "read_file", "path": "app.py"}
+    assert ObservationRequirement.model_validate({**requirement, "line_range": [3, 8]}).line_range == (3, 8)
+    for bounds in ([3], [3, 8, 9], [8, 3]):
+        with pytest.raises(ValueError):
+            ObservationRequirement.model_validate({**requirement, "line_range": bounds})
+
+
 def test_chat_encoding_preserves_exact_ids_and_provider_body():
     adapter = OpenAIProvider(provider="custom", api_key="test", base_url="https://example.org", endpoint="chat_completions")
     selected = request(parameters={"extra_body": {"chat_template_kwargs": {"thinking": False}}})

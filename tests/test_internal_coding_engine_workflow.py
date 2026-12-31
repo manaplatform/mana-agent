@@ -364,6 +364,43 @@ def test_adaptive_coding_routes_shell_inspection_and_rejects_inline_verification
     assert validate_adaptive_tool(ISOLATED_CHECK_TOOL, {"argv": ["bash", "scripts/check.sh"]}) is None
 
 
+@pytest.mark.parametrize("dependency", ["after", "depends_on"])
+def test_adaptive_verification_passes_scheduling_fields_to_dependency_graph(dependency):
+    from mana_agent.coding.adaptive import validate_adaptive_group
+    from mana_agent.coding.models import ISOLATED_CHECK_TOOL
+    from mana_agent.coding.scheduler import DependencyGraph
+
+    check = {"argv": ["python", "-m", "pytest", "-v", "tests/test_cart.py"], "cwd": "."}
+    calls = [
+        {"id": "inspect", "name": "read_file", "args": {"path": "tests/test_cart.py"}},
+        {"id": "verify", "name": ISOLATED_CHECK_TOOL, "args": {**check, dependency: ["inspect"]}},
+    ]
+    selected, rejection, _ = validate_adaptive_group(calls, None, {"read_file", ISOLATED_CHECK_TOOL})
+
+    assert rejection is None
+    assert selected[1]["args"][dependency] == ["inspect"]
+    graph = DependencyGraph.build(selected)
+    assert graph.nodes["verify"].arguments == check
+    assert "inspect" in graph.nodes["verify"].dependencies
+    assert ("inspect" in graph.nodes["verify"].success_dependencies) == (dependency == "depends_on")
+
+
+def test_adaptive_verification_rejection_identifies_failed_check_without_echoing_arguments():
+    from mana_agent.coding.adaptive import validate_adaptive_tool
+    from mana_agent.coding.models import ISOLATED_CHECK_TOOL
+
+    code, detail = validate_adaptive_tool(ISOLATED_CHECK_TOOL, {
+        "argv": ["pytest"], "expected": "fail", "rejected-input-value": "private-argument-value",
+    })
+    assert code == "INVALID_VERIFICATION_COMMAND"
+    assert "extra forbidden" in detail
+    assert "rejected-input-value" not in detail
+    assert "private-argument-value" not in detail
+    assert "requires an output_marker" in validate_adaptive_tool(
+        ISOLATED_CHECK_TOOL, {"argv": ["pytest"], "expected": "fail"},
+    )[1]
+
+
 def test_slow_native_provider_is_measured_separately_from_duplicate_reads(tmp_path, monkeypatch):
     from mana_agent.coding import internal_engine
 

@@ -7,7 +7,7 @@ import json
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from pydantic_core import PydanticCustomError
 
 from mana_agent.agent.mode import VerificationCommand
@@ -33,6 +33,7 @@ SCOPED_DISCOVERY_TOOLS = frozenset({
 # Earlier checkpoints can contain these provider-side annotations. They
 # were stripped before dispatch and are not part of an exact tool approval.
 LEGACY_INSPECTION_METADATA = frozenset({"evidence_need", "evidence_from", "recovery_probe"})
+SCHEDULING_METADATA = frozenset({"after", "depends_on"})
 SHELL_TOOL_NAMES = frozenset({"run_command", "run_script_once", "shell"})
 USE_REPOSITORY_TOOL = "USE_REPOSITORY_TOOL"
 REPOSITORY_INSPECTION_DESCRIPTION = (
@@ -328,19 +329,23 @@ class AdaptiveVerificationCommand(VerificationCommand):
         from mana_agent.agent.mode import repository_relative_path
 
         if self.image:
-            raise ValueError("Checkout verification runs locally without an image.")
+            raise PydanticCustomError("mode_verification_image", "Omit image for checkout verification.")
         for path in self.inputs:
             repository_relative_path(path)
         for argv in (*self.setup_argv, self.argv):
             if not argv or not argv[0].strip() or any("\x00" in argument for argument in argv):
-                raise ValueError("Each setup or verification command needs a literal argv array.")
+                raise PydanticCustomError(
+                    "mode_verification_argv", "Each setup and verification command needs a nonempty literal argv array.",
+                )
             executable = PurePosixPath(argv[0].replace("\\", "/")).name.lower().removesuffix(".exe")
             flags = tuple(takewhile(lambda argument: argument.startswith("-") and argument != "--", argv[1:]))
             if (executable in _POSIX_SHELLS and any("c" in flag[1:] for flag in flags if not flag.startswith("--"))
                     or executable in _WINDOWS_SHELLS and any(
                         flag.lower() in {"/c", "/k", "-c", "-command", "-encodedcommand", "-enc"} for flag in argv[1:]
                     )):
-                raise ValueError("Select direct argv commands and use setup_argv for prerequisites.")
+                raise PydanticCustomError(
+                    "mode_verification_shell", "Select direct argv commands and use setup_argv for prerequisites.",
+                )
         return self
 
 
@@ -362,10 +367,16 @@ def validate_adaptive_tool(name: str, arguments: dict[str, Any]) -> tuple[str, s
                 return ("INVALID_PATCH_FORMAT", f"Patch {index}: {exc}. Use *** Begin Patch, a Codex file operation, "
                         "and *** End Patch. Use multi_edit_file for exact replacements in one file.")
     elif name == ISOLATED_CHECK_TOOL:
+        from mana_agent.llm.errors import describe_decision_validation
+
+        # The dependency graph owns these fields. Keep them on the original
+        # call for scheduling, while validating only the command arguments.
+        command_arguments = {key: value for key, value in arguments.items() if key not in SCHEDULING_METADATA}
         try:
-            command = AdaptiveVerificationCommand.model_validate(arguments)
-        except ValueError:
-            return "INVALID_VERIFICATION_COMMAND", VERIFICATION_DESCRIPTION
+            command = AdaptiveVerificationCommand.model_validate(command_arguments)
+        except ValidationError as exc:
+            detail = describe_decision_validation(exc, AdaptiveVerificationCommand.model_json_schema())
+            return "INVALID_VERIFICATION_COMMAND", f"Verification command rejected. {detail}"
         if command.uses_git_checkout or any(VerificationCommand(argv=argv).uses_git_checkout for argv in command.setup_argv):
             return "INVALID_VERIFICATION_COMMAND", "Use a project build or check for verification."
     elif name in SHELL_TOOL_NAMES:

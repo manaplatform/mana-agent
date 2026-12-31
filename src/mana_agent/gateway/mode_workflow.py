@@ -1620,7 +1620,8 @@ class ModeWorkflow:
         from mana_agent.coding.scheduler import dispatch_cancellation
         from mana_agent.llm.engine import NativeLLMEngine
         from mana_agent.llm.errors import (
-            InferenceCancelledError, InferenceTimeoutError, StructuredOutputError, describe_decision_validation,
+            InferenceCancelledError, InferenceTimeoutError, ProviderRequestError, StructuredOutputError,
+            describe_decision_validation,
         )
         from mana_agent.llm.messages import SystemMessage, UserMessage
         from pydantic import ValidationError
@@ -1790,7 +1791,7 @@ class ModeWorkflow:
         def rejection_detail(error: Exception) -> str:
             if isinstance(error, ValidationError):
                 return describe_decision_validation(error, schema.model_json_schema())
-            if isinstance(error, StructuredOutputError):
+            if isinstance(error, (StructuredOutputError, ProviderRequestError)):
                 return error.public_detail
             return ""
 

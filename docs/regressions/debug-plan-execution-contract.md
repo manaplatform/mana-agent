@@ -87,6 +87,32 @@ corrected Main review as action approval.
 venv/bin/python -m pytest -q tests/gateway/test_debug_plan_mode_contract.py -k 'sensitive_action or fences_a_destructive'
 ```
 
+## Review schema and verification selection rejected before execution
+
+On 2026-12-31, Coding task `task_20261231_000002` made six verification
+proposals that were rejected before dispatch. The log recorded the tool
+description for every rejection. The proposed arguments were unavailable
+in the incident records. OpenAI Responses separately returned HTTP 400
+for `text.format.schema` on mission, stall, and sensitive-action reviews
+using Main's assigned `gpt-6-luna`. The sensitive-action failure stopped
+the proposed shell command before dispatch.
+
+The Main decision schema included a source range represented with
+`prefixItems`. The range now uses a homogeneous integer array constrained
+to two entries. The host still checks positive, ordered bounds. Provider
+rejections surface their safe details in Main's review activity.
+
+Realtime Coding exposes `after` and `depends_on` on tool calls. Verification
+previously applied its command-only schema to those scheduler fields as
+well. It now leaves them on the call for graph validation and checks the
+command arguments separately. Rejected commands return the failed check
+and schema field without echoing argument values. Approval and acceptance
+evidence still apply at execution and completion.
+
+```bash
+venv/bin/python -m pytest -q tests/llm/test_providers.py tests/test_internal_coding_engine_workflow.py -k 'homogeneous_source_ranges or adaptive_verification'
+```
+
 ## A required review stopped native AUTO after a provider response
 
 Session `session_5d95d89de9dc4d0c9a52` recorded this stop on

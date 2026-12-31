@@ -6,6 +6,13 @@ All notable repository changes should be recorded here.
 
 ### Core and standalone TUI 0.20.0
 
+- 2026-12-31 — Realtime Internal Coding. Encode Main review source ranges as
+  two-item integer arrays and surface safe provider rejection details. Send
+  verification ordering and success prerequisites to the scheduler and return
+  specific feedback for invalid command arguments. The source-range regression
+  checks the array constraints independently of descriptive schema metadata.
+  User verification is `venv/bin/python -m pytest -q tests/llm/test_providers.py tests/test_internal_coding_engine_workflow.py -k 'homogeneous_source_ranges or adaptive_verification'`.
+
 - 2026-12-31 — Realtime Broadcast matching. Complete file rows in successful
   partial batches can satisfy their own dependencies. Typed search dependencies
   bind normalized filters, regex and case modes, context and limits to the

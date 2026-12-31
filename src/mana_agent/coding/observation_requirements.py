@@ -1,6 +1,6 @@
 """Selectors for committed, scoped results used by Coding assignments."""
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field, StrictBool, StrictInt, model_validator
 
@@ -37,7 +37,9 @@ class ObservationRequirement(StrictModel):
                      "unless an exact operation or job is selected."),
     )
     symbol: str = Field(default="", max_length=500)
-    line_range: tuple[int, int] | None = None
+    line_range: Annotated[
+        tuple[int, ...], Field(min_length=2, max_length=2, description="First and last source lines, inclusive."),
+    ] | None = None
     source_view: str = Field(default="", max_length=80)
     revision: str = Field(default="", max_length=160)
     operation_id: str = Field(default="", max_length=300)
