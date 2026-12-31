@@ -14,11 +14,13 @@ private Python and uses the same Core wheel.
 Each native product covers ARM64 and x64 on macOS, Windows, and Linux. Stable
 versions use `X.Y.Z`. For a prerelease, use PEP 440 `X.Y.ZbN` for Core and TUI
 and SemVer `X.Y.Z-beta.N` for Desktop, and mark the GitHub Release as a
-prerelease. Desktop has its own version number and uses it for upgrade
-selection. Prepare manifest versions and the changelog in a PR that passes CI.
+prerelease. Thus beta `1.0.0b1` is represented as `1.0.0-beta.1` by Desktop.
+Desktop has its own version number and uses it for upgrade selection. Prepare
+manifest versions and the changelog in a PR that passes CI.
 
-The unreleased manifests specify Core, standalone TUI, and Desktop `1.0.0`.
-Desktop and the standalone TUI bundle the same Core wheel.
+The unreleased manifests specify Core and standalone TUI `1.0.0b1`, and
+Desktop `1.0.0-beta.1`. Desktop and the standalone TUI bundle the same Core
+wheel.
 Review the candidate's CI, native package results, and representative P0-E0
 evidence before publication. SWE-bench remains optional.
 [Changelog](../CHANGELOG.md)

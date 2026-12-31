@@ -4,10 +4,11 @@ All notable repository changes should be recorded here.
 
 ## Unreleased — 2026-12-11
 
-### Core and standalone TUI 1.0.0, Desktop 1.0.0
+### Core and standalone TUI 1.0.0b1, Desktop 1.0.0-beta.1
 
 - 2026-12-31 — Release metadata. Bump Core, standalone TUI, and Desktop to
-  `1.0.0`. Verification commands: none (not run per user request).
+  beta release `1.0.0b1` (PEP 440 for Core and TUI; `1.0.0-beta.1` in the
+  Desktop SemVer manifests). Verification commands: none (not run).
 
 - 2026-12-31 — Realtime Internal Coding. Encode Main review source ranges as
   two-item integer arrays and surface safe provider rejection details. Send
