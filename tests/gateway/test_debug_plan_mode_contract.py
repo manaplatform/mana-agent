@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from ci_wait import ci_wait_seconds
 from repository_investigation_fixture import codex_inspection_report, evidence_call, inspection, investigation
 from mana_agent.agent.mode import CodingWorkflowDecision, ModePhase, PlanRevision, PlanStep
 from mana_agent.agent.plan_service import EvidenceRequest, PlanService
@@ -3436,7 +3437,7 @@ def test_draft_waits_for_exact_approval_and_executes_ordered_steps(mode_gateway,
     with pytest.raises(PermissionError):
         workflow.respond("other-session", key, ResponseOperation.APPROVE, frontend="cli")
     workflow.respond("session", key, ResponseOperation.APPROVE, frontend="cli")
-    final = workflow.wait_for_response(result.data["task_id"], key, timeout=8)
+    final = workflow.wait_for_response(result.data["task_id"], key, timeout=ci_wait_seconds(8))
     assert final.data.get("phase") == "completed", final.message
     assert events == ["fix", "verify"]
     assert (gateway.root / "untouched.txt").read_text() == "user work"
@@ -3473,9 +3474,9 @@ def test_clarification_is_structured_and_kept_in_revision(mode_gateway, monkeypa
     result = workflow.receive("session", "reject", task=workflow.active("session"))
     assert result.status == "success", result.message
     assert result.data["mode_response_operation"] == "answer"
-    proposed = workflow.wait_for_response(waiting.data["task_id"], waiting.data["inbox_id"], timeout=8)
+    proposed = workflow.wait_for_response(waiting.data["task_id"], waiting.data["inbox_id"], timeout=ci_wait_seconds(8))
     assert proposed.next_prompt["kind"] == "mode.approval"
-    assert published.wait(8)
+    assert published.wait(ci_wait_seconds(8))
     assert durable_messages[0]["content"] == proposed.message
     assert durable_messages[0]["metadata"] == {"mode_prompt_kind": "mode.approval"}
     assert not [event for event in history.get_events() if isinstance(event, AssistantMessageEvent)]
@@ -3503,7 +3504,7 @@ def test_invalid_clarification_does_not_open_another_wait(mode_gateway, invalid_
 
     workflow.respond("session", inbox_id, ResponseOperation.ANSWER, frontend="cli",
                      answer={question["field_id"]: "reject"})
-    blocked = workflow.wait_for_response(task_id, inbox_id, timeout=8)
+    blocked = workflow.wait_for_response(task_id, inbox_id, timeout=ci_wait_seconds(8))
 
     assert blocked.data["phase"] == "blocked", blocked.message
     assert blocked.next_prompt is None
@@ -3566,7 +3567,7 @@ def test_repository_clarification_resumes_exact_wait_and_preserves_evidence(mode
     assert len(model.inputs) == 2
     workflow.respond("session", inbox_id, ResponseOperation.ANSWER, frontend="tui", answer=answers)
 
-    assert published.wait(8)
+    assert published.wait(ci_wait_seconds(8))
     second_wait = workflow.wait_for_response(task_id, inbox_id, timeout=0.5)
     second_id = second_wait.data["inbox_id"]
     assert second_id != inbox_id
@@ -3586,7 +3587,7 @@ def test_repository_clarification_resumes_exact_wait_and_preserves_evidence(mode
     context = CommandContext(frontend="cli", session_id="session", capabilities={"gateway"}, gateway=gateway)
     command = dispatcher.dispatch(f"""/inbox answer {second_id} '{{"limit":"one"}}'""", context)
     assert command.status == "success", command.message
-    final = workflow.wait_for_response(task_id, second_id, timeout=8)
+    final = workflow.wait_for_response(task_id, second_id, timeout=ci_wait_seconds(8))
     assert final.data["phase"] == "completed", final.message
     assert {decision["task_id"] for decision in model.inputs} == {task_id}
     assert model.inputs[2]["constraints"] == answers
@@ -4868,7 +4869,7 @@ def test_revision_supersedes_the_previous_approval(mode_gateway):
     old_id = initial.data["inbox_id"]
     workflow.respond("session", old_id, ResponseOperation.DENY,
                      frontend="cli", comment="Revise plan:\nRetain the existing public method")
-    revised = workflow.wait_for_response(initial.data["task_id"], old_id, timeout=8)
+    revised = workflow.wait_for_response(initial.data["task_id"], old_id, timeout=ci_wait_seconds(8))
     assert revised.data["revision"] == 2
     assert revised.data["digest"] != initial.data["digest"]
     with pytest.raises(PermissionError):
@@ -4888,7 +4889,7 @@ def test_backend_patch_cannot_write_an_unapproved_file(mode_gateway, backend):
     result = workflow.start("session", "Fix the handler", save=False)
     key = result.data["inbox_id"]
     workflow.respond("session", key, ResponseOperation.APPROVE, frontend="cli")
-    final = workflow.wait_for_response(result.data["task_id"], key, timeout=8)
+    final = workflow.wait_for_response(result.data["task_id"], key, timeout=ci_wait_seconds(8))
     assert final.data["phase"] == "blocked"
     assert "outside step" in final.message
     assert (gateway.root / "other.py").read_text() == "before\n"
@@ -4909,7 +4910,7 @@ def test_cancelled_task_discards_a_late_coding_proposal(mode_gateway):
     gateway._coding_agent = SimpleNamespace(generate=propose)
     key = result.data["inbox_id"]
     workflow.respond("session", key, ResponseOperation.APPROVE, frontend="cli")
-    final = workflow.wait_for_response(task_id, key, timeout=8)
+    final = workflow.wait_for_response(task_id, key, timeout=ci_wait_seconds(8))
     assert final.data["phase"] == "cancelled"
     assert (gateway.root / "app.py").read_text() == "before\n"
 
@@ -4936,7 +4937,7 @@ def test_steering_requests_a_new_revision_before_a_write(mode_gateway):
 
     workflow._steering = add_steering
     workflow.respond("session", key, ResponseOperation.APPROVE, frontend="cli")
-    final = workflow.wait_for_response(task_id, key, timeout=8)
+    final = workflow.wait_for_response(task_id, key, timeout=ci_wait_seconds(8))
     assert final.data["phase"] == "awaiting_approval", final.message
     assert final.data["revision"] == 2
     assert final.data["inbox_id"] != key
@@ -5379,7 +5380,7 @@ def test_resuming_failed_verification_does_not_replay_a_completed_patch(mode_gat
     result = workflow.start("session", "Fix the handler", save=False)
     task_id, key = result.data["task_id"], result.data["inbox_id"]
     workflow.respond("session", key, ResponseOperation.APPROVE, frontend="cli")
-    final = workflow.wait_for_response(task_id, key, timeout=8)
+    final = workflow.wait_for_response(task_id, key, timeout=ci_wait_seconds(8))
     assert final.status == "error"
     assert final.data["phase"] == "blocked", final.message
     assert final.data["verification"][-1]["exit_code"] == 1
@@ -5480,7 +5481,7 @@ def test_checkout_change_blocks_execution_even_when_target_content_matches(mode_
     subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/second"], cwd=gateway.root, check=True)
     key = result.data["inbox_id"]
     workflow.respond("session", key, ResponseOperation.APPROVE, frontend="cli")
-    final = workflow.wait_for_response(result.data["task_id"], key, timeout=8)
+    final = workflow.wait_for_response(result.data["task_id"], key, timeout=ci_wait_seconds(8))
     assert final.data["phase"] == "blocked"
     assert "branch or base commit changed" in final.message
     assert (gateway.root / "app.py").read_text() == "before\n"
@@ -5590,7 +5591,7 @@ def test_adaptive_coding_resumes_exact_action_or_receives_denial(
             inbox_item_id=inbox_id, operation=response, actor_id=getpass.getuser(),
             current_action_digest=item.action_digest, idempotency_key="exact-coding-response",
         ))
-    final = workflow.wait_for_response(parent_id, inbox_id, timeout=8)
+    final = workflow.wait_for_response(parent_id, inbox_id, timeout=ci_wait_seconds(8))
     state = workflow.lane.inspect_task(item.task_id)
     assert final.status != "input_required", (state.state, state.error, model.turns)
     if outcome == "stale":
@@ -5665,7 +5666,7 @@ def test_adaptive_coding_checkpoint_resumes_verification_commands_without_replay
             inbox_item_id=pending, operation=ResponseOperation.APPROVE, actor_id=getpass.getuser(),
             current_action_digest=item.action_digest, idempotency_key=f"verification:{pending}",
         ))
-        result = workflow.wait_for_response(task_id, pending, timeout=8)
+        result = workflow.wait_for_response(task_id, pending, timeout=ci_wait_seconds(8))
         if not expected_setup:
             state = workflow.board.get_task(task_id).mode_workflow
             assert state["adaptive_action_wait"]["inbox_item_id"] != pending, (result.message, model.turns)
@@ -5710,7 +5711,7 @@ def test_destructive_patch_resumes_the_exact_action_after_its_inbox_approval(mod
     result = workflow.start("session", "Remove the old handler", save=False)
     task_id, key = result.data["task_id"], result.data["inbox_id"]
     workflow.respond("session", key, ResponseOperation.APPROVE, frontend="cli")
-    blocked = workflow.wait_for_response(task_id, key, timeout=8)
+    blocked = workflow.wait_for_response(task_id, key, timeout=ci_wait_seconds(8))
     assert blocked.data["phase"] == "blocked", blocked.message
     assert (gateway.root / "app.py").exists()
     pending = workflow.board.get_task(task_id).mode_workflow["pending_patch_approval"]
@@ -5882,7 +5883,7 @@ def test_adaptive_repair_uses_early_diagnostic_artifact_and_gates_failed_patch(m
             inbox_item_id=pending, operation=ResponseOperation.APPROVE, actor_id=getpass.getuser(),
             current_action_digest=item.action_digest, idempotency_key=f"verification:{pending}",
         ))
-        result = workflow.wait_for_response(task_id, pending, timeout=8)
+        result = workflow.wait_for_response(task_id, pending, timeout=ci_wait_seconds(8))
     assert result.status == "success", result.message
     assert result.data["goal_satisfied"] is True
     assert [check["purpose"] for check in result.data["verification"]] == ["baseline", "acceptance"]
@@ -6049,7 +6050,7 @@ def test_p1_e0_host_completion_with_real_verification(mode_gateway, monkeypatch,
             inbox_item_id=pending, operation=ResponseOperation.APPROVE, actor_id=getpass.getuser(),
             current_action_digest=item.action_digest, idempotency_key=f"p1-e0:{pending}",
         ))
-        result = workflow.wait_for_response(task_id, pending, timeout=10)
+        result = workflow.wait_for_response(task_id, pending, timeout=ci_wait_seconds(10))
     assert result.data.get("goal_satisfied") == expected_success, result.message
     assert result.data.get("verification_assessment", {}).get("outcome_classification") == outcome, result.message
     check, = result.data["verification"]

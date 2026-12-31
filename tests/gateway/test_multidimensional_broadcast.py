@@ -9,6 +9,8 @@ from threading import Lock
 
 import pytest
 
+from ci_wait import ci_wait_seconds
+
 from mana_agent.approval.policy import set_approval_mode
 from mana_agent.coding.facade import UnifiedCodingAgentFacade
 from mana_agent.coding.internal_engine import InternalCodingEngine
@@ -57,7 +59,7 @@ def _approve_if_needed(workflow, result):
             inbox_item_id=pending, operation=ResponseOperation.APPROVE, actor_id=getpass.getuser(),
             current_action_digest=item.action_digest, idempotency_key=f"broadcast-fixture:{pending}",
         ))
-        result = workflow.wait_for_response(result.data["task_id"], pending, timeout=12)
+        result = workflow.wait_for_response(result.data["task_id"], pending, timeout=ci_wait_seconds(12))
     return result
 
 
@@ -474,7 +476,7 @@ def test_gateway_batch_refills_capacity_and_preserves_order(tmp_path, monkeypatc
             if len(started) == limit:
                 assert not finished
                 release.set()
-        assert release.wait(8), "The batch failed to fill available permits"
+        assert release.wait(ci_wait_seconds(8)), "The batch failed to fill available permits"
         result = execute(self, name, args)
         with lock:
             finished.append(path)
@@ -595,10 +597,10 @@ def test_pool_approval_resumes_only_the_waiting_assignment(mode_gateway, monkeyp
             turn = counts[target]
             assert turn <= 3
             if target == "helper" and turn == 1:
-                assert paused.wait(8), "The independent sibling must be able to proceed after a pause"
+                assert paused.wait(ci_wait_seconds(8)), "The independent sibling must be able to proceed after a pause"
                 if approve_while_sibling_runs:
                     sibling_waiting.set()
-                    assert sibling_release.wait(8)
+                    assert sibling_release.wait(ci_wait_seconds(8))
                 set_approval_mode("full_access")
             if turn == 1:
                 name, args = "write_file", {"path": f"{target}.py", "content": "after\n"}
@@ -626,7 +628,7 @@ def test_pool_approval_resumes_only_the_waiting_assignment(mode_gateway, monkeyp
         with ThreadPoolExecutor(max_workers=1) as executor:
             running = executor.submit(start)
             try:
-                assert sibling_waiting.wait(8)
+                assert sibling_waiting.wait(ci_wait_seconds(8))
                 assert counts == {"app": 2, "helper": 1}
                 item = workflow.inbox.repository.get(approval_items[0])
                 workflow.inbox.respond(ResponseSubmission(
@@ -634,12 +636,12 @@ def test_pool_approval_resumes_only_the_waiting_assignment(mode_gateway, monkeyp
                     actor_id=getpass.getuser(), current_action_digest=item.action_digest,
                     idempotency_key=f"broadcast-fixture:{item.inbox_item_id}",
                 ))
-                assert app_resumed.wait(8), "Approval must wake the exact branch before the other model returns"
+                assert app_resumed.wait(ci_wait_seconds(8)), "Approval must wake the exact branch before the other model returns"
                 assert not running.done()
                 assert counts == {"app": 3, "helper": 1}
             finally:
                 sibling_release.set()
-            result = running.result(timeout=8)
+            result = running.result(timeout=ci_wait_seconds(8))
     else:
         first = start()
         assert first.status == "input_required", first.message
@@ -683,8 +685,8 @@ def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(
     extra_tools = {}
 
     def assert_recipient_idle():
-        assert held_model.wait(8)
-        assert slow_started.wait(8)
+        assert held_model.wait(ci_wait_seconds(8))
+        assert slow_started.wait(ci_wait_seconds(8))
         with trace_lock:
             assert "b" not in counters, "The recipient made a model request before its result was ready"
 
@@ -714,13 +716,13 @@ def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(
     def controlled_search(*args, **kwargs):
         if kwargs.get("scope") == ("slow.py",):
             slow_started.set()
-            assert release.wait(8), "A slow search settled without a sibling starting follow-up work"
+            assert release.wait(ci_wait_seconds(8)), "A slow search settled without a sibling starting follow-up work"
         if kwargs.get("scope") == ("fast.py",):
             if automatic:
                 assert_recipient_idle()
             else:
-                assert recipient_waiting.wait(8), "The recipient did not yield its inference permit"
-                assert held_model.wait(8)
+                assert recipient_waiting.wait(ci_wait_seconds(8)), "The recipient did not yield its inference permit"
+                assert held_model.wait(ci_wait_seconds(8))
         return search(*args, **kwargs)
 
     monkeypatch.setattr(repository, "repo_search", controlled_search)
@@ -810,11 +812,11 @@ def test_gateway_uses_fast_sibling_result_before_slow_search_and_model_settle(
                     for path in (("fast", "slow") if automatic else ("fast", "slow", "other", "spare"))
                 ])
             if index == 0 and target == "b" and not automatic:
-                assert slow_started.wait(8)
+                assert slow_started.wait(ci_wait_seconds(8))
                 return select(WAIT_FOR_SOURCE, {"tool": "repo_search", "path": "fast.py"})
             if index == 0 and target == "c":
                 held_model.set()
-                assert release.wait(8)
+                assert release.wait(ci_wait_seconds(8))
             first_write = {"a": 1, "b": 0 if automatic else 1, "c": 0}[target]
             if index == first_write:
                 value = 2
@@ -912,11 +914,11 @@ def test_gateway_delivers_a_second_peer_reply_at_the_next_decision(tmp_path, mon
 
         def decide_sync(self, messages, schema):
             if self.slot == "tools-1":
-                assert second_started.wait(8)
+                assert second_started.wait(ci_wait_seconds(8))
                 return {"hypothesis": "Use initial value_two advice.", "falsification": "The configured value differs."}
             assert self.slot == "tools-2"
             second_started.set()
-            assert release_second.wait(8)
+            assert release_second.wait(ci_wait_seconds(8))
             return {"hypothesis": "Use independent second_value_two advice.", "falsification": "The regression still fails."}
 
     class Main:
@@ -945,7 +947,7 @@ def test_gateway_delivers_a_second_peer_reply_at_the_next_decision(tmp_path, mon
                 assert not first["counts_as_verification"]
                 assert second_started.is_set() and not second_committed.is_set()
                 release_second.set()
-                assert second_committed.wait(8)
+                assert second_committed.wait(ci_wait_seconds(8))
                 name, args = "read_file", {"path": "app.py"}
             elif turn == 2:
                 texts = [str(message.content) for message in messages]

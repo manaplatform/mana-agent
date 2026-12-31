@@ -8,6 +8,7 @@ import os
 import shutil
 import stat
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -165,6 +166,7 @@ def coding_research_case(tmp_path):
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = PROJECT_ROOT / "src"
+TESTS_DIR = PROJECT_ROOT / "tests"
 
 # Ensure test imports resolve to local source tree, not an installed wheel/editable.
 # Insert src first so `mana_agent` resolves under src/, then the repo root so
@@ -175,6 +177,8 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(1 if sys.path and sys.path[0] == str(SRC_DIR) else 0, str(PROJECT_ROOT))
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(1 if sys.path and sys.path[0] == str(SRC_DIR) else 0, str(TESTS_DIR))
 
 # If any mana_agent module was imported before conftest.py from an installed wheel
 # or site-packages, purge it from sys.modules so all test imports load strictly from src/.
@@ -440,9 +444,34 @@ def _isolate_approval_mode_per_test(monkeypatch: pytest.MonkeyPatch) -> Iterator
         os.environ.pop("MANA_TRANSACTIONAL_ALWAYS_APPROVE", None)
 
 
+def _join_human_resume_threads(timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    for thread in threading.enumerate():
+        if thread.name.startswith("mana-human-resume-") and thread.is_alive():
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+
+
+def _close_log_handlers() -> None:
+    logging.shutdown()
+    loggers = [logging.getLogger()]
+    for name in list(logging.Logger.manager.loggerDict):
+        logger = logging.getLogger(name)
+        if isinstance(logger, logging.Logger):
+            loggers.append(logger)
+    for logger in loggers:
+        for handler in list(logger.handlers):
+            try:
+                handler.flush()
+                handler.close()
+            except Exception:
+                pass
+            logger.removeHandler(handler)
+
+
 @pytest.fixture(autouse=True)
 def _cleanup_workspace_dbs_per_test() -> Iterator[None]:
     yield
+    _join_human_resume_threads(20.0 if os.name == "nt" else 5.0)
     try:
         from mana_agent.persistence.workspace_db import close_all_workspace_dbs
 
@@ -462,7 +491,8 @@ def _remove_test_home(path: Path) -> None:
         except OSError:
             pass
 
-    for attempt in range(5):
+    attempts = 12 if os.name == "nt" else 5
+    for attempt in range(attempts):
         try:
             shutil.rmtree(path, onerror=retry_onerror)
             if not path.exists():
@@ -500,6 +530,7 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:  # n
 
     if _TEST_MANA_HOME is None:
         return
+    _join_human_resume_threads(20.0 if os.name == "nt" else 5.0)
     try:
         from mana_agent.persistence.workspace_db import close_all_workspace_dbs
 
@@ -507,7 +538,7 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:  # n
     except Exception:
         pass
     gc.collect()
-    logging.shutdown()
+    _close_log_handlers()
     _remove_test_home(_TEST_MANA_HOME)
 
 

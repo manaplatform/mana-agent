@@ -82,6 +82,22 @@ receipt text or byte offsets, or normalize receipt bytes to satisfy an LF
 fixture. On Windows Python 3.12, install `pytest-xdist>=3.6,<4` and run
 `python -m pytest -v -n 4 --dist worksteal --tb=short --durations=20`.
 
+The [parallel Windows run 53037968899](https://github.com/manaplatform/mana-agent/actions/runs/53037968899/job/164230156434)
+finished with 22 failures. Gateway fixtures used 8–12 second waits that expired
+while coding, verification, and approval resume were still running, then looked
+up `inbox_id` on the timeout result. `wait_for_response` now rechecks task state
+after the wait loop. Windows fixtures use a four-times wait budget. The
+configuration app ignores tab activation after unmount. Patch source versions
+hash the bytes on disk. Test teardown joins `mana-human-resume-*` threads and
+closes log handlers before removing the isolated Mana home. The documentation
+link fixture writes LF bytes, and apply-patch coverage keeps a CRLF README case.
+
+**Do not reintroduce** an 8-second Gateway wait as the Windows CI budget, a
+`wait_for_response` timeout that skips the final state check, or configuration
+discovery that queries `TabbedContent` after unmount. Check with
+`python -m pytest -v -n 4 --dist worksteal --tb=short --durations=20`.
+The agent did not run these checks.
+
 ## Async tests and dispatcher path handling
 
 The approval/TUI regression tests keep async coverage independent of an optional

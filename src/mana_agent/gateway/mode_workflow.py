@@ -4084,29 +4084,38 @@ class ModeWorkflow:
                              data={"task_id": task.task_id, "inbox_id": item_id,
                                    "mode_response_operation": operation.value})
 
+    def _settled_wait_result(self, task_id, inbox_id):
+        task = self.board.get_task(task_id)
+        state = task.mode_workflow
+        if ((waiting := state.get("adaptive_action_wait")) and waiting["inbox_item_id"] != inbox_id):
+            return self._describe_adaptive_action_wait(task_id, state)
+        if state.get("batch_child"):
+            return CommandResult(status="success", message="The approved coding step is waiting for its Batch proposal.",
+                                 data={"task_id": task_id, "phase": state["phase"]})
+        if state.get("inbox_id") != inbox_id and state["phase"] in {
+            *_TERMINAL, Phase.BLOCKED, Phase.AWAITING_APPROVAL, Phase.CLARIFICATION_REQUIRED,
+        }:
+            if state["phase"] not in {Phase.AWAITING_APPROVAL, Phase.CLARIFICATION_REQUIRED} or state.get("inbox_id"):
+                return self.describe(task)
+        if state["phase"] in {*_TERMINAL, Phase.BLOCKED}:
+            return self.describe(task)
+        return None
+
     def wait_for_response(self, task_id, inbox_id, *, timeout=600):
         end = time.monotonic() + timeout
         while time.monotonic() < end:
             with self._state_changed:
                 revision = self._state_revision
-            task = self.board.get_task(task_id)
-            state = task.mode_workflow
-            if ((waiting := state.get("adaptive_action_wait")) and waiting["inbox_item_id"] != inbox_id):
-                return self._describe_adaptive_action_wait(task_id, state)
-            if state.get("batch_child"):
-                return CommandResult(status="success", message="The approved coding step is waiting for its Batch proposal.",
-                                     data={"task_id": task_id, "phase": state["phase"]})
-            if state.get("inbox_id") != inbox_id and state["phase"] in {
-                *_TERMINAL, Phase.BLOCKED, Phase.AWAITING_APPROVAL, Phase.CLARIFICATION_REQUIRED,
-            }:
-                if state["phase"] not in {Phase.AWAITING_APPROVAL, Phase.CLARIFICATION_REQUIRED} or state.get("inbox_id"):
-                    return self.describe(task)
-            if state["phase"] in {*_TERMINAL, Phase.BLOCKED}:
-                return self.describe(task)
+            settled = self._settled_wait_result(task_id, inbox_id)
+            if settled is not None:
+                return settled
             with self._state_changed:
                 self._state_changed.wait_for(
                     lambda: self._state_revision != revision, timeout=max(0, end - time.monotonic()),
                 )
+        settled = self._settled_wait_result(task_id, inbox_id)
+        if settled is not None:
+            return settled
         return CommandResult(status="input_required", message=f"Mode task {task_id} is still pending.", data={"task_id": task_id})
 
     def recover_queued_responses(self):

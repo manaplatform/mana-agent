@@ -1239,10 +1239,11 @@ def _safe_apply_patch_direct(
         target = (repo_root / Path(item.path)).resolve()
         exists = target.exists()
         # Always re-read from disk for each file (fresh content for recovery).
-        before = target.read_bytes().decode("utf-8") if exists else ""
+        raw = target.read_bytes() if exists else b""
+        before = raw.decode("utf-8") if exists else ""
         if exists and not check_only:
             original_modes.setdefault(item.path, target.stat().st_mode & 0o777)
-        current_version = hashlib.sha256(before.encode()).hexdigest() if exists else "missing"
+        current_version = hashlib.sha256(raw).hexdigest() if exists else "missing"
         current_versions.setdefault(item.path, current_version)
         expected = (expected_sha256 or {}).get(item.path)
         if expected is not None and expected != current_version:

@@ -9,6 +9,7 @@ from typing import Any
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.css.query import NoMatches
 from textual.screen import ModalScreen
 from textual.widgets import Button, Collapsible, Footer, Header, Input, Label, Select, Static, Switch, TabbedContent, TabPane
 from textual.worker import WorkerFailed
@@ -432,6 +433,8 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
         self._update_memory_fields()
 
     def on_tabbed_content_tab_activated(self, event: TabbedContent.TabActivated) -> None:
+        if not self.is_mounted:
+            return
         self._schedule_selected_model_discovery()
         if event.pane.id == "github" and not self._github_status_loaded:
             self._github_status_loaded = True
@@ -444,11 +447,16 @@ class ManaConfigurationApp(ManaThemeApp[bool]):
         return widget
 
     def _schedule_selected_model_discovery(self) -> None:
+        if not self.is_mounted:
+            return
         if self._model_capability_timer is not None:
             self._model_capability_timer.stop()
         self._model_capability_generation += 1
         self.workers.cancel_group(self, "selected-model-metadata")
-        tab = self.query_one(TabbedContent).active
+        try:
+            tab = self.query_one(TabbedContent).active
+        except NoMatches:
+            return
         if tab != "models" and tab not in _MEDIA_MODEL_SETTINGS:
             return
         generation = self._model_capability_generation

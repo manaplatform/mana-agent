@@ -17,6 +17,22 @@ def _update_patch(path: str, body: str) -> str:
     return f"*** Begin Patch\n*** Update File: {path}\n{body}\n*** End Patch\n"
 
 
+def test_crlf_readme_patch_commits_against_disk_bytes(tmp_path: Path) -> None:
+    target = tmp_path / "README.md"
+    target.write_bytes(b"# Demo\r\n\r\n## Documentation\r\n")
+    result = safe_apply_patch(
+        repo_root=tmp_path,
+        patch=_update_patch(
+            "README.md",
+            "@@\n ## Documentation\n+\n+- [Telegram connector](docs/17-telegram-connector.md)\n",
+        ),
+    )
+    assert result["ok"] is True
+    patched = target.read_bytes()
+    assert b"[Telegram connector](docs/17-telegram-connector.md)" in patched
+    assert b"\r\n" in patched
+
+
 def test_stale_line_replaced_after_file_changed(tmp_path: Path) -> None:
     target = tmp_path / "src" / "example.py"
     target.parent.mkdir(parents=True)

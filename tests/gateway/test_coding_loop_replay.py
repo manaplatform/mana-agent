@@ -15,6 +15,7 @@ from mana_agent.coding.models import CODING_RESULT_TOOL, ISOLATED_CHECK_TOOL
 from mana_agent.context_cost.estimator import estimate_value_tokens
 from mana_agent.human_inbox.models import ResponseOperation, ResponseSubmission
 from mana_agent.llm.types import ModelResponse
+from ci_wait import ci_wait_seconds
 from test_debug_plan_mode_contract import main_review, mode_gateway, workflow_choice
 
 
@@ -172,7 +173,7 @@ def test_feedback_responsive_coding_replay(mode_gateway, monkeypatch, case):
             inbox_item_id=pending, operation=ResponseOperation.APPROVE, actor_id=getpass.getuser(),
             current_action_digest=item.action_digest, idempotency_key=f"coding-loop-fixture:{pending}",
         ))
-        result = workflow.wait_for_response(task_id, pending, timeout=12)
+        result = workflow.wait_for_response(task_id, pending, timeout=ci_wait_seconds(12))
     done = elapsed()
     edit_index = next((i for i, (_, name, _) in enumerate(operations) if name == "write_file"), None)
 

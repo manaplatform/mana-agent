@@ -200,9 +200,10 @@ def test_fifteen_concurrent_file_operations(store, monkeypatch):
 
     writers = Barrier(len(paths))
     index_lock = FileEvidenceStore._index_lock
+    barrier_timeout = 40 if os.name == "nt" else 10
 
     def contended_index_lock(instance):
-        writers.wait(timeout=10)
+        writers.wait(timeout=barrier_timeout)
         return index_lock(instance)
 
     def create(path):

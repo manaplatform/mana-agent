@@ -49,9 +49,9 @@ def _documentation_link_scope() -> dict[str, object]:
 
 
 def test_exact_documentation_link_task_uses_minimal_motion(tmp_path: Path) -> None:
-    (tmp_path / "README.md").write_text("# Demo\n\n## Documentation\n", encoding="utf-8")
+    (tmp_path / "README.md").write_bytes(b"# Demo\n\n## Documentation\n")
     (tmp_path / "docs").mkdir()
-    (tmp_path / "docs" / "17-telegram-connector.md").write_text("# Telegram connector\n", encoding="utf-8")
+    (tmp_path / "docs" / "17-telegram-connector.md").write_bytes(b"# Telegram connector\n")
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "unrelated.py").write_text("raise AssertionError('must not read')\n", encoding="utf-8")
 

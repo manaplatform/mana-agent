@@ -21,6 +21,7 @@ from mana_agent.llm.engine import NativeLLMEngine
 from mana_agent.llm.types import ModelResponse
 from mana_agent.repository_evidence.tool_queue import ToolQueueStore
 from mana_agent.tool_runtime.registry import ToolRegistration, ToolSnapshot, tool_key
+from ci_wait import ci_wait_seconds
 
 # Pytest prepends this file's directory, not tests/gateway, so sibling gateway
 # fixtures are otherwise invisible when evals are collected on their own.
@@ -78,7 +79,7 @@ def test_gateway_mission_uses_real_role_and_tool_capacity(tmp_path, monkeypatch,
             at_barrier.add(activity.model_slot)
             if at_barrier == reviewed:
                 role_barrier.set()
-        assert await asyncio.to_thread(role_barrier.wait, 12), f"Missing roles: {reviewed - at_barrier}"
+        assert await asyncio.to_thread(role_barrier.wait, ci_wait_seconds(12)), f"Missing roles: {reviewed - at_barrier}"
 
     read_source = ToolExecutionDispatcher._read_source
 
@@ -87,7 +88,7 @@ def test_gateway_mission_uses_real_role_and_tool_capacity(tmp_path, monkeypatch,
             first = path not in first_reads
             first_reads.add(path)
         if first and path in {f"{letter}{suffix}.py" for letter in letters for suffix in ("", "_contract")}:
-            tool_barrier.wait(timeout=12)
+            tool_barrier.wait(timeout=ci_wait_seconds(12))
         return read_source(dispatcher, path, **options)
 
     monkeypatch.setattr(ToolExecutionDispatcher, "_read_source", read_with_barrier)
@@ -315,7 +316,7 @@ def test_measured_gateway(tmp_path, monkeypatch, mode, case, sample, record_prop
 
     def record_read(dispatcher, path, **options):
         if case == "mixed_review" and path == "check.py":
-            assert review_open.wait(8), "The sensitive-action review never started"
+            assert review_open.wait(ci_wait_seconds(8)), "The sensitive-action review never started"
         if path not in paths and not (case == "repeated" and path == "app.py"):
             return read_source(dispatcher, path, **options)
         interval = {"path": path, "start": perf_counter() - started, "end": None}
